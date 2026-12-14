@@ -22,7 +22,7 @@ use crate::solver::model::{SonaV5ModelF64, StereoTrainingPairs, encode_v5_model_
 use crate::solver::varpro::{
     DryGuideZoneWeights, Erb36WhiteningFilter, SonaV5BasisMatrix, VarProConfig,
     apply_zone_and_erb_weighting, extract_v5_basis_matrix_1x, extract_v5_basis_matrix_master4x,
-    filter_basis_by_node2_acoustic, pack_model_readout_weights, solve_alternating_monic_varpro,
+    filter_basis_by_t_reflections, pack_model_readout_weights, solve_alternating_monic_varpro,
     solve_preweighted_varpro_uplo_u, unpack_readout_weights_into_model,
 };
 
@@ -158,8 +158,8 @@ pub(in crate::solver::booster) fn solve_dual_mode_varpro_readout(
     let phi_live = extract_v5_basis_matrix_1x(&out, &audio.in_l[..n], &audio.in_r[..n], eval_cfg)?;
     let phi_m4 =
         extract_v5_basis_matrix_master4x(&out, &audio.in_l[..n], &audio.in_r[..n], eval_cfg)?;
-    let psi_live = filter_basis_by_node2_acoustic(&phi_live, &out, eval_cfg);
-    let psi_m4 = filter_basis_by_node2_acoustic(&phi_m4, &out, eval_cfg);
+    let psi_live = filter_basis_by_t_reflections(&phi_live, &out, eval_cfg);
+    let psi_m4 = filter_basis_by_t_reflections(&phi_m4, &out, eval_cfg);
 
     let zone_live = DryGuideZoneWeights::build(
         &audio.in_l[..n],
@@ -318,8 +318,8 @@ mod tests {
         truth.strips[0].w_in_side = [0.0; 4];
         truth.strips[0].stages_s[0].drive = [2.4; 4];
         truth.strips[0].stages_s[0].lin_mix = [0.15; 4];
-        truth.strips[0].w_ro_lr[0][12] = 0.65;
-        truth.strips[0].w_ro_lr[1][12] = 0.65;
+        truth.strips[0].w_ro_lr[0][16] = 0.65;
+        truth.strips[0].w_ro_lr[1][16] = 0.65;
         truth.strips[0].w_ro_lr[0][2] = -0.20;
         truth.strips[0].w_ro_lr[1][2] = -0.20;
         snap_tier_to_exact_wire(&mut truth, Tier::Lite).unwrap();
@@ -333,7 +333,7 @@ mod tests {
         let y_truth = eval_v5_model_forward(&truth, &dry, &dry, &eval_cfg).unwrap();
 
         let mut probe = truth.clone();
-        probe.strips[0].w_ro_lr = [[0.0; 24]; 2];
+        probe.strips[0].w_ro_lr = [[0.0; 28]; 2];
         probe.g_di_lr = [0.0; 2];
         let vp_cfg = VarProConfig {
             warmup_frames: 64,

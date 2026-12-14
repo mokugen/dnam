@@ -1,16 +1,16 @@
-//! Double-precision (`f64`) homogeneous `SONA v5.0` `[L -> M -> D -> S] x 4 + L_4` atomic strip
-//! representation (`SonaV5StripF64`) and lossless wire packing/unpacking against
+//! Double-precision (`f64`) homogeneous `SONA v5.0` `[L -> M -> D -> S] x 4 + [L_4 -> M_4 -> L_5]`
+//! atomic strip representation (`SonaV5StripF64`) and lossless wire packing/unpacking against
 //! `dnam_vm::bin::SonaV5AtomicStripWire` (`ADR-0030`, `ref[container.dnam.tensor-directory]`).
 
 use dnam_kernels::{
     MAX_DYN_D_B_DYN, MAX_DYN_D_BETA, MAX_DYN_D_W_P, MAX_LTV_OCT_WEIGHT, MAX_LTV_TPT_K_BASE,
     MAX_LTV_TPT_W_K, MAX_MIX_M_MS_COUPLE, MAX_SHAPE_S_DRIVE, MAX_SHAPE_S_G_EVEN, MixMParams,
-    SONA_V5_CELLS_PER_STRIP, SONA_V5_FEATURES_PER_STRIP, SONA_V5_STAGES_L, f32_to_fp16,
-    fp16_to_f32,
+    SONA_V5_CELLS_PER_STRIP, SONA_V5_FEATURES_PER_STRIP, SONA_V5_STAGES_L, SONA_V5_STAGES_M,
+    f32_to_fp16, fp16_to_f32,
 };
 use dnam_vm::bin::{
-    STRIP_RECT_SIGN_MASK_VALID, SonaV5AtomicStripWire, StripDStageWire, StripLStageWire,
-    StripMStageWire, StripSStageWire,
+    STRIP_POST_S3_MODAL_BIQUADS, STRIP_RECT_SIGN_MASK_VALID, SonaV5AtomicStripWire,
+    StripDStageWire, StripLStageWire, StripMStageWire, StripSStageWire,
 };
 use dnam_vm::control::gra::GRA_Z_HEAD_DIM;
 use zerocopy::FromZeros;
@@ -403,23 +403,34 @@ impl StripSStageF64 {
     }
 }
 
-/// Complete high-precision (`f64`) homogeneous `SONA v5.0` `[L -> M -> D -> S] x 4 + L_4`
-/// atomic strip matching `dnam_vm::bin::SonaV5AtomicStripWire`.
+/// Complete high-precision (`f64`) homogeneous `SONA v5.0`
+/// `[L -> M -> D -> S] x 4 + [L_4 -> M_4 -> L_5]` atomic strip matching
+/// `dnam_vm::bin::SonaV5AtomicStripWire`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SonaV5StripF64 {
-    /// Direct Mid input projection weights (`0.5 * (L + R)`).
+    /// Direct Mid input projection weights for `u_in` (`0.5 * (L + R)`).
     pub w_in_mid: [f64; 4],
-    /// Direct Side input projection weights (`0.5 * (L - R)`).
+    /// Direct Side input projection weights for `u_in` (`0.5 * (L - R)`).
     pub w_in_side: [f64; 4],
-    /// Five `L` linear filter stages (`L_0..L_4`).
+    /// Causal lower-tier Strip-Highway Mid projection weights for `s_core_<t`.
+    pub w_hwy_mid: [f64; 4],
+    /// Causal lower-tier Strip-Highway Side projection weights for `s_core_<t`.
+    pub w_hwy_side: [f64; 4],
+    /// Tier-causal `1x` `T` return Mid projection weights for `v_T` (`tau >= 4`).
+    pub w_vt_mid: [f64; 4],
+    /// Tier-causal `1x` `T` return Side projection weights for `v_T` (`tau >= 4`).
+    pub w_vt_side: [f64; 4],
+    /// Six `L` linear filter stages (`L_0..L_5`).
     pub stages_l: [StripLStageF64; SONA_V5_STAGES_L],
-    /// Four `M` cross-lane mixing stages (`M_0..M_3`).
-    pub stages_m: [StripMStageF64; SONA_V5_CELLS_PER_STRIP],
+    /// Five `M` cross-lane mixing stages (`M_0..M_4`).
+    pub stages_m: [StripMStageF64; SONA_V5_STAGES_M],
     /// Four `D` bidirectional dynamics/VCA stages (`D_0..D_3`).
     pub stages_d: [StripDStageF64; SONA_V5_CELLS_PER_STRIP],
     /// Four `S` static waveshaper stages (`S_0..S_3`).
     pub stages_s: [StripSStageF64; SONA_V5_CELLS_PER_STRIP],
-    /// Base linear readout `[0=L, 1=R][24 features]` (`binary32` on wire).
+    /// Reciprocal post-`S_3` `[L_4(0..4), L_5(0..4)]` modal excitation gauge factors (`default 1.0`).
+    pub post_s3_b_modal: [f64; STRIP_POST_S3_MODAL_BIQUADS],
+    /// Base linear readout `[0=L, 1=R][28 features]` (`binary32` on wire).
     pub w_ro_lr: [[f64; SONA_V5_FEATURES_PER_STRIP]; 2],
     /// Per-`(stage, lane)` `z_stage` cutoff octave modulation weights (`fp16` on wire).
     pub z_stage_l_g: [[f64; 4]; SONA_V5_STAGES_L],
@@ -429,7 +440,7 @@ pub struct SonaV5StripF64 {
     pub z_stage_s_drive: [[f64; 4]; SONA_V5_CELLS_PER_STRIP],
     /// Per-`(cell, lane)` `z_stage` bias modulation weights (`fp16` on wire).
     pub z_stage_d_bias: [[f64; 4]; SONA_V5_CELLS_PER_STRIP],
-    /// Unified cold `fp16` head readout basis `[mode 0..8][ch 0..2][feat 0..24]`.
+    /// Unified cold `fp16` head readout basis `[mode 0..8][ch 0..2][feat 0..28]`.
     pub w_ro_head: [[[f64; SONA_V5_FEATURES_PER_STRIP]; 2]; GRA_Z_HEAD_DIM],
 }
 
@@ -446,10 +457,15 @@ impl SonaV5StripF64 {
         Self {
             w_in_mid: [0.0; 4],
             w_in_side: [0.0; 4],
+            w_hwy_mid: [0.0; 4],
+            w_hwy_side: [0.0; 4],
+            w_vt_mid: [0.0; 4],
+            w_vt_side: [0.0; 4],
             stages_l: [StripLStageF64::identity(); SONA_V5_STAGES_L],
-            stages_m: [StripMStageF64::identity(); SONA_V5_CELLS_PER_STRIP],
+            stages_m: [StripMStageF64::identity(); SONA_V5_STAGES_M],
             stages_d: [StripDStageF64::identity(); SONA_V5_CELLS_PER_STRIP],
             stages_s: [StripSStageF64::identity(); SONA_V5_CELLS_PER_STRIP],
+            post_s3_b_modal: [1.0; STRIP_POST_S3_MODAL_BIQUADS],
             w_ro_lr: [[0.0; SONA_V5_FEATURES_PER_STRIP]; 2],
             z_stage_l_g: [[0.0; 4]; SONA_V5_STAGES_L],
             z_stage_l_k: [[0.0; 4]; SONA_V5_STAGES_L],
@@ -459,11 +475,23 @@ impl SonaV5StripF64 {
         }
     }
 
+    /// Returns `true` when this strip accepts non-zero tier-causal `v_T` ingress (`w_vt_* != 0`).
+    #[inline]
+    #[must_use]
+    pub fn has_vt_return(&self) -> bool {
+        self.w_vt_mid
+            .iter()
+            .chain(&self.w_vt_side)
+            .any(|&w| w.abs() > 0.0)
+    }
+
     /// Returns `true` when this strip satisfies the `1->1` 4-lane mono fast-path contract
-    /// (`w_in_side == 0`, `ms_couple == 0`, and `w_ro_lr[0] == w_ro_lr[1]`).
+    /// (`w_*_side == 0`, `ms_couple == 0`, and `w_ro_lr[0] == w_ro_lr[1]`).
     #[must_use]
     pub fn is_mono_4lane_eligible(&self) -> bool {
         self.w_in_side.iter().all(|&v| v == 0.0)
+            && self.w_hwy_side.iter().all(|&v| v == 0.0)
+            && self.w_vt_side.iter().all(|&v| v == 0.0)
             && self.stages_m.iter().all(|m| m.ms_couple == 0.0)
             && self.w_ro_lr[0]
                 .iter()
@@ -476,6 +504,10 @@ impl SonaV5StripF64 {
         for l in 0..4 {
             self.w_in_mid[l] = clamp_finite(self.w_in_mid[l], -16.0, 16.0, 0.0);
             self.w_in_side[l] = clamp_finite(self.w_in_side[l], -16.0, 16.0, 0.0);
+            self.w_hwy_mid[l] = clamp_finite(self.w_hwy_mid[l], -16.0, 16.0, 0.0);
+            self.w_hwy_side[l] = clamp_finite(self.w_hwy_side[l], -16.0, 16.0, 0.0);
+            self.w_vt_mid[l] = clamp_finite(self.w_vt_mid[l], -16.0, 16.0, 0.0);
+            self.w_vt_side[l] = clamp_finite(self.w_vt_side[l], -16.0, 16.0, 0.0);
         }
         for (s, st) in self.stages_l.iter_mut().enumerate() {
             st.clamp_stability_bounds(s);
@@ -488,6 +520,13 @@ impl SonaV5StripF64 {
         }
         for s in &mut self.stages_s {
             s.clamp_stability_bounds();
+        }
+        for b in &mut self.post_s3_b_modal {
+            *b = if !b.is_finite() || *b == 0.0 {
+                1.0
+            } else {
+                b.clamp(0.0625, 16.0)
+            };
         }
         for ch in 0..2 {
             for f in 0..SONA_V5_FEATURES_PER_STRIP {
@@ -524,7 +563,7 @@ impl SonaV5StripF64 {
         *self = Self::from_wire(&w);
     }
 
-    /// Packs this strip into a declarative `2,240 B` [`SonaV5AtomicStripWire`].
+    /// Packs this strip into a declarative `2,624 B` [`SonaV5AtomicStripWire`].
     #[must_use]
     pub fn to_wire(&self) -> SonaV5AtomicStripWire {
         let mut c = *self;
@@ -532,10 +571,15 @@ impl SonaV5StripF64 {
         let mut wire = SonaV5AtomicStripWire::new_zeroed();
         wire.w_in_mid_fp16 = c.w_in_mid.map(encode_fp16);
         wire.w_in_side_fp16 = c.w_in_side.map(encode_fp16);
+        wire.w_hwy_mid_fp16 = c.w_hwy_mid.map(encode_fp16);
+        wire.w_hwy_side_fp16 = c.w_hwy_side.map(encode_fp16);
+        wire.w_vt_mid_fp16 = c.w_vt_mid.map(encode_fp16);
+        wire.w_vt_side_fp16 = c.w_vt_side.map(encode_fp16);
         wire.stages_l = core::array::from_fn(|s| c.stages_l[s].to_wire(s));
         wire.stages_m = core::array::from_fn(|i| c.stages_m[i].to_wire());
         wire.stages_d = core::array::from_fn(|i| c.stages_d[i].to_wire());
         wire.stages_s = core::array::from_fn(|i| c.stages_s[i].to_wire());
+        wire.post_s3_b_modal_f32 = c.post_s3_b_modal.map(|v| F32::new(v as f32));
         wire.w_ro_lr_f32 = c.w_ro_lr.map(|row| row.map(|v| F32::new(v as f32)));
         wire.z_stage_l_g_fp16 = c.z_stage_l_g.map(|row| row.map(encode_fp16));
         wire.z_stage_l_k_fp16 = c.z_stage_l_k.map(|row| row.map(encode_fp16));
@@ -551,10 +595,22 @@ impl SonaV5StripF64 {
         Self {
             w_in_mid: w.w_in_mid_fp16.map(decode_fp16),
             w_in_side: w.w_in_side_fp16.map(decode_fp16),
+            w_hwy_mid: w.w_hwy_mid_fp16.map(decode_fp16),
+            w_hwy_side: w.w_hwy_side_fp16.map(decode_fp16),
+            w_vt_mid: w.w_vt_mid_fp16.map(decode_fp16),
+            w_vt_side: w.w_vt_side_fp16.map(decode_fp16),
             stages_l: core::array::from_fn(|s| StripLStageF64::from_wire(&w.stages_l[s])),
             stages_m: core::array::from_fn(|i| StripMStageF64::from_wire(&w.stages_m[i])),
             stages_d: core::array::from_fn(|i| StripDStageF64::from_wire(&w.stages_d[i])),
             stages_s: core::array::from_fn(|i| StripSStageF64::from_wire(&w.stages_s[i])),
+            post_s3_b_modal: w.post_s3_b_modal_f32.map(|v| {
+                let raw = f64::from(v.get());
+                if !raw.is_finite() || raw == 0.0 {
+                    1.0
+                } else {
+                    raw.clamp(0.0625, 16.0)
+                }
+            }),
             w_ro_lr: w.w_ro_lr_f32.map(|row| row.map(|v| f64::from(v.get()))),
             z_stage_l_g: w.z_stage_l_g_fp16.map(|row| row.map(decode_fp16)),
             z_stage_l_k: w.z_stage_l_k_fp16.map(|row| row.map(decode_fp16)),

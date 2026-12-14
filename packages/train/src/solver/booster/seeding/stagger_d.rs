@@ -77,14 +77,16 @@ pub fn seed_staggered_dynamic_stage(d: &mut StripDStageF64) {
     };
 }
 
-/// Applies staggered ballistic `D_0..D_3` seeding and full-rank interior `M_0..M_3` diagonal
-/// seeding (`0.99 * I_4`, preserving `is_mono_4lane_eligible()`) across all 4 cells of `strip`.
+/// Applies staggered ballistic `D_0..D_3` seeding and full-rank interior `M_0..M_4` diagonal
+/// seeding (`0.99 * I_4`, preserving `is_mono_4lane_eligible()`) across all stages of `strip`.
 pub fn seed_strip_staggered_m_and_d(strip: &mut SonaV5StripF64) {
-    for c in 0..4 {
+    for m in 0..dnam_kernels::SONA_V5_STAGES_M {
         for l in 0..4 {
-            strip.stages_m[c].cols[l][l] = SEEDED_M_INTERIOR_DIAG;
+            strip.stages_m[m].cols[l][l] = SEEDED_M_INTERIOR_DIAG;
         }
-        strip.stages_m[c].ms_couple = 0.0;
+        strip.stages_m[m].ms_couple = 0.0;
+    }
+    for c in 0..4 {
         seed_staggered_dynamic_stage(&mut strip.stages_d[c]);
     }
 }
@@ -95,7 +97,7 @@ mod tests {
 
     use crate::linalg::cholesky::factorize_uplo_u_cholesky;
     use crate::solver::eval::strip_bptt::{
-        StripStateF64, StripStepTapeF64, step_strip_forward_f64,
+        StripHighwayInF64, StripStateF64, StripStepTapeF64, step_strip_forward_f64,
     };
     use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
 
@@ -106,8 +108,8 @@ mod tests {
         let sr = 48_000.0;
         let mut id_strip = SonaV5StripF64::identity();
         id_strip.w_in_mid = [1.0; 4];
-        id_strip.w_ro_lr[0][12..16].copy_from_slice(&[0.25; 4]);
-        id_strip.w_ro_lr[1][12..16].copy_from_slice(&[0.25; 4]);
+        id_strip.w_ro_lr[0][16..20].copy_from_slice(&[0.25; 4]);
+        id_strip.w_ro_lr[1][16..20].copy_from_slice(&[0.25; 4]);
         let mut strip = id_strip;
         for c in 0..4 {
             seed_staggered_dynamic_stage(&mut strip.stages_d[c]);
@@ -124,9 +126,8 @@ mod tests {
             let out_id = step_strip_forward_f64(
                 &id_strip,
                 1.0,
-                [u, u],
+                StripHighwayInF64::from_u_in([u, u]),
                 [[0.0; 4]; 2],
-                [0.0; 2],
                 sr,
                 true,
                 &mut st_id,
@@ -135,9 +136,8 @@ mod tests {
             let out_stagger = step_strip_forward_f64(
                 &strip,
                 1.0,
-                [u, u],
+                StripHighwayInF64::from_u_in([u, u]),
                 [[0.0; 4]; 2],
-                [0.0; 2],
                 sr,
                 true,
                 &mut st,

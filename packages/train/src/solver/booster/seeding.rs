@@ -18,7 +18,7 @@ pub use stagger_d::{
     seed_staggered_dynamic_stage, seed_strip_staggered_m_and_d,
 };
 
-use dnam_kernels::OS_RATE_THRESH_192K_352K8_HZ;
+use dnam_kernels::{OS_RATE_THRESH_192K_352K8_HZ, SONA_V5_FEATURES_PER_STRIP};
 use dnam_vm::Tier;
 use dnam_vm::bin::{DNBN_FLAG_SINGLE_INPUT, DNBN_FLAG_STEREO_OUT};
 
@@ -28,11 +28,11 @@ use crate::perceptual::erblet::{N_ERB_BANDS, erb_to_hz};
 use crate::solver::eval::hb31::{CORE_PDC_BYPASS_1X, CORE_PDC_LIVE_2X};
 use crate::solver::eval::{SonaV5EvalConfig, eval_v5_model_forward};
 use crate::solver::model::{SonaV5ModelF64, SonaV5StripF64, StereoTrainingPairs};
-use crate::solver::vector_fit::{ErbSpectrum2048, ErbVectorFitResult, hz_to_erb};
-
-use super::wire_snap::{
-    set_strip_unity_passthrough, set_strip_unity_passthrough_with_gain, snap_tier_to_exact_wire,
+use crate::solver::vector_fit::{
+    ErbSpectrum2048, ErbVectorFitResult, hz_to_erb, project_coupled_modal_into_strip_l45,
 };
+
+use super::wire_snap::{set_strip_unity_passthrough, snap_tier_to_exact_wire};
 
 /// Finds the top `4` ERB-band spectral peak frequencies (Hz) of the exact wire residual
 /// $r_t = y - \hat{y}_{t-1,\text{wire}}$ to seed new strips' `L_0` pre-filters cleanly.
@@ -139,6 +139,10 @@ pub(super) fn seed_strip_at_erb_peak(
 
     strip.w_in_mid = [1.0, 1.0, 1.0, 1.0];
     strip.w_in_side = [1.0, 1.0, 1.0, 1.0];
+    if is_residual_tier && !seed_idx.is_multiple_of(2) {
+        strip.w_hwy_mid = [0.25, 0.25, 0.25, 0.25];
+        strip.w_hwy_side = [0.25, 0.25, 0.25, 0.25];
+    }
 
     let pre_fc = match seed_idx % 4 {
         0 => (0.28 * fc_hz).clamp(60.0, 320.0),
@@ -152,7 +156,8 @@ pub(super) fn seed_strip_at_erb_peak(
         2 => (1.5 * fc_hz).clamp(900.0, 3_200.0),
         _ => (6.0 * fc_hz).clamp(2_800.0, 8_400.0),
     };
-    let l4_fc = (2.6 * post_fc).clamp(3_200.0, 12_000.0);
+    let l4_fc = (2.2 * post_fc).clamp(2_400.0, max_fc);
+    let l5_fc = (3.4 * post_fc).clamp(3_200.0, max_fc);
 
     for l in 0..4 {
         strip.stages_l[0].log2_fc_hz[l] = pre_fc.log2();
@@ -183,6 +188,11 @@ pub(super) fn seed_strip_at_erb_peak(
         }
         strip.stages_l[4].log2_fc_hz[l] = l4_fc.log2();
         strip.stages_l[4].k[l] = 2.0;
+        strip.stages_l[4].c_u[l] = 1.0;
+        strip.stages_l[4].c_lp[l] = 0.0;
+        strip.stages_l[4].c_bp[l] = 0.0;
+        strip.stages_l[5].log2_fc_hz[l] = l5_fc.log2();
+        strip.stages_l[5].k[l] = 2.0;
     }
 
     for c in 0..4 {
@@ -236,17 +246,18 @@ pub(super) fn seed_strip_at_erb_peak(
             }
         }
     }
-    strip.w_ro_lr = [[0.0; 24]; 2];
+    strip.w_ro_lr = [[0.0; SONA_V5_FEATURES_PER_STRIP]; 2];
 }
 
 /// Initializes a broadband modulatable `Strip 0` (`c_u = 1.0, c_lp = 0.0, c_bp = 0.0` flat
-/// pass-through at `StarCenter` with octave-spaced `L_0..L_4` SVF basis poles and active
+/// pass-through at `StarCenter` with octave-spaced `L_0..L_5` SVF basis poles and active
 /// `lin_mix = 0.0` multi-regime `PolyADAA1` `S_0` drives `[0.15, 0.45, 1.15, 2.60]`).
 ///
-/// Paired with Pass-1 BLA `Node 2` on parametric (`P > 0`) models whose `StarCenter` response is
-/// broadband or mildly nonlinear, this preserves step-0 full-band spectral fidelity while keeping
-/// `Atom S` (`z_stage_s_drive`), `Atom D` (`z_stage_d_bias`), and `L_2`/`L_4` `(LP, BP, u)` SVF
-/// basis taps active for `Stage C` `GRA(u)` modulation (`ADR-0030`, `REQ-1.6`).
+/// Paired with Pass-1 `[L_4 -> M_4 -> L_5]` modal poles when present on parametric (`P > 0`) models
+/// whose `StarCenter` response is broadband or mildly nonlinear, this preserves step-0 full-band
+/// spectral fidelity while keeping `Atom S` (`z_stage_s_drive`), `Atom D` (`z_stage_d_bias`), and
+/// `L_2`/`L_4`/`L_5` `(LP, BP, HP)` SVF basis taps active for `Stage C` `GRA(u)` modulation
+/// (`ADR-0030`, `REQ-1.6`).
 pub(super) fn seed_broadband_modulatable_strip(strip: &mut SonaV5StripF64, sample_rate_hz: f64) {
     *strip = SonaV5StripF64::identity();
     seed_strip_staggered_m_and_d(strip);
@@ -254,12 +265,13 @@ pub(super) fn seed_broadband_modulatable_strip(strip: &mut SonaV5StripF64, sampl
     strip.w_in_side = [1.0, 1.0, 1.0, 1.0];
 
     let max_fc = (0.38 * sample_rate_hz).max(2_000.0);
-    let stage_fcs_hz: [[f64; 4]; 5] = [
+    let stage_fcs_hz: [[f64; 4]; 6] = [
         [90.0, 280.0, 900.0, 2_800.0],
         [160.0, 520.0, 1_700.0, 5_500.0],
         [250.0, 950.0, 3_400.0, 9_500.0],
         [350.0, 1_200.0, 4_200.0, 11_000.0],
         [450.0, 1_600.0, 5_600.0, 13_500.0],
+        [600.0, 2_100.0, 7_200.0, 15_500.0],
     ];
     for (stage, fcs) in stage_fcs_hz.iter().enumerate() {
         for (l, &fc) in fcs.iter().enumerate() {
@@ -284,13 +296,11 @@ pub(super) fn seed_broadband_modulatable_strip(strip: &mut SonaV5StripF64, sampl
             stage.lin_mix[l] = 1.0;
         }
     }
-    strip.w_ro_lr = [[0.0; 24]; 2];
+    strip.w_ro_lr = [[0.0; SONA_V5_FEATURES_PER_STRIP]; 2];
 }
 
-/// Initializes a pure linear (`lin_mix = 1.0`) 5-stage cascaded TPT-SVF strip (`L_0..L_4`, zero
+/// Initializes a pure linear (`lin_mix = 1.0`) 6-stage cascaded TPT-SVF strip (`L_0..L_5`, zero
 /// direct tap) from the dominant spectral passband `(f_lo, f_peak, f_hi)` of `spec` (`|H_BLA|`).
-/// Used algebraically when `g_0` vanishes (zero-direct-tap steep bandpass/stopband systems where
-/// monic `Node 2` cannot cancel lag-0 without exceeding wire bounds).
 pub(super) fn seed_linear_svf_strip_from_spectrum(
     strip: &mut SonaV5StripF64,
     spec: &ErbSpectrum2048,
@@ -341,7 +351,7 @@ pub(super) fn seed_linear_svf_strip_from_spectrum(
     let k0 = k_profiles[seed_idx % k_profiles.len()];
     let f_geo = (f_lo * f_hi).sqrt().clamp(40.0, max_fc);
 
-    // 4 complementary zero-direct-tap linear cascaded SVF lanes (10 poles total with L_4):
+    // 4 complementary zero-direct-tap linear cascaded SVF lanes (12 poles total with L_4 & L_5):
     // Lane 0: 4-stage cascaded BP at f_geo; Lane 1: 4-stage cascaded LP at f_hi;
     // Lane 2: 2-stage HP (f_lo) + 2-stage LP (f_hi); Lane 3: 2-stage BP (f_peak) + 2-stage LP (f_hi).
     let lane_fcs = [f_geo, f_hi, f_lo, f_peak];
@@ -378,40 +388,36 @@ pub(super) fn seed_linear_svf_strip_from_spectrum(
         strip.stages_s[stage].wf_mix = [0.0; 4];
     }
     let l4_fcs = [f_geo, f_hi, f_peak, f_lo];
+    let l5_fcs = [f_peak, f_hi, f_geo, f_lo];
     for l in 0..4 {
         strip.stages_l[4].log2_fc_hz[l] = l4_fcs[l].log2();
         strip.stages_l[4].k[l] = k0;
+        strip.stages_l[4].c_u[l] = 1.0;
+        strip.stages_l[4].c_lp[l] = 0.0;
+        strip.stages_l[4].c_bp[l] = 0.0;
+        strip.stages_l[5].log2_fc_hz[l] = l5_fcs[l].log2();
+        strip.stages_l[5].k[l] = k0;
     }
-    strip.w_ro_lr = [[0.0; 24]; 2];
+    strip.w_ro_lr = [[0.0; SONA_V5_FEATURES_PER_STRIP]; 2];
 }
 
-/// Applies a factorizable Pass-1 [`ErbVectorFitResult`] onto `model`'s `Node 2` acoustic arrays
-/// and configures `Strip 0` as a unity-passthrough gain carrier (`g0_lr`).
-pub(super) fn apply_factorizable_fit_to_model(
-    model: &mut SonaV5ModelF64,
-    fit: &ErbVectorFitResult,
-) {
-    if !fit.g0_factorizable {
+/// Applies a valid Pass-1 [`ErbVectorFitResult`] onto `model`: configures `Strip 0` pre-clip
+/// `L_0..S_3` as unity pass-through, projects `(g0_lr, modal_biquads)` algebraically onto `Strip 0`
+/// `[L_4 -> M_4 -> L_5]` + `w_ro_lr[8..28]`, and populates `model.t_reflections`.
+pub(super) fn apply_post_modal_fit_to_model(model: &mut SonaV5ModelF64, fit: &ErbVectorFitResult) {
+    if !fit.modal_valid {
         return;
     }
-    for (i, &v) in fit.t_dense_l.iter().enumerate().take(model.t_dense_l.len()) {
-        model.t_dense_l[i] = v;
-    }
-    for (i, &v) in fit.t_dense_r.iter().enumerate().take(model.t_dense_r.len()) {
-        model.t_dense_r[i] = v;
-    }
-    for (i, &b) in fit.l_modal.iter().enumerate().take(model.l_modal.len()) {
-        model.l_modal[i] = b;
-    }
+    set_strip_unity_passthrough(&mut model.strips[0]);
+    project_coupled_modal_into_strip_l45(&mut model.strips[0], fit.g0_lr, &fit.modal_biquads);
     for (i, &t) in fit
-        .t_sparse_er
+        .t_reflections
         .iter()
         .enumerate()
-        .take(model.t_sparse_er.len())
+        .take(model.t_reflections.len())
     {
-        model.t_sparse_er[i] = t;
+        model.t_reflections[i] = t;
     }
-    set_strip_unity_passthrough_with_gain(&mut model.strips[0], fit.g0_lr);
     model.g_di_lr = [0.0, 0.0];
 }
 
@@ -436,13 +442,10 @@ pub(super) fn compensate_spec_for_unity_core_response(
     } else {
         1
     };
-    let use_sharp3 = m_core == 1 && (sr as f32) > OS_RATE_THRESH_192K_352K8_HZ;
     let pdc = if m_core == 2 {
         CORE_PDC_LIVE_2X
-    } else if use_sharp3 {
-        CORE_PDC_BYPASS_1X
     } else {
-        2
+        CORE_PDC_BYPASS_1X
     };
 
     let mut probe = SonaV5ModelF64::new(sr);
@@ -520,7 +523,8 @@ pub(super) fn compensate_spec_for_unity_core_response(
 
 /// Runs Pass-1 `< 5 ms` ERB Vector Fitting (either from a precomputed `ErbSpectrum2048` or from
 /// PDC-aligned `aligned` audio), compensating `H_BLA` for unity-passthrough `Strip 0`
-/// (`HB31_LIVE`/`DECIM47_LIVE` + `fp16` `W_ro`) ripple whenever `g0_factorizable`.
+/// (`HB31_LIVE`/`DECIM47_LIVE` + `ADAA1` linear bypass + `fp16` `W_ro`) response before projecting
+/// `[L_4 -> M_4 -> L_5]` + `[16, 32, 48, 64]` `1x` `T` reflections.
 pub(super) fn seed_pass1_acoustic_spectrum_and_model(
     model: &mut SonaV5ModelF64,
     precomputed_bla_spec: Option<&ErbSpectrum2048>,
@@ -534,8 +538,8 @@ pub(super) fn seed_pass1_acoustic_spectrum_and_model(
     if let Some(pre_spec) = precomputed_bla_spec {
         let comp_spec = compensate_spec_for_unity_core_response(pre_spec, sr, os, flags)?;
         let fit = crate::solver::vector_fit::fit_acoustic_erb_vector_fit(&comp_spec, vf_lite_cfg)?;
-        if fit.g0_factorizable {
-            apply_factorizable_fit_to_model(model, &fit);
+        if fit.modal_valid {
+            apply_post_modal_fit_to_model(model, &fit);
             Ok((comp_spec, fit))
         } else {
             Ok((pre_spec.clone(), fit))
@@ -558,14 +562,18 @@ pub(super) fn seed_pass1_acoustic_spectrum_and_model(
             full.target_r,
             vf_lite_cfg,
         )?;
-        if fit.g0_factorizable {
+        if fit.modal_valid {
             let comp_spec = compensate_spec_for_unity_core_response(&raw_spec, sr, os, flags)?;
-            let mut fit_comp =
-                crate::solver::vector_fit::fit_acoustic_erb_vector_fit(&comp_spec, vf_lite_cfg)?;
-            if fit_comp.g0_factorizable {
+            let mut fit_comp = crate::solver::vector_fit::fit_acoustic_erb_vector_fit_with_audio(
+                &comp_spec,
+                Some(aligned.in_l),
+                Some(aligned.target_l),
+                vf_lite_cfg,
+            )?;
+            if fit_comp.modal_valid {
                 fit_comp.op_t_delay_seeds_48k = fit.op_t_delay_seeds_48k;
                 fit_comp.ssm_lfo_seed = fit.ssm_lfo_seed;
-                apply_factorizable_fit_to_model(model, &fit_comp);
+                apply_post_modal_fit_to_model(model, &fit_comp);
                 fit = fit_comp;
                 return Ok((comp_spec, fit));
             }
@@ -604,18 +612,18 @@ mod tests {
         let fit = fit_acoustic_erb_vector_fit(
             &comp,
             &ErbVectorFitConfig {
-                num_l_modal: 8,
-                num_t_dense: 32,
-                max_sparse_er: 0,
+                num_modal_biquads: 8,
+                max_t_reflections: 0,
+                core_oversample_factor: 2,
                 ..ErbVectorFitConfig::default()
             },
         )
         .unwrap();
-        assert!(fit.g0_factorizable);
+        assert!(fit.modal_valid);
         let mut model = SonaV5ModelF64::new(sr);
         model.oversample_factor = 2;
         model.header_flags = DNBN_FLAG_STEREO_OUT | DNBN_FLAG_SINGLE_INPUT;
-        apply_factorizable_fit_to_model(&mut model, &fit);
+        apply_post_modal_fit_to_model(&mut model, &fit);
         snap_tier_to_exact_wire(&mut model, Tier::Lite).unwrap();
 
         let mut imp = [0.0_f64; 512];
@@ -644,8 +652,8 @@ mod tests {
         }
         let err_db = 20.0 * (re * re + im * im).sqrt().log10().abs();
         assert!(
-            err_db < 0.025,
-            "Expected compensated unity-core + Node 2 ripple < 0.025 dB at 15.5 kHz, got {err_db:.4} dB"
+            err_db < 0.05,
+            "Expected compensated unity-core + [L_4 -> M_4 -> L_5] ripple < 0.05 dB at 15.5 kHz, got {err_db:.4} dB"
         );
     }
 

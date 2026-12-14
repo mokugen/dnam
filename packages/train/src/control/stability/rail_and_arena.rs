@@ -1,17 +1,17 @@
-//! SONA v5.0 `Arena 0..3` invariant clamping (`SonaV5AtomicStripWire`, `LModalSvfQuadWire`,
-//! `TransportQuadWire`, `ControlBusV5Wire`) and Phase-2 2,048-sample differential stereo
-//! `[CLAMP-RAIL]` lockup burst (`ADR-0030`, `ref[train.audit.phase2.clamp-rail]`).
+//! SONA v5.0 `Arena 0..3` invariant clamping (`SonaV5AtomicStripWire`,
+//! `TransportReflectionBank16Wire`, `TransportQuadWire`, `ControlBusV5Wire`) and Phase-2
+//! 2,048-sample differential stereo `[CLAMP-RAIL]` lockup burst (`ADR-0030`,
+//! `ref[train.audit.phase2.clamp-rail]`).
 
 use dnam_kernels::{
-    L_MODAL_MAX_K, L_MODAL_MIN_K, MAX_DYN_D_B_DYN, MAX_DYN_D_BETA, MAX_DYN_D_W_P,
-    MAX_LTV_OCT_WEIGHT, MAX_LTV_TPT_K_BASE, MAX_LTV_TPT_W_K, MAX_MIX_M_MS_COUPLE,
-    MAX_SHAPE_S_DRIVE, MAX_SHAPE_S_G_EVEN, MixMParams, TANK_MAX_G_LIN_F32, TANK_MAX_SIGMA_SAT_F32,
-    TANK_MAX_SIGMA_SAT_FP16, f32_to_fp16, fp16_to_f32,
+    MAX_DYN_D_B_DYN, MAX_DYN_D_BETA, MAX_DYN_D_W_P, MAX_LTV_OCT_WEIGHT, MAX_LTV_TPT_K_BASE,
+    MAX_LTV_TPT_W_K, MAX_MIX_M_MS_COUPLE, MAX_SHAPE_S_DRIVE, MAX_SHAPE_S_G_EVEN, MixMParams,
+    TANK_MAX_G_LIN_F32, TANK_MAX_SIGMA_SAT_F32, TANK_MAX_SIGMA_SAT_FP16, f32_to_fp16, fp16_to_f32,
 };
 use dnam_vm::bin::{
     Arena0LiteWire, Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire,
-    DNBN_FLAG_STEREO_OUT, DnamBinView, LModalSvfQuadWire, STRIP_RECT_SIGN_MASK_VALID,
-    SonaV5AtomicStripWire, TRANSPORT_FLAG_EXT_F32, TransportQuadWire,
+    DNBN_FLAG_STEREO_OUT, DnamBinView, STRIP_RECT_SIGN_MASK_VALID, SonaV5AtomicStripWire,
+    T_REFL_BANK_TAPS, TRANSPORT_FLAG_EXT_F32, TransportQuadWire, TransportReflectionBank16Wire,
 };
 use dnam_vm::control::STAGE_TARGET_SLOTS;
 use dnam_vm::math::{DefaultMathBackend, TANK_DC_BLOCKER_48K_F32};
@@ -110,6 +110,10 @@ fn clamp_strip_wire(strip: &mut SonaV5AtomicStripWire) {
     for l in 0..4 {
         strip.w_in_mid_fp16[l] = clamp_fp16_wire(strip.w_in_mid_fp16[l], -16.0, 16.0, 0.0);
         strip.w_in_side_fp16[l] = clamp_fp16_wire(strip.w_in_side_fp16[l], -16.0, 16.0, 0.0);
+        strip.w_hwy_mid_fp16[l] = clamp_fp16_wire(strip.w_hwy_mid_fp16[l], -16.0, 16.0, 0.0);
+        strip.w_hwy_side_fp16[l] = clamp_fp16_wire(strip.w_hwy_side_fp16[l], -16.0, 16.0, 0.0);
+        strip.w_vt_mid_fp16[l] = clamp_fp16_wire(strip.w_vt_mid_fp16[l], -16.0, 16.0, 0.0);
+        strip.w_vt_side_fp16[l] = clamp_fp16_wire(strip.w_vt_side_fp16[l], -16.0, 16.0, 0.0);
     }
     for (s_idx, lw) in strip.stages_l.iter_mut().enumerate() {
         for l in 0..4 {
@@ -199,28 +203,29 @@ fn clamp_strip_wire(strip: &mut SonaV5AtomicStripWire) {
         sw.rect_sign_mask = U16::new(sw.rect_sign_mask.get() & STRIP_RECT_SIGN_MASK_VALID);
         sw.reserved = U16::new(0);
     }
-    strip._pad_64 = [0; 24];
+    for b in &mut strip.post_s3_b_modal_f32 {
+        let v = b.get();
+        *b = F32::new(if !v.is_finite() || v == 0.0 {
+            1.0
+        } else {
+            v.clamp(0.0625, 16.0)
+        });
+    }
+    strip._pad_64 = [0; 60];
 }
 
-fn clamp_l_modal_quad_wire(q: &mut LModalSvfQuadWire) {
-    for i in 0..4 {
-        q.log2_fc_hz[i] = clamp_f32_wire(
-            q.log2_fc_hz[i],
-            core::f32::consts::LOG2_10,
-            18.0,
-            3.0 * core::f32::consts::LOG2_10,
-        );
-        q.k_fp16[i] = clamp_fp16_wire(
-            q.k_fp16[i],
-            L_MODAL_MIN_K,
-            L_MODAL_MAX_K,
-            core::f32::consts::FRAC_1_SQRT_2,
-        );
-        q.onset_delay_samp_48k[i] = U16::new(q.onset_delay_samp_48k[i].get().min(1_023));
-        q.c_cross_fp16[i] = clamp_fp16_wire(q.c_cross_fp16[i], -1.0, 1.0, 0.0);
-        q.b_gamma[i] = clamp_f32_wire(q.b_gamma[i], -64.0, 64.0, 0.0);
+fn clamp_reflection_bank_wire(bank: &mut TransportReflectionBank16Wire) {
+    for i in 0..T_REFL_BANK_TAPS {
+        let d = bank.delay_samples_48k[i].get();
+        bank.delay_samples_48k[i] = F32::new(if d.is_finite() && d >= 1.0 {
+            d.min(240_000.0)
+        } else {
+            0.0
+        });
+        bank.damp_log2_fc_hz[i] = clamp_f32_wire(bank.damp_log2_fc_hz[i], 0.0, 18.5, 0.0);
+        bank.gain_l_f32[i] = clamp_f32_wire(bank.gain_l_f32[i], -16.0, 16.0, 0.0);
+        bank.gain_r_f32[i] = clamp_f32_wire(bank.gain_r_f32[i], -16.0, 16.0, 0.0);
     }
-    q._pad_64 = [0; 8];
 }
 
 fn clamp_transport_quad_wire(tq: &mut TransportQuadWire) {
@@ -267,12 +272,8 @@ fn clamp_transport_quad_wire(tq: &mut TransportQuadWire) {
 /// Clamps all SONA v5.0 `Arena 0` stability invariants in place (`ref[train.audit.phase2.clamp-rail]`).
 pub fn enforce_arena0_stability_invariants(a0: &mut Arena0LiteWire) {
     clamp_strip_wire(&mut a0.strip_0);
-    for kb in &mut a0.l_modal_lite {
-        clamp_l_modal_quad_wire(kb);
-    }
+    clamp_reflection_bank_wire(&mut a0.reflections_lite);
     clamp_transport_quad_wire(&mut a0.transport_lite);
-    a0.control_bus.tank_dry_mix_fp16 =
-        clamp_fp16_wire(a0.control_bus.tank_dry_mix_fp16, -2.0, 2.0, 1.0);
 }
 
 /// Clamps all SONA v5.0 `Arena 0..3` stability invariants across present tiers.
@@ -285,27 +286,21 @@ pub fn enforce_all_v5_arenas_stability_invariants(
     enforce_arena0_stability_invariants(a0);
     if let Some(a1) = a1 {
         clamp_strip_wire(&mut a1.strip_1);
-        for kb in &mut a1.l_modal_full {
-            clamp_l_modal_quad_wire(kb);
-        }
+        clamp_reflection_bank_wire(&mut a1.reflections_full);
         clamp_transport_quad_wire(&mut a1.transport_full);
     }
     if let Some(a2) = a2 {
         for s in &mut a2.strips_pro {
             clamp_strip_wire(s);
         }
-        for kb in &mut a2.l_modal_pro {
-            clamp_l_modal_quad_wire(kb);
-        }
+        clamp_reflection_bank_wire(&mut a2.reflections_pro);
         clamp_transport_quad_wire(&mut a2.transport_pro);
     }
     if let Some(a3) = a3 {
         for s in &mut a3.strips_ultra {
             clamp_strip_wire(s);
         }
-        for kb in &mut a3.l_modal_ultra {
-            clamp_l_modal_quad_wire(kb);
-        }
+        clamp_reflection_bank_wire(&mut a3.reflections_ultra);
         clamp_transport_quad_wire(&mut a3.transport_ultra);
     }
 }
@@ -458,9 +453,9 @@ mod tests {
         a0_safe.meta_and_pooled_pq.g_di_lr = [F32::new(1.0), F32::new(1.0)];
         a0_safe.transport_lite.r_dc = F32::new(0.985);
         a0_safe.transport_lite.sigma_knee_fp16 = U16::new(0xFC00);
-        a0_safe.l_modal_lite[0].k_fp16[0] = U16::new(f32_to_fp16(12.0));
-        a0_safe.l_modal_lite[0].onset_delay_samp_48k[0] = U16::new(2_000);
-        a0_safe.l_modal_lite[0].c_cross_fp16[0] = U16::new(f32_to_fp16(12.0));
+        a0_safe.reflections_lite.delay_samples_48k[0] = F32::new(0.5);
+        a0_safe.reflections_lite.gain_l_f32[0] = F32::new(32.0);
+        a0_safe.strip_0.post_s3_b_modal_f32[0] = F32::new(0.0);
         a0_safe.strip_0.stages_s[0].rect_sign_mask = U16::new(0xFFFF);
         a0_safe.transport_lite.lfo_lane_src_packed = U16::new(0xF531);
 
@@ -478,11 +473,9 @@ mod tests {
             a0_safe.transport_lite.sigma_knee_fp16.get(),
             TANK_MAX_SIGMA_SAT_FP16
         );
-        assert_eq!(a0_safe.l_modal_lite[0].onset_delay_samp_48k[0].get(), 1_023);
-        assert_eq!(
-            fp16_to_f32(a0_safe.l_modal_lite[0].c_cross_fp16[0].get()),
-            1.0
-        );
+        assert_eq!(a0_safe.reflections_lite.delay_samples_48k[0].get(), 0.0);
+        assert_eq!(a0_safe.reflections_lite.gain_l_f32[0].get(), 16.0);
+        assert_eq!(a0_safe.strip_0.post_s3_b_modal_f32[0].get(), 1.0);
         assert_eq!(
             a0_safe.strip_0.stages_s[0].rect_sign_mask.get(),
             STRIP_RECT_SIGN_MASK_VALID

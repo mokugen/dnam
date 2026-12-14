@@ -329,6 +329,11 @@ fn test_single_strip_oracle_ceiling_master_4x_and_live_2x() {
             st.stages_l[2].k[l] = 2.0;
             st.stages_l[4].log2_fc_hz[l] = 2_400.0_f64.log2();
             st.stages_l[4].k[l] = 2.0;
+            st.stages_l[4].c_u[l] = 1.0;
+            st.stages_l[4].c_lp[l] = 0.0;
+            st.stages_l[4].c_bp[l] = 0.0;
+            st.stages_l[5].log2_fc_hz[l] = 2_400.0_f64.log2();
+            st.stages_l[5].k[l] = 2.0;
             st.stages_s[0].drive[l] = drives[l];
             st.stages_s[0].lin_mix[l] = 0.0;
             st.stages_s[1].drive[l] = s1_d;
@@ -341,10 +346,10 @@ fn test_single_strip_oracle_ceiling_master_4x_and_live_2x() {
     }
 
     // Fit sequentially with frozen lower arenas on exact Master 4x basis (PDC = 38):
-    // Lite (0..26) -> Full (26..50) -> Pro (50..98).
+    // Lite (0..30) -> Full (30..58) -> Pro (58..114).
     let mut target_m4 = vec![0.0_f64; n_eval + pad];
     target_m4[38..n_eval + 38].copy_from_slice(&target_phys[..n_eval]);
-    let tiers_unlock = [(Tier::Lite, 0_usize), (Tier::Full, 26), (Tier::Pro, 50)];
+    let tiers_unlock = [(Tier::Lite, 0_usize), (Tier::Full, 30), (Tier::Pro, 58)];
     for (tier, unlock) in tiers_unlock {
         let ecfg = SonaV5EvalConfig {
             tier,
@@ -606,9 +611,8 @@ fn test_constructive_booster_pure_lti_cab_and_room_ultra_and_0ulp_invariance() {
         warmup_frames: 64,
         is_stereo: true,
         run_erb_vector_fit: true,
-        vf_num_l_modal: 32,
-        vf_num_t_dense: 128,
-        vf_max_sparse_er: 16,
+        vf_num_modal_biquads: 8,
+        vf_max_t_reflections: 64,
         lite_lbfgs_steps: 1,
         tier_lbfgs_steps: 1,
         ste_polish_steps: 0,

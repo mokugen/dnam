@@ -89,33 +89,35 @@ pub(crate) fn build_strip0_tone_and_drive_base(
     let st = &mut model.strips[0];
     st.w_in_mid = [0.65, 0.55, 0.45, 0.35];
     st.w_in_side = [0.18, -0.14, 0.16, -0.12];
-    for l_idx in 0..5 {
+    for l_idx in 0..6 {
         st.stages_l[l_idx].log2_fc_hz = [7.4, 9.2, 10.7, 12.0];
         st.stages_l[l_idx].k = [0.75, 0.85, 0.90, 0.80];
-        st.stages_l[l_idx].c_lp = [0.55, 0.40, 0.35, 0.45];
-        st.stages_l[l_idx].c_bp = [0.22, 0.30, 0.25, 0.20];
-        st.stages_l[l_idx].c_u = [0.28, 0.35, 0.32, 0.30];
+        st.stages_l[l_idx].c_lp = [0.65, 0.50, 0.45, 0.55];
+        st.stages_l[l_idx].c_bp = [0.32, 0.40, 0.35, 0.30];
+        st.stages_l[l_idx].c_u = [0.72, 0.78, 0.75, 0.74];
         st.stages_l[l_idx].p_w_g = [0.0; 4];
         st.stages_l[l_idx].env_w_g = [0.0; 4];
         st.stages_l[l_idx].env_w_k = [0.0; 4];
     }
-    for c in 0..4 {
-        st.stages_m[c].cols = [
+    for m_idx in 0..5 {
+        st.stages_m[m_idx].cols = [
             [0.88, 0.08, -0.05, 0.03],
             [-0.07, 0.86, 0.09, -0.04],
             [0.05, -0.08, 0.87, 0.06],
             [-0.03, 0.06, -0.07, 0.90],
         ];
-        st.stages_m[c].ms_couple = 0.18;
+        st.stages_m[m_idx].ms_couple = 0.18;
+    }
+    for c in 0..4 {
         st.stages_s[c].drive = [1.5, 1.8, 1.3, 1.4];
         st.stages_s[c].g_even = [0.14, -0.10, 0.12, -0.08];
         st.stages_s[c].wf_mix = [0.20, 0.15, 0.18, 0.12];
         st.stages_s[c].lin_mix = [0.35, 0.40, 0.38, 0.42];
     }
-    for f in 0..24 {
+    for f in 0..28 {
         let angle = (f as f64) * 0.41 + 0.25;
-        st.w_ro_lr[0][f] = 0.18 * angle.sin();
-        st.w_ro_lr[1][f] = 0.18 * angle.cos();
+        st.w_ro_lr[0][f] = 0.36 * angle.sin();
+        st.w_ro_lr[1][f] = 0.36 * angle.cos();
     }
     seed_strip_ctrl_modulation_basis(&mut model.strips[0]);
     model

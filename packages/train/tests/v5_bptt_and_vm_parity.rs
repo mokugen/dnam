@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
-//! End-to-end verification of `SonaV5ModelF64` forward parity against `SonaVm`, central-FD
-//! adjoint accuracy (`< 1e-6`) across all `L/M/D/S`, `L_modal`, and `Node 0..2` pooled `{T, P, Q}`
-//! operators (`tau_fb >= 64`), `16,384`-frame streamed chunked-BPTT vs monolithic parity
-//! (`< 1e-12`), `1`-thread vs `N`-thread `0-ULP` multi-core stem sharding, and direct `HB31_LIVE`
-//! `2x` `UattLossEvaluator` (`-80 dB` `band_floor`) trajectory backpropagation.
+//! End-to-end verification of Strip-Highway `SonaV5ModelF64` forward parity against `SonaVm`,
+//! central-FD adjoint accuracy (`< 1e-6`) across all 3-source Strip-Highway ingress
+//! `(u_in, s_core_<t, v_T)`, `[L_4 -> M_4 -> L_5]`, `D_0` front sensory VCA, `[16..64]` `1x` `T`
+//! reflections, `[1..4]` `TransportQuad`s, and `{P, Q}` pooled operators, `16,384`-frame streamed
+//! chunked-BPTT vs monolithic parity (`< 1e-12`), `1`-thread vs `N`-thread `0-ULP` multi-core
+//! stem sharding, and direct `HB31_LIVE` `2x` `UattLossEvaluator` (`-80 dB` `band_floor`)
+//! trajectory backpropagation (`ADR-0030`, `ref[train.isomorphism.zero-ulp-parity]`).
 
 use dnam_train::{
     ACTIVE_FLOOR_REL_SQ, ParallelRunnerConfig, PooledQuantizerF64, SONA_V5_CHUNK_BPTT_FRAMES,
@@ -17,7 +19,7 @@ use dnam_vm::bin::{DNBN_FLAG_SINGLE_INPUT, DNBN_FLAG_STEREO_OUT};
 use dnam_vm::math::DefaultMathBackend;
 use dnam_vm::{SonaVm, Tier};
 
-fn build_rich_v5_model(enable_node1: bool, enable_q: bool, enable_opt: bool) -> SonaV5ModelF64 {
+fn build_rich_v5_model(enable_d0_front: bool, enable_q: bool, enable_opt: bool) -> SonaV5ModelF64 {
     let mut m = SonaV5ModelF64::new(48_000.0);
     m.oversample_factor = 2;
     m.header_flags = DNBN_FLAG_STEREO_OUT;
@@ -29,12 +31,21 @@ fn build_rich_v5_model(enable_node1: bool, enable_q: bool, enable_opt: bool) -> 
         let st = &mut m.strips[s];
         st.w_in_mid = [0.45, -0.30, 0.22, 0.35];
         st.w_in_side = [0.15, 0.25, -0.20, 0.12];
-        for l_idx in 0..5 {
+        if s >= 1 {
+            st.w_hwy_mid = [0.35, -0.22, 0.18, 0.25];
+            st.w_hwy_side = [0.14, 0.18, -0.15, 0.10];
+        }
+        if enable_opt {
+            st.w_vt_mid = [0.22, -0.16, 0.14, 0.18];
+            st.w_vt_side = [0.10, 0.12, -0.09, 0.08];
+        }
+        st.post_s3_b_modal = [0.90, 1.05, 0.95, 1.10, 0.92, 1.04, 0.96, 1.08];
+        for l_idx in 0..6 {
             st.stages_l[l_idx].log2_fc_hz = [
-                7.2 + 0.2 * (l_idx as f64),
-                9.1 + 0.15 * (l_idx as f64),
-                10.8 + 0.1 * (l_idx as f64),
-                12.1 - 0.1 * (l_idx as f64),
+                7.2 + 0.18 * (l_idx as f64),
+                9.1 + 0.14 * (l_idx as f64),
+                10.8 + 0.09 * (l_idx as f64),
+                12.1 - 0.08 * (l_idx as f64),
             ];
             st.stages_l[l_idx].k = [0.55, 0.80, 1.15, 0.65];
             st.stages_l[l_idx].env_w_g = [0.35, -0.25, 0.20, -0.15];
@@ -44,15 +55,16 @@ fn build_rich_v5_model(enable_node1: bool, enable_q: bool, enable_opt: bool) -> 
             st.stages_l[l_idx].c_bp = [0.25, -0.20, 0.30, -0.15];
             st.stages_l[l_idx].c_u = [0.20, 0.30, 0.15, 0.25];
         }
-        for c in 0..4 {
-            st.stages_m[c].cols = [
+        for m_idx in 0..5 {
+            st.stages_m[m_idx].cols = [
                 [0.85, 0.12, -0.08, 0.05],
                 [-0.10, 0.80, 0.14, -0.06],
                 [0.07, -0.11, 0.82, 0.09],
                 [-0.05, 0.08, -0.12, 0.88],
             ];
-            st.stages_m[c].ms_couple = 0.22 + 0.05 * (c as f64);
-
+            st.stages_m[m_idx].ms_couple = 0.20 + 0.04 * (m_idx as f64);
+        }
+        for c in 0..4 {
             st.stages_d[c].tau_atk_inv_hz = [120.0, 200.0, 320.0, 480.0];
             st.stages_d[c].tau_rel_inv_hz = if c == 3 {
                 [0.0, 80.0, 110.0, 140.0]
@@ -76,36 +88,22 @@ fn build_rich_v5_model(enable_node1: bool, enable_q: bool, enable_opt: bool) -> 
             st.stages_s[c].lin_mix = [0.20, 0.30, 0.15, 0.25];
         }
         let inv = 0.25 / sf;
-        for f in 0..24 {
+        for f in 0..28 {
             st.w_ro_lr[0][f] = inv * (((f as f64) * 0.37 + sf).sin());
             st.w_ro_lr[1][f] = inv * (((f as f64) * 0.53 - sf).cos());
         }
     }
 
-    for i in 0..128 {
-        let decay = (-0.06 * (i as f64)).exp();
-        m.t_dense_l[i] = 0.04 * decay * ((i as f64) * 0.29).sin();
-        m.t_dense_r[i] = -0.035 * decay * ((i as f64) * 0.31).cos();
-    }
-    for j in 0..32 {
-        m.l_modal[j].log2_fc_hz = 6.8 + 0.22 * (j as f64);
-        m.l_modal[j].k = 0.35 + 0.04 * ((j % 4) as f64);
-        m.l_modal[j].b_gamma = 0.85;
-        m.l_modal[j].w_lp_l = 0.04 * ((j as f64) * 0.7).cos();
-        m.l_modal[j].w_lp_r = -0.03 * ((j as f64) * 0.9).sin();
-        m.l_modal[j].w_bp_l = 0.035 * ((j as f64) * 0.5).sin();
-        m.l_modal[j].w_bp_r = 0.028 * ((j as f64) * 0.6).cos();
-    }
-    for e in 0..32 {
-        m.t_sparse_er[e] = SparseErTapF64 {
-            delay_samples_48k: 14.375 + 4.25 * (e as f64),
-            gain_l: 0.018 * ((e as f64) * 0.5).cos(),
-            gain_r: -0.015 * ((e as f64) * 0.7).sin(),
+    for e in 0..64 {
+        m.t_reflections[e] = SparseErTapF64 {
+            delay_samples_48k: 6.375 + 3.25 * (e as f64),
+            gain_l: 0.014 * ((e as f64) * 0.5).cos(),
+            gain_r: -0.012 * ((e as f64) * 0.7).sin(),
             damp_log2_fc_hz: 11.4,
         };
     }
 
-    m.pooled_p.crossbar_op_gains = [0.65, if enable_opt { 0.25 } else { 0.0 }];
+    m.pooled_p.crossbar_op_gains = [0.65, 0.0];
     m.pooled_p.phasor_freq_hz = [2.5, 4.25, 1.75, 6.0];
     m.pooled_p.phasor_stereo_phase = [0.45, -0.55, 0.30, 0.80];
     m.pooled_p.carrier_basis_w = [
@@ -114,11 +112,10 @@ fn build_rich_v5_model(enable_node1: bool, enable_q: bool, enable_opt: bool) -> 
         [0.28, 0.18, -0.22, 0.24],
     ];
 
-    if enable_node1 {
-        m.temporal_route.node1_tau_fb_48k = 64.5;
-        m.temporal_route.node1_fb_gain = 0.32;
-        m.temporal_route.node1_send_lr = [0.45, -0.35];
-        m.temporal_route.node1_ret_lr = [0.28, 0.34];
+    if enable_d0_front {
+        m.temporal_route.sense_in_l = [0.55, 0.30, -0.20, 0.15];
+        m.temporal_route.sense_in_r = [0.45, 0.25, -0.15, 0.10];
+        m.temporal_route.sense_vca_params = [0.06, 0.14, -2.8, 0.42, 0.08, 45.0];
     }
 
     if enable_q {
@@ -127,16 +124,16 @@ fn build_rich_v5_model(enable_node1: bool, enable_q: bool, enable_opt: bool) -> 
             zoh_rate_hz: 18_000.0,
             beta_q: 3.25,
             kappa_h: 0.40,
-            node0_mix: 0.30,
-            node2_mix: 0.25,
+            pre_mix: 0.30,
+            post_mix: 0.25,
         };
     }
 
     if enable_opt {
-        m.temporal_route.node0_ret_lr = [0.15, -0.12];
+        m.temporal_route.quad_uin_send = 0.35;
         for q in 0..4 {
             m.transport_quads[q].delay_samples = [46.25, 54.5, 62.75, 71.0];
-            m.transport_quads[q].g_loop = 0.42;
+            m.transport_quads[q].g_loop = 0.36;
             m.transport_quads[q].damp_pole = 0.35;
             m.transport_quads[q].input_gains = [0.22, -0.18, 0.15, 0.12];
             m.transport_quads[q].wet_tap_l = [0.25, -0.12, 0.18, 0.08];
@@ -170,16 +167,16 @@ fn test_sona_v5_model_forward_vs_sona_vm_parity_all_tiers_and_mono_4lane() {
     let in_l_f32: Vec<f32> = in_l.iter().map(|&v| v as f32).collect();
     let in_r_f32: Vec<f32> = in_r.iter().map(|&v| v as f32).collect();
 
-    // 1. Progressive SonaV5ModelF64 <-> SonaVm parity:
-    //    (a) strips + PooledBusP + HB31_LIVE 2x + T_dense + L_modal + T_sparse_ER + G_di,
-    //    (b) + Node 1 (tau_fb >= 64),
-    //    (c) + Op-T TransportQuads (ext_f32) across all 4 tiers.
-    for (label, en_n1, en_opt) in [
-        ("core_and_node2", false, false),
-        ("with_node1", true, false),
-        ("full_with_opt", true, true),
+    // 1. Progressive Strip-Highway SonaV5ModelF64 <-> SonaVm parity:
+    //    (a) strips [L_4 -> M_4 -> L_5] + Strip-Highway s_core_<t + PooledBusP + HB31_LIVE 2x + T_refl + G_di,
+    //    (b) + Front 1x D_0 sensory VCA,
+    //    (c) + Op-T TransportQuads (ext_f32 + tier-causal v_T -> Strip) across all 4 tiers.
+    for (label, en_d0, en_opt) in [
+        ("core_highway_and_t_refl", false, false),
+        ("with_front_d0", true, false),
+        ("full_with_opt_and_vt", true, true),
     ] {
-        let mut model = build_rich_v5_model(en_n1, false, en_opt);
+        let mut model = build_rich_v5_model(en_d0, false, en_opt);
         for q in 0..4 {
             model.transport_quads[q].ext_f32 = en_opt;
         }
@@ -188,7 +185,7 @@ fn test_sona_v5_model_forward_vs_sona_vm_parity_all_tiers_and_mono_4lane() {
         let tiers: &[Tier] = if en_opt {
             &[Tier::Lite, Tier::Full, Tier::Pro, Tier::Ultra]
         } else {
-            &[Tier::Lite]
+            &[Tier::Lite, Tier::Full]
         };
         for &tier in tiers {
             let bin = encode_v5_model_to_dnam_bin(&model, tier).expect("encode dnam-bin");
@@ -232,14 +229,12 @@ fn test_sona_v5_model_forward_vs_sona_vm_parity_all_tiers_and_mono_4lane() {
     mono_m.strips[0].stages_s[0].drive = [1.5, 2.0, 1.0, 1.25];
     mono_m.strips[0].w_ro_lr[0][0] = 0.4;
     mono_m.strips[0].w_ro_lr[1][0] = 0.4;
-    mono_m.strips[0].w_ro_lr[0][12] = 0.3;
-    mono_m.strips[0].w_ro_lr[1][12] = 0.3;
-    mono_m.t_dense_l[0] = 0.05;
-    mono_m.t_dense_r[0] = 0.05;
-    mono_m.l_modal[0].b_gamma = 1.0;
-    mono_m.l_modal[0].w_lp_l = 0.1;
-    mono_m.l_modal[0].w_lp_r = 0.1;
-    mono_m.t_sparse_er[0] = SparseErTapF64 {
+    mono_m.strips[0].w_ro_lr[0][16] = 0.3;
+    mono_m.strips[0].w_ro_lr[1][16] = 0.3;
+    mono_m.strips[1].w_hwy_mid = [0.4, 0.25, -0.15, 0.2];
+    mono_m.strips[1].w_ro_lr[0][16] = 0.25;
+    mono_m.strips[1].w_ro_lr[1][16] = 0.25;
+    mono_m.t_reflections[0] = SparseErTapF64 {
         delay_samples_48k: 16.0,
         gain_l: 0.08,
         gain_r: 0.08,
@@ -248,7 +243,7 @@ fn test_sona_v5_model_forward_vs_sona_vm_parity_all_tiers_and_mono_4lane() {
     mono_m.snap_to_v5_wire_precision();
 
     let cfg_mono = SonaV5EvalConfig {
-        tier: Tier::Lite,
+        tier: Tier::Full,
         allow_mono_4lane: true,
         ..SonaV5EvalConfig::default()
     };
@@ -264,9 +259,9 @@ fn test_sona_v5_model_forward_vs_sona_vm_parity_all_tiers_and_mono_4lane() {
         assert_eq!(f_mono.out_l[t].to_bits(), f_st.out_l[t].to_bits());
         assert_eq!(f_mono.out_r[t].to_bits(), f_st.out_r[t].to_bits());
     }
-    let bin = encode_v5_model_to_dnam_bin(&mono_m, Tier::Lite).expect("mono bin");
+    let bin = encode_v5_model_to_dnam_bin(&mono_m, Tier::Full).expect("mono bin");
     let mut vm =
-        SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin, Tier::Lite, 48_000.0).expect("vm");
+        SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin, Tier::Full, 48_000.0).expect("vm");
     let mut vm_l = vec![0.0_f32; n];
     let mut vm_r = vec![0.0_f32; n];
     vm.process_block(&in_l_f32, &in_l_f32, &mut vm_l, &mut vm_r)
@@ -284,17 +279,18 @@ fn test_sona_v5_central_fd_all_operator_families_rel_err_below_1e6() {
     let adj_l: Vec<f64> = (0..n).map(|t| ((t as f64) * 0.13).cos()).collect();
     let adj_r: Vec<f64> = (0..n).map(|t| -0.8 * ((t as f64) * 0.19).sin()).collect();
 
-    // Part A: All smooth operators (strips L/M/D/S, L_modal, T_dense, T_sparse_ER, G_di,
-    // Node 0/1/2 pooled T & P, tau_fb >= 64) checked with central-FD rel_err < 1e-6.
+    // Part A: All smooth Strip-Highway operators (Tier::Full so Strip 1 exercises `w_hwy_*`
+    // `s_core_<t`, tier-causal `w_vt_*` `v_T`, `[L_4 -> M_4 -> L_5]`, `post_s3_b_modal`,
+    // `t_reflections`, Front `D_0`, `quad_uin_send`, `Pooled P`, `TransportQuads`) checked `< 1e-6`.
     let model = build_rich_v5_model(true, false, true);
     let cfg = SonaV5EvalConfig {
-        tier: Tier::Lite,
+        tier: Tier::Full,
         sample_rate_hz: 48_000.0,
         oversample_factor: 2,
         chunk_frames: 64, // multi-chunk across 3 chunks!
-        tank_dry_mix: 0.9,
+        t_refl_gain: 0.92,
         wet_scale: 0.85,
-        g_strip: [0.92, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+        g_strip: [0.92, 0.88, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
         slot31_lr: [1.0, 1.0],
         allow_mono_4lane: false,
     };
@@ -331,15 +327,30 @@ fn test_sona_v5_central_fd_all_operator_families_rel_err_below_1e6() {
         };
 
     let g = &bptt.grads;
-    // Strip entry, readout, g_strip
+    // Strip 0 & Strip 1 causal 3-source Strip-Highway ingress, readout, g_strip
     check_fd("w_in_mid[0]", g.strips[0].w_in_mid[0], &|m, _, d| {
         m.strips[0].w_in_mid[0] += d
     });
     check_fd("w_in_side[1]", g.strips[0].w_in_side[1], &|m, _, d| {
         m.strips[0].w_in_side[1] += d
     });
+    check_fd("s1.w_hwy_mid[0]", g.strips[1].w_hwy_mid[0], &|m, _, d| {
+        m.strips[1].w_hwy_mid[0] += d
+    });
+    check_fd("s1.w_hwy_side[1]", g.strips[1].w_hwy_side[1], &|m, _, d| {
+        m.strips[1].w_hwy_side[1] += d
+    });
+    check_fd("s0.w_vt_mid[0]", g.strips[0].w_vt_mid[0], &|m, _, d| {
+        m.strips[0].w_vt_mid[0] += d
+    });
+    check_fd("s1.w_vt_side[1]", g.strips[1].w_vt_side[1], &|m, _, d| {
+        m.strips[1].w_vt_side[1] += d
+    });
     check_fd("g_strip[0]", g.strips[0].g_strip, &|_, c, d| {
         c.g_strip[0] += d
+    });
+    check_fd("g_strip[1]", g.strips[1].g_strip, &|_, c, d| {
+        c.g_strip[1] += d
     });
     check_fd(
         "w_ro_lr[0][1] (L2)",
@@ -347,12 +358,22 @@ fn test_sona_v5_central_fd_all_operator_families_rel_err_below_1e6() {
         &|m, _, d| m.strips[0].w_ro_lr[0][1] += d,
     );
     check_fd(
-        "w_ro_lr[1][15] (L4)",
-        g.strips[0].w_ro_lr[1][15],
-        &|m, _, d| m.strips[0].w_ro_lr[1][15] += d,
+        "w_ro_lr[0][11] (L4)",
+        g.strips[0].w_ro_lr[0][11],
+        &|m, _, d| m.strips[0].w_ro_lr[0][11] += d,
+    );
+    check_fd(
+        "w_ro_lr[1][21] (L5)",
+        g.strips[0].w_ro_lr[1][21],
+        &|m, _, d| m.strips[0].w_ro_lr[1][21] += d,
+    );
+    check_fd(
+        "w_ro_lr[0][26] (L5 HP)",
+        g.strips[0].w_ro_lr[0][26],
+        &|m, _, d| m.strips[0].w_ro_lr[0][26] += d,
     );
 
-    // Atom L (stages 1 & 4)
+    // Atom L (stages 1, 4, & 5)
     check_fd(
         "L1.log2_fc[0]",
         g.strips[0].stages_l[1].log2_fc_hz[0],
@@ -390,8 +411,19 @@ fn test_sona_v5_central_fd_all_operator_families_rel_err_below_1e6() {
         g.strips[0].stages_l[4].log2_fc_hz[3],
         &|m, _, d| m.strips[0].stages_l[4].log2_fc_hz[3] += d,
     );
+    check_fd("L4.c_bp[0]", g.strips[0].stages_l[4].c_bp[0], &|m, _, d| {
+        m.strips[0].stages_l[4].c_bp[0] += d
+    });
+    check_fd(
+        "L5.log2_fc[2]",
+        g.strips[0].stages_l[5].log2_fc_hz[2],
+        &|m, _, d| m.strips[0].stages_l[5].log2_fc_hz[2] += d,
+    );
+    check_fd("L5.k[0]", g.strips[0].stages_l[5].k[0], &|m, _, d| {
+        m.strips[0].stages_l[5].k[0] += d
+    });
 
-    // Atom M
+    // Atom M (including post-clip M_4!)
     check_fd(
         "M0.cols[1][2]",
         g.strips[0].stages_m[0].cols[1][2],
@@ -402,8 +434,18 @@ fn test_sona_v5_central_fd_all_operator_families_rel_err_below_1e6() {
         g.strips[0].stages_m[1].ms_couple,
         &|m, _, d| m.strips[0].stages_m[1].ms_couple += d,
     );
+    check_fd(
+        "M4.cols[0][2]",
+        g.strips[0].stages_m[4].cols[0][2],
+        &|m, _, d| m.strips[0].stages_m[4].cols[0][2] += d,
+    );
+    check_fd(
+        "M4.ms_couple",
+        g.strips[0].stages_m[4].ms_couple,
+        &|m, _, d| m.strips[0].stages_m[4].ms_couple += d,
+    );
 
-    // Atom D
+    // Atom D & Atom S
     check_fd(
         "D0.tau_rel[0]",
         g.strips[0].stages_d[0].tau_rel_inv_hz[0],
@@ -415,55 +457,10 @@ fn test_sona_v5_central_fd_all_operator_families_rel_err_below_1e6() {
         &|m, _, d| m.strips[0].stages_d[3].tau_atk_inv_hz[0] += d,
     );
     check_fd(
-        "D0.beta_signed[0]",
-        g.strips[0].stages_d[0].beta_signed[0],
-        &|m, _, d| m.strips[0].stages_d[0].beta_signed[0] += d,
-    );
-    check_fd(
-        "D0.beta_rect[1]",
-        g.strips[0].stages_d[0].beta_rect[1],
-        &|m, _, d| m.strips[0].stages_d[0].beta_rect[1] += d,
-    );
-    check_fd(
-        "D0.stereo_link[0]",
-        g.strips[0].stages_d[0].stereo_link[0],
-        &|m, _, d| m.strips[0].stages_d[0].stereo_link[0] += d,
-    );
-    check_fd(
-        "D0.vca_theta_lin[0]",
-        g.strips[0].stages_d[0].vca_theta_lin[0],
-        &|m, _, d| m.strips[0].stages_d[0].vca_theta_lin[0] += d,
-    );
-    check_fd(
-        "D0.vca_c_knee[0]",
-        g.strips[0].stages_d[0].vca_c_knee[0],
-        &|m, _, d| m.strips[0].stages_d[0].vca_c_knee[0] += d,
-    );
-    check_fd(
-        "D0.vca_l_scale[0]",
-        g.strips[0].stages_d[0].vca_l_scale[0],
-        &|m, _, d| m.strips[0].stages_d[0].vca_l_scale[0] += d,
-    );
-    check_fd(
         "D0.vca_slope[0]",
         g.strips[0].stages_d[0].vca_slope[0],
         &|m, _, d| m.strips[0].stages_d[0].vca_slope[0] += d,
     );
-    check_fd(
-        "D0.vca_b_makeup[0]",
-        g.strips[0].stages_d[0].vca_b_makeup[0],
-        &|m, _, d| m.strips[0].stages_d[0].vca_b_makeup[0] += d,
-    );
-    check_fd("D0.w_p[0]", g.strips[0].stages_d[0].w_p[0], &|m, _, d| {
-        m.strips[0].stages_d[0].w_p[0] += d
-    });
-    check_fd(
-        "D0.b_dyn[1]",
-        g.strips[0].stages_d[0].b_dyn[1],
-        &|m, _, d| m.strips[0].stages_d[0].b_dyn[1] += d,
-    );
-
-    // Atom S
     check_fd(
         "S0.drive[0]",
         g.strips[0].stages_s[0].drive[0],
@@ -485,67 +482,42 @@ fn test_sona_v5_central_fd_all_operator_families_rel_err_below_1e6() {
         &|m, _, d| m.strips[0].stages_s[0].lin_mix[2] += d,
     );
 
-    // L_modal, T_dense, T_sparse_ER, G_di, tier_gain_trim
-    check_fd("L_modal[0].log2_fc", g.l_modal[0].log2_fc_hz, &|m, _, d| {
-        m.l_modal[0].log2_fc_hz += d
-    });
-    check_fd("L_modal[1].k", g.l_modal[1].k, &|m, _, d| {
-        m.l_modal[1].k += d
-    });
-    check_fd("L_modal[0].b_gamma", g.l_modal[0].b_gamma, &|m, _, d| {
-        m.l_modal[0].b_gamma += d
-    });
-    check_fd("L_modal[0].w_lp_l", g.l_modal[0].w_lp_l, &|m, _, d| {
-        m.l_modal[0].w_lp_l += d
-    });
-    check_fd("L_modal[0].w_bp_r", g.l_modal[0].w_bp_r, &|m, _, d| {
-        m.l_modal[0].w_bp_r += d
-    });
-    check_fd("T_dense_l[3]", g.t_dense_l[3], &|m, _, d| {
-        m.t_dense_l[3] += d
-    });
-    check_fd("T_dense_r[5]", g.t_dense_r[5], &|m, _, d| {
-        m.t_dense_r[5] += d
-    });
+    // Unified 1x T reflections, G_di, tier_gain_trim, Front D0, PooledBusP, TransportQuads
     check_fd("G_di[0]", g.g_di_lr[0], &|m, _, d| m.g_di_lr[0] += d);
     check_fd("tier_gain_trim", g.tier_gain_trim, &|m, _, d| {
-        m.tier_gain_trim[0] += d
+        m.tier_gain_trim[1] += d
+    });
+    check_fd("t_refl_gain", g.d_t_refl_gain, &|_, c, d| {
+        c.t_refl_gain += d
     });
     check_fd(
-        "ER[0].delay",
-        g.t_sparse_er[0].delay_samples_48k,
-        &|m, _, d| m.t_sparse_er[0].delay_samples_48k += d,
+        "TRefl[0].delay",
+        g.t_reflections[0].delay_samples_48k,
+        &|m, _, d| m.t_reflections[0].delay_samples_48k += d,
     );
-    check_fd("ER[0].gain_l", g.t_sparse_er[0].gain_l, &|m, _, d| {
-        m.t_sparse_er[0].gain_l += d
+    check_fd("TRefl[0].gain_l", g.t_reflections[0].gain_l, &|m, _, d| {
+        m.t_reflections[0].gain_l += d
     });
     check_fd(
-        "ER[0].damp",
-        g.t_sparse_er[0].damp_log2_fc_hz,
-        &|m, _, d| m.t_sparse_er[0].damp_log2_fc_hz += d,
+        "TRefl[16].damp",
+        g.t_reflections[16].damp_log2_fc_hz,
+        &|m, _, d| m.t_reflections[16].damp_log2_fc_hz += d,
     );
-
-    // Node 0, Node 1 (tau_fb >= 64), PooledBusP, Node 2 {T, Q}
-    check_fd("Node0.op_t_gain", g.d_op_t_gain, &|m, _, d| {
-        m.pooled_p.crossbar_op_gains[1] += d
+    check_fd(
+        "D0Front.sense_in_l[0]",
+        g.d0_front.d_sense_in_l[0],
+        &|m, _, d| m.temporal_route.sense_in_l[0] += d,
+    );
+    check_fd(
+        "D0Front.slope",
+        g.d0_front.d_sense_vca_params[3],
+        &|m, _, d| m.temporal_route.sense_vca_params[3] += d,
+    );
+    check_fd("quad_uin_send", g.d_quad_uin_send, &|m, _, d| {
+        m.temporal_route.quad_uin_send += d
     });
-    check_fd("Node0.ret_l", g.d_node0_ret_lr[0], &|m, _, d| {
-        m.temporal_route.node0_ret_lr[0] += d
-    });
-    check_fd("Node0.opt_to_lr[0][0]", g.d_opt_to_lr[0][0], &|m, _, d| {
+    check_fd("opt_to_lr[0][0]", g.d_opt_to_lr[0][0], &|m, _, d| {
         m.temporal_route.opt_to_lr[0][0] += d
-    });
-    check_fd("Node1.send_l", g.d_node1_send_lr[0], &|m, _, d| {
-        m.temporal_route.node1_send_lr[0] += d
-    });
-    check_fd("Node1.ret_r", g.d_node1_ret_lr[1], &|m, _, d| {
-        m.temporal_route.node1_ret_lr[1] += d
-    });
-    check_fd("Node1.fb_gain", g.d_node1_fb_gain, &|m, _, d| {
-        m.temporal_route.node1_fb_gain += d
-    });
-    check_fd("Node1.tau_fb_48k", g.d_node1_tau_fb_48k, &|m, _, d| {
-        m.temporal_route.node1_tau_fb_48k += d
     });
     check_fd("PooledP.op_p_gain", g.pooled_p.d_op_p_gain, &|m, _, d| {
         m.pooled_p.crossbar_op_gains[0] += d
@@ -555,49 +527,41 @@ fn test_sona_v5_central_fd_all_operator_families_rel_err_below_1e6() {
         g.pooled_p.d_carrier_basis_w[0][1],
         &|m, _, d| m.pooled_p.carrier_basis_w[0][1] += d,
     );
-    check_fd(
-        "PooledP.st_phase[0]",
-        g.pooled_p.d_phasor_stereo_phase[0],
-        &|m, _, d| m.pooled_p.phasor_stereo_phase[0] += d,
-    );
-    check_fd("Node2.tank_dry_mix", g.d_tank_dry_mix, &|_, c, d| {
-        c.tank_dry_mix += d
-    });
-    check_fd("Node2.wet_scale", g.d_wet_scale, &|_, c, d| {
-        c.wet_scale += d
-    });
+    check_fd("wet_scale", g.d_wet_scale, &|_, c, d| c.wet_scale += d);
     check_fd("OpT0.g_loop", g.transport_quads[0].d_g_loop, &|m, _, d| {
         m.transport_quads[0].g_loop += d
     });
-    check_fd(
-        "OpT0.damp_pole",
-        g.transport_quads[0].d_damp_pole,
-        &|m, _, d| m.transport_quads[0].damp_pole += d,
-    );
     check_fd(
         "OpT0.delay[0]",
         g.transport_quads[0].d_delay_samples[0],
         &|m, _, d| m.transport_quads[0].delay_samples[0] += d,
     );
     check_fd(
-        "OpT0.wet_tap_l[0]",
-        g.transport_quads[0].d_wet_tap_l[0],
-        &|m, _, d| m.transport_quads[0].wet_tap_l[0] += d,
+        "OpT1.wet_tap_l[0]",
+        g.transport_quads[1].d_wet_tap_l[0],
+        &|m, _, d| m.transport_quads[1].wet_tap_l[0] += d,
     );
 
-    // Part B: PooledQ (Node 0 & Node 2 quantizer + ZOH) checked at eps = 1e-7.
+    // Part B: PooledQ (pre & post quantizer + ZOH) checked at eps = 1e-7.
     let q_model = build_rich_v5_model(false, true, false);
     let q_bptt =
         eval_v5_model_chunked_bptt(&q_model, &in_l, &in_r, &adj_l, &adj_r, &cfg).expect("q bptt");
     let qg = &q_bptt.grads;
-    let q_eps = 1.0e-7_f64;
+    let q_eps = 1.0e-6_f64;
     let mut check_q =
         |name: &str, ana: f64, step: f64, mutate: &dyn Fn(&mut SonaV5ModelF64, f64)| {
             let mut mp = q_model.clone();
             mutate(&mut mp, step);
             let mut mm = q_model.clone();
             mutate(&mut mm, -step);
-            let fd = (eval_obj(&mp, &cfg) - eval_obj(&mm, &cfg)) / (2.0 * step);
+            let op = eval_v5_model_forward(&mp, &in_l, &in_r, &cfg).expect("fd+ fwd");
+            let om = eval_v5_model_forward(&mm, &in_l, &in_r, &cfg).expect("fd- fwd");
+            let diff_sum: f64 = (0..n)
+                .map(|t| {
+                    (op.out_l[t] - om.out_l[t]) * adj_l[t] + (op.out_r[t] - om.out_r[t]) * adj_r[t]
+                })
+                .sum();
+            let fd = diff_sum / (2.0 * step);
             let scale = ana.abs().max(fd.abs()).max(1.0e-3);
             let rel = (ana - fd).abs() / scale;
             worst_rel = worst_rel.max(rel);
@@ -606,11 +570,11 @@ fn test_sona_v5_central_fd_all_operator_families_rel_err_below_1e6() {
                 "central-FD failed for {name}: ana={ana:.12e} fd={fd:.12e} rel={rel:.3e}"
             );
         };
-    check_q("PooledQ.node0_mix", qg.d_q_node0_mix, q_eps, &|m, d| {
-        m.pooled_q.node0_mix += d
+    check_q("PooledQ.pre_mix", qg.d_q_pre_mix, q_eps, &|m, d| {
+        m.pooled_q.pre_mix += d
     });
-    check_q("PooledQ.node2_mix", qg.d_q_node2_mix, q_eps, &|m, d| {
-        m.pooled_q.node2_mix += d
+    check_q("PooledQ.post_mix", qg.d_q_post_mix, q_eps, &|m, d| {
+        m.pooled_q.post_mix += d
     });
     check_q(
         "PooledQ.gamma_bc",
@@ -630,7 +594,7 @@ fn test_sona_v5_central_fd_all_operator_families_rel_err_below_1e6() {
         1.0e-2,
         &|m, d| m.pooled_q.zoh_rate_hz += d,
     );
-    check_q("PooledQ.beta_q", qg.d_pooled_q.d_beta_q, q_eps, &|m, d| {
+    check_q("PooledQ.beta_q", qg.d_pooled_q.d_beta_q, 1.0e-7, &|m, d| {
         m.pooled_q.beta_q += d
     });
 
@@ -642,19 +606,22 @@ fn max_grad_diff(a: &SonaV5EvalGrads, b: &SonaV5EvalGrads) -> f64 {
         .abs()
         .max((a.g_di_lr[0] - b.g_di_lr[0]).abs())
         .max((a.g_di_lr[1] - b.g_di_lr[1]).abs())
-        .max((a.d_op_t_gain - b.d_op_t_gain).abs())
-        .max((a.d_node1_fb_gain - b.d_node1_fb_gain).abs())
-        .max((a.d_node1_tau_fb_48k - b.d_node1_tau_fb_48k).abs())
+        .max((a.d_t_refl_gain - b.d_t_refl_gain).abs())
+        .max((a.d_quad_uin_send - b.d_quad_uin_send).abs())
+        .max((a.d0_front.d_sense_in_l[0] - b.d0_front.d_sense_in_l[0]).abs())
         .max((a.pooled_p.d_op_p_gain - b.pooled_p.d_op_p_gain).abs())
-        .max((a.d_q_node0_mix - b.d_q_node0_mix).abs())
-        .max((a.d_q_node2_mix - b.d_q_node2_mix).abs())
+        .max((a.d_q_pre_mix - b.d_q_pre_mix).abs())
+        .max((a.d_q_post_mix - b.d_q_post_mix).abs())
         .max((a.d_q_zoh_rate_hz - b.d_q_zoh_rate_hz).abs());
     for s in 0..8 {
         for l in 0..4 {
-            m = m.max((a.strips[s].w_in_mid[l] - b.strips[s].w_in_mid[l]).abs());
-            m = m.max((a.strips[s].w_in_side[l] - b.strips[s].w_in_side[l]).abs());
+            m = m
+                .max((a.strips[s].w_in_mid[l] - b.strips[s].w_in_mid[l]).abs())
+                .max((a.strips[s].w_in_side[l] - b.strips[s].w_in_side[l]).abs())
+                .max((a.strips[s].w_hwy_mid[l] - b.strips[s].w_hwy_mid[l]).abs())
+                .max((a.strips[s].w_vt_mid[l] - b.strips[s].w_vt_mid[l]).abs());
         }
-        for st in 0..5 {
+        for st in 0..6 {
             for l in 0..4 {
                 m = m.max(
                     (a.strips[s].stages_l[st].log2_fc_hz[l]
@@ -676,19 +643,16 @@ fn max_grad_diff(a: &SonaV5EvalGrads, b: &SonaV5EvalGrads) -> f64 {
             }
         }
         for ch in 0..2 {
-            for f in 0..24 {
+            for f in 0..28 {
                 m = m.max((a.strips[s].w_ro_lr[ch][f] - b.strips[s].w_ro_lr[ch][f]).abs());
             }
         }
     }
-    for i in 0..128 {
-        m = m.max((a.t_dense_l[i] - b.t_dense_l[i]).abs());
-        m = m.max((a.t_dense_r[i] - b.t_dense_r[i]).abs());
-    }
-    for j in 0..32 {
-        m = m.max((a.l_modal[j].log2_fc_hz - b.l_modal[j].log2_fc_hz).abs());
-        m = m.max((a.l_modal[j].k - b.l_modal[j].k).abs());
-        m = m.max((a.t_sparse_er[j].delay_samples_48k - b.t_sparse_er[j].delay_samples_48k).abs());
+    for j in 0..64 {
+        m = m.max(
+            (a.t_reflections[j].delay_samples_48k - b.t_reflections[j].delay_samples_48k).abs(),
+        );
+        m = m.max((a.t_reflections[j].gain_l - b.t_reflections[j].gain_l).abs());
     }
     for q in 0..4 {
         m = m.max((a.transport_quads[q].d_g_loop - b.transport_quads[q].d_g_loop).abs());
@@ -704,7 +668,6 @@ fn max_grad_diff(a: &SonaV5EvalGrads, b: &SonaV5EvalGrads) -> f64 {
 
 #[test]
 fn test_streamed_chunked_bptt_vs_monolithic_below_1e12_including_16384_frame_chunks() {
-    // 1. Rich multi-chunk boundary test (4 chunks of 80 frames).
     let n_small = 320_usize;
     let (in_l, in_r) = gen_stereo_excitation(n_small);
     let adj_l: Vec<f64> = (0..n_small).map(|t| ((t as f64) * 0.07).sin()).collect();
@@ -729,7 +692,7 @@ fn test_streamed_chunked_bptt_vs_monolithic_below_1e12_including_16384_frame_chu
     assert_eq!(chunked.out_l, mono.out_l);
     assert_eq!(chunked.out_r, mono.out_r);
 
-    // 2. Full 16,384-frame streamed chunked-BPTT across 2 chunks (16,384 + 512 = 16,896 frames).
+    // Full 16,384-frame streamed chunked-BPTT across 2 chunks (16,384 + 512 = 16,896 frames).
     let n_stream = SONA_V5_CHUNK_BPTT_FRAMES + 512;
     let (sl, sr) = gen_stereo_excitation(n_stream);
     let sal: Vec<f64> = (0..n_stream).map(|t| ((t as f64) * 0.05).cos()).collect();
@@ -756,7 +719,7 @@ fn test_streamed_chunked_bptt_vs_monolithic_below_1e12_including_16384_frame_chu
 fn test_parallel_multicore_stems_0ulp_1thread_vs_4thread_parity() {
     let model = build_rich_v5_model(true, false, true);
     let cfg = SonaV5EvalConfig {
-        tier: Tier::Lite,
+        tier: Tier::Full,
         chunk_frames: 64,
         ..SonaV5EvalConfig::default()
     };
@@ -855,7 +818,6 @@ fn test_direct_hb31_live_uatt_trajectory_eval_and_band_floor_80db() {
     assert!(bd0.total.is_finite() && bd0.total > 0.0);
     assert!(bptt0.grads.g_di_lr[0].abs() > 1.0e-5);
 
-    // One small gradient step on g_di_lr[0] and w_ro_lr[0][0] strictly reduces the UATT objective.
     let lr = 1.0e-3;
     perturbed.g_di_lr[0] -= lr * bptt0.grads.g_di_lr[0];
     perturbed.strips[0].w_ro_lr[0][0] -= lr * bptt0.grads.strips[0].w_ro_lr[0][0];

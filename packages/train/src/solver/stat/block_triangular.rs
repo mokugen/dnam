@@ -1,7 +1,7 @@
 //! `< 0.2 ms` Block-Triangular Residual `STAT` `uplo='U'` solver and zero-WAV per-stem sufficient
 //! statistic merger (`ADR-0030`, `REQ-5.3`, `REQ-5.6`, `ref[container.proj.stat-uplo-u]`).
 //!
-//! Solves sequential nested readout blocks $t \in \{0, 1, 2, 3\}$ (`[26, 24, 48, 96]`, sum `194 <= 256`):
+//! Solves sequential nested readout blocks $t \in \{0, 1, 2, 3\}$ (`[30, 28, 56, 112]`, sum `226 <= 256`):
 //! $$G_{tt} w_t^* = c_t - \sum_{j < t} G_{tj} w_j^*$$
 //! guaranteeing zero lower-tier mutations (`0` `PrefixOverride` bytes) and exact agreement (`< 1e-10`)
 //! with sequential residual `VarPro`.
@@ -14,18 +14,18 @@ use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
 /// Maximum `STAT` Gram dimension (`256`, matching `Wide192` / `Ozaki` `256 x 256` upper-triangular tiles).
 pub const STAT_MAX_DIM: usize = 256;
 
-/// Canonical SONA v5.0 nested block widths `[26, 24, 48, 96]` (cumulative `[26, 50, 98, 194]`).
+/// Canonical SONA v5.0 nested block widths `[30, 28, 56, 112]` (cumulative `[30, 58, 114, 226]`).
 pub const STAT_SONA_V5_BLOCK_DIMS: [usize; 4] = SONA_V5_TIER_BLOCK_DIMS;
 
-const _: () = assert!(SONA_V5_TIER_CUMULATIVE_DIMS[3] == 194);
+const _: () = assert!(SONA_V5_TIER_CUMULATIVE_DIMS[3] == 226);
 const _: () = assert!(SONA_V5_TIER_CUMULATIVE_DIMS[3] <= STAT_MAX_DIM);
 
 /// Frozen-feature Block-Triangular `uplo='U'` `STAT` sufficient-statistic payload (`<= 256` dims).
 #[derive(Clone, Debug, PartialEq)]
 pub struct BlockTriangularStatPayload {
-    /// Active basis dimension (`26`, `50`, `98`, or `194 <= 256`).
+    /// Active basis dimension (`30`, `58`, `114`, or `226 <= 256`).
     pub dim: usize,
-    /// Ordered nested tier block widths summing to `dim` (e.g., `[26, 24, 48, 96]`).
+    /// Ordered nested tier block widths summing to `dim` (e.g., `[30, 28, 56, 112]`).
     pub block_dims: Vec<usize>,
     /// Packed `uplo='U'` Left Gram matrix (`dim * (dim + 1) / 2` `f64` elements).
     pub gram_l: Vec<f64>,
@@ -99,7 +99,7 @@ impl BlockTriangularStatPayload {
 /// Solves a single-channel `uplo='U'` Block-Triangular Residual `STAT` system sequentially across
 /// `block_dims`:
 /// $$G_{tt} w_t^* = c_t - \sum_{j < t} G_{tj} w_j^*$$
-/// using `f64` `uplo='U'` Cholesky on each diagonal block $G_{tt}$ (`< 0.1 ms` for `[26, 24, 48, 96]`).
+/// using `f64` `uplo='U'` Cholesky on each diagonal block $G_{tt}$ (`< 0.1 ms` for `[30, 28, 56, 112]`).
 pub fn solve_block_triangular_stat_1ch(
     gram_uplo: &[f64],
     rhs: &[f64],

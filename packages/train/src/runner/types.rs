@@ -11,12 +11,12 @@ use crate::gpu::abi::{
 pub struct StripLmFwdInput<'a> {
     /// Frame, tile, strip, stem, stage, and feature flags.
     pub uniforms: StripLmUniforms,
-    /// Stage input buffer (`num_stems * num_frames` for `L0_MS_ENTRY`, `total_ss * num_frames` for
-    /// `L_MODAL_AP`, or `total_ss * num_frames * ch_stride` for `CELL_LM` / `L4_TERMINAL`).
+    /// Stage input buffer (`num_stems * num_frames * ch_stride` for `L0_MS_ENTRY`, or
+    /// `total_ss * num_frames * ch_stride` for `CELL_LM` / `L5_TERMINAL`).
     pub inputs: &'a [[f32; 4]],
     /// Audio-rate LTV modulation buffer `(e_l, [e_r], p_l, [p_r])` when `HAS_MOD_INPUTS` is set.
     pub mod_inputs: &'a [[f32; 4]],
-    /// Per-`(stem, strip)` packed `16 x Vec4` parameters (`total_ss * 16`).
+    /// Per-`(stem, strip)` packed `20 x Vec4` parameters (`total_ss * 20`).
     pub stage_params: &'a [[f32; 4]],
     /// Optional initial tile checkpoints (`total_ss * (num_tiles + 1) * 4`, zero-initialized if `None`).
     pub init_checkpoints: Option<&'a [[f32; 4]]>,
@@ -27,9 +27,9 @@ pub struct StripLmFwdInput<'a> {
 pub struct StripLmFwdOutput {
     /// Tile-boundary state checkpoints `[s1_l, s2_l, s1_r, s2_r]` (`total_ss * (num_tiles + 1) * 4`).
     pub tile_checkpoints: Vec<[f32; 4]>,
-    /// Primary stage output (`ch_stride`, `taps_stride`, or modal `[lp_l, bp_l, (lp_r, bp_r)]`).
+    /// Primary stage output (`ch_stride` for `L0_MS_ENTRY`/`CELL_LM`, or `l5_taps_stride` `[LP, BP, HP]` for `L5_TERMINAL`).
     pub outputs: Vec<[f32; 4]>,
-    /// Auxiliary output (`EMIT_ORTHO_TAPS` `[LP, BP, HP]` taps or `L_MODAL_AP` pass-through `[u_l, u_r, 0, 0]`).
+    /// Auxiliary output (`EMIT_ORTHO_TAPS` `[LP, BP]` taps at `L_2` and `L_4`).
     pub aux_outputs: Vec<[f32; 4]>,
 }
 
@@ -42,12 +42,12 @@ pub struct StripLmAdjInput<'a> {
     pub inputs: &'a [[f32; 4]],
     /// Forward audio-rate LTV modulation inputs matching [`StripLmFwdInput::mod_inputs`].
     pub mod_inputs: &'a [[f32; 4]],
-    /// Per-`(stem, strip)` packed `16 x Vec4` stage parameters (`total_ss * 16`).
+    /// Per-`(stem, strip)` packed `20 x Vec4` stage parameters (`total_ss * 20`).
     pub stage_params: &'a [[f32; 4]],
     /// Forward tile-boundary state checkpoints produced by `strip_lm_fwd_256`.
     pub tile_checkpoints: &'a [[f32; 4]],
-    /// Upstream adjoints matching the stage output layout (concatenated with aux adjoints when
-    /// `EMIT_ORTHO_TAPS` or `L_MODAL_AP` is active).
+    /// Upstream adjoints matching the stage output layout (concatenated with `[LP, BP]` aux adjoints
+    /// when `EMIT_ORTHO_TAPS` is active).
     pub upstream_adjs: &'a [[f32; 4]],
     /// Optional exit-boundary state adjoints `[adj_s1_l, adj_s2_l, adj_s1_r, adj_s2_r]` per
     /// `(stem, strip)` (`total_ss * 4`, zero if `None`).
@@ -59,7 +59,7 @@ pub struct StripLmAdjInput<'a> {
 pub struct StripLmAdjOutput {
     /// Downstream input adjoints (followed by modulation adjoints when `HAS_MOD_INPUTS` is set).
     pub downstream_adjs: Vec<[f32; 4]>,
-    /// Per-tile reduced parameter gradients (`total_ss * num_tiles * 16`).
+    /// Per-tile reduced parameter gradients (`total_ss * num_tiles * 20`).
     pub param_grads: Vec<[f32; 4]>,
     /// Entry-boundary state adjoints `[adj_s1_l, adj_s2_l, adj_s1_r, adj_s2_r]` (`total_ss * 4`).
     pub entry_state_adjs: Vec<[f32; 4]>,
@@ -127,15 +127,18 @@ pub struct StripDsAdjOutput {
 pub struct ReadoutDownsampleInput<'a> {
     /// Core/output frame counts, strip/stem counts, direction mode, filter mode, and flags.
     pub uniforms: ReadoutDownsampleUniforms,
-    /// Orthogonal `[LP, BP, HP]` taps emitted at `L_2` (`total_ss * num_core_frames * taps_stride`).
+    /// Orthogonal `[LP, BP]` taps emitted at `L_2` (`total_ss * num_core_frames * ortho_taps_stride`).
     pub l2_taps: &'a [[f32; 4]],
-    /// Orthogonal `[LP, BP, HP]` taps emitted at `L_4` (`total_ss * num_core_frames * taps_stride`).
+    /// Orthogonal `[LP, BP]` taps emitted at `L_4` (`total_ss * num_core_frames * ortho_taps_stride`).
     pub l4_taps: &'a [[f32; 4]],
-    /// Per-`(stem, strip)` packed `16 x Vec4` readout weights (`0..12` weights, `12.x = g_strip`;
-    /// may be empty for `READOUT_DIR_ASSEMBLE_PHI`).
+    /// Orthogonal `[LP, BP, HP]` taps emitted at `L_5` (`total_ss * num_core_frames * l5_taps_stride`).
+    pub l5_taps: &'a [[f32; 4]],
+    /// Per-`(stem, strip)` packed `16 x Vec4` readout weights (`0..7` `W_ro_L`, `7..14` `W_ro_R`,
+    /// `14.x = g_strip`; may be empty for `READOUT_DIR_ASSEMBLE_PHI`).
     pub readout_params: &'a [[f32; 4]],
     /// Dry stereo audio (`num_stems * num_core_frames`, `ASSEMBLE_PHI` with `INCLUDE_DRY_G_DI`)
-    /// or upstream host-rate adjoints (`num_stems * num_out_frames`, `DOWNSAMPLE_CONTRACT_ADJ`).
+    /// or upstream host-rate adjoints (`num_stems * num_out_frames [+ num_stems * num_core_frames]`,
+    /// `DOWNSAMPLE_CONTRACT_ADJ`).
     pub dry_or_upstream_adj: &'a [[f32; 4]],
 }
 
@@ -145,10 +148,13 @@ pub struct ReadoutDownsampleOutput {
     /// Primary `f32` output:
     /// - `ASSEMBLE_PHI`: column-major `Phi` (`num_stems * ch_planes * feature_dim * num_out_frames`).
     /// - `CONTRACT_DOWNSAMPLE_FWD`: decimated audio (`num_stems * num_out_frames * (1 or 2)`).
-    /// - `DOWNSAMPLE_CONTRACT_ADJ`: flattened `dL/dL_2` taps (`total_ss * num_core_frames * taps_stride * 4`).
+    /// - `DOWNSAMPLE_CONTRACT_ADJ`: concatenated flattened `[dL/dL_2, dL/dL_4]` taps
+    ///   (`2 * total_ss * num_core_frames * ortho_taps_stride * 4`).
     pub primary_out: Vec<f32>,
-    /// `dL/dL_4` orthogonal tap adjoints (`total_ss * num_core_frames * taps_stride` in `ADJ` mode, else empty).
-    pub l4_adj_out: Vec<[f32; 4]>,
+    /// Pre-downsampled core-rate `s_core` (`num_stems * num_core_frames` when `EMIT_S_CORE` is set in
+    /// `FWD` mode) or `dL/dL_5` orthogonal tap adjoints (`total_ss * num_core_frames * l5_taps_stride`
+    /// in `ADJ` mode; otherwise empty).
+    pub s_core_or_l5_adj_out: Vec<[f32; 4]>,
     /// Per-tile reduced readout weight + `g_strip` gradients (`total_ss * num_core_tiles * 16` in `ADJ` mode, else empty).
     pub weight_grads: Vec<[f32; 4]>,
 }

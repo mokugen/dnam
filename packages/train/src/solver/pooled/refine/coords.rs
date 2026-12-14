@@ -1,5 +1,5 @@
-//! Smooth interior coordinate packing and unpacking across active pooled `{T_mod, P, Q}`
-//! continuous parameters (`ADR-0030`, `ref[train.pipeline.backbone-trajectory-opt]`,
+//! Smooth interior coordinate packing and unpacking across active pooled `{T_mod, P, Q}` and
+//! front-end `D_0` continuous parameters (`ADR-0030`, `ref[train.pipeline.backbone-trajectory-opt]`,
 //! `ref[dsp.op-n.bitcrusher.quantizer]`, `ref[dsp.op-t.ring.declaration]`).
 
 use core::f64::consts::PI;
@@ -9,7 +9,7 @@ use dnam_vm::Tier;
 
 use crate::control::stability::MIN_DELAY_CROSSBAR_V4_SAMP;
 use crate::linalg::coords::{ParamBoundSpec, U_SATURATION_LIMIT};
-use crate::solver::eval::{Node1BridgeParamsF64, PooledPParamsF64};
+use crate::solver::eval::{D0FrontParamsF64, PooledPParamsF64};
 use crate::solver::model::{MIN_LOG2_FC_HZ, SonaV5ModelF64};
 use crate::solver::pooled::op_t_quad::is_op_t_quad_active;
 
@@ -40,7 +40,7 @@ const _: () = assert!(OP_P_OCT_GAIN_MIN < OP_P_OCT_GAIN_MAX);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TpqCoordKind {
     /// Oscillatory frequency or fractional transport lag (`phasor_freq_hz`, `lfo_rate_hz`,
-    /// `delay_samples`, `node1_tau_fb_48k`, `zoh_rate_hz`, `ramp_rate_hz`).
+    /// `delay_samples`, `zoh_rate_hz`, `ramp_rate_hz`).
     OscillatoryRateOrLag,
     /// Staircase bit-depth exponent (`pooled_q.beta_q`).
     QuantizerBitDepth,
@@ -48,10 +48,7 @@ pub enum TpqCoordKind {
     SmoothContinuous,
 }
 
-/// Fixed active-coordinate descriptor for pooled `{T_mod, P, Q}` continuous parameters.
-///
-/// Captures active operator/lane bitmasks once so `pack`, `unpack`, and `pack_grads` maintain
-/// invariant 1-to-1 coordinate indexing across arbitrary perturbations.
+/// Fixed active-coordinate descriptor for pooled `{T_mod, P, Q}` and front-end `D_0` parameters.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PooledTpqMask {
     /// Active quality tier (`determines tier_transport_quad_count`).
@@ -76,18 +73,20 @@ pub struct PooledTpqMask {
     pub quad_ramp_mask: u8,
     /// Include `model.g_di_lr` jointly when `Op-T` wet quads are active (`Psi` excludes `Op-T`).
     pub opt_g_di_with_t: bool,
-    /// Include `pooled_p.crossbar_op_gains[1]` (`0 < gain < 4`).
+    /// Include `pooled_p.crossbar_op_gains[1]` (`0 < gain < 4`) when a strip reads `v_T`.
     pub has_op_t_gain: bool,
-    /// Include `temporal_route.node0_ret_lr` and active `opt_to_lr` rows.
-    pub has_node0_ret: bool,
-    /// `16`-bit mask of active `temporal_route.opt_to_lr[0..16]` rows.
+    /// `16`-bit mask of active `temporal_route.opt_to_lr[0..16]` rows feeding `v_T`.
     pub active_opt_to_lr_mask: u16,
-    /// Include `Node 1` mid-strip wavefront bridge (`tau_fb >= 64`).
-    pub has_node1_fb: bool,
-    /// Include `pooled_q.node0_mix` (`0 < mix < 1`).
-    pub q_has_node0_mix: bool,
-    /// Include `pooled_q.node2_mix` (`0 < mix < 1`).
-    pub q_has_node2_mix: bool,
+    /// Include `temporal_route.quad_uin_send` when `Op-T` quads are active and `quad_uin_send != 0`.
+    pub has_quad_uin_send: bool,
+    /// Include front-end `D_0` sensing & Log-Knee VCA parameters when active.
+    pub has_d0_front: bool,
+    /// Bitmask (`bits 0..4`) of active front-end `D_0` sensing lanes.
+    pub d0_sense_mask: u8,
+    /// Include `pooled_q.pre_mix` (`0 < mix < 1`).
+    pub q_has_pre_mix: bool,
+    /// Include `pooled_q.post_mix` (`0 < mix < 1`).
+    pub q_has_post_mix: bool,
     /// Include `pooled_q.zoh_rate_hz` (`10 < rate < 48_000`).
     pub q_has_zoh_rate: bool,
     /// Include `pooled_q.beta_q` (`> bypass_eps`).
@@ -127,6 +126,7 @@ impl PooledTpqMask {
         let opt_p = p_res.active;
 
         let n_q = SonaV5ModelF64::tier_transport_quad_count(tier);
+        let n_strips = SonaV5ModelF64::tier_strip_count(tier);
         let mut active_quads_mask = 0_u8;
         let mut quad_lfo_mask = 0_u8;
         let mut quad_damp_mask = 0_u8;
@@ -147,22 +147,44 @@ impl PooledTpqMask {
                 }
             }
         }
-        let has_op_t_gain =
-            model.pooled_p.crossbar_op_gains[1] > 0.0 && model.pooled_p.crossbar_op_gains[1] < 4.0;
-        let has_node0_ret = model.temporal_route.node0_ret_lr != [0.0; 2] || has_op_t_gain;
+        let any_vt_reader = model.strips[..n_strips].iter().any(|st| st.has_vt_return());
         let mut active_opt_to_lr_mask = 0_u16;
-        if has_node0_ret {
-            for idx in 0..(n_q * 4) {
-                if model.temporal_route.opt_to_lr[idx] != [0.0; 2] {
-                    active_opt_to_lr_mask |= 1 << idx;
+        if any_vt_reader && model.pooled_p.crossbar_op_gains[1] > 0.0 {
+            for q in 0..n_q {
+                if (active_quads_mask & (1 << q)) == 0 {
+                    continue;
+                }
+                for k in 0..4 {
+                    let idx = q * 4 + k;
+                    if model.temporal_route.opt_to_lr[idx] != [0.0; 2] {
+                        active_opt_to_lr_mask |= 1 << idx;
+                    }
                 }
             }
         }
-        let has_node1_fb =
-            Node1BridgeParamsF64::from_route(&model.temporal_route, sr, m_core).active;
+        let has_op_t_gain = active_opt_to_lr_mask != 0
+            && model.pooled_p.crossbar_op_gains[1] > 0.0
+            && model.pooled_p.crossbar_op_gains[1] < 4.0;
+        let has_quad_uin_send = active_quads_mask != 0
+            && model.temporal_route.quad_uin_send.abs() > 1.0e-9
+            && model.temporal_route.quad_uin_send.abs() < 4.0;
+
+        let d0_p = D0FrontParamsF64::from_route(&model.temporal_route, sr);
+        let mut d0_sense_mask = 0_u8;
+        for k in 0..4 {
+            if model.temporal_route.sense_in_l[k] != 0.0
+                || model.temporal_route.sense_in_r[k] != 0.0
+            {
+                d0_sense_mask |= 1 << k;
+            }
+        }
+        let has_d0_front = d0_p.active
+            && d0_sense_mask != 0
+            && (d0_p.slope != 0.0 || d0_p.b_makeup != 0.0)
+            && d0_p.tau_grad_open;
 
         let q = &model.pooled_q;
-        let q_active = q.node0_mix > 0.0 || q.node2_mix > 0.0;
+        let q_active = q.pre_mix > 0.0 || q.post_mix > 0.0;
         let scale = sr / 48_000.0;
         let max_d = (((num_frames as f64) / scale) - 4.0).clamp(64.0, 120_000.0);
 
@@ -179,11 +201,12 @@ impl PooledTpqMask {
             quad_ramp_mask,
             opt_g_di_with_t: active_quads_mask != 0,
             has_op_t_gain,
-            has_node0_ret,
             active_opt_to_lr_mask,
-            has_node1_fb,
-            q_has_node0_mix: q_active && q.node0_mix > 0.0 && q.node0_mix < 1.0,
-            q_has_node2_mix: q_active && q.node2_mix > 0.0 && q.node2_mix < 1.0,
+            has_quad_uin_send,
+            has_d0_front,
+            d0_sense_mask,
+            q_has_pre_mix: q_active && q.pre_mix > 0.0 && q.pre_mix < 1.0,
+            q_has_post_mix: q_active && q.post_mix > 0.0 && q.post_mix < 1.0,
             q_has_zoh_rate: q_active && q.zoh_rate_hz > 10.0 && q.zoh_rate_hz < 48_000.0,
             q_has_beta_q: q_active && q.beta_q > f64::from(OP_N_PRE_BETA_BYPASS_EPS),
             q_has_gamma_bc: q_active && q.gamma_bc > 0.0 && q.gamma_bc < 1.0,
@@ -313,8 +336,7 @@ impl TpqPacker {
     }
 }
 
-/// Packs active `{T_mod, P, Q}` continuous parameters into smooth interior coordinates
-/// `(x, lo, hi, kinds)`.
+/// Packs active `{T_mod, P, Q}` and front-end `D_0` parameters into smooth interior coordinates.
 #[must_use]
 pub fn pack_pooled_tpq_params(
     model: &SonaV5ModelF64,
@@ -480,32 +502,45 @@ pub fn pack_pooled_tpq_params(
             TpqCoordKind::SmoothContinuous,
         );
     }
-    if mask.has_node0_ret {
-        p.push_tanh(
-            model.temporal_route.node0_ret_lr[0],
-            -3.95,
-            3.95,
-            TpqCoordKind::SmoothContinuous,
-        );
-        if mask.is_stereo {
+    for idx in 0..16 {
+        if (mask.active_opt_to_lr_mask & (1 << idx)) != 0 {
             p.push_tanh(
-                model.temporal_route.node0_ret_lr[1],
+                model.temporal_route.opt_to_lr[idx][0],
                 -3.95,
                 3.95,
                 TpqCoordKind::SmoothContinuous,
             );
-        }
-        for idx in 0..16 {
-            if (mask.active_opt_to_lr_mask & (1 << idx)) != 0 {
+            if mask.is_stereo {
                 p.push_tanh(
-                    model.temporal_route.opt_to_lr[idx][0],
+                    model.temporal_route.opt_to_lr[idx][1],
+                    -3.95,
+                    3.95,
+                    TpqCoordKind::SmoothContinuous,
+                );
+            }
+        }
+    }
+    if mask.has_quad_uin_send {
+        p.push_tanh(
+            model.temporal_route.quad_uin_send,
+            -3.95,
+            3.95,
+            TpqCoordKind::SmoothContinuous,
+        );
+    }
+    if mask.has_d0_front {
+        let tr = &model.temporal_route;
+        for k in 0..4 {
+            if (mask.d0_sense_mask & (1 << k)) != 0 {
+                p.push_tanh(
+                    tr.sense_in_l[k],
                     -3.95,
                     3.95,
                     TpqCoordKind::SmoothContinuous,
                 );
                 if mask.is_stereo {
                     p.push_tanh(
-                        model.temporal_route.opt_to_lr[idx][1],
+                        tr.sense_in_r[k],
                         -3.95,
                         3.95,
                         TpqCoordKind::SmoothContinuous,
@@ -513,57 +548,50 @@ pub fn pack_pooled_tpq_params(
                 }
             }
         }
-    }
-    if mask.has_node1_fb {
-        let tr = &model.temporal_route;
         p.push_log(
-            tr.node1_tau_fb_48k,
-            64.5,
-            max_d.max(128.0),
-            TpqCoordKind::OscillatoryRateOrLag,
+            tr.sense_vca_params[0],
+            1.0e-4,
+            16.0,
+            TpqCoordKind::SmoothContinuous,
         );
-        p.push_tanh(
-            tr.node1_fb_gain,
-            -0.985,
-            0.985,
+        p.push_log(
+            tr.sense_vca_params[1],
+            1.0e-3,
+            16.0,
             TpqCoordKind::SmoothContinuous,
         );
         p.push_tanh(
-            tr.node1_send_lr[0],
+            tr.sense_vca_params[2],
+            -16.0,
+            16.0,
+            TpqCoordKind::SmoothContinuous,
+        );
+        p.push_tanh(
+            tr.sense_vca_params[3],
             -3.95,
             3.95,
             TpqCoordKind::SmoothContinuous,
         );
-        if mask.is_stereo {
-            p.push_tanh(
-                tr.node1_send_lr[1],
-                -3.95,
-                3.95,
-                TpqCoordKind::SmoothContinuous,
-            );
-        }
         p.push_tanh(
-            tr.node1_ret_lr[0],
-            -3.95,
+            tr.sense_vca_params[4],
+            -4.95,
             3.95,
             TpqCoordKind::SmoothContinuous,
         );
-        if mask.is_stereo {
-            p.push_tanh(
-                tr.node1_ret_lr[1],
-                -3.95,
-                3.95,
-                TpqCoordKind::SmoothContinuous,
-            );
-        }
+        p.push_log(
+            tr.sense_vca_params[5],
+            0.25,
+            2_048.0,
+            TpqCoordKind::SmoothContinuous,
+        );
     }
 
     let pq = &model.pooled_q;
-    if mask.q_has_node0_mix {
-        p.push_tanh(pq.node0_mix, 1.0e-3, 0.999, TpqCoordKind::SmoothContinuous);
+    if mask.q_has_pre_mix {
+        p.push_tanh(pq.pre_mix, 1.0e-3, 0.999, TpqCoordKind::SmoothContinuous);
     }
-    if mask.q_has_node2_mix {
-        p.push_tanh(pq.node2_mix, 1.0e-3, 0.999, TpqCoordKind::SmoothContinuous);
+    if mask.q_has_post_mix {
+        p.push_tanh(pq.post_mix, 1.0e-3, 0.999, TpqCoordKind::SmoothContinuous);
     }
     if mask.q_has_zoh_rate {
         p.push_log(
@@ -586,7 +614,7 @@ pub fn pack_pooled_tpq_params(
     (p.x, p.lo, p.hi, p.kinds)
 }
 
-/// Unpacks `{T_mod, P, Q}` smooth interior coordinates `x` back into `model`.
+/// Unpacks `{T_mod, P, Q}` and front-end `D_0` smooth interior coordinates `x` back into `model`.
 pub fn unpack_pooled_tpq_params(model: &mut SonaV5ModelF64, mask: PooledTpqMask, x: &[f64]) {
     let mut idx = 0_usize;
     let mut next = || {
@@ -670,52 +698,48 @@ pub fn unpack_pooled_tpq_params(model: &mut SonaV5ModelF64, mask: PooledTpqMask,
     if mask.has_op_t_gain {
         model.pooled_p.crossbar_op_gains[1] = dec_tanh(next(), 1.0e-4, 3.999).0;
     }
-    if mask.has_node0_ret {
-        let l0 = dec_tanh(next(), -3.95, 3.95).0;
-        let r0 = if mask.is_stereo {
-            dec_tanh(next(), -3.95, 3.95).0
-        } else {
-            l0
-        };
-        model.temporal_route.node0_ret_lr = [l0, r0];
-        for idx in 0..16 {
-            if (mask.active_opt_to_lr_mask & (1 << idx)) != 0 {
-                let wl = dec_tanh(next(), -3.95, 3.95).0;
-                let wr = if mask.is_stereo {
-                    dec_tanh(next(), -3.95, 3.95).0
-                } else {
-                    wl
-                };
-                model.temporal_route.opt_to_lr[idx] = [wl, wr];
-            }
+    for idx in 0..16 {
+        if (mask.active_opt_to_lr_mask & (1 << idx)) != 0 {
+            let wl = dec_tanh(next(), -3.95, 3.95).0;
+            let wr = if mask.is_stereo {
+                dec_tanh(next(), -3.95, 3.95).0
+            } else {
+                wl
+            };
+            model.temporal_route.opt_to_lr[idx] = [wl, wr];
         }
     }
-    if mask.has_node1_fb {
+    if mask.has_quad_uin_send {
+        model.temporal_route.quad_uin_send = dec_tanh(next(), -3.95, 3.95).0;
+    }
+    if mask.has_d0_front {
         let tr = &mut model.temporal_route;
-        tr.node1_tau_fb_48k = dec_log(next(), 64.5, max_d.max(128.0)).0;
-        tr.node1_fb_gain = dec_tanh(next(), -0.985, 0.985).0;
-        let sl = dec_tanh(next(), -3.95, 3.95).0;
-        let sr = if mask.is_stereo {
-            dec_tanh(next(), -3.95, 3.95).0
-        } else {
-            sl
-        };
-        tr.node1_send_lr = [sl, sr];
-        let rl = dec_tanh(next(), -3.95, 3.95).0;
-        let rr = if mask.is_stereo {
-            dec_tanh(next(), -3.95, 3.95).0
-        } else {
-            rl
-        };
-        tr.node1_ret_lr = [rl, rr];
+        for k in 0..4 {
+            if (mask.d0_sense_mask & (1 << k)) != 0 {
+                let sl = dec_tanh(next(), -3.95, 3.95).0;
+                let sr = if mask.is_stereo {
+                    dec_tanh(next(), -3.95, 3.95).0
+                } else {
+                    sl
+                };
+                tr.sense_in_l[k] = sl;
+                tr.sense_in_r[k] = sr;
+            }
+        }
+        tr.sense_vca_params[0] = dec_log(next(), 1.0e-4, 16.0).0;
+        tr.sense_vca_params[1] = dec_log(next(), 1.0e-3, 16.0).0;
+        tr.sense_vca_params[2] = dec_tanh(next(), -16.0, 16.0).0;
+        tr.sense_vca_params[3] = dec_tanh(next(), -3.95, 3.95).0;
+        tr.sense_vca_params[4] = dec_tanh(next(), -4.95, 3.95).0;
+        tr.sense_vca_params[5] = dec_log(next(), 0.25, 2_048.0).0;
     }
 
     let pq = &mut model.pooled_q;
-    if mask.q_has_node0_mix {
-        pq.node0_mix = dec_tanh(next(), 1.0e-3, 0.999).0;
+    if mask.q_has_pre_mix {
+        pq.pre_mix = dec_tanh(next(), 1.0e-3, 0.999).0;
     }
-    if mask.q_has_node2_mix {
-        pq.node2_mix = dec_tanh(next(), 1.0e-3, 0.999).0;
+    if mask.q_has_post_mix {
+        pq.post_mix = dec_tanh(next(), 1.0e-3, 0.999).0;
     }
     if mask.q_has_zoh_rate {
         pq.zoh_rate_hz = dec_log(next(), 20.0, 47_500.0).0;

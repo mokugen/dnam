@@ -108,7 +108,7 @@ impl StageTargetBounds {
             max[i] = 2.0;
         }
 
-        // Slots 10..12: ModalConvolver Kautz (`kautz_oct_delta`, `kautz_damp_delta` in `[-1.5, +1.5]`).
+        // Slots 10..12: Strip-Highway ingress modulation (`highway_intertier_gain_mod`, `highway_vt_return_mod` in `[-1.5, +1.5]` octaves).
         min[10] = -1.5;
         max[10] = 1.5;
         min[11] = -1.5;
@@ -117,7 +117,7 @@ impl StageTargetBounds {
         // Slots 12..16: Op-T transport (`tank_delay_mod`, `tank_gain_mod`, `tank_psi_delta`, `crossbar_wet_mod`).
         min[12] = -(240_000.0 - eff_delay_min).max(1.0);
         max[12] = 240_000.0;
-        min[13] = -1.0;
+        min[13] = -f64::from(TANK_MAX_G_LIN_F32);
         max[13] = f64::from(TANK_MAX_G_LIN_F32);
         min[14] = -PI;
         max[14] = PI;
@@ -137,8 +137,8 @@ impl StageTargetBounds {
         max[20] = 4.0; // `op_t_lfo_depth_scale`
         min[21] = -1.0;
         max[21] = 0.999_95; // `op_t_damp_pole_delta`
-        min[22] = -2.0;
-        max[22] = 2.0; // `op_t_dry_mix_mod`
+        min[22] = -1.0;
+        max[22] = 1.0; // `op_t_refl_gain_mod`
         min[23] = -4.0;
         max[23] = 4.0; // `op_t_input_gain_mod`
         min[24] = -1.0;
@@ -153,8 +153,8 @@ impl StageTargetBounds {
         max[28] = 16.0; // `op_n_pre_beta_q_delta`
         min[29] = -MAX_OP_P_PHASOR_RATE_OCT;
         max[29] = MAX_OP_P_PHASOR_RATE_OCT; // `op_p_phasor_rate_oct`
-        min[30] = -1.0;
-        max[30] = 1.0; // `sense_vca_gain_delta`
+        min[30] = -5.0;
+        max[30] = 4.0; // `sense_vca_log_bias_delta`
 
         // Slot 31 is reserved strictly at `+0.0`.
         min[31] = 0.0;

@@ -1,32 +1,38 @@
 //! Exact `Master 4x` (`HB63 + z^-1@2x + HB23 + Box2`, `PDC = 38` @ `44.1..96 kHz`) `1x`-host-rate
-//! linear-readout basis extraction matching `dnam_vm::SonaVm` (`offline_bounce = true`) for
-//! mode-matched `VarPro` readout projection (`ADR-0030`, `REQ-5.5`,
+//! Strip-Highway `28`-feature linear-readout basis extraction matching `dnam_vm::SonaVm`
+//! (`offline_bounce = true`) for mode-matched `VarPro` readout projection (`ADR-0030`, `REQ-5.5`,
 //! `ref[train.pipeline.nested-varpro-schur]`).
 
 use dnam_kernels::{
     SONA_V5_FEATURES_PER_STRIP, SONA_V5_MASTER_4X_PDC, decim63_master_table_index,
     os_rate_bracket_from_sr_hz,
 };
-use dnam_vm::bin::{DNBN_FLAG_SINGLE_INPUT, DNBN_FLAG_STEREO_OUT};
 use dnam_vm::graph::oversample::{MasterFir1ChBank, MasterFir2ChBank};
 
 use crate::error::TrainError;
 use crate::solver::eval::SonaV5EvalConfig;
+use crate::solver::eval::chunked::{ResolvedEvalPlan, tier_strip_range_by_idx};
+use crate::solver::eval::d0_front_bptt::{D0FrontStateF64, step_d0_front_forward_f64};
 use crate::solver::eval::pooled_p_bptt::PooledPParamsF64;
 use crate::solver::eval::strip_bptt::{
-    StripMasterBox2F64, StripStateF64, StripStepTapeF64, step_strip_forward_with_mode_f64,
+    StripHighwayInF64, StripMasterBox2F64, StripStateF64, StripStepTapeF64,
+    step_strip_forward_with_mode_f64,
 };
+use crate::solver::eval::t_refl_bptt::U1X_RING_CAP;
 use crate::solver::model::SonaV5ModelF64;
-use crate::solver::pooled::op_n_pre::OpNPreResolved;
+use crate::solver::pooled::op_t_quad::bank::step_op_t_bank_highway_frame_fwd;
+use crate::solver::pooled::op_t_quad::forward::{OpTQuadStepState, OpTTopRead};
 
 use super::basis::{SONA_V5_G_DI_COL, SonaV5BasisMatrix, strip_basis_col_offset, tier_basis_dim};
 
 /// Extracts exact `Master 4x` (`HB63 + z^-1@2x + HB23 + Box2`, `PDC = 38`) `1x`-host-rate
-/// strip readout basis columns (`Phi`) plus `38`-sample PDC-aligned `u_1x[n - 38]` for `G_di`.
+/// Strip-Highway `28`-feature readout basis columns (`Phi`) plus `38`-sample PDC-aligned
+/// `u_1x[n - 38]` for `G_di`.
 ///
-/// Contracting `model`'s `[w_ro_lr, g_di_lr]` against this basis (after optional
-/// `filter_basis_by_node2_acoustic`) matches `dnam_vm::SonaVm` (`offline_bounce = true`) to
-/// `f32` precision (`< 1e-4`), eliminating `Live 2x <-> Master 4x` half-band/ADAA1 droop skew.
+/// Contracting `model`'s `[w_ro_lr, g_di_lr]` against this basis (after
+/// [`super::basis::filter_basis_by_t_reflections`]) matches `dnam_vm::SonaVm`
+/// (`offline_bounce = true`) to `f32` precision, eliminating `Live 2x <-> Master 4x`
+/// half-band/ADAA1 droop skew.
 pub fn extract_v5_basis_matrix_master4x(
     model: &SonaV5ModelF64,
     in_l: &[f64],
@@ -41,136 +47,228 @@ pub fn extract_v5_basis_matrix_master4x(
             actual: 0,
         });
     }
-    let active_strips = SonaV5ModelF64::tier_strip_count(cfg.tier);
+    let sr = cfg.sample_rate_hz.max(44_100.0);
+    let plan = ResolvedEvalPlan::build(model, cfg, &in_l[..n], &in_r[..n]);
+    let active_strips = plan.active_strips;
     let dim = tier_basis_dim(cfg.tier);
     let m_core = 4_usize;
-    let sr = cfg.sample_rate_hz.max(44_100.0);
     let decim63_table = decim63_master_table_index(os_rate_bracket_from_sr_hz(sr as f32));
     let f_s_core = sr * (m_core as f64);
     let pdc_samples = SONA_V5_MASTER_4X_PDC;
-    let single_input = (model.header_flags & DNBN_FLAG_SINGLE_INPUT) != 0;
-    let mono_out = (model.header_flags & DNBN_FLAG_STEREO_OUT) == 0;
-    let mono_4lane = cfg.allow_mono_4lane
-        && single_input
-        && mono_out
-        && model.is_mono_4lane_eligible(cfg.tier)
-        && in_l.iter().zip(in_r).all(|(&a, &b)| a == b);
-
-    let q = &model.pooled_q;
-    let q_resolved =
-        OpNPreResolved::new_with_kappa(q.gamma_bc, q.zoh_hold_depth_48k(), q.kappa_h, q.beta_q, sr);
-    let q_node0_mix = q.node0_mix.clamp(0.0, 1.0);
     let p_params = PooledPParamsF64::from_model(&model.pooled_p, sr, m_core);
 
+    let mut d0_front = D0FrontStateF64::default();
+    let mut q_pre_held = [0.0_f64; 2];
     let mut master_up = MasterFir2ChBank::new();
+    let mut vt_up = [
+        MasterFir2ChBank::new(),
+        MasterFir2ChBank::new(),
+        MasterFir2ChBank::new(),
+        MasterFir2ChBank::new(),
+    ];
     let mut pooled_p = p_params.initial_state();
     let mut strip_states = vec![StripStateF64::default(); active_strips];
     let mut strip_box2 = vec![StripMasterBox2F64::default(); active_strips];
-    let mut q_pre_held = [0.0_f64; 2];
+    let mut master_dn = MasterFir2ChBank::new();
+    let mut prefix_dn = [
+        MasterFir2ChBank::new(),
+        MasterFir2ChBank::new(),
+        MasterFir2ChBank::new(),
+    ];
+    let mut op_t_fwd = plan.init_op_t_bank(model, n, sr, false);
 
-    // Master 4x L_2 readout uses binomial [1, 4, 6, 4, 1] / 16 over 4 ticks of history.
-    let mut l2_delay = vec![[[[0.0_f64; 12]; 2]; 4]; active_strips];
+    // Master 4x L_2 readout uses binomial [1, 4, 6, 4, 1] / 16 over 4 ticks of history (8 taps).
+    let mut l2_delay = vec![[[[0.0_f64; 8]; 2]; 4]; active_strips];
     let n_feat_total = active_strips * SONA_V5_FEATURES_PER_STRIP;
-    let mut feat_dn_mono = if mono_4lane {
+    let mut feat_dn_mono = if plan.mono_4lane {
         vec![MasterFir1ChBank::new(); n_feat_total]
     } else {
         Vec::new()
     };
-    let mut feat_dn_stereo = if !mono_4lane {
+    let mut feat_dn_stereo = if !plan.mono_4lane {
         vec![MasterFir2ChBank::new(); n_feat_total]
     } else {
         Vec::new()
     };
 
-    let mut u_ring = [[0.0_f64; 2]; 64];
+    let mut u_ring = [[0.0_f64; 2]; U1X_RING_CAP];
     let mut u_pos = 0_usize;
     let mut cols_l = vec![0.0_f64; dim * n];
     let mut cols_r = vec![0.0_f64; dim * n];
     let mut tape = StripStepTapeF64::default();
+    let mut sub_feats = vec![[[0.0_f32; 2]; 4]; n_feat_total];
 
     for t in 0..n {
-        let u_in = [in_l[t], if single_input { in_l[t] } else { in_r[t] }];
+        let u_in = [in_l[t], if plan.single_input { in_l[t] } else { in_r[t] }];
         u_ring[u_pos] = u_in;
-        let u_pdc = u_ring[u_pos.wrapping_sub(pdc_samples) & 63];
-        u_pos = (u_pos + 1) & 63;
+        let pdc_c = pdc_samples.min(U1X_RING_CAP - 1);
+        let u_pdc = u_ring[(u_pos + U1X_RING_CAP - pdc_c) & (U1X_RING_CAP - 1)];
+        u_pos = (u_pos + 1) & (U1X_RING_CAP - 1);
         cols_l[SONA_V5_G_DI_COL * n + t] = u_pdc[0];
-        cols_r[SONA_V5_G_DI_COL * n + t] = if mono_4lane { u_pdc[0] } else { u_pdc[1] };
+        cols_r[SONA_V5_G_DI_COL * n + t] = if plan.mono_4lane { u_pdc[0] } else { u_pdc[1] };
 
-        let q_pre_in = if q_node0_mix > 0.0 {
-            let mut q_out = u_in;
+        let tops: [Option<OpTTopRead>; 4] = core::array::from_fn(|q| {
+            op_t_fwd[q]
+                .as_ref()
+                .map(OpTQuadStepState::step_top_of_frame_read)
+        });
+        let mut vt_1x = [[0.0_f64; 2]; 4];
+        if plan.max_vt_q > 0 && plan.op_t_gain != 0.0 {
+            let mut cum_vt = [0.0_f64; 2];
+            for q in 0..plan.max_vt_q {
+                if plan.cb_masks[q] != 0
+                    && let Some(top) = tops[q].as_ref()
+                {
+                    for k in 0..4 {
+                        let v = top.cb_v_read[k];
+                        let w = model.temporal_route.opt_to_lr[q * 4 + k];
+                        cum_vt[0] += v * w[0];
+                        cum_vt[1] += v * w[1];
+                    }
+                }
+                vt_1x[q] = [plan.op_t_gain * cum_vt[0], plan.op_t_gain * cum_vt[1]];
+            }
+        }
+
+        let u_d0 = step_d0_front_forward_f64(&plan.d0_params, u_in, &mut d0_front, None);
+        let u_front = if plan.q_pre_mix > 0.0 {
+            let mut q_out = u_d0;
             for ch in 0..2 {
-                let (yt, _, _, _) = q_resolved.step_forward_frame(t, u_in[ch], &mut q_pre_held[ch]);
-                q_out[ch] = yt;
+                q_out[ch] = plan
+                    .q_resolved
+                    .step_forward_frame(t, u_d0[ch], &mut q_pre_held[ch])
+                    .0;
             }
             [
-                u_in[0] + q_node0_mix * (q_out[0] - u_in[0]),
-                u_in[1] + q_node0_mix * (q_out[1] - u_in[1]),
+                u_d0[0] + plan.q_pre_mix * (q_out[0] - u_d0[0]),
+                u_d0[1] + plan.q_pre_mix * (q_out[1] - u_d0[1]),
             ]
         } else {
-            u_in
+            u_d0
         };
 
-        let sub4_f32 = master_up.upsample_1x_to_4x(q_pre_in[0] as f32, q_pre_in[1] as f32);
-        let mut sub_feats = vec![[[0.0_f32; 2]; 4]; n_feat_total];
+        let sub4_f32 = master_up.upsample_1x_to_4x(u_front[0] as f32, u_front[1] as f32);
+        let mut vt_subs = [[[0.0_f32; 2]; 4]; 4];
+        for ti in 0..4 {
+            if (plan.vt_tier_active_mask & (1_u8 << ti)) != 0 {
+                vt_subs[ti] = vt_up[ti].upsample_1x_to_4x(vt_1x[ti][0] as f32, vt_1x[ti][1] as f32);
+            }
+        }
+
+        let mut y_subs_f32 = [[0.0_f32; 2]; 4];
+        let mut prefix_subs_f32 = [[[0.0_f32; 2]; 4]; 3];
 
         for sub in 0..m_core {
             let u_sub = [f64::from(sub4_f32[sub][0]), f64::from(sub4_f32[sub][1])];
             let (p_car, sub_inj, _) = pooled_p.step_forward_sub(&p_params, u_sub);
             let u_strip = [u_sub[0] + sub_inj[0], u_sub[1] + sub_inj[1]];
+            let mut cum = [0.0_f64; 2];
 
-            for s in 0..active_strips {
-                let g_strip = cfg.g_strip[s].clamp(0.0, 4.0);
-                let _ = step_strip_forward_with_mode_f64(
-                    &model.strips[s],
-                    g_strip,
-                    u_strip,
-                    p_car,
-                    [0.0; 2],
-                    f_s_core,
-                    mono_4lane,
-                    &mut strip_states[s],
-                    Some(&mut strip_box2[s]),
-                    Some(&mut tape),
-                );
+            for ti in 0..=plan.max_tier_idx {
+                let s_core_lt = if ti == 0 { [0.0; 2] } else { cum };
+                let vt_sub = [
+                    f64::from(vt_subs[ti][sub][0]),
+                    f64::from(vt_subs[ti][sub][1]),
+                ];
+                let hwy_in = StripHighwayInF64 {
+                    u_in: u_strip,
+                    s_core_lt,
+                    v_t: vt_sub,
+                };
+                let rng = tier_strip_range_by_idx(ti);
+                let mut st_outs = [[0.0_f64; 2]; 4];
 
-                let (l2_curr, l4_curr) = tape.l2_and_l4_taps();
-                let d0 = l2_delay[s][0];
-                let d1 = l2_delay[s][1];
-                let d2 = l2_delay[s][2];
-                let d3 = l2_delay[s][3];
-                l2_delay[s][3] = d2;
-                l2_delay[s][2] = d1;
-                l2_delay[s][1] = d0;
-                l2_delay[s][0] = l2_curr;
+                for (local_k, s) in rng.clone().enumerate() {
+                    let g_strip = cfg.g_strip[s].clamp(0.0, 4.0);
+                    st_outs[local_k] = step_strip_forward_with_mode_f64(
+                        &model.strips[s],
+                        g_strip,
+                        hwy_in,
+                        p_car,
+                        f_s_core,
+                        plan.mono_4lane,
+                        &mut strip_states[s],
+                        Some(&mut strip_box2[s]),
+                        Some(&mut tape),
+                    )
+                    .out_lr;
 
-                let base = s * SONA_V5_FEATURES_PER_STRIP;
-                for f in 0..12 {
-                    let l2_al_l = 0.0625
-                        * ((l2_curr[0][f] + d3[0][f])
-                            + 4.0 * (d0[0][f] + d2[0][f])
-                            + 6.0 * d1[0][f]);
-                    let l2_al_r = if mono_4lane {
-                        l2_al_l
-                    } else {
-                        0.0625
-                            * ((l2_curr[1][f] + d3[1][f])
-                                + 4.0 * (d0[1][f] + d2[1][f])
-                                + 6.0 * d1[1][f])
-                    };
-                    sub_feats[base + f][sub] =
-                        [(g_strip * l2_al_l) as f32, (g_strip * l2_al_r) as f32];
-                    sub_feats[base + 12 + f][sub] = [
-                        (g_strip * l4_curr[0][f]) as f32,
-                        (g_strip
-                            * if mono_4lane {
-                                l4_curr[0][f]
-                            } else {
-                                l4_curr[1][f]
-                            }) as f32,
-                    ];
+                    let (l2_curr, post_curr) =
+                        tape.readout_28_taps_with_modal_gauge(&model.strips[s].post_s3_b_modal);
+                    let d0 = l2_delay[s][0];
+                    let d1 = l2_delay[s][1];
+                    let d2 = l2_delay[s][2];
+                    let d3 = l2_delay[s][3];
+                    l2_delay[s][3] = d2;
+                    l2_delay[s][2] = d1;
+                    l2_delay[s][1] = d0;
+                    l2_delay[s][0] = l2_curr;
+
+                    let base = s * SONA_V5_FEATURES_PER_STRIP;
+                    for f in 0..8 {
+                        let l2_al_l = 0.0625
+                            * ((l2_curr[0][f] + d3[0][f])
+                                + 4.0 * (d0[0][f] + d2[0][f])
+                                + 6.0 * d1[0][f]);
+                        let l2_al_r = if plan.mono_4lane {
+                            l2_al_l
+                        } else {
+                            0.0625
+                                * ((l2_curr[1][f] + d3[1][f])
+                                    + 4.0 * (d0[1][f] + d2[1][f])
+                                    + 6.0 * d1[1][f])
+                        };
+                        sub_feats[base + f][sub] =
+                            [(g_strip * l2_al_l) as f32, (g_strip * l2_al_r) as f32];
+                    }
+                    for f in 0..20 {
+                        let pl = post_curr[0][f];
+                        let pr = if plan.mono_4lane { pl } else { post_curr[1][f] };
+                        sub_feats[base + 8 + f][sub] =
+                            [(g_strip * pl) as f32, (g_strip * pr) as f32];
+                    }
+                }
+
+                let delta = match rng.len() {
+                    1 => st_outs[0],
+                    2 => [st_outs[0][0] + st_outs[1][0], st_outs[0][1] + st_outs[1][1]],
+                    _ => [
+                        (st_outs[0][0] + st_outs[1][0]) + (st_outs[2][0] + st_outs[3][0]),
+                        (st_outs[0][1] + st_outs[1][1]) + (st_outs[2][1] + st_outs[3][1]),
+                    ],
+                };
+                cum = if ti == 0 {
+                    delta
+                } else {
+                    [cum[0] + delta[0], cum[1] + delta[1]]
+                };
+                if ti < 3 && (plan.prefix_decim_mask & (1_u8 << ti)) != 0 {
+                    prefix_subs_f32[ti][sub] = [cum[0] as f32, cum[1] as f32];
                 }
             }
+            y_subs_f32[sub] = [cum[0] as f32, cum[1] as f32];
         }
+
+        let y_dn = master_dn.downsample_4x_to_1x_with_table(y_subs_f32, decim63_table);
+        let y_strips = [f64::from(y_dn[0]), f64::from(y_dn[1])];
+        let mut causal_prefixes = [[0.0_f64; 2]; 3];
+        for q in 0..3 {
+            if (plan.prefix_decim_mask & (1_u8 << q)) != 0 {
+                let p_dn =
+                    prefix_dn[q].downsample_4x_to_1x_with_table(prefix_subs_f32[q], decim63_table);
+                causal_prefixes[q] = [f64::from(p_dn[0]), f64::from(p_dn[1])];
+            }
+        }
+        let _ = step_op_t_bank_highway_frame_fwd(
+            &mut op_t_fwd,
+            &tops,
+            plan.active_quads,
+            plan.quad_vt_causal_mask,
+            y_strips,
+            &causal_prefixes,
+            u_front,
+            plan.quad_uin_send,
+        );
 
         for s in 0..active_strips {
             let feat_base = s * SONA_V5_FEATURES_PER_STRIP;
@@ -178,7 +276,7 @@ pub fn extract_v5_basis_matrix_master4x(
             for f in 0..SONA_V5_FEATURES_PER_STRIP {
                 let fi = feat_base + f;
                 let col = col_base + f;
-                if mono_4lane {
+                if plan.mono_4lane {
                     let s4 = [
                         sub_feats[fi][0][0],
                         sub_feats[fi][1][0],
@@ -204,7 +302,7 @@ pub fn extract_v5_basis_matrix_master4x(
         dim,
         num_frames: n,
         tier: cfg.tier,
-        mono_4lane,
+        mono_4lane: plan.mono_4lane,
         cols_l,
         cols_r,
     })
@@ -214,12 +312,12 @@ pub fn extract_v5_basis_matrix_master4x(
 mod tests {
     use core::f64::consts::TAU;
 
-    use dnam_vm::bin::DnamBinView;
+    use dnam_vm::bin::{DNBN_FLAG_SINGLE_INPUT, DNBN_FLAG_STEREO_OUT, DnamBinView};
     use dnam_vm::{SonaVm, Tier};
 
     use crate::math::DefaultMathBackend;
     use crate::solver::model::{SonaV5StripF64, encode_v5_model_to_dnam_bin};
-    use crate::solver::varpro::filter_basis_by_node2_acoustic;
+    use crate::solver::varpro::filter_basis_by_t_reflections;
 
     use super::*;
 
@@ -248,8 +346,10 @@ mod tests {
             st.stages_l[0].c_bp[l] = -1.0;
             st.stages_l[2].log2_fc_hz[l] = 2_400.0_f64.log2();
             st.stages_l[2].k[l] = 2.0;
-            st.stages_l[4].log2_fc_hz[l] = 5_200.0_f64.log2();
-            st.stages_l[4].k[l] = 2.0;
+            st.stages_l[4].log2_fc_hz[l] = 3_600.0_f64.log2();
+            st.stages_l[4].k[l] = 1.6;
+            st.stages_l[5].log2_fc_hz[l] = 5_200.0_f64.log2();
+            st.stages_l[5].k[l] = 2.0;
             st.stages_s[0].drive[l] = 0.8 + 1.1 * (l as f64);
             st.stages_s[0].lin_mix[l] = 0.0;
             st.stages_s[1].drive[l] = 1.15;
@@ -258,7 +358,8 @@ mod tests {
             st.stages_s[3].lin_mix[l] = 1.0;
             st.w_ro_lr[0][l] = 0.25 - 0.04 * (l as f64);
             st.w_ro_lr[0][4 + l] = 0.18;
-            st.w_ro_lr[0][12 + l] = -0.10 + 0.03 * (l as f64);
+            st.w_ro_lr[0][8 + l] = 0.06;
+            st.w_ro_lr[0][16 + l] = -0.10 + 0.03 * (l as f64);
             st.w_ro_lr[1] = st.w_ro_lr[0];
         }
         model.strips[0] = st;
@@ -272,7 +373,7 @@ mod tests {
             ..SonaV5EvalConfig::default()
         };
         let phi = extract_v5_basis_matrix_master4x(&model, &in_l, &in_l, &cfg).unwrap();
-        let psi = filter_basis_by_node2_acoustic(&phi, &model, &cfg);
+        let psi = filter_basis_by_t_reflections(&phi, &model, &cfg);
         let (bl, _) = psi.contract_model_readout(&model);
 
         let bin = encode_v5_model_to_dnam_bin(&model, Tier::Lite).unwrap();
@@ -301,11 +402,11 @@ mod tests {
     }
 
     #[test]
-    fn test_master4x_basis_stereo_q_node0_and_empty_error() {
+    fn test_master4x_basis_stereo_q_pre_and_empty_error() {
         let sr = 48_000.0;
         let mut model = SonaV5ModelF64::new(sr);
         model.header_flags = DNBN_FLAG_STEREO_OUT;
-        model.pooled_q.node0_mix = 0.35;
+        model.pooled_q.pre_mix = 0.35;
         model.pooled_q.gamma_bc = 0.25;
         model.strips[0].w_in_mid = [1.0; 4];
         model.strips[0].w_in_side = [0.8; 4];

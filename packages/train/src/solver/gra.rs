@@ -289,8 +289,7 @@ impl GraParamsF64 {
             GraTierProfile::Ultra,
         );
         let meta = wire.decode_into(&mut gw)?;
-        let mut p =
-            Self::from_vm_weights(&gw, meta.lfo_base_hz, meta.lfo_skew, meta.base_tank_dry_mix);
+        let mut p = Self::from_vm_weights(&gw, meta.lfo_base_hz, meta.lfo_skew, 1.0);
         p.enforce_anchor_invariant();
         Ok(p)
     }
@@ -470,12 +469,7 @@ impl GraParamsF64 {
         let gw = self.to_vm_weights();
         let lfo_hz = self.lfo_base_hz.map(|v| v as f32);
         let lfo_sk = self.lfo_skew.map(|v| v as f32);
-        Ok(ControlBusV5Wire::from_gra_weights(
-            &gw,
-            lfo_hz,
-            lfo_sk,
-            self.tank_dry_mix as f32,
-        )?)
+        Ok(ControlBusV5Wire::from_gra_weights(&gw, lfo_hz, lfo_sk)?)
     }
 
     /// Projects `self` onto the `< 5 us` `O(P + M)` `81`-row convex-hull BIBO bounds in place.

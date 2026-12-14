@@ -160,6 +160,222 @@ pub(crate) fn step_op_t_bank_frame_rev(
     ([d_x_l_total, d_x_r_total], d_vr_end, d_rwin_freeze)
 }
 
+/// Forward output of [`step_op_t_bank_highway_frame_fwd`] for one `1x` host frame.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct OpTBankHighwayFwdOut {
+    pub wet_sum: [f64; 2],
+    pub y_wet: [[f64; 2]; 4],
+    pub mean_per_q: [[f64; 2]; 4],
+}
+
+/// Advances one synchronized Strip-Highway frame across `0..active_q` `TransportQuad`s, matching
+/// `dnam_vm`'s `step_post_strip_temporal_bus_1x`:
+/// - `Pass A`: evaluates `y_wet[q]` and cumulative prefix sums `prefix_sum[q] = sum_{j <= q} y_wet[j]`.
+/// - `Pass B`: feeds each quad `q` with `feed_q + quad_uin_send * u_front + ser_q`, where
+///   `feed_q = causal_prefixes[q]` when `(quad_vt_causal_mask & (1 << q)) != 0 && q + 1 < active_q`
+///   else `y_strips`, and `mean_q = prefix_sum[q] / (q + 1)` when `(quad_vt_causal_mask & (1 << q)) != 0`
+///   else `sum_all / active_q` (`ADR-0030`, `ref[dsp.crossbar.top-of-frame]`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn step_op_t_bank_highway_frame_fwd(
+    fwd: &mut [Option<OpTQuadStepState>; 4],
+    tops: &[Option<OpTTopRead>; 4],
+    active_q: usize,
+    quad_vt_causal_mask: u8,
+    y_strips: [f64; 2],
+    causal_prefixes: &[[f64; 2]; 3],
+    u_front: [f64; 2],
+    quad_uin_send: f64,
+) -> OpTBankHighwayFwdOut {
+    let aq = active_q.min(4);
+    let mut y_wet = [[0.0_f64; 2]; 4];
+    let mut prefix_sum = [[0.0_f64; 2]; 4];
+    let (mut sum_l, mut sum_r) = (0.0_f64, 0.0_f64);
+    for q in 0..aq {
+        if let (Some(st), Some(top)) = (fwd[q].as_mut(), tops[q].as_ref()) {
+            let (ql, qr) = st.step_wet_output(top);
+            y_wet[q] = [ql, qr];
+            sum_l += ql;
+            sum_r += qr;
+        }
+        prefix_sum[q] = [sum_l, sum_r];
+    }
+    let inv_all = INV_ACTIVE_QUADS_F64[aq];
+    let mean_all = [sum_l * inv_all, sum_r * inv_all];
+    let u_send = [quad_uin_send * u_front[0], quad_uin_send * u_front[1]];
+    let mut mean_per_q = [[0.0_f64; 2]; 4];
+
+    for q in 0..aq {
+        let is_vt_causal = (quad_vt_causal_mask & (1_u8 << q)) != 0;
+        let mean_q = if is_vt_causal {
+            let inv_p = INV_ACTIVE_QUADS_F64[q + 1];
+            [prefix_sum[q][0] * inv_p, prefix_sum[q][1] * inv_p]
+        } else {
+            mean_all
+        };
+        mean_per_q[q] = mean_q;
+        let (Some(st), Some(top)) = (fwd[q].as_mut(), tops[q].as_ref()) else {
+            continue;
+        };
+        let feed_q = if is_vt_causal && q + 1 < aq {
+            causal_prefixes[q]
+        } else {
+            y_strips
+        };
+        let (mut ser_l, mut ser_r) = (0.0_f64, 0.0_f64);
+        for (src, y_src) in y_wet.iter().enumerate().take(q) {
+            if let Some(slot) = m_series_slot(q, src) {
+                let w = st.p.m_series[slot];
+                ser_l += w * y_src[0];
+                ser_r += w * y_src[1];
+            }
+        }
+        let xq_l = feed_q[0] + u_send[0] + ser_l;
+        let xq_r = feed_q[1] + u_send[1] + ser_r;
+        let s_sum_l = st.p.alpha_sum_fb * mean_q[0];
+        let s_sum_r = st.p.alpha_sum_fb * mean_q[1];
+        st.step_end_of_frame_feedback(top, xq_l, xq_r, s_sum_l, s_sum_r);
+    }
+
+    OpTBankHighwayFwdOut {
+        wet_sum: [sum_l, sum_r],
+        y_wet,
+        mean_per_q,
+    }
+}
+
+/// Inputs for [`step_op_t_bank_highway_frame_rev`] at frame `t`.
+pub(crate) struct OpTBankHighwayRevIn<'a> {
+    pub fwd: &'a [Option<OpTQuadStepState>; 4],
+    pub active_q: usize,
+    pub quad_vt_causal_mask: u8,
+    pub t: usize,
+    pub y_strips: [f64; 2],
+    pub causal_prefixes: [[f64; 2]; 3],
+    pub u_front: [f64; 2],
+    pub quad_uin_send: f64,
+    pub quad_uin_send_open: bool,
+    pub y_wet_t: [[f64; 2]; 4],
+    pub mean_per_q_t: [[f64; 2]; 4],
+    pub d_out_l: f64,
+    pub d_out_r: f64,
+}
+
+/// Reverse outputs of [`step_op_t_bank_highway_frame_rev`] at frame `t`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct OpTBankHighwayRevOut {
+    pub d_y_strips: [f64; 2],
+    pub d_causal_prefixes: [[f64; 2]; 3],
+    pub d_u_front: [f64; 2],
+    pub d_quad_uin_send: f64,
+    pub d_vr_end: [[f64; 4]; 4],
+    pub d_rwin_freeze: [[f64; 4]; 4],
+}
+
+/// Exact reverse-mode pullback of [`step_op_t_bank_highway_frame_fwd`].
+pub(crate) fn step_op_t_bank_highway_frame_rev(
+    rev: &mut [Option<OpTQuadReverseState>; 4],
+    inp: &OpTBankHighwayRevIn<'_>,
+) -> OpTBankHighwayRevOut {
+    let aq = inp.active_q.min(4);
+    let mut out = OpTBankHighwayRevOut::default();
+    let mut d_mean_all_l = 0.0_f64;
+    let mut d_mean_all_r = 0.0_f64;
+    let mut d_y_wet = [[0.0_f64; 2]; 4];
+    let u_send = [
+        inp.quad_uin_send * inp.u_front[0],
+        inp.quad_uin_send * inp.u_front[1],
+    ];
+
+    for q in (0..aq).rev() {
+        let (Some(fw), Some(rv)) = (inp.fwd[q].as_ref(), rev[q].as_mut()) else {
+            continue;
+        };
+        let is_vt_causal = (inp.quad_vt_causal_mask & (1_u8 << q)) != 0;
+        let feed_q = if is_vt_causal && q + 1 < aq {
+            inp.causal_prefixes[q]
+        } else {
+            inp.y_strips
+        };
+        let (mut ser_l, mut ser_r) = (0.0_f64, 0.0_f64);
+        for (src, y_src) in inp.y_wet_t.iter().enumerate().take(q) {
+            if let Some(slot) = m_series_slot(q, src) {
+                let w = fw.p.m_series[slot];
+                ser_l += w * y_src[0];
+                ser_r += w * y_src[1];
+            }
+        }
+        let (d_vr_fb, d_rwf, d_xq_l, d_xq_r, d_ssum_l, d_ssum_r) = rv
+            .reverse_end_of_frame_feedback(
+                fw,
+                inp.t,
+                feed_q[0] + u_send[0] + ser_l,
+                feed_q[1] + u_send[1] + ser_r,
+            );
+        out.d_vr_end[q] = d_vr_fb;
+        out.d_rwin_freeze[q] = d_rwf;
+
+        if is_vt_causal && q + 1 < aq {
+            out.d_causal_prefixes[q][0] += d_xq_l;
+            out.d_causal_prefixes[q][1] += d_xq_r;
+        } else {
+            out.d_y_strips[0] += d_xq_l;
+            out.d_y_strips[1] += d_xq_r;
+        }
+        out.d_u_front[0] += inp.quad_uin_send * d_xq_l;
+        out.d_u_front[1] += inp.quad_uin_send * d_xq_r;
+        if inp.quad_uin_send_open {
+            out.d_quad_uin_send += d_xq_l * inp.u_front[0] + d_xq_r * inp.u_front[1];
+        }
+
+        let mean_q = inp.mean_per_q_t[q];
+        if fw.p.alpha_sum_fb_open {
+            rv.grads.d_alpha_sum_fb += d_ssum_l * mean_q[0] + d_ssum_r * mean_q[1];
+        }
+        let dm_l = fw.p.alpha_sum_fb * d_ssum_l;
+        let dm_r = fw.p.alpha_sum_fb * d_ssum_r;
+        if is_vt_causal {
+            let inv_p = INV_ACTIVE_QUADS_F64[q + 1];
+            for dy in d_y_wet.iter_mut().take(q + 1) {
+                dy[0] += inv_p * dm_l;
+                dy[1] += inv_p * dm_r;
+            }
+        } else {
+            d_mean_all_l += dm_l;
+            d_mean_all_r += dm_r;
+        }
+
+        for (src, dy_src) in d_y_wet.iter_mut().enumerate().take(q) {
+            if let Some(slot) = m_series_slot(q, src) {
+                if fw.p.m_series_open[slot] {
+                    rv.grads.d_m_series[slot] +=
+                        d_xq_l * inp.y_wet_t[src][0] + d_xq_r * inp.y_wet_t[src][1];
+                }
+                let w = fw.p.m_series[slot];
+                dy_src[0] += w * d_xq_l;
+                dy_src[1] += w * d_xq_r;
+            }
+        }
+    }
+
+    let inv_all = INV_ACTIVE_QUADS_F64[aq];
+    let d_mean_contrib_l = inv_all * d_mean_all_l;
+    let d_mean_contrib_r = inv_all * d_mean_all_r;
+
+    for q in 0..aq {
+        let (Some(fw), Some(rv)) = (inp.fwd[q].as_ref(), rev[q].as_mut()) else {
+            continue;
+        };
+        let d_yl = inp.d_out_l + d_mean_contrib_l + d_y_wet[q][0];
+        let d_yr = inp.d_out_r + d_mean_contrib_r + d_y_wet[q][1];
+        let d_vr_wet = rv.reverse_wet_output(fw, inp.t, d_yl, d_yr);
+        for k in 0..4 {
+            out.d_vr_end[q][k] += d_vr_wet[k];
+        }
+    }
+
+    out
+}
+
 #[inline]
 fn bank_has_inter_quad_coupling(quads: &[TransportQuadF64; 4], active_q: usize) -> bool {
     if active_q <= 1 {

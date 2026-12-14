@@ -555,12 +555,7 @@ pub fn project_control_bus_v5_wire_bibo(
     local_bounds.set_lfo_skew_bounds(meta.lfo_skew);
 
     let mut report = project_gra_weights_bibo_hull_81(&mut gra, &local_bounds, descriptors);
-    let mut encoded = ControlBusV5Wire::from_gra_weights(
-        &gra,
-        meta.lfo_base_hz,
-        meta.lfo_skew,
-        meta.base_tank_dry_mix,
-    )?;
+    let mut encoded = ControlBusV5Wire::from_gra_weights(&gra, meta.lfo_base_hz, meta.lfo_skew)?;
 
     // Post-fp16 quantization safety check: if fp16 rounding nudged any row over the hull,
     // shrink only those violating fp16 rows by 0.995 once so the exact wire bytes pass VM audit.
@@ -759,9 +754,8 @@ mod tests {
         assert_eq!(gra.v_proto[0], [0.0; GRA_OUT_DELTA_DIM]);
 
         // Round-trip through ControlBusV5Wire and re-project to verify post-fp16 safety.
-        let mut wire =
-            ControlBusV5Wire::from_gra_weights(&gra, [0.5, 1.2, 0.8, 0.3], [0.2; 4], 1.0)
-                .expect("wire encode");
+        let mut wire = ControlBusV5Wire::from_gra_weights(&gra, [0.5, 1.2, 0.8, 0.3], [0.2; 4])
+            .expect("wire encode");
         let wrep = project_control_bus_v5_wire_bibo(&mut wire, &bounds, Some(&descs))
             .expect("wire project");
         assert!(wrep.vm_audit_safe);

@@ -57,6 +57,8 @@ pub(super) fn optimize_single_tier_candidate(
     if !ctx.is_stereo {
         for s in tier_new_strip_range(tier) {
             cand.strips[s].w_in_side = [0.0; 4];
+            cand.strips[s].w_hwy_side = [0.0; 4];
+            cand.strips[s].w_vt_side = [0.0; 4];
             for m in &mut cand.strips[s].stages_m {
                 m.ms_couple = 0.0;
             }
@@ -211,8 +213,8 @@ pub(super) fn optimize_single_tier_candidate(
             let mut damped = base_pick.clone();
             for s_idx in new_strips.clone() {
                 for ch in 0..2 {
-                    for f in 0..24 {
-                        damped.strips[s_idx].w_ro_lr[ch][f] *= gamma;
+                    for w in &mut damped.strips[s_idx].w_ro_lr[ch] {
+                        *w *= gamma;
                     }
                 }
             }
@@ -290,6 +292,7 @@ pub(super) fn run_incremental_tier_stage(
                 cand.strips[s].stages_l[0] = locked_base.strips[0].stages_l[0];
                 cand.strips[s].stages_l[2] = locked_base.strips[0].stages_l[2];
                 cand.strips[s].stages_l[4] = locked_base.strips[0].stages_l[4];
+                cand.strips[s].stages_l[5] = locked_base.strips[0].stages_l[5];
             }
         }
         optimize_single_tier_candidate(
@@ -452,12 +455,16 @@ mod tests {
             for c in 0..4 {
                 model.strips[0].stages_s[c].wf_mix = [0.15; 4];
                 model.strips[0].stages_s[c].lin_mix = [0.25; 4];
-                if c > 0 {
-                    model.strips[0].stages_l[c].env_w_k = [0.25; 4];
-                }
                 if is_stereo {
-                    model.strips[0].stages_m[c].ms_couple = 0.22;
                     model.strips[0].stages_d[c].stereo_link = [0.35; 4];
+                }
+            }
+            for st_idx in 1..6 {
+                model.strips[0].stages_l[st_idx].env_w_k = [0.25; 4];
+            }
+            if is_stereo {
+                for m_idx in 0..5 {
+                    model.strips[0].stages_m[m_idx].ms_couple = 0.22;
                 }
             }
             model.strips[0].w_ro_lr[0][12] = 0.35;

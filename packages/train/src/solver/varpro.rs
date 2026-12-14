@@ -1,10 +1,11 @@
-//! `< 1 ms` `DryGuide` Zone-0..3 + `36`-ERB (`2D-RBA`) perceptually weighted monic `VarPro`
-//! solver (`ADR-0030`, `ref[train.pipeline.nested-varpro-schur]`).
+//! `< 1 ms` `DryGuide` Zone-0..3 + `36`-ERB (`2D-RBA`) perceptually weighted Strip-Highway
+//! `VarPro` solver (`ADR-0030`, `ref[train.pipeline.nested-varpro-schur]`).
 //!
-//! Contracts strip readout basis columns $\Phi$ through `Node 2` acoustic cascade $H_{\text{ac}}$
-//! ($\Psi = H_{\text{ac}} * \Phi$), solves weighted `f64` `uplo='U'` normal equations
-//! $\Psi^\top \Omega_{\text{zone,ERB}} \Psi$ with 2 cyclic Gauss–Seidel conditioning sweeps,
-//! and alternates closed-form updates across `[W_ro,t, G_di] <-> [T_dense, L_modal] <-> T_sparse_ER`.
+//! Contracts strip `28`-feature readout basis columns $\Phi$ (`[30, 58, 114, 226 <= 256]`) through
+//! the unified `1x` `T` reflection bank ($\Psi = (1 + g_{\text{refl}} T_{\text{refl}}) * \Phi$),
+//! solves weighted `f64` `uplo='U'` normal equations $\Psi^\top \Omega_{\text{zone,ERB}} \Psi$ with
+//! 2 cyclic Gauss–Seidel conditioning sweeps, and alternates closed-form updates across
+//! `[W_ro,t, G_di] <-> T_reflections`.
 
 mod alternating;
 mod basis;
@@ -17,7 +18,7 @@ pub use alternating::{
 };
 pub use basis::{
     SONA_V5_AUX_COL, SONA_V5_G_DI_COL, SONA_V5_TIER_BLOCK_DIMS, SONA_V5_TIER_CUMULATIVE_DIMS,
-    SonaV5BasisMatrix, extract_v5_basis_matrix_1x, filter_basis_by_node2_acoustic,
+    SonaV5BasisMatrix, extract_v5_basis_matrix_1x, filter_basis_by_t_reflections,
     pack_model_readout_weights, strip_basis_col_offset, tier_basis_dim,
     unpack_readout_weights_into_model,
 };
@@ -34,7 +35,7 @@ mod tests {
     use dnam_vm::Tier;
 
     use crate::solver::eval::{SonaV5EvalConfig, eval_v5_model_forward};
-    use crate::solver::model::{LModalBiquadF64, SonaV5ModelF64, StereoTrainingPairs};
+    use crate::solver::model::{SonaV5ModelF64, SparseErTapF64, StereoTrainingPairs};
 
     use super::*;
 
@@ -51,23 +52,26 @@ mod tests {
             target_model.strips[0].stages_s[c].drive = [1.6, 1.1, 0.8, 1.3];
             target_model.strips[0].stages_s[c].lin_mix = [0.3, 0.5, 0.4, 0.2];
         }
+        target_model.strips[0].stages_l[4].log2_fc_hz = [
+            320.0_f64.log2(),
+            920.0_f64.log2(),
+            2_100.0_f64.log2(),
+            4_600.0_f64.log2(),
+        ];
+        target_model.strips[0].stages_l[4].k = [0.22, 0.35, 0.48, 0.60];
         target_model.strips[0].w_ro_lr[0][0] = 0.32;
-        target_model.strips[0].w_ro_lr[0][12] = 0.65;
-        target_model.strips[0].w_ro_lr[0][16] = -0.24;
+        target_model.strips[0].w_ro_lr[0][8] = 0.24;
+        target_model.strips[0].w_ro_lr[0][16] = 0.65;
+        target_model.strips[0].w_ro_lr[0][24] = -0.24;
         target_model.strips[0].w_ro_lr[1][4] = -0.28;
-        target_model.strips[0].w_ro_lr[1][12] = 0.58;
-        target_model.strips[0].w_ro_lr[1][20] = 0.19;
-        target_model.t_dense_l[0] = 0.14;
-        target_model.t_dense_r[1] = -0.09;
-        target_model.l_modal[0] = LModalBiquadF64 {
-            log2_fc_hz: 320.0_f64.log2(),
-            k: 0.22,
-            b_gamma: 1.0,
-            w_lp_l: 0.24,
-            w_lp_r: 0.19,
-            w_bp_l: -0.18,
-            w_bp_r: 0.21,
-            ..LModalBiquadF64::default()
+        target_model.strips[0].w_ro_lr[1][12] = -0.18;
+        target_model.strips[0].w_ro_lr[1][16] = 0.58;
+        target_model.strips[0].w_ro_lr[1][25] = 0.19;
+        target_model.t_reflections[0] = SparseErTapF64 {
+            delay_samples_48k: 52.25,
+            gain_l: 0.14,
+            gain_r: -0.09,
+            damp_log2_fc_hz: 12.0,
         };
 
         // Multi-zone stereo broadband excitation spanning Zone-3 peaks and Zone-0 quiet tail.
@@ -95,7 +99,7 @@ mod tests {
         // Zero out readout + G_di and recover them via Zone+ERB VarPro.
         let mut fit_model = target_model.clone();
         fit_model.g_di_lr = [0.0, 0.0];
-        fit_model.strips[0].w_ro_lr = [[0.0; 24]; 2];
+        fit_model.strips[0].w_ro_lr = [[0.0; 28]; 2];
         let phi = extract_v5_basis_matrix_1x(&fit_model, &dry_l, &dry_r, &eval_cfg).unwrap();
         let vp_cfg = VarProConfig {
             warmup_frames: 64,

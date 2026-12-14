@@ -51,8 +51,8 @@ pub(super) fn run_reduced_manifold_candidate_opt(
 
     // =========================================================================
     // Phase 1: Exact Envelope-Theorem Reduced-Manifold VarPro L-BFGS
-    // Freeze post-strip `Node 2` (`opt_acoustic = false`) during inner-eliminated VarPro steps so
-    // L-BFGS cannot exploit the `(1 + T_dense + L_modal) * W_ro` bilinear scale gauge to shrink
+    // Freeze post-strip `T` reflections (`opt_acoustic = false`) during inner-eliminated VarPro
+    // steps so L-BFGS cannot exploit the `(1 + T_refl) * W_ro` bilinear scale gauge to shrink
     // the `||W_ro||_2^2` ridge penalty without improving waveform fidelity.
     // =========================================================================
     let vp_mask = TierParamMask {
@@ -397,7 +397,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_reduced_manifold_opt_preserves_node2_gauge_and_reprojects_after_er() {
+    fn test_reduced_manifold_opt_preserves_t_refl_gauge_and_reprojects_after_er() {
         let sr = 48_000.0;
         let n = 512;
         let dry: Vec<f64> = (0..n)
@@ -417,11 +417,9 @@ mod tests {
         ref_m.oversample_factor = 1;
         ref_m.header_flags = DNBN_FLAG_SINGLE_INPUT;
         seed_broadband_modulatable_strip(&mut ref_m.strips[0], sr);
-        ref_m.strips[0].w_ro_lr[0][12..16].copy_from_slice(&[0.25; 4]);
-        ref_m.strips[0].w_ro_lr[1][12..16].copy_from_slice(&[0.25; 4]);
-        ref_m.t_dense_l[0] = 0.10;
-        ref_m.t_dense_r[0] = 0.10;
-        ref_m.t_sparse_er[0] = SparseErTapF64 {
+        ref_m.strips[0].w_ro_lr[0][16..20].copy_from_slice(&[0.25; 4]);
+        ref_m.strips[0].w_ro_lr[1][16..20].copy_from_slice(&[0.25; 4]);
+        ref_m.t_reflections[0] = SparseErTapF64 {
             delay_samples_48k: 48.0,
             gain_l: 0.28,
             gain_r: 0.28,
@@ -434,9 +432,7 @@ mod tests {
         let mut base = SonaV5ModelF64::new(sr);
         base.oversample_factor = 1;
         base.header_flags = DNBN_FLAG_SINGLE_INPUT;
-        base.t_dense_l[0] = 0.10;
-        base.t_dense_r[0] = 0.10;
-        base.t_sparse_er[0] = SparseErTapF64 {
+        base.t_reflections[0] = SparseErTapF64 {
             delay_samples_48k: 48.0,
             gain_l: 0.0,
             gain_r: 0.0,
@@ -485,7 +481,7 @@ mod tests {
             unlock_from_col: 0,
         };
         refresh_closed_form_readouts(&mut cand, &ctx, &vp_ctx, &vp_cfg).unwrap();
-        assert!(cand.t_sparse_er[0].gain_l.abs() > 0.05);
+        assert!(cand.t_reflections[0].gain_l.abs() > 0.05);
 
         let mask = TierParamMask {
             tier: Tier::Lite,
@@ -493,12 +489,12 @@ mod tests {
             opt_acoustic: true,
         };
         run_reduced_manifold_candidate_opt(&mut cand, &ctx, &vp_ctx, &vp_cfg, mask).unwrap();
-        let max_td = cand.t_dense_l[..32]
+        let max_g = cand.t_reflections[..16]
             .iter()
-            .fold(0.0_f64, |a, &v| a.max(v.abs()));
+            .fold(0.0_f64, |a, t| a.max(t.gain_l.abs()));
         assert!(
-            max_td < 1.5,
-            "t_dense_l must not blow up to box boundary under Phase 1 VarPro: max_td={max_td}"
+            max_g < 1.5,
+            "t_reflections gains must not blow up to box boundary under Phase 1 VarPro: max_g={max_g}"
         );
     }
 }

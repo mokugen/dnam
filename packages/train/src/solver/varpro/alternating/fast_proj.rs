@@ -14,8 +14,8 @@ use crate::solver::pooled::op_t_quad::is_op_t_quad_active;
 use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
 
 use super::super::basis::{
-    SONA_V5_G_DI_COL, SonaV5BasisMatrix, extract_v5_basis_matrix_1x,
-    filter_basis_by_node2_acoustic, pack_model_readout_weights, unpack_readout_weights_into_model,
+    SONA_V5_G_DI_COL, SonaV5BasisMatrix, extract_v5_basis_matrix_1x, filter_basis_by_t_reflections,
+    pack_model_readout_weights, unpack_readout_weights_into_model,
 };
 use super::super::weights::{DryGuideZoneWeights, Erb36WhiteningFilter};
 
@@ -53,9 +53,9 @@ pub struct ProjectedVarProEval {
     pub out_l: Vec<f64>,
     /// Rendered `1x` Right prediction at $\boldsymbol{\alpha}^*(\boldsymbol{\theta})$.
     pub out_r: Vec<f64>,
-    /// Solved `[26, 50, 98, 194]` Left readout vector.
+    /// Solved `[30, 58, 114, 226]` Left readout vector.
     pub w_l: Vec<f64>,
-    /// Solved `[26, 50, 98, 194]` Right readout vector.
+    /// Solved `[30, 58, 114, 226]` Right readout vector.
     pub w_r: Vec<f64>,
 }
 
@@ -134,7 +134,7 @@ impl PreweightedVarProContext {
     ) -> Result<ProjectedVarProEval, TrainError> {
         let n = self.num_frames.min(dry_l.len()).min(dry_r.len());
         let phi = extract_v5_basis_matrix_1x(model, &dry_l[..n], &dry_r[..n], eval_cfg)?;
-        let psi = filter_basis_by_node2_acoustic(&phi, model, eval_cfg);
+        let psi = filter_basis_by_t_reflections(&phi, model, eval_cfg);
         let psi_w =
             weight_basis_columns(&psi, &self.sqrt_zone, &self.erb_filter, self.warmup_frames);
         let dim = psi_w.dim;
@@ -409,11 +409,16 @@ fn slot31_non_unit(c: &SonaV5EvalConfig) -> bool {
 
 #[inline]
 fn has_active_post_tank_or_q(model: &SonaV5ModelF64, cfg: &SonaV5EvalConfig) -> bool {
-    if model.pooled_q.node2_mix > 0.0 || model.pooled_p.crossbar_op_gains[1].abs() > 1.0e-12 {
+    if model.pooled_q.post_mix > 0.0 || model.pooled_p.crossbar_op_gains[1].abs() > 1.0e-12 {
         return true;
     }
-    let n_q = SonaV5ModelF64::tier_transport_quad_count(cfg.tier);
-    (0..n_q).any(|q| is_op_t_quad_active(&model.transport_quads[q]))
+    if cfg.wet_scale != 0.0 {
+        let n_q = SonaV5ModelF64::tier_transport_quad_count(cfg.tier);
+        if (0..n_q).any(|q| is_op_t_quad_active(&model.transport_quads[q])) {
+            return true;
+        }
+    }
+    false
 }
 
 fn apply_unclamped_readout_weights(
@@ -633,7 +638,7 @@ mod tests {
                 .unwrap();
 
             for ch in 0..2 {
-                for f in 0..24 {
+                for f in 0..dnam_kernels::SONA_V5_FEATURES_PER_STRIP {
                     let resid = bptt.grads.strips[0].w_ro_lr[ch][f]
                         + ctx.fixed_ridge * model.strips[0].w_ro_lr[ch][f];
                     assert!(

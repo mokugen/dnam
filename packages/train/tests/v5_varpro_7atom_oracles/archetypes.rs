@@ -65,13 +65,21 @@ fn make_generic_seeded_strip_model(sr: f64) -> SonaV5ModelF64 {
     st.w_in_mid = [1.0; 4];
     st.w_in_side = [0.0; 4];
     let cutoffs_hz = [190.0_f64, 520.0, 1_350.0, 3_200.0];
-    for s in 0..5 {
-        st.stages_l[s].log2_fc_hz = cutoffs_hz.map(f64::log2);
+    for s in 0..6 {
+        st.stages_l[s].log2_fc_hz = if s == 4 {
+            [310.0_f64, 860.0, 2_250.0, 5_600.0].map(f64::log2)
+        } else {
+            cutoffs_hz.map(f64::log2)
+        };
         st.stages_l[s].k = [0.65, 0.48, 0.55, 0.68];
         if s < 4 {
             st.stages_l[s].c_lp = [0.38, 0.08, -0.15, -0.32];
             st.stages_l[s].c_bp = [0.15, 0.46, 0.42, 0.16];
             st.stages_l[s].c_u = [0.80, 0.76, 0.84, 0.94];
+        } else if s == 4 {
+            st.stages_l[s].c_lp = [0.0; 4];
+            st.stages_l[s].c_bp = [0.0; 4];
+            st.stages_l[s].c_u = [1.0; 4];
         }
     }
     seed_strip_staggered_m_and_d(st);
@@ -79,18 +87,18 @@ fn make_generic_seeded_strip_model(sr: f64) -> SonaV5ModelF64 {
         st.stages_s[c].drive = [0.90, 0.75, 0.65, 0.55];
         st.stages_s[c].lin_mix = [0.65; 4];
     }
-    st.w_ro_lr = [[0.0; 24]; 2];
+    st.w_ro_lr = [[0.0; 28]; 2];
     m.g_di_lr = [0.0; 2];
     m
 }
 
 fn set_fullband_l4_readout(m: &mut SonaV5ModelF64, lane_gains: [f64; 4]) {
-    let k4 = m.strips[0].stages_l[4].k;
+    let k5 = m.strips[0].stages_l[5].k;
     for ch in 0..2 {
         for l in 0..4 {
-            m.strips[0].w_ro_lr[ch][12 + l] = lane_gains[l];
-            m.strips[0].w_ro_lr[ch][16 + l] = 2.0 * k4[l] * lane_gains[l];
-            m.strips[0].w_ro_lr[ch][20 + l] = lane_gains[l];
+            m.strips[0].w_ro_lr[ch][16 + l] = lane_gains[l];
+            m.strips[0].w_ro_lr[ch][20 + l] = k5[l] * lane_gains[l];
+            m.strips[0].w_ro_lr[ch][24 + l] = lane_gains[l];
         }
     }
 }
@@ -409,7 +417,7 @@ pub(crate) fn run_all_eight_7atom_archetypes() {
         cand.pooled_p.phasor_freq_hz[0] = 35.2;
         cand.pooled_p.carrier_basis_w[0][0] = 0.45;
         cand.pooled_p.carrier_basis_w[1][0] = -0.40;
-        let (l0, _, _) = fit_reduced_varpro_strip(&mut cand, &dry, &y.out_l, &eval_cfg, warmup, 20);
+        let (l0, _, _) = fit_reduced_varpro_strip(&mut cand, &dry, &y.out_l, &eval_cfg, warmup, 28);
         let _ = refine_pooled_tpq_coordinates(
             &mut cand,
             StereoTrainingPairs {
@@ -423,13 +431,13 @@ pub(crate) fn run_all_eight_7atom_archetypes() {
                 warmup_frames: warmup,
                 mean_gamma_phase_sq: 0.0,
                 finite_step_rounds: 1,
-                lbfgs_steps: 18,
+                lbfgs_steps: 20,
                 ..PooledRefineConfig::default()
             },
         )
         .unwrap();
         let (_, lf, nmse) =
-            fit_reduced_varpro_strip(&mut cand, &dry, &y.out_l, &eval_cfg, warmup, 16);
+            fit_reduced_varpro_strip(&mut cand, &dry, &y.out_l, &eval_cfg, warmup, 32);
         assert!(
             lf < l0 * 0.08 && nmse <= -22.0,
             "Archetype 6 (P + M -> S sub-octave ring-mod) failed: {l0:.3e}->{lf:.3e}, nmse={nmse:.2} dB"
@@ -504,11 +512,11 @@ pub(crate) fn run_all_eight_7atom_archetypes() {
         tgt.header_flags = DNBN_FLAG_SINGLE_INPUT;
         tgt.strips[0].w_in_mid = [1.0; 4];
         for ch in 0..2 {
-            tgt.strips[0].w_ro_lr[ch][12] = 0.85;
-            tgt.strips[0].w_ro_lr[ch][16] = 0.85 * SQRT_2;
-            tgt.strips[0].w_ro_lr[ch][20] = 0.85;
+            tgt.strips[0].w_ro_lr[ch][16] = 0.85;
+            tgt.strips[0].w_ro_lr[ch][20] = 0.85 * SQRT_2;
+            tgt.strips[0].w_ro_lr[ch][24] = 0.85;
         }
-        tgt.pooled_q.node0_mix = 0.85;
+        tgt.pooled_q.pre_mix = 0.85;
         tgt.pooled_q.zoh_rate_hz = 7_500.0;
         tgt.pooled_q.beta_q = 3.5;
         tgt.pooled_q.gamma_bc = 0.88;
@@ -516,8 +524,8 @@ pub(crate) fn run_all_eight_7atom_archetypes() {
         let y = eval_v5_model_forward(&tgt, &dry, &dry, &eval_cfg).unwrap();
 
         let mut cand = tgt.clone();
-        cand.strips[0].w_ro_lr = [[0.0; 24]; 2];
-        cand.pooled_q.node0_mix = 0.50;
+        cand.strips[0].w_ro_lr = [[0.0; 28]; 2];
+        cand.pooled_q.pre_mix = 0.50;
         cand.pooled_q.zoh_rate_hz = 10_800.0;
         cand.pooled_q.beta_q = 5.2;
         cand.pooled_q.gamma_bc = 0.55;

@@ -4,6 +4,9 @@
 //! `ref[train.pipeline.control-projection-fit]`).
 
 mod plan_cache;
+mod stationary;
+
+pub use stationary::{GraStationaryOutput, eval_v5_gra_stationary_uatt_and_grads};
 
 use dnam_vm::control::bus::dispatch::MICRO_RAMP_FRAMES;
 use dnam_vm::control::gra::{GRA_MAX_XI, GRA_OUT_DELTA_DIM};
@@ -11,13 +14,15 @@ use dnam_vm::control::gra::{GRA_MAX_XI, GRA_OUT_DELTA_DIM};
 use crate::error::TrainError;
 use crate::perceptual::loss::{UattLossBreakdown, UattLossEvaluator, UattLossWeights};
 use crate::solver::eval::chunked::{
-    ChunkFrameTape, step_host_frame_forward, step_host_frame_reverse,
+    ChunkFrameTape, step_host_frame_forward, step_host_frame_reverse_core_and_front,
+    step_host_frame_reverse_post_sum,
 };
-use crate::solver::eval::{
-    SonaV5EvalConfig, SonaV5EvalGrads, SonaV5EvalState, eval_v5_model_chunked_bptt,
-    eval_v5_model_forward,
+use crate::solver::eval::t_refl_bptt::{
+    TReflChunkTapeF64, TReflReverseCarryF64, pullback_t_refl_chunk_f64,
 };
+use crate::solver::eval::{SonaV5EvalConfig, SonaV5EvalGrads, SonaV5EvalState};
 use crate::solver::model::{SONA_V5_STRIPS_ULTRA, SonaV5ModelF64};
+use crate::solver::pooled::op_n_pre::OpNPreGrads;
 use crate::solver::pooled::op_t_quad::adjoint::OpTQuadReverseState;
 use crate::solver::pooled::op_t_quad::forward::OpTQuadStepState;
 
@@ -30,86 +35,44 @@ use super::ctrl_latch::{
 use super::forward_bwd::{eval_gra_static_forward_f64, eval_gra_static_reverse_f64};
 use super::{GraGradsF64, GraParamsF64, StripCtrlGradsF64};
 
-/// Output of [`eval_v5_gra_stationary_uatt_and_grads`].
-#[derive(Clone, Debug)]
-pub struct GraStationaryOutput {
-    /// Rendered Left channel output (`1x` host rate).
-    pub out_l: Vec<f64>,
-    /// Rendered Right channel output (`1x` host rate).
-    pub out_r: Vec<f64>,
-    /// Evaluated `8-Domain UATT` loss breakdown (`w_mse == 0.0`).
-    pub loss: UattLossBreakdown,
-    /// `81`-target `GRA(u)` output vector for this stationary stem.
-    pub gra_81: [f64; GRA_OUT_DELTA_DIM],
-    /// Exact reverse-mode gradient `dL / d(gra_81)` (`81`-D) used by `"GRAS"` summaries.
-    pub adj_gra_81: [f64; GRA_OUT_DELTA_DIM],
-    /// Exact reverse-mode gradients wrt every `ControlBusV5Wire` parameter.
-    pub gra_grads: GraGradsF64,
-    /// Exact reverse-mode gradients wrt base [`SonaV5ModelF64`] parameters.
-    pub base_model_grads: SonaV5EvalGrads,
-    /// Exact reverse-mode gradients wrt per-strip `z_stage_*` and `W_ro_head` modulation weights.
-    pub strip_ctrl_grads: Box<[StripCtrlGradsF64; SONA_V5_STRIPS_ULTRA]>,
+#[derive(Clone, Copy, Default)]
+struct PostSumMicroGrads {
+    g_di_lr: [f64; 2],
+    tier_gain_trim: f64,
+    d_pooled_q: OpNPreGrads,
+    d_q_zoh_rate_hz: f64,
+    d_q_post_mix: f64,
+    d_t_refl_gain: f64,
+    d_wet_scale: f64,
+    d_slot31_lr: [f64; 2],
 }
 
-/// Evaluates a stationary control stem `(in_l, in_r)` at basis coordinates `xi` through
-/// `GRA(u)` -> `ctrl_latch` -> [`eval_v5_model_chunked_bptt`] -> [`UattLossEvaluator`], returning
-/// exact reverse-mode gradients into `GraParamsF64`, `SonaV5ModelF64`, and `Strip` modulation
-/// weights (`ref[train.pipeline.control-projection-fit]`).
-#[allow(clippy::too_many_arguments)]
-pub fn eval_v5_gra_stationary_uatt_and_grads(
-    base_model: &SonaV5ModelF64,
-    gra: &GraParamsF64,
-    xi: &[f64; GRA_MAX_XI],
-    in_l: &[f64],
-    in_r: &[f64],
-    base_cfg: &SonaV5EvalConfig,
-    uatt_loss: &mut UattLossEvaluator,
-    loss_weights: &UattLossWeights,
-) -> Result<GraStationaryOutput, TrainError> {
-    let (gra_tape, gra_81) = eval_gra_static_forward_f64(gra, xi);
-    let mut eff_model = base_model.clone();
-    let mut eff_cfg = *base_cfg;
-    apply_gra_81_ctrl_latch_into(base_model, base_cfg, &gra_81, &mut eff_model, &mut eff_cfg);
+impl PostSumMicroGrads {
+    #[inline]
+    fn capture_from(g: &SonaV5EvalGrads) -> Self {
+        Self {
+            g_di_lr: g.g_di_lr,
+            tier_gain_trim: g.tier_gain_trim,
+            d_pooled_q: g.d_pooled_q,
+            d_q_zoh_rate_hz: g.d_q_zoh_rate_hz,
+            d_q_post_mix: g.d_q_post_mix,
+            d_t_refl_gain: g.d_t_refl_gain,
+            d_wet_scale: g.d_wet_scale,
+            d_slot31_lr: g.d_slot31_lr,
+        }
+    }
 
-    let fwd = eval_v5_model_forward(&eff_model, in_l, in_r, &eff_cfg)?;
-    let n = fwd.out_l.len();
-    let mut adj_l = vec![0.0_f64; n];
-    let mut adj_r = vec![0.0_f64; n];
-    let loss = uatt_loss.eval_and_adjoint(
-        &fwd.out_l,
-        &fwd.out_r,
-        loss_weights,
-        Some(&mut adj_l),
-        Some(&mut adj_r),
-    )?;
-    let bptt = eval_v5_model_chunked_bptt(&eff_model, in_l, in_r, &adj_l, &adj_r, &eff_cfg)?;
-
-    let mut base_model_grads = SonaV5EvalGrads::zero();
-    let mut strip_ctrl_grads = Box::new([StripCtrlGradsF64::zero(); SONA_V5_STRIPS_ULTRA]);
-    let mut adj_gra_81 = [0.0_f64; GRA_OUT_DELTA_DIM];
-    pullback_gra_81_ctrl_latch(
-        base_model,
-        base_cfg,
-        &gra_81,
-        &bptt.grads,
-        &mut base_model_grads,
-        &mut strip_ctrl_grads,
-        &mut adj_gra_81,
-    );
-
-    let mut gra_grads = GraGradsF64::zero();
-    eval_gra_static_reverse_f64(gra, &gra_tape, &adj_gra_81, &[0.0; 16], &mut gra_grads);
-
-    Ok(GraStationaryOutput {
-        out_l: bptt.out_l,
-        out_r: bptt.out_r,
-        loss,
-        gra_81,
-        adj_gra_81,
-        gra_grads,
-        base_model_grads,
-        strip_ctrl_grads,
-    })
+    #[inline]
+    fn seed_into(&self, g: &mut SonaV5EvalGrads) {
+        g.g_di_lr = self.g_di_lr;
+        g.tier_gain_trim = self.tier_gain_trim;
+        g.d_pooled_q = self.d_pooled_q;
+        g.d_q_zoh_rate_hz = self.d_q_zoh_rate_hz;
+        g.d_q_post_mix = self.d_q_post_mix;
+        g.d_t_refl_gain = self.d_t_refl_gain;
+        g.d_wet_scale = self.d_wet_scale;
+        g.d_slot31_lr = self.d_slot31_lr;
+    }
 }
 
 /// Output of [`eval_v5_gra_3khz_trajectory_uatt_and_grads`].
@@ -200,7 +163,7 @@ pub fn eval_v5_gra_3khz_trajectory_forward(
         }
         let plan = plan_cache.get(plan_idx);
         for t in start..end {
-            let (y, _) = step_host_frame_forward(
+            let (y, _, _) = step_host_frame_forward(
                 t,
                 in_l[t],
                 in_r[t],
@@ -258,6 +221,7 @@ pub fn eval_v5_gra_3khz_trajectory_uatt_and_grads(
     );
     let micro = MICRO_RAMP_FRAMES as usize;
     let sr = base_cfg.sample_rate_hz.max(44_100.0);
+    let n_refl = SonaV5ModelF64::tier_t_refl_count(base_cfg.tier);
 
     #[cfg(target_arch = "wasm32")]
     let raw_chunk_frames = base_cfg
@@ -316,7 +280,7 @@ pub fn eval_v5_gra_3khz_trajectory_uatt_and_grads(
             micro_plan_idx.push(p_idx);
             let plan = plan_cache.get(p_idx);
             for t in start..end {
-                let (y, _) = step_host_frame_forward(
+                let (y, _, _) = step_host_frame_forward(
                     t,
                     in_l[t],
                     in_r[t],
@@ -345,6 +309,7 @@ pub fn eval_v5_gra_3khz_trajectory_uatt_and_grads(
 
     // Pass 2: Reverse chunked BPTT replay reusing cached micro_plan_idx plans and micro_grads scratch.
     let mut adj_state = SonaV5EvalState::default();
+    let mut t_refl_carry = TReflReverseCarryF64::default();
     let mut op_t_rev: [Option<OpTQuadReverseState>; 4] =
         core::array::from_fn(|q| op_t_fwd[q].as_ref().map(|_| OpTQuadReverseState::new(n)));
     let mut base_model_grads = SonaV5EvalGrads::zero();
@@ -353,19 +318,28 @@ pub fn eval_v5_gra_3khz_trajectory_uatt_and_grads(
     let mut micro_grads = SonaV5EvalGrads::zero();
     let max_chunk_frames = (chunk_micros * micro).min(n);
     let mut chunk_tapes: Vec<ChunkFrameTape> = Vec::with_capacity(max_chunk_frames);
+    let mut post_micro_grads: Vec<PostSumMicroGrads> = Vec::with_capacity(chunk_micros);
 
     for c in (0..num_chunks).rev() {
         let m_start = c * chunk_micros;
         let m_end = (m_start + chunk_micros).min(micro_sched.len());
         let frame_start = m_start * micro;
         let frame_end = (m_end * micro).min(n);
+        let chunk_len = frame_end - frame_start;
         let ckpt = &checkpoints[c];
         let mut replay_state = ckpt.eval_state.clone();
         for q in 0..4 {
             if let (Some(fw), Some(oc)) = (op_t_fwd[q].as_mut(), ckpt.op_t_ckpts[q].as_ref()) {
-                fw.restore_for_chunk_replay(oc, frame_end - frame_start);
+                fw.restore_for_chunk_replay(oc, chunk_len);
             }
         }
+        let mut t_refl_tape = TReflChunkTapeF64::begin_chunk(
+            &base_model.t_reflections[..],
+            n_refl,
+            sr,
+            &replay_state.t_refl,
+            chunk_len,
+        );
         chunk_tapes.clear();
         for (m, gra_m) in micro_sched.iter().enumerate().take(m_end).skip(m_start) {
             let start = m * micro;
@@ -373,7 +347,7 @@ pub fn eval_v5_gra_3khz_trajectory_uatt_and_grads(
             apply_gra_81_ctrl_latch_into(base_model, base_cfg, gra_m, &mut eff_model, &mut eff_cfg);
             let plan = plan_cache.get(micro_plan_idx[m]);
             for t in start..end {
-                let (_, tape_opt) = step_host_frame_forward(
+                let (_, y_strips, tape_opt) = step_host_frame_forward(
                     t,
                     in_l[t],
                     in_r[t],
@@ -384,10 +358,16 @@ pub fn eval_v5_gra_3khz_trajectory_uatt_and_grads(
                     &mut op_t_fwd,
                     true,
                 );
+                t_refl_tape.push_frame(y_strips);
                 chunk_tapes.push(tape_opt.expect("recorded frame tape"));
             }
         }
 
+        // Sub-pass 2A: Reverse post-sum -> q_post -> T_refl output adjoints across microchunks.
+        let mut adj_sum_pre_q = vec![[0.0_f64; 2]; chunk_len];
+        let mut adj_refl = vec![[0.0_f64; 2]; chunk_len];
+        post_micro_grads.clear();
+        post_micro_grads.resize(m_end - m_start, PostSumMicroGrads::default());
         for m in (m_start..m_end).rev() {
             let start = m * micro;
             let end = (start + micro).min(n);
@@ -401,13 +381,57 @@ pub fn eval_v5_gra_3khz_trajectory_uatt_and_grads(
             let plan = plan_cache.get(micro_plan_idx[m]);
             reset_eval_grads_for_tier(&mut micro_grads, base_cfg.tier);
             for t in (start..end).rev() {
-                step_host_frame_reverse(
-                    t,
+                let local_i = t - frame_start;
+                let (asum, arefl) = step_host_frame_reverse_post_sum(
                     [adj_l[t], adj_r[t]],
                     &eff_model,
                     &eff_cfg,
                     plan,
-                    &chunk_tapes[t - frame_start],
+                    &chunk_tapes[local_i],
+                    &mut adj_state,
+                    &mut t_refl_carry,
+                    &mut micro_grads,
+                );
+                adj_sum_pre_q[local_i] = asum;
+                adj_refl[local_i] = arefl;
+            }
+            post_micro_grads[m - m_start] = PostSumMicroGrads::capture_from(&micro_grads);
+        }
+
+        let mut adj_y_strips = adj_sum_pre_q.clone();
+        pullback_t_refl_chunk_f64(
+            &base_model.t_reflections[..],
+            &t_refl_tape,
+            &adj_refl,
+            &mut adj_y_strips,
+            &mut t_refl_carry,
+            &mut base_model_grads.t_reflections,
+        );
+
+        // Sub-pass 2B: Reverse Op-T -> Core Strip-Highway -> Front D0/Q_pre and pull back ctrl_latch once per microchunk.
+        for m in (m_start..m_end).rev() {
+            let start = m * micro;
+            let end = (start + micro).min(n);
+            apply_gra_81_ctrl_latch_into(
+                base_model,
+                base_cfg,
+                &micro_sched[m],
+                &mut eff_model,
+                &mut eff_cfg,
+            );
+            let plan = plan_cache.get(micro_plan_idx[m]);
+            reset_eval_grads_for_tier(&mut micro_grads, base_cfg.tier);
+            post_micro_grads[m - m_start].seed_into(&mut micro_grads);
+            for t in (start..end).rev() {
+                let local_i = t - frame_start;
+                step_host_frame_reverse_core_and_front(
+                    t,
+                    adj_sum_pre_q[local_i],
+                    adj_y_strips[local_i],
+                    &eff_model,
+                    &eff_cfg,
+                    plan,
+                    &chunk_tapes[local_i],
                     &op_t_fwd,
                     &mut op_t_rev,
                     &mut adj_state,
@@ -459,7 +483,9 @@ pub fn eval_v5_gra_3khz_trajectory_uatt_and_grads(
 mod tests {
     use core::f64::consts::TAU;
 
-    use dnam_kernels::{SONA_V5_CELLS_PER_STRIP, SONA_V5_FEATURES_PER_STRIP, SONA_V5_STAGES_L};
+    use dnam_kernels::{
+        SONA_V5_CELLS_PER_STRIP, SONA_V5_FEATURES_PER_STRIP, SONA_V5_STAGES_L, SONA_V5_STAGES_M,
+    };
     use dnam_vm::Tier;
     use dnam_vm::bin::ControlClampDescriptorWire;
     use dnam_vm::control::descriptor::compute_scale_offset_norm;
@@ -468,7 +494,9 @@ mod tests {
     use zerocopy::byteorder::little_endian::F32;
 
     use crate::perceptual::loss::{UattLossConfig, build_dry_guide_signal};
+    use crate::solver::eval::eval_v5_model_forward;
     use crate::solver::gra::forward_bwd::fill_xi_from_controls_f64;
+    use crate::solver::model::SparseErTapF64;
 
     use super::*;
 
@@ -505,6 +533,9 @@ mod tests {
             s0.z_stage_l_g[st] = [0.28, -0.22, 0.19, -0.25];
             s0.z_stage_l_k[st] = [0.15, -0.12, 0.18, -0.10];
         }
+        for ms in 0..SONA_V5_STAGES_M {
+            s0.stages_m[ms].ms_couple = 0.15;
+        }
         for c in 0..SONA_V5_CELLS_PER_STRIP {
             s0.stages_d[c].tau_rel_inv_hz = [3_500.0, 4_500.0, 5_500.0, 6_500.0];
             s0.stages_d[c].beta_rect = [0.45, 0.50, 0.35, 0.40];
@@ -524,12 +555,16 @@ mod tests {
                 s0.w_ro_head[k][1][f] = 0.07 * (((k * 7 + f * 2) as f64) * 0.29).cos();
             }
         }
-        m.l_modal[0].log2_fc_hz = 9.5;
-        m.l_modal[0].k = 0.7;
-        m.l_modal[0].b_gamma = 0.8;
-        m.l_modal[0].w_lp_l = 0.35;
-        m.l_modal[0].w_lp_r = 0.30;
-        m.pooled_q.node0_mix = 0.2;
+        m.t_reflections[0] = SparseErTapF64 {
+            delay_samples_48k: 19.5,
+            gain_l: 0.22,
+            gain_r: -0.18,
+            damp_log2_fc_hz: 11.5,
+        };
+        m.temporal_route.sense_in_l = [0.45, 0.25, 0.0, 0.0];
+        m.temporal_route.sense_in_r = [0.40, 0.20, 0.0, 0.0];
+        m.temporal_route.sense_vca_params = [0.04, 0.125, -3.0, 0.35, 0.05, 30.0];
+        m.pooled_q.pre_mix = 0.2;
         m.pooled_q.gamma_bc = 0.35;
         m.pooled_q.zoh_rate_hz = 16_000.0;
         m.pooled_q.beta_q = 2.0;
@@ -631,9 +666,7 @@ mod tests {
                 .total
         };
 
-        // 4th-order central finite difference eliminates O(eps^2) nonlinear curvature while
-        // avoiding UattLossEvaluator (~O(1e3)) f64 cancellation (matches evaluator.rs).
-        let eps = 5.0e-6;
+        let eps = 2.5e-5;
         fn central_fd4<F: FnMut(&GraParamsF64) -> f64>(
             eval_fn: &mut F,
             base: &GraParamsF64,

@@ -1,12 +1,10 @@
-//! `< 1 ms` Zone/ERB weighted monic `VarPro` normal equations (`Psi^T Omega_{zone,ERB} Psi`),
+//! `< 1 ms` Zone/ERB weighted Strip-Highway `VarPro` normal equations (`Psi^T Omega_{zone,ERB} Psi`),
 //! `f64` `uplo='U'` Cholesky readout solver with 2-sweep Gauss–Seidel conditioning, and alternating
-//! closed-form updates across `[W_ro,t, G_di] <-> [T_dense, L_modal] <-> T_sparse_ER` (`ADR-0030`,
+//! closed-form updates across `[W_ro,t, G_di] <-> T_reflections` (`ADR-0030`,
 //! `ref[train.pipeline.nested-varpro-schur]`).
 
 mod er_proj;
 mod fast_proj;
-
-use dnam_vm::Tier;
 
 pub use fast_proj::{PreweightedVarProContext, ProjectedVarProEval};
 
@@ -14,13 +12,10 @@ use crate::error::TrainError;
 use crate::linalg::cholesky::{solve_uplo_u_cholesky, symv_uplo_u};
 use crate::solver::eval::SonaV5EvalConfig;
 use crate::solver::model::{SonaV5ModelF64, StereoTrainingPairs};
-use crate::solver::vector_fit::{
-    ErbVectorFitConfig, estimate_erb_bla_spectrum, fit_acoustic_erb_vector_fit,
-};
 use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
 
 use super::basis::{
-    SonaV5BasisMatrix, filter_basis_by_node2_acoustic, unpack_readout_weights_into_model,
+    SonaV5BasisMatrix, filter_basis_by_t_reflections, unpack_readout_weights_into_model,
 };
 use super::weights::{DryGuideZoneWeights, Erb36WhiteningFilter};
 
@@ -85,6 +80,9 @@ pub fn apply_zone_and_erb_weighting(
     let mut yw_l = vec![0.0_f64; n];
     let mut yw_r = vec![0.0_f64; n];
     erb_filter.apply_pair(&target_l[..n], &target_r[..n], &mut yw_l, &mut yw_r);
+    if psi.mono_4lane && target_l[..n] == target_r[..n] {
+        yw_r.copy_from_slice(&yw_l);
+    }
 
     let mut cols_l = vec![0.0_f64; d * n];
     let mut cols_r = vec![0.0_f64; d * n];
@@ -417,8 +415,8 @@ pub fn solve_alternating_monic_varpro(
     let mut best_model = model.clone();
 
     for round in 0..rounds {
-        // 1. Filter strip basis Phi through current Node 2 H_ac -> Psi = H_ac * Phi.
-        let psi = filter_basis_by_node2_acoustic(phi_1x, model, eval_cfg);
+        // 1. Filter strip basis Phi through current 1x T reflections -> Psi = (1 + g_refl * T_refl) * Phi.
+        let psi = filter_basis_by_t_reflections(phi_1x, model, eval_cfg);
         let (psi_w, yw_l, yw_r) = apply_zone_and_erb_weighting(
             &psi,
             target_l,
@@ -456,67 +454,23 @@ pub fn solve_alternating_monic_varpro(
             .as_ref()
             .is_none_or(|b| sol.weighted_err_db <= b.weighted_err_db);
         if improved {
-            best_sol = Some(sol.clone());
+            best_sol = Some(sol);
             best_model = model.clone();
         }
-        if !update_acoustic
-            || round + 1 == rounds
-            || eval_cfg.tier != Tier::Lite && vp_cfg.unlock_from_col > 0
-        {
+        if !update_acoustic || round + 1 == rounds {
             break;
         }
 
-        // 2. Holding [W_ro, G_di] fixed, reconstruct s_core = Phi_strips * W_ro and re-solve
-        //    [T_dense, L_modal, T_sparse_ER] via 2,048-bin ERB Vector Fitting on (s_core -> y - G_di * u).
-        let mut s_core_l = vec![0.0_f64; n];
-        let mut s_core_r = vec![0.0_f64; n];
-        for c in 0..phi_1x.dim {
-            if c == super::basis::SONA_V5_G_DI_COL || c == super::basis::SONA_V5_AUX_COL {
-                continue;
-            }
-            let gl = sol.w_l[c];
-            let gr = sol.w_r[c];
-            if gl != 0.0 {
-                let col = phi_1x.col_l(c);
-                for i in 0..n {
-                    s_core_l[i] += gl * col[i];
-                }
-            }
-            if gr != 0.0 {
-                let col = phi_1x.col_r(c);
-                for i in 0..n {
-                    s_core_r[i] += gr * col[i];
-                }
-            }
-        }
-        let u_pdc_l = phi_1x.col_l(super::basis::SONA_V5_G_DI_COL);
-        let u_pdc_r = phi_1x.col_r(super::basis::SONA_V5_G_DI_COL);
-        let g_di_l = model.g_di_lr[0];
-        let g_di_r = model.g_di_lr[1];
-        let y_no_di_l: Vec<f64> = (0..n).map(|i| target_l[i] - g_di_l * u_pdc_l[i]).collect();
-        let y_no_di_r: Vec<f64> = (0..n).map(|i| target_r[i] - g_di_r * u_pdc_r[i]).collect();
-
-        if let Ok(spec) = estimate_erb_bla_spectrum(
-            &s_core_l,
-            &s_core_r,
-            &y_no_di_l,
-            &y_no_di_r,
+        // 2. Holding [W_ro, G_di] fixed, project unlocked active 1x T reflection tap gains in < 0.1 ms.
+        if let Ok(ctx) = PreweightedVarProContext::build(
+            audio,
             eval_cfg.sample_rate_hz,
-            crate::solver::vector_fit::NUM_ERB_VF_BINS,
+            vp_cfg.warmup_frames,
+            vp_cfg.ridge_rel,
+            vp_cfg.mean_gamma_phase_sq,
+            vp_cfg.unlock_from_col,
         ) {
-            let vf_cfg = ErbVectorFitConfig {
-                num_l_modal: SonaV5ModelF64::tier_l_modal_count(eval_cfg.tier),
-                num_t_dense: SonaV5ModelF64::tier_t_dense_taps(eval_cfg.tier),
-                max_sparse_er: SonaV5ModelF64::tier_t_sparse_er_count(eval_cfg.tier),
-                ..ErbVectorFitConfig::default()
-            };
-            if let Ok(vf) = fit_acoustic_erb_vector_fit(&spec, &vf_cfg) {
-                *model.t_dense_l = *vf.t_dense_l;
-                *model.t_dense_r = *vf.t_dense_r;
-                *model.l_modal = *vf.l_modal;
-                *model.t_sparse_er = *vf.t_sparse_er;
-                model.clamp_stability_bounds();
-            }
+            let _ = ctx.project_active_er_gains_uplo_u(model, phi_1x, eval_cfg);
         }
     }
 
@@ -527,6 +481,8 @@ pub fn solve_alternating_monic_varpro(
 #[cfg(test)]
 mod tests {
     use core::f64::consts::TAU;
+
+    use dnam_vm::Tier;
 
     use crate::solver::varpro::{extract_v5_basis_matrix_1x, tier_basis_dim};
 

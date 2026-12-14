@@ -14,9 +14,8 @@ use zerocopy::IntoBytes;
 
 use super::super::super::abi::{
     LM_CKPT_VEC4_STRIDE, LM_EXIT_ADJ_VEC4_STRIDE, LM_PARAMS_VEC4_STRIDE, LM_TILE_ADJ_VEC4_STRIDE,
-    STRIP_LM_FLAG_EMIT_ORTHO_TAPS, STRIP_LM_FLAG_HAS_MOD_INPUTS, STRIP_LM_FLAG_MODAL_SINGLE_BIQUAD,
-    STRIP_LM_FLAG_MONO_4LANE, STRIP_LM_STAGE_L_MODAL_AP, STRIP_LM_STAGE_L0_MS_ENTRY,
-    STRIP_LM_STAGE_L4_TERMINAL, StripLmUniforms, TILE_FRAMES,
+    STRIP_LM_FLAG_EMIT_ORTHO_TAPS, STRIP_LM_FLAG_HAS_MOD_INPUTS, STRIP_LM_FLAG_MONO_4LANE,
+    STRIP_LM_STAGE_L0_MS_ENTRY, STRIP_LM_STAGE_L5_TERMINAL, StripLmUniforms, TILE_FRAMES,
 };
 use super::super::super::dispatch::read_vec4_vec;
 use super::super::super::shaders::KernelId;
@@ -48,10 +47,10 @@ pub(in super::super) fn strip_lm_fwd_256(
         });
     }
     let stage = u.stage_mode;
-    if stage > STRIP_LM_STAGE_L_MODAL_AP {
+    if stage > STRIP_LM_STAGE_L5_TERMINAL {
         return Err(TrainError::InvalidDimensions {
             context: "strip_lm_fwd_256(stage_mode)",
-            expected: STRIP_LM_STAGE_L_MODAL_AP as usize,
+            expected: STRIP_LM_STAGE_L5_TERMINAL as usize,
             actual: stage as usize,
         });
     }
@@ -60,12 +59,12 @@ pub(in super::super) fn strip_lm_fwd_256(
     let emit_ortho = (u.mode_flags & STRIP_LM_FLAG_EMIT_ORTHO_TAPS) != 0;
     let has_mod = (u.mode_flags & STRIP_LM_FLAG_HAS_MOD_INPUTS) != 0;
     let ch_stride = if is_mono { 1 } else { 2 };
-    let taps_stride = if is_mono { 3 } else { 6 };
+    let ortho_taps_stride = if is_mono { 2 } else { 4 };
+    let l5_taps_stride = if is_mono { 3 } else { 6 };
     let mod_stride = if is_mono { 2 } else { 4 };
 
     let need_in = match stage {
-        STRIP_LM_STAGE_L0_MS_ENTRY => num_stems * num_frames,
-        STRIP_LM_STAGE_L_MODAL_AP => total_ss * num_frames,
+        STRIP_LM_STAGE_L0_MS_ENTRY => num_stems * num_frames * ch_stride,
         _ => total_ss * num_frames * ch_stride,
     };
     if input.inputs.len() < need_in || input.stage_params.len() < total_ss * LM_PARAMS_VEC4_STRIDE {
@@ -75,7 +74,7 @@ pub(in super::super) fn strip_lm_fwd_256(
             actual: input.inputs.len(),
         });
     }
-    if has_mod && stage != STRIP_LM_STAGE_L_MODAL_AP {
+    if has_mod {
         let need_mod = total_ss * num_frames * mod_stride;
         if input.mod_inputs.len() < need_mod {
             return Err(TrainError::InvalidDimensions {
@@ -88,14 +87,11 @@ pub(in super::super) fn strip_lm_fwd_256(
 
     let ckpt_len = total_ss * (num_tiles + 1) * LM_CKPT_VEC4_STRIDE;
     let out_len = match stage {
-        STRIP_LM_STAGE_L4_TERMINAL => total_ss * num_frames * taps_stride,
-        STRIP_LM_STAGE_L_MODAL_AP => total_ss * num_frames * if is_mono { 2 } else { 4 },
+        STRIP_LM_STAGE_L5_TERMINAL => total_ss * num_frames * l5_taps_stride,
         _ => total_ss * num_frames * ch_stride,
     };
-    let aux_len = if stage == STRIP_LM_STAGE_L_MODAL_AP {
-        total_ss * num_frames
-    } else if emit_ortho && stage != STRIP_LM_STAGE_L4_TERMINAL {
-        total_ss * num_frames * taps_stride
+    let aux_len = if emit_ortho && stage != STRIP_LM_STAGE_L5_TERMINAL {
+        total_ss * num_frames * ortho_taps_stride
     } else {
         0
     };
@@ -130,7 +126,7 @@ pub(in super::super) fn strip_lm_fwd_256(
             limits,
             alloc,
         )?;
-        let mod_slice = if has_mod && stage != STRIP_LM_STAGE_L_MODAL_AP {
+        let mod_slice = if has_mod {
             &input.mod_inputs[..total_ss * num_frames * mod_stride]
         } else {
             &[][..]
@@ -252,27 +248,22 @@ pub(in super::super) fn strip_lm_adj_256(
         });
     }
     let stage = u.stage_mode;
-    let is_mono = (u.mode_flags & STRIP_LM_FLAG_MONO_4LANE) != 0;
-    let has_mod = (u.mode_flags & STRIP_LM_FLAG_HAS_MOD_INPUTS) != 0;
-    let single_bq = (u.mode_flags & STRIP_LM_FLAG_MODAL_SINGLE_BIQUAD) != 0;
-    if stage == STRIP_LM_STAGE_L_MODAL_AP && !single_bq && num_tiles > 1 {
+    if stage > STRIP_LM_STAGE_L5_TERMINAL {
         return Err(TrainError::InvalidDimensions {
-            context: "strip_lm_adj_256(l_modal_multi_tile_requires_single_biquad)",
-            expected: 1,
-            actual: num_tiles,
+            context: "strip_lm_adj_256(stage_mode)",
+            expected: STRIP_LM_STAGE_L5_TERMINAL as usize,
+            actual: stage as usize,
         });
     }
+    let is_mono = (u.mode_flags & STRIP_LM_FLAG_MONO_4LANE) != 0;
+    let has_mod = (u.mode_flags & STRIP_LM_FLAG_HAS_MOD_INPUTS) != 0;
 
     let total_ss = num_stems * num_strips;
     let ch_stride = if is_mono { 1 } else { 2 };
     let mod_stride = if is_mono { 2 } else { 4 };
     let total_frames = total_ss * num_frames;
-    let in_section_stride = match stage {
-        STRIP_LM_STAGE_L0_MS_ENTRY | STRIP_LM_STAGE_L_MODAL_AP => 1,
-        _ => ch_stride,
-    };
-    let down_len = total_frames * in_section_stride
-        + if has_mod && stage != STRIP_LM_STAGE_L_MODAL_AP {
+    let down_len = total_frames * ch_stride
+        + if has_mod {
             total_frames * mod_stride
         } else {
             0
@@ -305,11 +296,7 @@ pub(in super::super) fn strip_lm_adj_256(
             limits,
             alloc,
         )?;
-        let mod_slice = if has_mod && stage != STRIP_LM_STAGE_L_MODAL_AP {
-            input.mod_inputs
-        } else {
-            &[][..]
-        };
+        let mod_slice = if has_mod { input.mod_inputs } else { &[][..] };
         let b_mod = upload_or_dummy(
             dev,
             queue,
@@ -384,40 +371,22 @@ pub(in super::super) fn strip_lm_adj_256(
         let bindings = [
             &b_in, &b_mod, &b_params, &b_ckpt, &b_up, &b_down, &b_grad, &b_bounds,
         ];
-        if stage == STRIP_LM_STAGE_L_MODAL_AP && !single_bq {
-            let u_p2 = StripLmUniforms {
+        for (pass_mode, wg_x) in [(0_u32, num_tiles as u32), (1, 1), (2, num_tiles as u32)] {
+            let u_p = StripLmUniforms {
                 num_tiles: num_tiles as u32,
                 tile_start: 0,
-                pass_mode: 2,
+                pass_mode,
                 ..*u
             };
             create_and_record_pass(
                 dev,
                 &mut encoder,
                 &pipe,
-                "strip_lm_adj_modal_p2",
-                (1, num_strips as u32, num_stems as u32),
-                u_p2.as_bytes(),
+                "strip_lm_adj_256",
+                (wg_x, num_strips as u32, num_stems as u32),
+                u_p.as_bytes(),
                 &bindings,
             );
-        } else {
-            for (pass_mode, wg_x) in [(0_u32, num_tiles as u32), (1, 1), (2, num_tiles as u32)] {
-                let u_p = StripLmUniforms {
-                    num_tiles: num_tiles as u32,
-                    tile_start: 0,
-                    pass_mode,
-                    ..*u
-                };
-                create_and_record_pass(
-                    dev,
-                    &mut encoder,
-                    &pipe,
-                    "strip_lm_adj_256",
-                    (wg_x, num_strips as u32, num_stems as u32),
-                    u_p.as_bytes(),
-                    &bindings,
-                );
-            }
         }
 
         let rb_down = encode_readback_copy(
@@ -472,10 +441,10 @@ mod tests {
     use crate::gpu::abi::{
         DS_CKPT_VEC4_STRIDE, DS_PARAMS_VEC4_STRIDE, LM_CKPT_VEC4_STRIDE, LM_PARAMS_VEC4_STRIDE,
         READOUT_DIR_ASSEMBLE_PHI, READOUT_DIR_CONTRACT_DOWNSAMPLE_FWD,
-        READOUT_DIR_DOWNSAMPLE_CONTRACT_ADJ, READOUT_FILTER_BYPASS_1X,
+        READOUT_DIR_DOWNSAMPLE_CONTRACT_ADJ, READOUT_FILTER_BYPASS_1X, READOUT_FLAG_EMIT_S_CORE,
         READOUT_FLAG_INCLUDE_DRY_G_DI, READOUT_PARAMS_VEC4_STRIDE, ReadoutDownsampleUniforms,
-        STRIP_DS_FLAG_HAS_P_CARRIER, STRIP_LM_FLAG_HAS_MOD_INPUTS, STRIP_LM_STAGE_L_MODAL_AP,
-        STRIP_LM_STAGE_L0_MS_ENTRY, StripDsUniforms, StripLmUniforms,
+        STRIP_DS_FLAG_HAS_P_CARRIER, STRIP_LM_FLAG_HAS_MOD_INPUTS, STRIP_LM_STAGE_L0_MS_ENTRY,
+        STRIP_LM_STAGE_L5_TERMINAL, StripDsUniforms, StripLmUniforms,
     };
     use crate::runner::types::{
         ReadoutDownsampleInput, StripDsAdjInput, StripDsFwdInput, StripLmAdjInput, StripLmFwdInput,
@@ -497,7 +466,7 @@ mod tests {
             mode_flags: 0,
         };
         let lm_p = [[0.0_f32; 4]; LM_PARAMS_VEC4_STRIDE];
-        let inp = [[0.1_f32, -0.1, 0.0, 0.0]; 8];
+        let inp = [[0.1_f32, -0.1, 0.05, -0.05]; 16];
         // Validation error paths on strip_lm_fwd_256
         assert!(
             gpu.strip_lm_fwd_256(&StripLmFwdInput {
@@ -515,7 +484,7 @@ mod tests {
         assert!(
             gpu.strip_lm_fwd_256(&StripLmFwdInput {
                 uniforms: StripLmUniforms {
-                    stage_mode: STRIP_LM_STAGE_L_MODAL_AP + 1,
+                    stage_mode: STRIP_LM_STAGE_L5_TERMINAL + 1,
                     ..u_lm
                 },
                 inputs: &inp,
@@ -591,9 +560,7 @@ mod tests {
         assert!(
             gpu.strip_lm_adj_256(&StripLmAdjInput {
                 uniforms: StripLmUniforms {
-                    num_frames: 300,
-                    num_tiles: 2,
-                    stage_mode: STRIP_LM_STAGE_L_MODAL_AP,
+                    stage_mode: STRIP_LM_STAGE_L5_TERMINAL + 1,
                     ..u_lm
                 },
                 inputs: &inp,
@@ -694,7 +661,7 @@ mod tests {
             .is_err()
         );
 
-        // readout_downsample_256 validation guards
+        // readout_downsample_256 validation guards + EMIT_S_CORE readback
         let u_ro = ReadoutDownsampleUniforms {
             num_core_frames: 8,
             num_out_frames: 8,
@@ -703,10 +670,25 @@ mod tests {
             dir_mode: READOUT_DIR_CONTRACT_DOWNSAMPLE_FWD,
             filter_mode: READOUT_FILTER_BYPASS_1X,
             mode_flags: 0,
-            feature_dim: 24,
+            feature_dim: 28,
         };
-        let taps = [[0.0_f32; 4]; 48];
+        let ortho_taps = [[0.0_f32; 4]; 32];
+        let l5_taps = [[0.0_f32; 4]; 48];
         let ro_p = [[0.0_f32; 4]; READOUT_PARAMS_VEC4_STRIDE];
+        let s_core_fwd = gpu
+            .readout_downsample_256(&ReadoutDownsampleInput {
+                uniforms: ReadoutDownsampleUniforms {
+                    mode_flags: READOUT_FLAG_EMIT_S_CORE,
+                    ..u_ro
+                },
+                l2_taps: &ortho_taps,
+                l4_taps: &ortho_taps,
+                l5_taps: &l5_taps,
+                readout_params: &ro_p,
+                dry_or_upstream_adj: &[],
+            })
+            .unwrap();
+        assert_eq!(s_core_fwd.s_core_or_l5_adj_out.len(), 8);
         assert!(
             gpu.readout_downsample_256(&ReadoutDownsampleInput {
                 uniforms: ReadoutDownsampleUniforms {
@@ -715,6 +697,7 @@ mod tests {
                 },
                 l2_taps: &[],
                 l4_taps: &[],
+                l5_taps: &[],
                 readout_params: &ro_p,
                 dry_or_upstream_adj: &[],
             })
@@ -723,8 +706,9 @@ mod tests {
         assert!(
             gpu.readout_downsample_256(&ReadoutDownsampleInput {
                 uniforms: u_ro,
-                l2_taps: &taps[..4],
-                l4_taps: &taps,
+                l2_taps: &ortho_taps[..4],
+                l4_taps: &ortho_taps,
+                l5_taps: &l5_taps,
                 readout_params: &ro_p,
                 dry_or_upstream_adj: &[],
             })
@@ -733,8 +717,9 @@ mod tests {
         assert!(
             gpu.readout_downsample_256(&ReadoutDownsampleInput {
                 uniforms: u_ro,
-                l2_taps: &taps,
-                l4_taps: &taps,
+                l2_taps: &ortho_taps,
+                l4_taps: &ortho_taps,
+                l5_taps: &l5_taps,
                 readout_params: &ro_p[..2],
                 dry_or_upstream_adj: &[],
             })
@@ -746,8 +731,9 @@ mod tests {
                     dir_mode: READOUT_DIR_DOWNSAMPLE_CONTRACT_ADJ,
                     ..u_ro
                 },
-                l2_taps: &taps,
-                l4_taps: &taps,
+                l2_taps: &ortho_taps,
+                l4_taps: &ortho_taps,
+                l5_taps: &l5_taps,
                 readout_params: &ro_p[..2],
                 dry_or_upstream_adj: &[],
             })
@@ -758,11 +744,12 @@ mod tests {
                 uniforms: ReadoutDownsampleUniforms {
                     dir_mode: READOUT_DIR_ASSEMBLE_PHI,
                     mode_flags: READOUT_FLAG_INCLUDE_DRY_G_DI,
-                    feature_dim: 24,
+                    feature_dim: 28,
                     ..u_ro
                 },
-                l2_taps: &taps,
-                l4_taps: &taps,
+                l2_taps: &ortho_taps,
+                l4_taps: &ortho_taps,
+                l5_taps: &l5_taps,
                 readout_params: &[],
                 dry_or_upstream_adj: &[],
             })
@@ -774,8 +761,9 @@ mod tests {
                     dir_mode: 99,
                     ..u_ro
                 },
-                l2_taps: &taps,
-                l4_taps: &taps,
+                l2_taps: &ortho_taps,
+                l4_taps: &ortho_taps,
+                l5_taps: &l5_taps,
                 readout_params: &ro_p,
                 dry_or_upstream_adj: &[],
             })

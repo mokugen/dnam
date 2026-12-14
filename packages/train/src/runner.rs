@@ -331,7 +331,7 @@ mod tests {
             DS_PARAMS_VEC4_STRIDE, LM_PARAMS_VEC4_STRIDE, READOUT_DIR_CONTRACT_DOWNSAMPLE_FWD,
             READOUT_FILTER_BYPASS_1X, READOUT_PARAMS_VEC4_STRIDE, ReadoutDownsampleUniforms,
             STRIP_LM_STAGE_L0_MS_ENTRY, StripDsUniforms, StripLmUniforms, ds_param_slots,
-            lm_param_slots,
+            lm_param_slots, readout_param_slots,
         };
 
         let mut lm_p = [[0.0_f32; 4]; LM_PARAMS_VEC4_STRIDE];
@@ -344,6 +344,8 @@ mod tests {
         lm_p[lm_param_slots::M_COL3] = [0.0, 0.0, 0.0, 1.0];
         lm_p[lm_param_slots::W_IN_MID] = [0.5; 4];
         lm_p[lm_param_slots::W_IN_SIDE] = [0.25; 4];
+        lm_p[lm_param_slots::W_HWY_MID] = [0.2; 4];
+        lm_p[lm_param_slots::W_VT_MID] = [0.1; 4];
 
         let mut ds_p = [[0.0_f32; 4]; DS_PARAMS_VEC4_STRIDE];
         ds_p[ds_param_slots::ALPHA] = [0.95; 4];
@@ -352,14 +354,16 @@ mod tests {
         ds_p[ds_param_slots::S_LIN_MIX] = [0.25; 4];
 
         let mut ro_p = [[0.0_f32; 4]; READOUT_PARAMS_VEC4_STRIDE];
-        ro_p[0] = [0.25; 4];
-        ro_p[3] = [0.25; 4];
-        ro_p[12] = [1.0, 0.0, 0.0, 0.0];
+        ro_p[readout_param_slots::W_L2_L] = [0.25; 4];
+        ro_p[readout_param_slots::W_L4_L] = [0.25; 4];
+        ro_p[readout_param_slots::W_L5_L] = [0.25; 4];
+        ro_p[readout_param_slots::G_STRIP] = [1.0, 0.0, 0.0, 0.0];
 
         let n = 16_usize;
-        let inp_lm = vec![[0.3_f32, -0.2, 0.0, 0.0]; n];
+        let inp_lm = vec![[0.3_f32, -0.2, 0.1, -0.05]; n * 2];
         let up_st = vec![[0.1_f32; 4]; n * 2];
-        let taps = vec![[0.1_f32; 4]; n * 6];
+        let ortho_taps = vec![[0.1_f32; 4]; n * 4];
+        let l5_taps = vec![[0.1_f32; 4]; n * 6];
         let u_lm = StripLmUniforms {
             num_frames: n as u32,
             num_tiles: 1,
@@ -388,7 +392,7 @@ mod tests {
             dir_mode: READOUT_DIR_CONTRACT_DOWNSAMPLE_FWD,
             filter_mode: READOUT_FILTER_BYPASS_1X,
             mode_flags: 0,
-            feature_dim: 24,
+            feature_dim: 28,
         };
 
         for runner in [TrainRunner::cpu(), TrainRunner::auto_detect()] {
@@ -413,7 +417,7 @@ mod tests {
                     exit_state_adjs: None,
                 })
                 .unwrap();
-            assert_eq!(lm_a.downstream_adjs.len(), n);
+            assert_eq!(lm_a.downstream_adjs.len(), n * 2);
 
             let ds_f = runner
                 .strip_ds_fwd_256(&StripDsFwdInput {
@@ -441,8 +445,9 @@ mod tests {
             let ro_f = runner
                 .readout_downsample_256(&ReadoutDownsampleInput {
                     uniforms: u_ro,
-                    l2_taps: &taps,
-                    l4_taps: &taps,
+                    l2_taps: &ortho_taps,
+                    l4_taps: &ortho_taps,
+                    l5_taps: &l5_taps,
                     readout_params: &ro_p,
                     dry_or_upstream_adj: &[],
                 })

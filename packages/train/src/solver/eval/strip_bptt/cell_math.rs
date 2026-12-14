@@ -108,7 +108,7 @@ pub(super) fn eval_ltv_coeffs_f64(
 
 /// Forward gain and exact derivatives of `UnifiedLogKneeVca` in `f64`.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct VcaDerivsF64 {
+pub(in crate::solver::eval) struct VcaDerivsF64 {
     pub g: f64,
     pub dg_de: f64,
     pub dg_dtheta: f64,
@@ -120,7 +120,7 @@ pub(super) struct VcaDerivsF64 {
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
-pub(super) fn eval_vca_f64(
+pub(in crate::solver::eval) fn eval_vca_f64(
     e: f64,
     theta_lin: f64,
     c_knee: f64,

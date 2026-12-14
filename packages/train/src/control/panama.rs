@@ -486,8 +486,7 @@ mod tests {
             gra.w_num[1][0] = 1.0;
             gra.w_rat_direct[12][1] = delay_mod_weight;
             gra.enforce_anchor_invariant();
-            a0.control_bus =
-                ControlBusV5Wire::from_gra_weights(&gra, [0.0; 4], [0.0; 4], 1.0).unwrap();
+            a0.control_bus = ControlBusV5Wire::from_gra_weights(&gra, [0.0; 4], [0.0; 4]).unwrap();
         }
         let mut a1 = Arena1FullDeltaWire::default_v5();
         a1.transport_full.delay_samples = [F32::new(16.0); 4];

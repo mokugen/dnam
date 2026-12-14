@@ -1,56 +1,55 @@
-//! Cabinet-to-ER frequency-domain deconvolution and analytic Gauss–Newton refinement for
-//! `T_sparse_ER` reflection delays and 1-pole HF damping (`ADR-0030`,
-//! `ref[dsp.op-m.kautz.pole-extraction]`).
+//! Post-strip modal-to-reflection frequency-domain deconvolution and analytic Gauss–Newton
+//! refinement for `[16..64]` `1x` `T` reflection delays and 1-pole HF damping (`ADR-0030`,
+//! `ref[dsp.op-m.kautz.pole-extraction]`, `ref[dsp.op-t.ring.declaration]`).
 
-use core::f64::consts::TAU;
+use core::f64::consts::{PI, TAU};
 
-use dnam_kernels::{ER_SPARSE_MAX_DELAY_INT, MAX_PARALRU_R_F32};
+use dnam_kernels::MAX_PARALRU_R_F32;
 
 use crate::error::TrainError;
 use crate::linalg::cholesky::solve_uplo_u_cholesky;
 use crate::losses::fft::Radix2FftPlan;
-use crate::solver::model::{LModalBiquadF64, SparseErTapF64};
+use crate::solver::model::SparseErTapF64;
 use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
 
-use super::erb_grid::{eval_sparse_er_at_freqs, extract_sparse_er_candidates};
+use super::erb_grid::{
+    eval_single_t_refl_tap_phasor, eval_sparse_er_at_freqs, extract_sparse_er_candidates,
+    hydrate_t_refl_tap_freq_params,
+};
 use super::kautz_map::{
-    ModalPoleGnCtx, SparseErErbCtx, eval_l_modal_at_freqs, eval_t_dense_at_freqs,
-    refine_l_modal_poles_gn, solve_joint_l_modal_and_t_dense_erb, solve_sparse_er_gains_erb,
+    CoupledModalBiquadF64, ModalPoleGnCtx, SparseErErbCtx, eval_coupled_modal_at_freqs,
+    refine_coupled_modal_poles_gn, solve_coupled_modal_and_g0_erb, solve_sparse_er_gains_erb,
 };
-use super::sk_solver::{
-    RelocatedModalPole, relocate_poles_vector_fitting, relocate_poles_vector_fitting_warm,
-};
+use super::sk_solver::{RelocatedModalPole, relocate_poles_vector_fitting};
 
-/// Intermediate fitted cabinet parameters `[g_0, L_modal, T_dense]`.
-#[derive(Clone)]
-pub(super) struct CabModalDenseFit {
+mod aux_er;
+pub(super) use aux_er::identify_unbiased_er_with_aux_cabinet;
+
+/// Intermediate fitted `Strip 0` post-`S_3` modal parameters `[g_0, biquads[0..<=8]]`.
+#[derive(Clone, Debug)]
+pub(super) struct PostModalFit {
     pub g0_lr: [f64; 2],
-    pub l_modal: Vec<LModalBiquadF64>,
-    pub t_dense_l: Vec<f64>,
-    pub t_dense_r: Vec<f64>,
+    pub biquads: Vec<CoupledModalBiquadF64>,
 }
 
-pub(super) fn eval_cab_only(
+pub(super) fn eval_post_modal_only(
     g0_lr: [f64; 2],
-    td_l: &[f64],
-    td_r: &[f64],
-    l_modal: &[LModalBiquadF64],
+    biquads: &[CoupledModalBiquadF64],
     freqs_hz: &[f64],
-    sr: f64,
+    core_sr_hz: f64,
 ) -> (Vec<[f64; 2]>, Vec<[f64; 2]>) {
     let n = freqs_hz.len();
-    let (t_l, t_r) = eval_t_dense_at_freqs(td_l, td_r, freqs_hz, sr);
-    let (m_l, m_r) = eval_l_modal_at_freqs(l_modal, freqs_hz, sr);
+    let (m_l, m_r) = eval_coupled_modal_at_freqs(biquads, freqs_hz, core_sr_hz);
     let mut out_l = vec![[0.0_f64; 2]; n];
     let mut out_r = vec![[0.0_f64; 2]; n];
     for i in 0..n {
-        out_l[i] = [g0_lr[0] + t_l[i][0] + m_l[i][0], t_l[i][1] + m_l[i][1]];
-        out_r[i] = [g0_lr[1] + t_r[i][0] + m_r[i][0], t_r[i][1] + m_r[i][1]];
+        out_l[i] = [g0_lr[0] + m_l[i][0], m_l[i][1]];
+        out_r[i] = [g0_lr[1] + m_r[i][0], m_r[i][1]];
     }
     (out_l, out_r)
 }
 
-/// Independent per-channel ER-deconvolved spectra and exact cascade weights `w_c = w * |1 + T_er,c|^2`.
+/// Independent per-channel reflection-deconvolved spectra and cascade weights `w_c = w * |1 + T_refl,c|^2`.
 pub(super) struct StereoDeconvSpectrum {
     pub h_l: Vec<[f64; 2]>,
     pub w_l: Vec<f64>,
@@ -58,8 +57,8 @@ pub(super) struct StereoDeconvSpectrum {
     pub w_r: Vec<f64>,
 }
 
-/// Deconvolves `(1 + T_sparse_ER)` independently per stereo channel, preserving the exact
-/// cascade objective without mixing `H_cab_L != H_cab_R` across stereo comb notches.
+/// Deconvolves `(1 + T_refl)` independently per stereo channel, preserving the exact cascade
+/// objective without mixing `H_post_L != H_post_R` across stereo comb notches.
 pub(super) fn deconvolve_er_per_channel(
     h_l: &[[f64; 2]],
     h_r: &[[f64; 2]],
@@ -95,7 +94,7 @@ pub(super) fn deconvolve_er_per_channel(
             (h_l[i][0] * el_r + h_l[i][1] * el_i) / dl,
             (h_l[i][1] * el_r - h_l[i][0] * el_i) / dl,
         ];
-        w_l[i] = weights[i].max(1.0e-12) * nl;
+        w_l[i] = weights[i].max(0.0) * nl;
 
         let er_re = 1.0 + er_r[i][0];
         let er_im = er_r[i][1];
@@ -105,7 +104,7 @@ pub(super) fn deconvolve_er_per_channel(
             (h_r[i][0] * er_re + h_r[i][1] * er_im) / dr,
             (h_r[i][1] * er_re - h_r[i][0] * er_im) / dr,
         ];
-        w_r[i] = weights[i].max(1.0e-12) * nr;
+        w_r[i] = weights[i].max(0.0) * nr;
     }
     StereoDeconvSpectrum {
         h_l: out_l,
@@ -130,152 +129,165 @@ pub(crate) fn prune_and_sort_er_taps(er_taps: &mut Vec<SparseErTapF64>) {
     });
 }
 
+/// Builds the full `[0..<=64]` `er_pool` from converged `base_er` by appending power-ranked
+/// closed-form speaker-cone $\times$ room bilinear cross-product taps
+/// $(1 + C_{\text{short}}(z))(1 + T_{\text{room}}(z)) - 1 - C_{\text{short}}(z) - T_{\text{room}}(z)$
+/// (`delay = d_k + tau_m`, `gain = c_m * r_k`, `damp = damp_k`) so upper tiers (`Full`, `Pro`,
+/// `Ultra`) cancel cascade cross-echoes algebraically at `1x` without cluster Vandermonde inversion.
+pub(super) fn expand_factored_er_pool_with_cross_terms(
+    base_er: &[SparseErTapF64],
+    sr: f64,
+    max_pool_taps: usize,
+) -> Vec<SparseErTapF64> {
+    let scale_48k = 48_000.0 / sr.max(8_000.0);
+    let mut pool = base_er.to_vec();
+    pool.truncate(max_pool_taps);
+
+    let short_cone: Vec<SparseErTapF64> = base_er
+        .iter()
+        .copied()
+        .filter(|t| {
+            let lag = t.delay_samples_48k / scale_48k;
+            (0.75..12.0).contains(&lag) && (t.gain_l * t.gain_l + t.gain_r * t.gain_r) > 1.0e-8
+        })
+        .collect();
+    let room_taps: Vec<SparseErTapF64> = base_er
+        .iter()
+        .copied()
+        .filter(|t| {
+            let lag = t.delay_samples_48k / scale_48k;
+            lag >= 12.0 && (t.gain_l * t.gain_l + t.gain_r * t.gain_r) > 1.0e-8
+        })
+        .collect();
+    if short_cone.is_empty() || room_taps.is_empty() || pool.len() >= max_pool_taps {
+        return pool;
+    }
+
+    let mut cross: Vec<(f64, SparseErTapF64)> =
+        Vec::with_capacity(short_cone.len() * room_taps.len());
+    for c_tap in &short_cone {
+        for r_tap in &room_taps {
+            let gl = c_tap.gain_l * r_tap.gain_l;
+            let gr = c_tap.gain_r * r_tap.gain_r;
+            let p = gl * gl + gr * gr;
+            if p <= 1.0e-10 {
+                continue;
+            }
+            let d_48k = r_tap.delay_samples_48k + c_tap.delay_samples_48k;
+            if d_48k <= 0.0 || d_48k > 4_096.0 {
+                continue;
+            }
+            cross.push((
+                p,
+                SparseErTapF64 {
+                    delay_samples_48k: d_48k,
+                    gain_l: gl,
+                    gain_r: gr,
+                    damp_log2_fc_hz: r_tap.damp_log2_fc_hz,
+                },
+            ));
+        }
+    }
+    cross.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (_p, tap) in cross {
+        if pool.len() >= max_pool_taps {
+            break;
+        }
+        let lag_host = tap.delay_samples_48k / scale_48k;
+        let dup = pool.iter().any(|t| {
+            t.delay_samples_48k > 0.0
+                && ((t.delay_samples_48k / scale_48k) - lag_host).abs() < 0.25
+                && (t.damp_log2_fc_hz - tap.damp_log2_fc_hz).abs() < 0.1
+        });
+        if !dup {
+            pool.push(tap);
+        }
+    }
+    pool
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(super) fn fit_cab_modal_and_dense(
+pub(super) fn fit_post_modal_and_g0(
     poles: &[RelocatedModalPole],
     freqs_hz: &[f64],
-    h_cab_l: &[[f64; 2]],
-    h_cab_r: &[[f64; 2]],
+    h_l: &[[f64; 2]],
+    h_r: &[[f64; 2]],
     weights: &[f64],
-    sr: f64,
-    n_dense: usize,
+    core_sr_hz: f64,
     ridge_rel: f64,
-) -> Result<CabModalDenseFit, TrainError> {
-    let sol = solve_joint_l_modal_and_t_dense_erb(
-        poles, freqs_hz, h_cab_l, h_cab_r, weights, sr, n_dense, ridge_rel, true,
-    )?;
-    Ok(CabModalDenseFit {
+) -> Result<PostModalFit, TrainError> {
+    let sol =
+        solve_coupled_modal_and_g0_erb(poles, freqs_hz, h_l, h_r, weights, core_sr_hz, ridge_rel)?;
+    Ok(PostModalFit {
         g0_lr: sol.g0_lr,
-        l_modal: sol.l_modal,
-        t_dense_l: sol.t_dense_l,
-        t_dense_r: sol.t_dense_r,
+        biquads: sol.biquads,
     })
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn fit_refined_cabinet(
+pub(super) fn fit_refined_post_modal(
     freqs_hz: &[f64],
-    h_cab_l: &[[f64; 2]],
-    h_cab_r: &[[f64; 2]],
+    h_l: &[[f64; 2]],
+    h_r: &[[f64; 2]],
     weights: &[f64],
-    sr: f64,
+    core_sr_hz: f64,
     n_modal: usize,
-    n_dense: usize,
     vf_iters: usize,
     ridge_rel: f64,
-) -> Result<CabModalDenseFit, TrainError> {
+) -> Result<PostModalFit, TrainError> {
     let n = freqs_hz.len();
     let h_mono: Vec<[f64; 2]> = (0..n)
-        .map(|i| {
-            [
-                0.5 * (h_cab_l[i][0] + h_cab_r[i][0]),
-                0.5 * (h_cab_l[i][1] + h_cab_r[i][1]),
-            ]
-        })
+        .map(|i| [0.5 * (h_l[i][0] + h_r[i][0]), 0.5 * (h_l[i][1] + h_r[i][1])])
         .collect();
-    let poles1 = if n_modal > 0 {
-        relocate_poles_vector_fitting(freqs_hz, &h_mono, weights, sr, n_modal, vf_iters)
+    let poles = if n_modal > 0 {
+        relocate_poles_vector_fitting(freqs_hz, &h_mono, weights, core_sr_hz, n_modal, vf_iters)
     } else {
         Vec::new()
     };
-    if n_modal == 0 || n_dense == 0 {
-        return fit_cab_modal_and_dense(
-            &poles1, freqs_hz, h_cab_l, h_cab_r, weights, sr, n_dense, ridge_rel,
-        );
-    }
-
-    // Pass 1: estimate early (g_0, T_dense) on a fast <= 256-bin subgrid (< 0.25 ms) solely to
-    // strip short FIR structure before relocating Pass 2 modal poles cleanly.
-    let stride = (n / 256).max(1);
-    let sub_f: Vec<f64> = (0..n).step_by(stride).map(|i| freqs_hz[i]).collect();
-    let sub_l: Vec<[f64; 2]> = (0..n).step_by(stride).map(|i| h_cab_l[i]).collect();
-    let sub_r: Vec<[f64; 2]> = (0..n).step_by(stride).map(|i| h_cab_r[i]).collect();
-    let sub_w: Vec<f64> = (0..n).step_by(stride).map(|i| weights[i]).collect();
-    let fit1_sub = fit_cab_modal_and_dense(
-        &poles1, &sub_f, &sub_l, &sub_r, &sub_w, sr, n_dense, ridge_rel,
-    )?;
-    let (td_l, td_r) = eval_t_dense_at_freqs(&fit1_sub.t_dense_l, &fit1_sub.t_dense_r, &sub_f, sr);
-    let g0_m = 0.5 * (fit1_sub.g0_lr[0] + fit1_sub.g0_lr[1]);
-    let modal_only_sub: Vec<[f64; 2]> = (0..sub_f.len())
-        .map(|i| {
-            [
-                0.5 * ((sub_l[i][0] - td_l[i][0]) + (sub_r[i][0] - td_r[i][0])) - g0_m,
-                0.5 * ((sub_l[i][1] - td_l[i][1]) + (sub_r[i][1] - td_r[i][1])),
-            ]
-        })
-        .collect();
-    let poles2 = relocate_poles_vector_fitting_warm(
-        &sub_f,
-        &modal_only_sub,
-        &sub_w,
-        sr,
-        n_modal,
-        vf_iters.min(2),
-        Some(&poles1),
-    );
-    // Single full-resolution 2,048-bin joint solve in Matryoshka energy-ranked pole order,
-    // followed by 4 analytic LM-GN pole refinement steps and one linear re-lock.
-    let mut fit = fit_cab_modal_and_dense(
-        &poles2, freqs_hz, h_cab_l, h_cab_r, weights, sr, n_dense, ridge_rel,
-    )?;
-    if !fit.l_modal.is_empty() {
-        let (mut td_l, mut td_r) =
-            eval_t_dense_at_freqs(&fit.t_dense_l, &fit.t_dense_r, freqs_hz, sr);
-        let g0_off_l = fit.g0_lr[0] - 1.0;
-        let g0_off_r = fit.g0_lr[1] - 1.0;
-        for i in 0..n {
-            td_l[i][0] += g0_off_l;
-            td_r[i][0] += g0_off_r;
-        }
+    let mut fit =
+        fit_post_modal_and_g0(&poles, freqs_hz, h_l, h_r, weights, core_sr_hz, ridge_rel)?;
+    if !fit.biquads.is_empty() {
         let zero_er = vec![[0.0_f64; 2]; n];
-        refine_l_modal_poles_gn(
-            &mut fit.l_modal,
+        refine_coupled_modal_poles_gn(
+            &mut fit.biquads,
             &ModalPoleGnCtx {
                 freqs_hz,
-                t_dense_l: &td_l,
-                t_dense_r: &td_r,
+                g0_lr: fit.g0_lr,
                 er_l: &zero_er,
                 er_r: &zero_er,
-                h_bla_l: h_cab_l,
-                h_bla_r: h_cab_r,
+                h_bla_l: h_l,
+                h_bla_r: h_r,
                 weights,
-                sample_rate_hz: sr,
-                num_iters: 4,
+                core_sr_hz,
+                num_iters: 6,
             },
         )?;
         let refined_poles: Vec<RelocatedModalPole> = fit
-            .l_modal
+            .biquads
             .iter()
             .map(|b| {
-                let fc = 2.0_f64.powf(b.log2_fc_hz).clamp(15.0, 0.47 * sr);
+                let fc = 2.0_f64.powf(b.log2_fc_hz).clamp(15.0, 0.47 * core_sr_hz);
                 RelocatedModalPole {
-                    g: (core::f64::consts::PI * fc / sr).tan(),
+                    g: (PI * fc / core_sr_hz).tan(),
                     log2_fc_hz: b.log2_fc_hz,
                     k: b.k,
                 }
             })
             .collect();
-        fit = fit_cab_modal_and_dense(
+        fit = fit_post_modal_and_g0(
             &refined_poles,
             freqs_hz,
-            h_cab_l,
-            h_cab_r,
+            h_l,
+            h_r,
             weights,
-            sr,
-            n_dense,
+            core_sr_hz,
             ridge_rel,
         )?;
     }
     Ok(fit)
 }
 
-/// Isolates cascaded `T_sparse_ER` room reflections using Oppenheim–Schafer homomorphic causal
-/// cepstral liftering:
-/// 1. Compute real cepstrum `c[n] = IFFT(0.5 * ln(|H_BLA|^2))` (suppressing cabinet poles by `1/n`).
-/// 2. Lifter the causal ER quefrency band `n >= min_lag` (`c_er[n] = 2 * c[n]`), reconstruct the
-///    exact minimum-phase echo transfer `E(e^{jw}) = exp(FFT(c_er))` (cancelling all nonlinear
-///    `-1/2 T_er^2` cepstral harmonics like `2*d_0` and `d_0 + d_1`), and extract the pure linear
-///    early-reflection impulse train `IFFT(E - 1)`.
+/// Isolates cascaded `1x` `T` reflections using Oppenheim–Schafer homomorphic causal cepstral liftering.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn extract_er_via_homomorphic_cepstrum(
     ir_l: &[f64],
@@ -318,7 +330,6 @@ pub(super) fn extract_er_via_homomorphic_cepstrum(
         }
         plan.ifft_in_place(&mut re, &mut im);
 
-        // Lifter causal quefrencies `n >= min_lag` (multiply by 2 for strictly causal analytic log).
         let mut c_re = vec![0.0_f64; n_fft];
         let mut c_im = vec![0.0_f64; n_fft];
         let hi_lag = half.min(n);
@@ -327,7 +338,6 @@ pub(super) fn extract_er_via_homomorphic_cepstrum(
         }
         plan.fft_in_place(&mut c_re, &mut c_im);
 
-        // Reconstruct E(e^{jw}) - 1 = exp(FFT(c_er)) - 1, cancelling -1/2 T_er^2 cepstral ghosts!
         for k in 0..n_fft {
             let mag = c_re[k].clamp(-12.0, 12.0).exp();
             let (s, c) = c_im[k].sin_cos();
@@ -343,9 +353,8 @@ pub(super) fn extract_er_via_homomorphic_cepstrum(
     extract_sparse_er_candidates(&er_l, &er_r, dry_l, target_l, sr, min_lag, max_taps)
 }
 
-/// Refines `T_sparse_ER` 1-pole damping `p_r = exp(-2*pi*fc_r/fs)` and stereo gains
-/// `(gain_l, gain_r)` simultaneously via exact analytic coupled Gauss–Newton iterations over all
-/// ERB bins (`< 0.4 ms`), eliminating the `(gain, p)` correlation valley.
+/// Refines `1x` `T` reflection 1-pole damping `p_r = exp(-2*pi*fc_r/fs)` and stereo gains
+/// `(gain_l, gain_r)` simultaneously via exact analytic coupled Gauss–Newton iterations over all ERB bins.
 pub(crate) fn refine_sparse_er_damping_and_gains(
     taps: &mut [SparseErTapF64],
     ctx: &SparseErErbCtx<'_>,
@@ -354,7 +363,7 @@ pub(crate) fn refine_sparse_er_damping_and_gains(
     if m == 0 {
         return Ok(());
     }
-    let sr = ctx.sample_rate_hz;
+    let sr = ctx.sample_rate_hz.max(8_000.0);
     let n = ctx
         .freqs_hz
         .len()
@@ -363,8 +372,6 @@ pub(crate) fn refine_sparse_er_damping_and_gains(
         .min(ctx.h_bla_l.len())
         .min(ctx.h_bla_r.len())
         .min(ctx.weights.len());
-    let scale_48k = sr / 48_000.0;
-    let max_d = (ER_SPARSE_MAX_DELAY_INT - 2) as f64;
     let max_p = f64::from(MAX_PARALRU_R_F32).min(0.985);
     let log2_10 = 10.0_f64.log2();
 
@@ -384,7 +391,6 @@ pub(crate) fn refine_sparse_er_damping_and_gains(
     }
     solve_sparse_er_gains_erb(taps, ctx)?;
 
-    // Precompute trig, weights, and fractional-delay phasors z^{-d_r} once across all iterations.
     let mut cos_w = vec![0.0_f64; n];
     let mut sin_w = vec![0.0_f64; n];
     let mut sw_wt = vec![0.0_f64; n];
@@ -392,28 +398,29 @@ pub(crate) fn refine_sparse_er_damping_and_gains(
         let (sw, cw) = (TAU * ctx.freqs_hz[i] / sr).sin_cos();
         cos_w[i] = cw;
         sin_w[i] = sw;
-        sw_wt[i] = ctx.weights[i].max(1.0e-12).sqrt();
+        sw_wt[i] = if ctx.weights[i] > 0.0 {
+            ctx.weights[i].sqrt()
+        } else {
+            0.0
+        };
     }
     let mut z_re = vec![0.0_f64; m * n];
     let mut z_im = vec![0.0_f64; m * n];
     for (r, tap) in taps.iter().enumerate() {
-        let d_host = (tap.delay_samples_48k.clamp(1.0, 2_048.0) * scale_48k).clamp(1.0, max_d);
-        let d_int = d_host.floor() as usize;
-        let frac = d_host - (d_int as f64);
+        let mut undamped = *tap;
+        undamped.damp_log2_fc_hz = 0.0;
+        let Some((d_int, cat_w, _)) = hydrate_t_refl_tap_freq_params(&undamped, sr) else {
+            continue;
+        };
         let base = r * n;
-        let d_f = d_int as f64;
         for i in 0..n {
-            let cw = cos_w[i];
-            let sw = sin_w[i];
-            let (sd, cd) = ((TAU * ctx.freqs_hz[i] / sr) * d_f).sin_cos();
-            let ir_re = (1.0 - frac) + frac * cw;
-            let ir_im = -frac * sw;
-            z_re[base + i] = cd * ir_re + sd * ir_im;
-            z_im[base + i] = cd * ir_im - sd * ir_re;
+            let w = TAU * ctx.freqs_hz[i] / sr;
+            let [zr, zi] = eval_single_t_refl_tap_phasor(d_int, cat_w, 0.0, w, sin_w[i], cos_w[i]);
+            z_re[base + i] = zr;
+            z_im[base + i] = zi;
         }
     }
 
-    // Jointly solve [dg_l(0..m), dg_r(0..m), dp(0..m)] (dim = 3 * m) in 4 GN steps.
     let dim = 3 * m;
     let mut gl_re = vec![0.0_f64; m * n];
     let mut gl_im = vec![0.0_f64; m * n];
@@ -491,8 +498,6 @@ pub(crate) fn refine_sparse_er_damping_and_gains(
 
         let mut gram = vec![0.0_f64; uplo_u_packed_len(dim)];
         let mut rhs = vec![0.0_f64; dim];
-
-        // Block (g_l, g_l) and rhs(g_l)
         for c in 0..m {
             let bc = c * n;
             let mut acc_r = 0.0_f64;
@@ -510,7 +515,6 @@ pub(crate) fn refine_sparse_er_damping_and_gains(
                 gram[col_off + r] = acc;
             }
         }
-        // Block (g_r, g_r) and rhs(g_r) (g_l x g_r is identically zero!)
         for c in 0..m {
             let bc = c * n;
             let col = m + c;
@@ -529,7 +533,6 @@ pub(crate) fn refine_sparse_er_damping_and_gains(
                 gram[col_off + m + r] = acc;
             }
         }
-        // Block (g_l x p), (g_r x p), (p x p) and rhs(p)
         for c in 0..m {
             let bc = c * n;
             let col = 2 * m + c;
@@ -565,18 +568,26 @@ pub(crate) fn refine_sparse_er_damping_and_gains(
                 gram[col_off + 2 * m + r] = acc;
             }
         }
-        // Per-column Levenberg–Marquardt relative damping so weak taps converge equally fast.
         for c in 0..dim {
             let idx = uplo_u_index(c, c);
             gram[idx] += (gram[idx] * 1.0e-5).max(1.0e-10);
         }
+        let is_short_cone: Vec<bool> = taps
+            .iter()
+            .map(|t| (t.delay_samples_48k * sr / 48_000.0) < 12.0)
+            .collect();
         if let Ok(delta) = solve_uplo_u_cholesky(&gram, &rhs, 1.0e-12) {
             let mut max_dp = 0.0_f64;
             for r in 0..m {
-                let dp = delta[2 * m + r].clamp(-0.30, 0.30);
-                max_dp = max_dp.max(dp.abs());
-                p_vec[r] = (p_vec[r] + dp).clamp(0.0, max_p);
-                taps[r].damp_log2_fc_hz = pole_to_log2_fc(p_vec[r], sr);
+                if is_short_cone[r] {
+                    p_vec[r] = 0.0;
+                    taps[r].damp_log2_fc_hz = 0.0;
+                } else {
+                    let dp = delta[2 * m + r].clamp(-0.30, 0.30);
+                    max_dp = max_dp.max(dp.abs());
+                    p_vec[r] = (p_vec[r] + dp).clamp(0.0, max_p);
+                    taps[r].damp_log2_fc_hz = pole_to_log2_fc(p_vec[r], sr);
+                }
                 taps[r].gain_l = (taps[r].gain_l + delta[r].clamp(-0.5, 0.5)).clamp(-4.0, 4.0);
                 taps[r].gain_r = (taps[r].gain_r + delta[m + r].clamp(-0.5, 0.5)).clamp(-4.0, 4.0);
             }

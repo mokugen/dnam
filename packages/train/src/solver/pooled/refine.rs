@@ -22,6 +22,7 @@ use zoh_lock::{
 
 pub use coords::{PooledTpqMask, TpqCoordKind, pack_pooled_tpq_params, unpack_pooled_tpq_params};
 pub use pullback::pack_pooled_tpq_grads;
+pub use zoh_lock::detect_bulk_io_lag;
 
 /// Configuration for pooled `{T_mod, P, Q}` continuous coordinate refinement.
 #[derive(Clone, Copy, Debug)]
@@ -105,7 +106,7 @@ pub fn refine_pooled_tpq_coordinates(
     )?;
 
     let affine_readout =
-        cfg.project_readout_varpro && !mask.q_has_node2_mix && mask.active_quads_mask == 0;
+        cfg.project_readout_varpro && !mask.q_has_post_mix && mask.active_quads_mask == 0;
     if cfg.project_readout_varpro {
         let (wl0, wr0) = pack_model_readout_weights(model, eval_cfg.tier);
         let all_zero = wl0.iter().all(|&v| v == 0.0) && wr0.iter().all(|&v| v == 0.0);
@@ -464,6 +465,7 @@ mod tests {
         target_t.oversample_factor = 1;
         target_t.header_flags = DNBN_FLAG_SINGLE_INPUT;
         target_t.g_di_lr = [0.70, 0.70];
+        target_t.temporal_route.quad_uin_send = 1.0;
         target_t.transport_quads[0].delay_samples = [92.0, 118.0, 142.0, 170.0];
         target_t.transport_quads[0].lfo_rate_hz = 2.8;
         target_t.transport_quads[0].lfo_depths = [5.5, 0.0, 0.0, 0.0];
@@ -503,17 +505,17 @@ mod tests {
             res_t.final_vp_loss
         );
 
-        // 2. Perturbed PooledQuantizer Q (full-band ZOH rate + staircase beta_q + gamma_bc at Node 0).
+        // 2. Perturbed PooledQuantizer Q (full-band ZOH rate + staircase beta_q + gamma_bc pre-core).
         let mut target_q = SonaV5ModelF64::new(sr);
         target_q.oversample_factor = 1;
         target_q.header_flags = DNBN_FLAG_SINGLE_INPUT;
         target_q.strips[0].w_in_mid = [1.0; 4];
         for ch in 0..2 {
-            target_q.strips[0].w_ro_lr[ch][12] = 0.85;
-            target_q.strips[0].w_ro_lr[ch][16] = 0.85 * core::f64::consts::SQRT_2;
-            target_q.strips[0].w_ro_lr[ch][20] = 0.85;
+            target_q.strips[0].w_ro_lr[ch][16] = 0.85;
+            target_q.strips[0].w_ro_lr[ch][20] = 0.85 * core::f64::consts::SQRT_2;
+            target_q.strips[0].w_ro_lr[ch][24] = 0.85;
         }
-        target_q.pooled_q.node0_mix = 0.85;
+        target_q.pooled_q.pre_mix = 0.85;
         target_q.pooled_q.zoh_rate_hz = 8_000.0;
         target_q.pooled_q.beta_q = 3.0;
         target_q.pooled_q.gamma_bc = 0.90;
@@ -521,8 +523,8 @@ mod tests {
         let y_q = eval_v5_model_forward(&target_q, &dry, &dry, &eval_cfg).unwrap();
 
         let mut init_q = target_q.clone();
-        init_q.strips[0].w_ro_lr = [[0.0; 24]; 2];
-        init_q.pooled_q.node0_mix = 0.55;
+        init_q.strips[0].w_ro_lr = [[0.0; 28]; 2];
+        init_q.pooled_q.pre_mix = 0.55;
         init_q.pooled_q.zoh_rate_hz = 10_200.0;
         init_q.pooled_q.beta_q = 4.6;
         init_q.pooled_q.gamma_bc = 0.60;

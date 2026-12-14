@@ -7,7 +7,7 @@
 use core::f64::consts::{LN_2, PI};
 
 use dnam_kernels::{
-    L_MODAL_MAX_K, L_MODAL_MIN_K, MAX_DYN_D_B_DYN, MAX_LTV_TPT_K_BASE, MAX_SHAPE_S_DRIVE,
+    LOG_VCA_MAX_OCT, LOG_VCA_MIN_OCT, MAX_DYN_D_B_DYN, MAX_LTV_TPT_K_BASE, MAX_SHAPE_S_DRIVE,
     OP_N_PRE_MAX_BETA_Q, SONA_V5_CELLS_PER_STRIP, SONA_V5_FEATURES_PER_STRIP, SONA_V5_STAGES_L,
     TANK_MAX_G_LIN_F32,
 };
@@ -38,7 +38,6 @@ pub fn apply_gra_81_ctrl_latch_into(
 ) {
     *eff_cfg = *base_cfg;
     let active_strips = SonaV5ModelF64::tier_strip_count(base_cfg.tier);
-    let n_modal = SonaV5ModelF64::tier_l_modal_count(base_cfg.tier);
     let active_quads = SonaV5ModelF64::tier_transport_quad_count(base_cfg.tier);
 
     let t = &gra_81[0..32];
@@ -48,19 +47,36 @@ pub fn apply_gra_81_ctrl_latch_into(
     let g_strip_delta = &gra_81[GRA_OFF_G_STRIP..GRA_OFF_G_STRIP + 8];
     let op_t_q = &gra_81[GRA_OFF_OP_T_Q..GRA_OFF_OP_T_Q + 16];
 
-    // 1. Homogeneous strips: g_strip, L_0..L_4 (log2_fc, k), D_0..D_3 (b_dyn, D_0 vca_b_makeup),
-    //    S_0..S_3 (drive), and W_ro_eff = W_ro_lr + sum_k z_head[k] * W_ro_head[k].
+    // 1. Homogeneous Strip-Highway strips: g_strip, slots 10..=11 (w_hwy_*, w_vt_* octave scaling),
+    //    L_0..L_5 (log2_fc, k), D_0..D_3 (b_dyn), S_0..S_3 (drive), and W_ro_eff.
     let max_k = f64::from(MAX_LTV_TPT_K_BASE);
     let max_drv = f64::from(MAX_SHAPE_S_DRIVE);
     let max_bdyn = f64::from(MAX_DYN_D_B_DYN);
     let t_svf_g = t[0];
     let t_svf_k = t[1];
-    let t_vca = t[30].clamp(-1.0, 1.0);
+    let hwy_oct = t[10].clamp(-1.5, 1.5);
+    let hwy_scale = if hwy_oct == 0.0 {
+        1.0
+    } else {
+        2.0_f64.powf(hwy_oct)
+    };
+    let vt_oct = t[11].clamp(-1.5, 1.5);
+    let vt_scale = if vt_oct == 0.0 {
+        1.0
+    } else {
+        2.0_f64.powf(vt_oct)
+    };
 
     for s in 0..active_strips {
         let bs = &base_model.strips[s];
         let es = &mut eff_model.strips[s];
         eff_cfg.g_strip[s] = (base_cfg.g_strip[s] + g_strip_delta[s]).clamp(0.0, 2.0);
+        for l in 0..4 {
+            es.w_hwy_mid[l] = bs.w_hwy_mid[l] * hwy_scale;
+            es.w_hwy_side[l] = bs.w_hwy_side[l] * hwy_scale;
+            es.w_vt_mid[l] = bs.w_vt_mid[l] * vt_scale;
+            es.w_vt_side[l] = bs.w_vt_side[l] * vt_scale;
+        }
 
         for st in 0..SONA_V5_STAGES_L {
             let cell_base = if st < 4 { st * 4 } else { 12 };
@@ -87,10 +103,6 @@ pub fn apply_gra_81_ctrl_latch_into(
                 es.stages_d[c].b_dyn[l] =
                     (bs.stages_d[c].b_dyn[l] + t_bias + bs.z_stage_d_bias[c][l] * zv)
                         .clamp(-max_bdyn, max_bdyn);
-                if s == 0 && c == 0 {
-                    es.stages_d[0].vca_b_makeup[l] =
-                        (bs.stages_d[0].vca_b_makeup[l] + t_vca).clamp(-5.0, 4.0);
-                }
             }
         }
 
@@ -110,20 +122,15 @@ pub fn apply_gra_81_ctrl_latch_into(
         }
     }
 
-    // 2. L_modal retuning (slots 10..12).
-    let l_oct = t[10].clamp(-4.0, 4.0);
-    let l_damp = t[11].clamp(-0.8, 2.0);
-    let min_mk = f64::from(L_MODAL_MIN_K);
-    let max_mk = f64::from(L_MODAL_MAX_K);
-    for m in 0..n_modal {
-        let bm = &base_model.l_modal[m];
-        let em = &mut eff_model.l_modal[m];
-        em.log2_fc_hz = bm.log2_fc_hz + l_oct;
-        em.k = (bm.k + l_damp).clamp(min_mk, max_mk);
-    }
+    // 2. Front-end D_0 Log-Knee VCA makeup bias (slot 30 in [-5.0, +4.0] octaves).
+    let vca_min = f64::from(LOG_VCA_MIN_OCT);
+    let vca_max = f64::from(LOG_VCA_MAX_OCT);
+    let s30 = t[30].clamp(vca_min, vca_max);
+    eff_model.temporal_route.sense_vca_params[4] =
+        (base_model.temporal_route.sense_vca_params[4] + s30).clamp(vca_min, vca_max);
 
-    // 3. Stage-level dry/wet mix (slots 22, 15) and stereo slot 31 L/R (slots 31, 32).
-    eff_cfg.tank_dry_mix = (base_cfg.tank_dry_mix + t[22]).clamp(-2.0, 2.0);
+    // 3. Unified `1x` `T` reflection gain (slot 22), quad wet_scale (slot 15), and slot 31 L/R.
+    eff_cfg.t_refl_gain = (base_cfg.t_refl_gain + t[22].clamp(-1.0, 1.0)).clamp(0.0, 2.0);
     eff_cfg.wet_scale = (base_cfg.wet_scale + t[15].clamp(-1.0, 1.0)).clamp(0.0, 2.0);
     let s31_l = t[31].clamp(-4.0, 4.0);
     let s31_r = slot31_r.clamp(-4.0, 4.0);
@@ -222,7 +229,6 @@ pub fn pullback_gra_81_ctrl_latch(
     base_grads.add_assign(eff_grads);
 
     let active_strips = SonaV5ModelF64::tier_strip_count(base_cfg.tier);
-    let n_modal = SonaV5ModelF64::tier_l_modal_count(base_cfg.tier);
     let active_quads = SonaV5ModelF64::tier_transport_quad_count(base_cfg.tier);
 
     let t = &gra_81[0..32];
@@ -235,6 +241,12 @@ pub fn pullback_gra_81_ctrl_latch(
     let max_k = f64::from(MAX_LTV_TPT_K_BASE);
     let max_drv = f64::from(MAX_SHAPE_S_DRIVE);
     let max_bdyn = f64::from(MAX_DYN_D_B_DYN);
+    let hwy_oct = t[10].clamp(-1.5, 1.5);
+    let hwy_scale = 2.0_f64.powf(hwy_oct);
+    let hwy_open = t[10] > -1.5 && t[10] < 1.5;
+    let vt_oct = t[11].clamp(-1.5, 1.5);
+    let vt_scale = 2.0_f64.powf(vt_oct);
+    let vt_open = t[11] > -1.5 && t[11] < 1.5;
 
     // 1. Strips
     for s in 0..active_strips {
@@ -246,6 +258,25 @@ pub fn pullback_gra_81_ctrl_latch(
         let g_raw = base_cfg.g_strip[s] + g_strip_delta[s];
         if g_raw > 0.0 && g_raw < 2.0 {
             adj_gra_81[GRA_OFF_G_STRIP + s] += eg.g_strip;
+        }
+
+        for l in 0..4 {
+            bg.w_hwy_mid[l] += eg.w_hwy_mid[l] * (hwy_scale - 1.0);
+            bg.w_hwy_side[l] += eg.w_hwy_side[l] * (hwy_scale - 1.0);
+            if hwy_open {
+                adj_gra_81[10] += (eg.w_hwy_mid[l] * bs.w_hwy_mid[l]
+                    + eg.w_hwy_side[l] * bs.w_hwy_side[l])
+                    * hwy_scale
+                    * LN_2;
+            }
+            bg.w_vt_mid[l] += eg.w_vt_mid[l] * (vt_scale - 1.0);
+            bg.w_vt_side[l] += eg.w_vt_side[l] * (vt_scale - 1.0);
+            if vt_open {
+                adj_gra_81[11] += (eg.w_vt_mid[l] * bs.w_vt_mid[l]
+                    + eg.w_vt_side[l] * bs.w_vt_side[l])
+                    * vt_scale
+                    * LN_2;
+            }
         }
 
         for st in 0..SONA_V5_STAGES_L {
@@ -302,16 +333,6 @@ pub fn pullback_gra_81_ctrl_latch(
                     scg.z_stage_d_bias[c][l] += ab * zv;
                     adj_gra_81[GRA_OFF_Z_STAGE + c * 4 + l] += ab * bs.z_stage_d_bias[c][l];
                 }
-
-                if s == 0 && c == 0 {
-                    let vca_raw = bs.stages_d[0].vca_b_makeup[l] + t[30].clamp(-1.0, 1.0);
-                    let av = eg.stages_d[0].vca_b_makeup[l];
-                    if vca_raw <= -5.0 || vca_raw >= 4.0 {
-                        bg.stages_d[0].vca_b_makeup[l] -= av;
-                    } else if t[30] > -1.0 && t[30] < 1.0 {
-                        adj_gra_81[30] += av;
-                    }
-                }
             }
         }
 
@@ -337,27 +358,21 @@ pub fn pullback_gra_81_ctrl_latch(
         }
     }
 
-    // 2. L_modal (slots 10..12)
-    let l_damp = t[11].clamp(-0.8, 2.0);
-    let min_mk = f64::from(L_MODAL_MIN_K);
-    let max_mk = f64::from(L_MODAL_MAX_K);
-    for m in 0..n_modal {
-        let em = &eff_grads.l_modal[m];
-        if t[10] > -4.0 && t[10] < 4.0 {
-            adj_gra_81[10] += em.log2_fc_hz;
-        }
-        let k_raw = base_model.l_modal[m].k + l_damp;
-        if k_raw <= min_mk || k_raw >= max_mk {
-            base_grads.l_modal[m].k -= em.k;
-        } else if t[11] > -0.8 && t[11] < 2.0 {
-            adj_gra_81[11] += em.k;
-        }
+    // 2. Front-end D_0 Log-Knee VCA makeup bias (slot 30)
+    let vca_min = f64::from(LOG_VCA_MIN_OCT);
+    let vca_max = f64::from(LOG_VCA_MAX_OCT);
+    let bm_raw = base_model.temporal_route.sense_vca_params[4] + t[30].clamp(vca_min, vca_max);
+    let abm = eff_grads.d0_front.d_sense_vca_params[4];
+    if bm_raw <= vca_min || bm_raw >= vca_max {
+        base_grads.d0_front.d_sense_vca_params[4] -= abm;
+    } else if t[30] > vca_min && t[30] < vca_max {
+        adj_gra_81[30] += abm;
     }
 
-    // 3. Stage dry/wet & slot 31 L/R (slots 22, 15, 31, 32)
-    let dry_raw = base_cfg.tank_dry_mix + t[22];
-    if dry_raw > -2.0 && dry_raw < 2.0 {
-        adj_gra_81[22] += eff_grads.d_tank_dry_mix;
+    // 3. Reflection gain (slot 22), quad wet_scale (slot 15), & slot 31 L/R (slots 31, 32)
+    let refl_raw = base_cfg.t_refl_gain + t[22].clamp(-1.0, 1.0);
+    if refl_raw > 0.0 && refl_raw < 2.0 && t[22] > -1.0 && t[22] < 1.0 {
+        adj_gra_81[22] += eff_grads.d_t_refl_gain;
     }
     let wet_raw = base_cfg.wet_scale + t[15].clamp(-1.0, 1.0);
     if wet_raw > 0.0 && wet_raw < 2.0 && t[15] > -1.0 && t[15] < 1.0 {
@@ -519,7 +534,8 @@ pub fn pullback_gra_81_ctrl_latch(
 
 /// Expands per-`3 kHz`-tick `GRA` targets (`tick_targets[0..n_ticks]`) into `4`-frame linear
 /// micro-ramped `81`-target states matching `dnam_vm::control::bus::state::GraRampBank`
-/// (un-ramped Kautz/Psi slots `{10, 11, 14}` snap on microchunk `0` of each `K_ctrl` window).
+/// (un-ramped Psi slot `{14}` snaps on microchunk `0` of each `K_ctrl` window; Strip-Highway
+/// slots `{10, 11}` micro-ramp linearly).
 #[must_use]
 pub fn build_3khz_microchunk_schedule_81(
     tick_targets: &[[f64; GRA_OUT_DELTA_DIM]],

@@ -350,9 +350,15 @@ pub fn seed_strip_ctrl_modulation_basis(strip: &mut SonaV5StripF64) {
             0.25
         };
         for k in 0..GRA_Z_HEAD_DIM {
-            let f_base = k * 3;
-            for offset in 0..3 {
-                let f = f_base + offset;
+            // Partition all 28 features into 8 disjoint orthogonal head blocks:
+            // heads 0..4 cover L_2 + L_4 (4 * 4 = 16 features), heads 4..8 cover L_5 (4 * 3 = 12 features).
+            let (f_start, f_len) = if k < 4 {
+                (k * 4, 4)
+            } else {
+                (16 + (k - 4) * 3, 3)
+            };
+            for offset in 0..f_len {
+                let f = f_start + offset;
                 if f < SONA_V5_FEATURES_PER_STRIP {
                     strip.w_ro_head[k][0][f] = head_seed;
                     strip.w_ro_head[k][1][f] = head_seed;

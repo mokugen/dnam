@@ -1,6 +1,7 @@
 //! Deterministic CPU reference implementation of `readout_downsample_256` (`ASSEMBLE_PHI`,
-//! `CONTRACT_DOWNSAMPLE_FWD`, and exact FIR-transpose `DOWNSAMPLE_CONTRACT_ADJ` across
-//! `BYPASS_1X`, `HB31_LIVE_2X`, `HB63_2X`, and `HB23_4X_TO_2X`; `ADR-0030`,
+//! `CONTRACT_DOWNSAMPLE_FWD`, and exact FIR-transpose `DOWNSAMPLE_CONTRACT_ADJ` across `28`
+//! features/strip (`8` binomial `L_2` + `8` `L_4` + `12` `L_5`) and `BYPASS_1X`,
+//! `HB31_LIVE_2X`, `HB63_2X`, and `HB23_4X_TO_2X`; `ADR-0030`,
 //! `ref[train.pipeline.webgpu-scans-and-ozaki]`, `ref[arch.bounce.oversampling]`).
 
 mod filters;
@@ -8,15 +9,15 @@ mod filters;
 use super::{flush_vec4, flush_zero, load_v4, v4_add_assign, v4_scale};
 use crate::error::TrainError;
 use crate::gpu::abi::{
-    READOUT_DIR_ASSEMBLE_PHI, READOUT_DIR_CONTRACT_DOWNSAMPLE_FWD,
+    GPU_FEATURES_PER_STRIP, READOUT_DIR_ASSEMBLE_PHI, READOUT_DIR_CONTRACT_DOWNSAMPLE_FWD,
     READOUT_DIR_DOWNSAMPLE_CONTRACT_ADJ, READOUT_FILTER_BYPASS_1X, READOUT_FILTER_HB23_4X_TO_2X,
-    READOUT_FLAG_INCLUDE_DRY_G_DI, READOUT_FLAG_MONO_4LANE, READOUT_PARAMS_VEC4_STRIDE,
-    TILE_FRAMES,
+    READOUT_FLAG_EMIT_S_CORE, READOUT_FLAG_HAS_S_CORE_ADJ, READOUT_FLAG_INCLUDE_DRY_G_DI,
+    READOUT_FLAG_MONO_4LANE, READOUT_PARAMS_VEC4_STRIDE, TILE_FRAMES, readout_param_slots,
 };
 use crate::runner::types::{ReadoutDownsampleInput, ReadoutDownsampleOutput};
 use filters::{
-    dot12_fixed_tree, eval_hb_decimate, eval_hb_transpose, eval_l2_binomial_dot12_ch,
-    eval_l2_binomial_transpose,
+    dot8_fixed_tree, dot12_fixed_tree, eval_hb_decimate, eval_l2_binomial_dot8_ch,
+    eval_l2_binomial_transpose, eval_total_core_adj,
 };
 
 /// Evaluates `readout_downsample_256` deterministically on CPU matching the WGSL kernel.
@@ -38,17 +39,28 @@ pub fn run_readout_downsample_cpu(
     let total_ss = num_stems * num_strips;
     let is_mono = (u.mode_flags & READOUT_FLAG_MONO_4LANE) != 0;
     let include_dry = (u.mode_flags & READOUT_FLAG_INCLUDE_DRY_G_DI) != 0;
+    let emit_s_core = (u.mode_flags & READOUT_FLAG_EMIT_S_CORE) != 0;
+    let has_s_core_adj = (u.mode_flags & READOUT_FLAG_HAS_S_CORE_ADJ) != 0;
     let filter = u.filter_mode;
     let mode_flags = u.mode_flags;
     let is_decim = filter != READOUT_FILTER_BYPASS_1X;
     let is_master4x = filter == READOUT_FILTER_HB23_4X_TO_2X;
-    let taps_stride = if is_mono { 3_usize } else { 6_usize };
-    let need_taps = total_ss * num_core * taps_stride;
-    if input.l2_taps.len() < need_taps || input.l4_taps.len() < need_taps {
+    let ortho_taps_stride = if is_mono { 2_usize } else { 4_usize };
+    let l5_taps_stride = if is_mono { 3_usize } else { 6_usize };
+    let need_ortho = total_ss * num_core * ortho_taps_stride;
+    let need_l5 = total_ss * num_core * l5_taps_stride;
+    if input.l2_taps.len() < need_ortho
+        || input.l4_taps.len() < need_ortho
+        || input.l5_taps.len() < need_l5
+    {
         return Err(TrainError::InvalidDimensions {
             context: "readout_downsample_256(taps)",
-            expected: need_taps,
-            actual: input.l2_taps.len().min(input.l4_taps.len()),
+            expected: need_l5,
+            actual: input
+                .l2_taps
+                .len()
+                .min(input.l4_taps.len())
+                .min(input.l5_taps.len()),
         });
     }
 
@@ -63,6 +75,11 @@ pub fn run_readout_downsample_cpu(
             }
             let out_ch = if is_mono { 1 } else { 2 };
             let mut primary_out = vec![0.0_f32; num_stems * num_out * out_ch];
+            let mut s_core_out = if emit_s_core {
+                vec![[0.0_f32; 4]; num_stems * num_core]
+            } else {
+                Vec::new()
+            };
             let mut sig_l = vec![0.0_f32; num_core];
             let mut sig_r = vec![0.0_f32; num_core];
 
@@ -73,55 +90,72 @@ pub fn run_readout_downsample_cpu(
                     for s in 0..num_strips {
                         let ss_idx = stem_idx * num_strips + s;
                         let pb = ss_idx * READOUT_PARAMS_VEC4_STRIDE;
-                        let g_strip = flush_zero(input.readout_params[pb + 12][0]);
-                        let f4 = (ss_idx * num_core + m_core) * taps_stride;
-                        let l4_l = dot12_fixed_tree(
+                        let g_strip =
+                            flush_zero(input.readout_params[pb + readout_param_slots::G_STRIP][0]);
+                        let f4 = (ss_idx * num_core + m_core) * ortho_taps_stride;
+                        let f5 = (ss_idx * num_core + m_core) * l5_taps_stride;
+                        let l4_l = dot8_fixed_tree(
                             input.l4_taps[f4],
                             input.l4_taps[f4 + 1],
-                            input.l4_taps[f4 + 2],
-                            input.readout_params[pb + 3],
-                            input.readout_params[pb + 4],
-                            input.readout_params[pb + 5],
+                            input.readout_params[pb + readout_param_slots::W_L4_L],
+                            input.readout_params[pb + readout_param_slots::W_L4_L + 1],
                         );
-                        let l2_l = eval_l2_binomial_dot12_ch(
+                        let l5_l = dot12_fixed_tree(
+                            input.l5_taps[f5],
+                            input.l5_taps[f5 + 1],
+                            input.l5_taps[f5 + 2],
+                            input.readout_params[pb + readout_param_slots::W_L5_L],
+                            input.readout_params[pb + readout_param_slots::W_L5_L + 1],
+                            input.readout_params[pb + readout_param_slots::W_L5_L + 2],
+                        );
+                        let l2_l = eval_l2_binomial_dot8_ch(
                             ss_idx,
                             m_core,
                             num_core,
-                            taps_stride,
+                            ortho_taps_stride,
                             0,
                             is_master4x,
                             input.l2_taps,
-                            input.readout_params[pb],
-                            input.readout_params[pb + 1],
-                            input.readout_params[pb + 2],
+                            input.readout_params[pb + readout_param_slots::W_L2_L],
+                            input.readout_params[pb + readout_param_slots::W_L2_L + 1],
                         );
-                        sum_l += flush_zero(g_strip * (l2_l + l4_l));
+                        sum_l += flush_zero(g_strip * ((l2_l + l4_l) + l5_l));
                         if !is_mono {
-                            let l4_r = dot12_fixed_tree(
+                            let l4_r = dot8_fixed_tree(
+                                input.l4_taps[f4 + 2],
                                 input.l4_taps[f4 + 3],
-                                input.l4_taps[f4 + 4],
-                                input.l4_taps[f4 + 5],
-                                input.readout_params[pb + 9],
-                                input.readout_params[pb + 10],
-                                input.readout_params[pb + 11],
+                                input.readout_params[pb + readout_param_slots::W_L4_R],
+                                input.readout_params[pb + readout_param_slots::W_L4_R + 1],
                             );
-                            let l2_r = eval_l2_binomial_dot12_ch(
+                            let l5_r = dot12_fixed_tree(
+                                input.l5_taps[f5 + 3],
+                                input.l5_taps[f5 + 4],
+                                input.l5_taps[f5 + 5],
+                                input.readout_params[pb + readout_param_slots::W_L5_R],
+                                input.readout_params[pb + readout_param_slots::W_L5_R + 1],
+                                input.readout_params[pb + readout_param_slots::W_L5_R + 2],
+                            );
+                            let l2_r = eval_l2_binomial_dot8_ch(
                                 ss_idx,
                                 m_core,
                                 num_core,
-                                taps_stride,
-                                3,
+                                ortho_taps_stride,
+                                2,
                                 is_master4x,
                                 input.l2_taps,
-                                input.readout_params[pb + 6],
-                                input.readout_params[pb + 7],
-                                input.readout_params[pb + 8],
+                                input.readout_params[pb + readout_param_slots::W_L2_R],
+                                input.readout_params[pb + readout_param_slots::W_L2_R + 1],
                             );
-                            sum_r += flush_zero(g_strip * (l2_r + l4_r));
+                            sum_r += flush_zero(g_strip * ((l2_r + l4_r) + l5_r));
                         }
                     }
-                    sig_l[m_core] = flush_zero(sum_l);
-                    sig_r[m_core] = flush_zero(sum_r);
+                    let sl = flush_zero(sum_l);
+                    let sr = if is_mono { 0.0 } else { flush_zero(sum_r) };
+                    sig_l[m_core] = sl;
+                    sig_r[m_core] = sr;
+                    if emit_s_core {
+                        s_core_out[stem_idx * num_core + m_core] = [sl, sr, 0.0, 0.0];
+                    }
                 }
 
                 for out_f in 0..num_out {
@@ -140,7 +174,7 @@ pub fn run_readout_downsample_cpu(
 
             Ok(ReadoutDownsampleOutput {
                 primary_out,
-                l4_adj_out: Vec::new(),
+                s_core_or_l5_adj_out: s_core_out,
                 weight_grads: Vec::new(),
             })
         }
@@ -153,57 +187,85 @@ pub fn run_readout_downsample_cpu(
                 });
             }
             let num_core_tiles = num_core.div_ceil(TILE_FRAMES);
-            let mut primary_out = vec![0.0_f32; need_taps * 4];
-            let mut l4_adj_out = vec![[0.0_f32; 4]; need_taps];
+            let l4_section_f32_off = need_ortho * 4;
+            let mut primary_out = vec![0.0_f32; 2 * need_ortho * 4];
+            let mut l5_adj_out = vec![[0.0_f32; 4]; need_l5];
             let mut weight_grads =
                 vec![[0.0_f32; 4]; total_ss * num_core_tiles * READOUT_PARAMS_VEC4_STRIDE];
 
             let mut up_l = vec![0.0_f32; num_out];
             let mut up_r = vec![0.0_f32; num_out];
+            let mut sc_l = Vec::new();
+            let mut sc_r = Vec::new();
+            if has_s_core_adj {
+                sc_l.resize(num_core, 0.0);
+                sc_r.resize(num_core, 0.0);
+            }
+
             for stem_idx in 0..num_stems {
                 for out_f in 0..num_out {
                     let v = load_v4(input.dry_or_upstream_adj, stem_idx * num_out + out_f);
                     up_l[out_f] = flush_zero(v[0]);
                     up_r[out_f] = if is_mono { 0.0 } else { flush_zero(v[1]) };
                 }
+                if has_s_core_adj {
+                    let sc_base = num_stems * num_out + stem_idx * num_core;
+                    for m_core in 0..num_core {
+                        let v = load_v4(input.dry_or_upstream_adj, sc_base + m_core);
+                        sc_l[m_core] = flush_zero(v[0]);
+                        sc_r[m_core] = if is_mono { 0.0 } else { flush_zero(v[1]) };
+                    }
+                }
                 for strip_idx in 0..num_strips {
                     let ss_idx = stem_idx * num_strips + strip_idx;
                     let pb = ss_idx * READOUT_PARAMS_VEC4_STRIDE;
                     let w_l2_l = [
-                        input.readout_params[pb],
-                        input.readout_params[pb + 1],
-                        input.readout_params[pb + 2],
+                        input.readout_params[pb + readout_param_slots::W_L2_L],
+                        input.readout_params[pb + readout_param_slots::W_L2_L + 1],
                     ];
                     let w_l4_l = [
-                        input.readout_params[pb + 3],
-                        input.readout_params[pb + 4],
-                        input.readout_params[pb + 5],
+                        input.readout_params[pb + readout_param_slots::W_L4_L],
+                        input.readout_params[pb + readout_param_slots::W_L4_L + 1],
+                    ];
+                    let w_l5_l = [
+                        input.readout_params[pb + readout_param_slots::W_L5_L],
+                        input.readout_params[pb + readout_param_slots::W_L5_L + 1],
+                        input.readout_params[pb + readout_param_slots::W_L5_L + 2],
                     ];
                     let w_l2_r = [
-                        input.readout_params[pb + 6],
-                        input.readout_params[pb + 7],
-                        input.readout_params[pb + 8],
+                        input.readout_params[pb + readout_param_slots::W_L2_R],
+                        input.readout_params[pb + readout_param_slots::W_L2_R + 1],
                     ];
                     let w_l4_r = [
-                        input.readout_params[pb + 9],
-                        input.readout_params[pb + 10],
-                        input.readout_params[pb + 11],
+                        input.readout_params[pb + readout_param_slots::W_L4_R],
+                        input.readout_params[pb + readout_param_slots::W_L4_R + 1],
                     ];
-                    let g_strip = flush_zero(input.readout_params[pb + 12][0]);
+                    let w_l5_r = [
+                        input.readout_params[pb + readout_param_slots::W_L5_R],
+                        input.readout_params[pb + readout_param_slots::W_L5_R + 1],
+                        input.readout_params[pb + readout_param_slots::W_L5_R + 2],
+                    ];
+                    let g_strip =
+                        flush_zero(input.readout_params[pb + readout_param_slots::G_STRIP][0]);
 
                     for tile_idx in 0..num_core_tiles {
                         let f0 = tile_idx * TILE_FRAMES;
                         let f1 = (f0 + TILE_FRAMES).min(num_core);
                         let mut tile_w = [[0.0_f32; 4]; READOUT_PARAMS_VEC4_STRIDE];
                         for m_core in f0..f1 {
-                            let adj_s_l = eval_hb_transpose(&up_l, m_core, filter, mode_flags);
+                            let adj_s_l = eval_total_core_adj(
+                                &up_l, &sc_l, m_core, num_core, filter, mode_flags,
+                            );
                             let adj_s_r = if is_mono {
                                 0.0
                             } else {
-                                eval_hb_transpose(&up_r, m_core, filter, mode_flags)
+                                eval_total_core_adj(
+                                    &up_r, &sc_r, m_core, num_core, filter, mode_flags,
+                                )
                             };
                             let adj_s_l2_l = eval_l2_binomial_transpose(
                                 &up_l,
+                                &sc_l,
                                 m_core,
                                 num_core,
                                 filter,
@@ -213,6 +275,7 @@ pub fn run_readout_downsample_cpu(
                             let adj_s_l2_r = if !is_mono {
                                 eval_l2_binomial_transpose(
                                     &up_r,
+                                    &sc_r,
                                     m_core,
                                     num_core,
                                     filter,
@@ -223,85 +286,116 @@ pub fn run_readout_downsample_cpu(
                                 0.0
                             };
 
-                            let f_base = (ss_idx * num_core + m_core) * taps_stride;
-                            let adj_ro_l4_l = adj_s_l * g_strip;
+                            let f_ortho = (ss_idx * num_core + m_core) * ortho_taps_stride;
+                            let f_l5 = (ss_idx * num_core + m_core) * l5_taps_stride;
+                            let adj_ro_0_l = adj_s_l * g_strip;
                             let adj_ro_l2_l = adj_s_l2_l * g_strip;
+                            for g_i in 0..2 {
+                                v4_add_assign(
+                                    &mut tile_w[readout_param_slots::W_L2_L + g_i],
+                                    v4_scale(input.l2_taps[f_ortho + g_i], adj_ro_l2_l),
+                                );
+                                v4_add_assign(
+                                    &mut tile_w[readout_param_slots::W_L4_L + g_i],
+                                    v4_scale(input.l4_taps[f_ortho + g_i], adj_ro_0_l),
+                                );
+                                let v2 = flush_vec4(v4_scale(w_l2_l[g_i], adj_ro_l2_l));
+                                let p2 = (f_ortho + g_i) * 4;
+                                primary_out[p2..p2 + 4].copy_from_slice(&v2);
+                                let v4 = flush_vec4(v4_scale(w_l4_l[g_i], adj_ro_0_l));
+                                let p4 = l4_section_f32_off + (f_ortho + g_i) * 4;
+                                primary_out[p4..p4 + 4].copy_from_slice(&v4);
+                            }
                             for g_i in 0..3 {
                                 v4_add_assign(
-                                    &mut tile_w[g_i],
-                                    v4_scale(input.l2_taps[f_base + g_i], adj_ro_l2_l),
+                                    &mut tile_w[readout_param_slots::W_L5_L + g_i],
+                                    v4_scale(input.l5_taps[f_l5 + g_i], adj_ro_0_l),
                                 );
-                                v4_add_assign(
-                                    &mut tile_w[3 + g_i],
-                                    v4_scale(input.l4_taps[f_base + g_i], adj_ro_l4_l),
-                                );
-                                l4_adj_out[f_base + g_i] =
-                                    flush_vec4(v4_scale(w_l4_l[g_i], adj_ro_l4_l));
-                                let v2 = flush_vec4(v4_scale(w_l2_l[g_i], adj_ro_l2_l));
-                                let p4 = (f_base + g_i) * 4;
-                                primary_out[p4..p4 + 4].copy_from_slice(&v2);
+                                l5_adj_out[f_l5 + g_i] =
+                                    flush_vec4(v4_scale(w_l5_l[g_i], adj_ro_0_l));
                             }
-                            let l4_val_l = dot12_fixed_tree(
-                                input.l4_taps[f_base],
-                                input.l4_taps[f_base + 1],
-                                input.l4_taps[f_base + 2],
+                            let l4_val_l = dot8_fixed_tree(
+                                input.l4_taps[f_ortho],
+                                input.l4_taps[f_ortho + 1],
                                 w_l4_l[0],
                                 w_l4_l[1],
-                                w_l4_l[2],
                             );
-                            let l2_del_l = eval_l2_binomial_dot12_ch(
+                            let l5_val_l = dot12_fixed_tree(
+                                input.l5_taps[f_l5],
+                                input.l5_taps[f_l5 + 1],
+                                input.l5_taps[f_l5 + 2],
+                                w_l5_l[0],
+                                w_l5_l[1],
+                                w_l5_l[2],
+                            );
+                            let l2_del_l = eval_l2_binomial_dot8_ch(
                                 ss_idx,
                                 m_core,
                                 num_core,
-                                taps_stride,
+                                ortho_taps_stride,
                                 0,
                                 is_master4x,
                                 input.l2_taps,
                                 w_l2_l[0],
                                 w_l2_l[1],
-                                w_l2_l[2],
                             );
-                            tile_w[12][0] += adj_s_l * (l2_del_l + l4_val_l);
+                            tile_w[readout_param_slots::G_STRIP][0] +=
+                                adj_s_l * ((l2_del_l + l4_val_l) + l5_val_l);
 
                             if !is_mono {
-                                let adj_ro_l4_r = adj_s_r * g_strip;
+                                let adj_ro_0_r = adj_s_r * g_strip;
                                 let adj_ro_l2_r = adj_s_l2_r * g_strip;
+                                for g_i in 0..2 {
+                                    v4_add_assign(
+                                        &mut tile_w[readout_param_slots::W_L2_R + g_i],
+                                        v4_scale(input.l2_taps[f_ortho + 2 + g_i], adj_ro_l2_r),
+                                    );
+                                    v4_add_assign(
+                                        &mut tile_w[readout_param_slots::W_L4_R + g_i],
+                                        v4_scale(input.l4_taps[f_ortho + 2 + g_i], adj_ro_0_r),
+                                    );
+                                    let v2 = flush_vec4(v4_scale(w_l2_r[g_i], adj_ro_l2_r));
+                                    let p2 = (f_ortho + 2 + g_i) * 4;
+                                    primary_out[p2..p2 + 4].copy_from_slice(&v2);
+                                    let v4 = flush_vec4(v4_scale(w_l4_r[g_i], adj_ro_0_r));
+                                    let p4 = l4_section_f32_off + (f_ortho + 2 + g_i) * 4;
+                                    primary_out[p4..p4 + 4].copy_from_slice(&v4);
+                                }
                                 for g_i in 0..3 {
                                     v4_add_assign(
-                                        &mut tile_w[6 + g_i],
-                                        v4_scale(input.l2_taps[f_base + 3 + g_i], adj_ro_l2_r),
+                                        &mut tile_w[readout_param_slots::W_L5_R + g_i],
+                                        v4_scale(input.l5_taps[f_l5 + 3 + g_i], adj_ro_0_r),
                                     );
-                                    v4_add_assign(
-                                        &mut tile_w[9 + g_i],
-                                        v4_scale(input.l4_taps[f_base + 3 + g_i], adj_ro_l4_r),
-                                    );
-                                    l4_adj_out[f_base + 3 + g_i] =
-                                        flush_vec4(v4_scale(w_l4_r[g_i], adj_ro_l4_r));
-                                    let v2 = flush_vec4(v4_scale(w_l2_r[g_i], adj_ro_l2_r));
-                                    let p4 = (f_base + 3 + g_i) * 4;
-                                    primary_out[p4..p4 + 4].copy_from_slice(&v2);
+                                    l5_adj_out[f_l5 + 3 + g_i] =
+                                        flush_vec4(v4_scale(w_l5_r[g_i], adj_ro_0_r));
                                 }
-                                let l4_val_r = dot12_fixed_tree(
-                                    input.l4_taps[f_base + 3],
-                                    input.l4_taps[f_base + 4],
-                                    input.l4_taps[f_base + 5],
+                                let l4_val_r = dot8_fixed_tree(
+                                    input.l4_taps[f_ortho + 2],
+                                    input.l4_taps[f_ortho + 3],
                                     w_l4_r[0],
                                     w_l4_r[1],
-                                    w_l4_r[2],
                                 );
-                                let l2_del_r = eval_l2_binomial_dot12_ch(
+                                let l5_val_r = dot12_fixed_tree(
+                                    input.l5_taps[f_l5 + 3],
+                                    input.l5_taps[f_l5 + 4],
+                                    input.l5_taps[f_l5 + 5],
+                                    w_l5_r[0],
+                                    w_l5_r[1],
+                                    w_l5_r[2],
+                                );
+                                let l2_del_r = eval_l2_binomial_dot8_ch(
                                     ss_idx,
                                     m_core,
                                     num_core,
-                                    taps_stride,
-                                    3,
+                                    ortho_taps_stride,
+                                    2,
                                     is_master4x,
                                     input.l2_taps,
                                     w_l2_r[0],
                                     w_l2_r[1],
-                                    w_l2_r[2],
                                 );
-                                tile_w[12][0] += adj_s_r * (l2_del_r + l4_val_r);
+                                tile_w[readout_param_slots::G_STRIP][0] +=
+                                    adj_s_r * ((l2_del_r + l4_val_r) + l5_val_r);
                             }
                         }
                         let gb = (ss_idx * num_core_tiles + tile_idx) * READOUT_PARAMS_VEC4_STRIDE;
@@ -314,13 +408,13 @@ pub fn run_readout_downsample_cpu(
 
             Ok(ReadoutDownsampleOutput {
                 primary_out,
-                l4_adj_out,
+                s_core_or_l5_adj_out: l5_adj_out,
                 weight_grads,
             })
         }
         READOUT_DIR_ASSEMBLE_PHI => {
             let feat_dim = u.feature_dim as usize;
-            let min_dim = num_strips * 24
+            let min_dim = num_strips * GPU_FEATURES_PER_STRIP
                 + if include_dry {
                     if is_mono { 1 } else { 2 }
                 } else {
@@ -342,22 +436,21 @@ pub fn run_readout_downsample_cpu(
                 let stem_phi_base = stem_idx * ch_planes * feat_dim * num_out;
                 for strip_idx in 0..num_strips {
                     let ss_idx = stem_idx * num_strips + strip_idx;
-                    for feat_k in 0..24 {
-                        let is_l2 = feat_k < 12;
-                        let local_k = if is_l2 { feat_k } else { feat_k - 12 };
-                        let tap_group = local_k >> 2;
-                        let lane = local_k & 3;
+                    for feat_k in 0..GPU_FEATURES_PER_STRIP {
                         for m_core in 0..num_core {
-                            if is_l2 {
+                            if feat_k < 8 {
+                                let tap_group = feat_k >> 2;
+                                let lane = feat_k & 3;
                                 let load_at = |lag: usize| -> (f32, f32) {
                                     if m_core >= lag {
-                                        let fb = (ss_idx * num_core + (m_core - lag)) * taps_stride;
+                                        let fb = (ss_idx * num_core + (m_core - lag))
+                                            * ortho_taps_stride;
                                         (
                                             flush_zero(input.l2_taps[fb + tap_group][lane]),
                                             if is_mono {
                                                 0.0
                                             } else {
-                                                flush_zero(input.l2_taps[fb + 3 + tap_group][lane])
+                                                flush_zero(input.l2_taps[fb + 2 + tap_group][lane])
                                             },
                                         )
                                     } else {
@@ -383,17 +476,31 @@ pub fn run_readout_downsample_cpu(
                                     col_l[m_core] = flush_zero(0.25 * ((l0 + l2) + 2.0 * l1));
                                     col_r[m_core] = flush_zero(0.25 * ((r0 + r2) + 2.0 * r1));
                                 }
-                            } else {
-                                let fb = (ss_idx * num_core + m_core) * taps_stride;
+                            } else if feat_k < 16 {
+                                let local_k = feat_k - 8;
+                                let tap_group = local_k >> 2;
+                                let lane = local_k & 3;
+                                let fb = (ss_idx * num_core + m_core) * ortho_taps_stride;
                                 col_l[m_core] = flush_zero(input.l4_taps[fb + tap_group][lane]);
                                 col_r[m_core] = if is_mono {
                                     0.0
                                 } else {
-                                    flush_zero(input.l4_taps[fb + 3 + tap_group][lane])
+                                    flush_zero(input.l4_taps[fb + 2 + tap_group][lane])
+                                };
+                            } else {
+                                let local_k = feat_k - 16;
+                                let tap_group = local_k >> 2;
+                                let lane = local_k & 3;
+                                let fb = (ss_idx * num_core + m_core) * l5_taps_stride;
+                                col_l[m_core] = flush_zero(input.l5_taps[fb + tap_group][lane]);
+                                col_r[m_core] = if is_mono {
+                                    0.0
+                                } else {
+                                    flush_zero(input.l5_taps[fb + 3 + tap_group][lane])
                                 };
                             }
                         }
-                        let col = strip_idx * 24 + feat_k;
+                        let col = strip_idx * GPU_FEATURES_PER_STRIP + feat_k;
                         for out_f in 0..num_out {
                             let m0 = if is_decim { out_f << 1 } else { out_f };
                             primary_out[stem_phi_base + col * num_out + out_f] =
@@ -406,7 +513,7 @@ pub fn run_readout_downsample_cpu(
                     }
                 }
                 if include_dry {
-                    let col_base = num_strips * 24;
+                    let col_base = num_strips * GPU_FEATURES_PER_STRIP;
                     for m_core in 0..num_core {
                         let d = load_v4(input.dry_or_upstream_adj, stem_idx * num_core + m_core);
                         col_l[m_core] = flush_zero(d[0]);
@@ -430,7 +537,7 @@ pub fn run_readout_downsample_cpu(
 
             Ok(ReadoutDownsampleOutput {
                 primary_out,
-                l4_adj_out: Vec::new(),
+                s_core_or_l5_adj_out: Vec::new(),
                 weight_grads: Vec::new(),
             })
         }
@@ -453,8 +560,9 @@ mod tests {
     fn test_readout_cpu_fwd_adj_inner_product_and_validation() {
         let num_core = 128_usize;
         let num_out = 64_usize;
-        let mut l2 = vec![[0.0_f32; 4]; num_core * 6];
-        let mut l4 = vec![[0.0_f32; 4]; num_core * 6];
+        let mut l2 = vec![[0.0_f32; 4]; num_core * 4];
+        let mut l4 = vec![[0.0_f32; 4]; num_core * 4];
+        let mut l5 = vec![[0.0_f32; 4]; num_core * 6];
         for (i, v) in l2.iter_mut().enumerate() {
             let t = i as f32 * 0.07;
             *v = [t.sin(), t.cos(), (0.5 * t).sin(), -(0.3 * t).cos()];
@@ -463,14 +571,31 @@ mod tests {
             let t = i as f32 * 0.11;
             *v = [t.cos(), -t.sin(), (0.7 * t).cos(), (0.4 * t).sin()];
         }
-        let mut params = [[0.0_f32; 4]; READOUT_PARAMS_VEC4_STRIDE];
-        for (s, dst) in params.iter_mut().take(12).enumerate() {
-            *dst = [0.2 + 0.03 * s as f32, -0.15, 0.12, -0.08];
+        for (i, v) in l5.iter_mut().enumerate() {
+            let t = i as f32 * 0.17;
+            *v = [
+                (0.9 * t).sin(),
+                (0.6 * t).cos(),
+                -(0.4 * t).sin(),
+                (0.3 * t).cos(),
+            ];
         }
-        params[12] = [0.85, 0.0, 0.0, 0.0];
-        let up: Vec<[f32; 4]> = (0..num_out)
+        let mut params = [[0.0_f32; 4]; READOUT_PARAMS_VEC4_STRIDE];
+        for (s, dst) in params.iter_mut().take(14).enumerate() {
+            *dst = [0.2 + 0.02 * s as f32, -0.15, 0.12, -0.08];
+        }
+        params[readout_param_slots::G_STRIP] = [0.85, 0.0, 0.0, 0.0];
+        let mut up_with_sc: Vec<[f32; 4]> = (0..num_out)
             .map(|n| [(n as f32 * 0.13).sin(), (n as f32 * 0.19).cos(), 0.0, 0.0])
             .collect();
+        for m in 0..num_core {
+            up_with_sc.push([
+                0.25 * (m as f32 * 0.09).cos(),
+                -0.2 * (m as f32 * 0.15).sin(),
+                0.0,
+                0.0,
+            ]);
+        }
 
         for filter in [
             READOUT_FILTER_HB31_LIVE_2X,
@@ -485,11 +610,12 @@ mod tests {
                     num_stems: 1,
                     dir_mode: READOUT_DIR_CONTRACT_DOWNSAMPLE_FWD,
                     filter_mode: filter,
-                    mode_flags: 0,
-                    feature_dim: 24,
+                    mode_flags: READOUT_FLAG_EMIT_S_CORE,
+                    feature_dim: 28,
                 },
                 l2_taps: &l2,
                 l4_taps: &l4,
+                l5_taps: &l5,
                 readout_params: &params,
                 dry_or_upstream_adj: &[],
             })
@@ -502,26 +628,43 @@ mod tests {
                     num_stems: 1,
                     dir_mode: READOUT_DIR_DOWNSAMPLE_CONTRACT_ADJ,
                     filter_mode: filter,
-                    mode_flags: 0,
-                    feature_dim: 24,
+                    mode_flags: READOUT_FLAG_HAS_S_CORE_ADJ,
+                    feature_dim: 28,
                 },
                 l2_taps: &l2,
                 l4_taps: &l4,
+                l5_taps: &l5,
                 readout_params: &params,
-                dry_or_upstream_adj: &up,
+                dry_or_upstream_adj: &up_with_sc,
             })
             .unwrap();
-            let lhs: f64 = (0..num_out)
+            let lhs_y: f64 = (0..num_out)
                 .map(|n| {
-                    f64::from(fwd.primary_out[2 * n]) * f64::from(up[n][0])
-                        + f64::from(fwd.primary_out[2 * n + 1]) * f64::from(up[n][1])
+                    f64::from(fwd.primary_out[2 * n]) * f64::from(up_with_sc[n][0])
+                        + f64::from(fwd.primary_out[2 * n + 1]) * f64::from(up_with_sc[n][1])
                 })
                 .sum();
+            let lhs_sc: f64 = (0..num_core)
+                .map(|m| {
+                    f64::from(fwd.s_core_or_l5_adj_out[m][0])
+                        * f64::from(up_with_sc[num_out + m][0])
+                        + f64::from(fwd.s_core_or_l5_adj_out[m][1])
+                            * f64::from(up_with_sc[num_out + m][1])
+                })
+                .sum();
+            let lhs = lhs_y + lhs_sc;
+            let l4_off = l2.len() * 4;
             let mut rhs = 0.0_f64;
             for i in 0..l2.len() {
                 for lane in 0..4 {
                     rhs += f64::from(l2[i][lane]) * f64::from(adj.primary_out[i * 4 + lane])
-                        + f64::from(l4[i][lane]) * f64::from(adj.l4_adj_out[i][lane]);
+                        + f64::from(l4[i][lane])
+                            * f64::from(adj.primary_out[l4_off + i * 4 + lane]);
+                }
+            }
+            for i in 0..l5.len() {
+                for lane in 0..4 {
+                    rhs += f64::from(l5[i][lane]) * f64::from(adj.s_core_or_l5_adj_out[i][lane]);
                 }
             }
             assert!((lhs - rhs).abs() <= 1.0e-4 * lhs.abs().max(1.0));
@@ -537,19 +680,20 @@ mod tests {
                     dir_mode: READOUT_DIR_CONTRACT_DOWNSAMPLE_FWD,
                     filter_mode: READOUT_FILTER_BYPASS_1X,
                     mode_flags: 0,
-                    feature_dim: 24,
+                    feature_dim: 28,
                 },
                 l2_taps: &[],
                 l4_taps: &[],
+                l5_taps: &[],
                 readout_params: &[],
                 dry_or_upstream_adj: &[],
             })
             .is_err()
         );
 
-        // Cover MONO_4LANE, BYPASS_1X, ASSEMBLE_PHI with/without dry, and all validation guards.
-        let l2_mo = vec![[0.1_f32; 4]; num_core * 3];
-        let l4_mo = vec![[0.2_f32; 4]; num_core * 3];
+        let l2_mo = vec![[0.1_f32; 4]; num_core * 2];
+        let l4_mo = vec![[0.2_f32; 4]; num_core * 2];
+        let l5_mo = vec![[0.15_f32; 4]; num_core * 3];
         let dry_in = vec![[0.3_f32, -0.2, 0.0, 0.0]; num_core];
         let u_base = ReadoutDownsampleUniforms {
             num_core_frames: num_core as u32,
@@ -559,12 +703,13 @@ mod tests {
             dir_mode: READOUT_DIR_CONTRACT_DOWNSAMPLE_FWD,
             filter_mode: READOUT_FILTER_BYPASS_1X,
             mode_flags: READOUT_FLAG_MONO_4LANE,
-            feature_dim: 25,
+            feature_dim: 29,
         };
         let mo_fwd = run_readout_downsample_cpu(&ReadoutDownsampleInput {
             uniforms: u_base,
             l2_taps: &l2_mo,
             l4_taps: &l4_mo,
+            l5_taps: &l5_mo,
             readout_params: &params,
             dry_or_upstream_adj: &[],
         })
@@ -577,11 +722,12 @@ mod tests {
             },
             l2_taps: &l2_mo,
             l4_taps: &l4_mo,
+            l5_taps: &l5_mo,
             readout_params: &params,
             dry_or_upstream_adj: &dry_in,
         })
         .unwrap();
-        assert_eq!(mo_adj.l4_adj_out.len(), num_core * 3);
+        assert_eq!(mo_adj.s_core_or_l5_adj_out.len(), num_core * 3);
         let mo_phi = run_readout_downsample_cpu(&ReadoutDownsampleInput {
             uniforms: ReadoutDownsampleUniforms {
                 dir_mode: READOUT_DIR_ASSEMBLE_PHI,
@@ -590,31 +736,34 @@ mod tests {
             },
             l2_taps: &l2_mo,
             l4_taps: &l4_mo,
+            l5_taps: &l5_mo,
             readout_params: &[],
             dry_or_upstream_adj: &dry_in,
         })
         .unwrap();
-        assert_eq!(mo_phi.primary_out.len(), 25 * num_core);
+        assert_eq!(mo_phi.primary_out.len(), 29 * num_core);
         let st_phi = run_readout_downsample_cpu(&ReadoutDownsampleInput {
             uniforms: ReadoutDownsampleUniforms {
                 dir_mode: READOUT_DIR_ASSEMBLE_PHI,
                 mode_flags: READOUT_FLAG_INCLUDE_DRY_G_DI,
-                feature_dim: 26,
+                feature_dim: 30,
                 ..u_base
             },
             l2_taps: &l2,
             l4_taps: &l4,
+            l5_taps: &l5,
             readout_params: &[],
             dry_or_upstream_adj: &dry_in,
         })
         .unwrap();
-        assert_eq!(st_phi.primary_out.len(), 2 * 26 * num_core);
+        assert_eq!(st_phi.primary_out.len(), 2 * 30 * num_core);
 
         assert!(
             run_readout_downsample_cpu(&ReadoutDownsampleInput {
                 uniforms: u_base,
                 l2_taps: &l2_mo[..2],
                 l4_taps: &l4_mo,
+                l5_taps: &l5_mo,
                 readout_params: &params,
                 dry_or_upstream_adj: &[],
             })
@@ -625,6 +774,7 @@ mod tests {
                 uniforms: u_base,
                 l2_taps: &l2_mo,
                 l4_taps: &l4_mo,
+                l5_taps: &l5_mo,
                 readout_params: &params[..2],
                 dry_or_upstream_adj: &[],
             })
@@ -638,6 +788,7 @@ mod tests {
                 },
                 l2_taps: &l2_mo,
                 l4_taps: &l4_mo,
+                l5_taps: &l5_mo,
                 readout_params: &params[..2],
                 dry_or_upstream_adj: &[],
             })
@@ -648,11 +799,12 @@ mod tests {
                 uniforms: ReadoutDownsampleUniforms {
                     dir_mode: READOUT_DIR_ASSEMBLE_PHI,
                     mode_flags: READOUT_FLAG_INCLUDE_DRY_G_DI,
-                    feature_dim: 24,
+                    feature_dim: 28,
                     ..u_base
                 },
                 l2_taps: &l2,
                 l4_taps: &l4,
+                l5_taps: &l5,
                 readout_params: &[],
                 dry_or_upstream_adj: &[],
             })
@@ -666,6 +818,7 @@ mod tests {
                 },
                 l2_taps: &l2_mo,
                 l4_taps: &l4_mo,
+                l5_taps: &l5_mo,
                 readout_params: &params,
                 dry_or_upstream_adj: &[],
             })

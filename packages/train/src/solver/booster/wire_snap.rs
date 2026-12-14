@@ -1,12 +1,15 @@
 //! Exact wire-snapping (`fp16` RNE / `f32` matching `wire.rs` bit-for-bit) and zero-delta
 //! additive tier initialization guaranteeing `0.000000 dB` step-0 identity and `0` lower-tier
-//! `Arena 0..t-1` byte mutations (`ADR-0030`, `REQ-5.6`, `ref[train.pipeline.joint-qat-monotone-and-stat]`).
+//! `Arena 0..t-1` byte mutations (`ADR-0030`, `REQ-5.6`,
+//! `ref[train.pipeline.joint-qat-monotone-and-stat]`).
 
+use dnam_kernels::{SONA_V5_FEATURES_PER_STRIP, SONA_V5_L5_READOUT_OFFSET};
 use dnam_vm::Tier;
+use dnam_vm::bin::STRIP_POST_S3_MODAL_BIQUADS;
 
 use crate::error::TrainError;
 use crate::solver::model::{
-    LModalBiquadF64, SonaV5ModelF64, SparseErTapF64, decode_dnam_bin_to_v5_model,
+    SonaV5ModelF64, SparseErTapF64, TransportQuadF64, decode_dnam_bin_to_v5_model,
     encode_v5_model_to_dnam_bin,
 };
 
@@ -23,47 +26,30 @@ pub const fn tier_new_strip_range(tier: Tier) -> core::ops::Range<usize> {
     }
 }
 
-/// Returns the newly unlocked `T_dense` tap range for `tier` (`0..32`, `32..48`, `48..96`, `96..128`),
-/// matching `Arena0..3` wire layout in `solver/model/wire.rs` bit-for-bit.
+/// Returns the newly unlocked `[16, 32, 48, 64]` `1x` `T` reflection tap range for `tier`:
+/// `Lite => 0..16`, `Full => 16..32`, `Pro => 32..48`, `Ultra => 48..64`.
 #[inline]
 #[must_use]
-pub const fn tier_new_t_dense_range(tier: Tier) -> core::ops::Range<usize> {
+pub const fn tier_new_t_refl_range(tier: Tier) -> core::ops::Range<usize> {
     match tier {
-        Tier::Lite => 0..32,
-        Tier::Full => 32..48,
-        Tier::Pro => 48..96,
-        Tier::Ultra => 96..128,
+        Tier::Lite => 0..16,
+        Tier::Full => 16..32,
+        Tier::Pro => 32..48,
+        Tier::Ultra => 48..64,
     }
 }
 
-/// Returns the newly unlocked `L_modal` biquad range for `tier` (`0..8`, `8..16`, `16..24`, `24..32`).
-#[inline]
-#[must_use]
-pub const fn tier_new_l_modal_range(tier: Tier) -> core::ops::Range<usize> {
-    match tier {
-        Tier::Lite => 0..8,
-        Tier::Full => 8..16,
-        Tier::Pro => 16..24,
-        Tier::Ultra => 24..32,
-    }
-}
-
-/// Returns the newly unlocked `T_sparse_ER` tap range for `tier` (`0..8`, `8..16`, `16..24`, `24..32`).
+/// Alias for [`tier_new_t_refl_range`].
 #[inline]
 #[must_use]
 pub const fn tier_new_er_range(tier: Tier) -> core::ops::Range<usize> {
-    match tier {
-        Tier::Lite => 0..8,
-        Tier::Full => 8..16,
-        Tier::Pro => 16..24,
-        Tier::Ultra => 24..32,
-    }
+    tier_new_t_refl_range(tier)
 }
 
-/// Configures `strip` as a pure linear unity pass-through (`s_core = u_1x[n - PDC]` through `L_2`'s
-/// exact `y_lp + k * y_bp + y_hp == u` identity across all 4 log-spaced lanes, scaled by `gain_lr`),
-/// keeping non-degenerate SVF center frequencies (`[220, 720, 2100, 5600] Hz`) so downstream
-/// parametric `GRA(u)` modulation has full 4-band leverage (`ADR-0030`).
+/// Configures `strip` as a pure linear unity pass-through (`y_strip = gain_lr * u_core` through
+/// `L_5`'s exact `y_lp + k * y_bp + y_hp == u` identity across all 4 log-spaced lanes), keeping
+/// non-degenerate SVF center frequencies (`[220, 720, 2100, 5600] Hz`) across `L_0..L_5` so
+/// downstream parametric `GRA(u)` modulation has full 4-band leverage (`ADR-0030`).
 pub fn set_strip_unity_passthrough_with_gain(
     strip: &mut crate::solver::model::SonaV5StripF64,
     gain_lr: [f64; 2],
@@ -80,14 +66,15 @@ pub fn set_strip_unity_passthrough_with_gain(
     for stage in &mut strip.stages_l {
         stage.log2_fc_hz = log2_fcs;
     }
-    strip.w_ro_lr = [[0.0; 24]; 2];
+    strip.post_s3_b_modal = [1.0; STRIP_POST_S3_MODAL_BIQUADS];
+    strip.w_ro_lr = [[0.0; SONA_V5_FEATURES_PER_STRIP]; 2];
     for ch in 0..2 {
         let g_lane = 0.25 * gain_lr[ch].clamp(-64.0, 64.0);
         for l in 0..4 {
-            let k = strip.stages_l[2].k[l];
-            strip.w_ro_lr[ch][l] = g_lane;
-            strip.w_ro_lr[ch][4 + l] = g_lane * k;
-            strip.w_ro_lr[ch][8 + l] = g_lane;
+            let k5 = strip.stages_l[5].k[l];
+            strip.w_ro_lr[ch][SONA_V5_L5_READOUT_OFFSET + l] = g_lane;
+            strip.w_ro_lr[ch][SONA_V5_L5_READOUT_OFFSET + 4 + l] = g_lane * k5;
+            strip.w_ro_lr[ch][SONA_V5_L5_READOUT_OFFSET + 8 + l] = g_lane;
         }
     }
 }
@@ -98,25 +85,22 @@ pub fn set_strip_unity_passthrough(strip: &mut crate::solver::model::SonaV5Strip
 }
 
 /// Sets every additive parameter newly unlocked at `tier` (`Full`, `Pro`, or `Ultra`) to exact
-/// zero (`W_ro,t = 0`, `t_dense[delta] = 0`, `l_modal[delta] weights = 0`, `t_sparse_er[delta] = 0`)
-/// so step 0 reproduces `tier - 1` bit-identically (`0.000000 dB`, `0-ULP` parity).
+/// zero (`W_ro,t = 0`, `t_reflections[delta] = 0`, `transport_quads[t] = idle`,
+/// `tier_gain_trim[t] = tier_gain_trim[t - 1]`) so step 0 reproduces `tier - 1` bit-identically
+/// (`0.000000 dB`, `0-ULP` parity).
 pub fn zero_init_additive_tier(model: &mut SonaV5ModelF64, tier: Tier) {
-    if tier == Tier::Lite {
+    let t_idx = tier.index();
+    if t_idx == 0 {
         return;
     }
     for s in tier_new_strip_range(tier) {
-        model.strips[s].w_ro_lr = [[0.0; 24]; 2];
+        model.strips[s].w_ro_lr = [[0.0; SONA_V5_FEATURES_PER_STRIP]; 2];
     }
-    for k in tier_new_t_dense_range(tier) {
-        model.t_dense_l[k] = 0.0;
-        model.t_dense_r[k] = 0.0;
+    for r in tier_new_t_refl_range(tier) {
+        model.t_reflections[r] = SparseErTapF64::default();
     }
-    for m in tier_new_l_modal_range(tier) {
-        model.l_modal[m] = LModalBiquadF64::default();
-    }
-    for r in tier_new_er_range(tier) {
-        model.t_sparse_er[r] = SparseErTapF64::default();
-    }
+    model.transport_quads[t_idx] = TransportQuadF64::default();
+    model.tier_gain_trim[t_idx] = model.tier_gain_trim[t_idx - 1];
 }
 
 /// Snaps ONLY the parameters owned by `tier` (`Arena t`) to exact `.dnam-bin` v5.0 wire precision
@@ -128,24 +112,22 @@ pub fn snap_tier_to_exact_wire(model: &mut SonaV5ModelF64, tier: Tier) -> Result
     let bin = encode_v5_model_to_dnam_bin(&tmp, Tier::Ultra)?;
     let snapped = decode_dnam_bin_to_v5_model(&bin)?;
 
+    let t_idx = tier.index();
     for s in tier_new_strip_range(tier) {
         model.strips[s] = snapped.strips[s];
     }
-    for k in tier_new_t_dense_range(tier) {
-        model.t_dense_l[k] = snapped.t_dense_l[k];
-        model.t_dense_r[k] = snapped.t_dense_r[k];
+    for r in tier_new_t_refl_range(tier) {
+        model.t_reflections[r] = snapped.t_reflections[r];
     }
-    for m in tier_new_l_modal_range(tier) {
-        model.l_modal[m] = snapped.l_modal[m];
-    }
-    for r in tier_new_er_range(tier) {
-        model.t_sparse_er[r] = snapped.t_sparse_er[r];
-    }
+    model.transport_quads[t_idx] = snapped.transport_quads[t_idx];
     if tier == Tier::Lite {
+        model.temporal_route = snapped.temporal_route;
+        model.pooled_p = snapped.pooled_p;
+        model.pooled_q = snapped.pooled_q;
         model.g_di_lr = snapped.g_di_lr;
         model.tier_gain_trim[0] = snapped.tier_gain_trim[0];
     } else {
-        model.tier_gain_trim[tier.index()] = snapped.tier_gain_trim[tier.index()];
+        model.tier_gain_trim[t_idx] = snapped.tier_gain_trim[t_idx];
     }
     Ok(())
 }
@@ -162,21 +144,19 @@ pub fn enforce_lower_tier_lock(
         return;
     }
     candidate.g_di_lr = locked_base.g_di_lr;
+    candidate.temporal_route = locked_base.temporal_route;
+    candidate.pooled_p = locked_base.pooled_p;
+    candidate.pooled_q = locked_base.pooled_q;
     for prev_t in [Tier::Lite, Tier::Full, Tier::Pro].into_iter().take(t_idx) {
+        let p_idx = prev_t.index();
         for s in tier_new_strip_range(prev_t) {
             candidate.strips[s] = locked_base.strips[s];
         }
-        for k in tier_new_t_dense_range(prev_t) {
-            candidate.t_dense_l[k] = locked_base.t_dense_l[k];
-            candidate.t_dense_r[k] = locked_base.t_dense_r[k];
+        for r in tier_new_t_refl_range(prev_t) {
+            candidate.t_reflections[r] = locked_base.t_reflections[r];
         }
-        for m in tier_new_l_modal_range(prev_t) {
-            candidate.l_modal[m] = locked_base.l_modal[m];
-        }
-        for r in tier_new_er_range(prev_t) {
-            candidate.t_sparse_er[r] = locked_base.t_sparse_er[r];
-        }
-        candidate.tier_gain_trim[prev_t.index()] = locked_base.tier_gain_trim[prev_t.index()];
+        candidate.transport_quads[p_idx] = locked_base.transport_quads[p_idx];
+        candidate.tier_gain_trim[p_idx] = locked_base.tier_gain_trim[p_idx];
     }
 }
 
@@ -201,8 +181,8 @@ mod tests {
             [0.0, 0.0, -0.28, 0.96],
         ];
         model.strips[0].stages_s[0].drive = [1.5; 4];
-        model.strips[0].w_ro_lr[0][12] = 0.6;
-        model.strips[0].w_ro_lr[1][12] = 0.55;
+        model.strips[0].w_ro_lr[0][16] = 0.6;
+        model.strips[0].w_ro_lr[1][16] = 0.55;
         snap_tier_to_exact_wire(&mut model, Tier::Lite).unwrap();
 
         let in_l: Vec<f64> = (0..256)
@@ -220,8 +200,9 @@ mod tests {
         };
         let y_lite = eval_v5_model_forward(&model, &in_l, &in_r, &cfg_lite).unwrap();
 
-        // Populate Strip 1 with non-trivial nonlinear drive, then zero-init its additive delta.
+        // Populate Strip 1 with non-trivial nonlinear drive + highway coupling, then zero-init its additive delta.
         model.strips[1].w_in_mid = [0.8, -0.5, 0.4, 0.3];
+        model.strips[1].w_hwy_mid = [0.5, -0.4, 0.3, -0.2];
         model.strips[1].stages_s[0].drive = [2.5; 4];
         zero_init_additive_tier(&mut model, Tier::Full);
         snap_tier_to_exact_wire(&mut model, Tier::Full).unwrap();

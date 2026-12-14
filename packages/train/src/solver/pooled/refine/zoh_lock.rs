@@ -17,6 +17,34 @@ pub(super) fn zoh_rate_coord_index(mask: PooledTpqMask, kinds: &[TpqCoordKind]) 
     kinds.len().checked_sub(1 + tail_after_zoh)
 }
 
+/// Estimates integer bulk I/O group delay (`0..=24` host frames, e.g. `CORE_PDC_LIVE_2X = 18`)
+/// via maximum absolute cross-correlation between `in_l` and `target_l` after `start`.
+#[must_use]
+pub fn detect_bulk_io_lag(in_l: &[f64], target_l: &[f64], start: usize) -> usize {
+    let n = in_l.len().min(target_l.len());
+    if n <= start + 48 {
+        return 0;
+    }
+    let end = (start + 1_024).min(n - 24);
+    if end <= start + 16 {
+        return 0;
+    }
+    let mut best_lag = 0_usize;
+    let mut best_corr = -1.0_f64;
+    for lag in 0..=24 {
+        let mut dot = 0.0_f64;
+        for t in start..end {
+            dot += in_l[t] * target_l[t + lag];
+        }
+        let c = dot.abs();
+        if c > best_corr {
+            best_corr = c;
+            best_lag = lag;
+        }
+    }
+    best_lag
+}
+
 /// Multi-horizon (`256 -> 768 -> full N`) direct `OpNPreResolved` ZOH clock detector using
 /// second-difference pre-emphasis (`x[t] - 2*x[t-1] + x[t-2]`) and 12-tap causal dry
 /// orthogonalization so downstream linear EQ/phase shifts never mask `f_zoh`.
@@ -27,8 +55,17 @@ pub(super) fn propose_zoh_clock_candidates_direct_op_n_pre(
     warmup: usize,
     bounds_u: (f64, f64),
 ) -> Vec<f64> {
-    let n = audio.aligned_len();
-    let start = warmup.max(14).min(n);
+    let n_raw = audio.aligned_len();
+    let lag = detect_bulk_io_lag(audio.in_l, audio.target_l, warmup.min(n_raw));
+    let n = n_raw.saturating_sub(lag);
+    let in_aligned = &audio.in_l[..n];
+    let tgt_aligned = &audio.target_l[lag..lag + n];
+    let clk_phase_off = if model.pooled_q.post_mix > model.pooled_q.pre_mix {
+        lag
+    } else {
+        0
+    };
+    let start = warmup.saturating_sub(lag).max(14).min(n);
     if n <= start + 32 {
         return Vec::new();
     }
@@ -73,9 +110,11 @@ pub(super) fn propose_zoh_clock_candidates_direct_op_n_pre(
         let op = OpNPreResolved::new_with_kappa(gamma, z_hold, kappa, beta, sample_rate_hz);
         let mut held = 0.0_f64;
         for t in 0..len {
-            q_buf[t] = op.step_forward_frame(t, audio.in_l[t], &mut held).0;
+            q_buf[t] = op
+                .step_forward_frame(t + clk_phase_off, in_aligned[t], &mut held)
+                .0;
         }
-        let rq = d2_and_project_out_dry(&q_buf, audio.in_l, len);
+        let rq = d2_and_project_out_dry(&q_buf, in_aligned, len);
         let mut dot = 0.0_f64;
         let mut norm_q = 0.0_f64;
         for t in s0..len {
@@ -91,7 +130,7 @@ pub(super) fn propose_zoh_clock_candidates_direct_op_n_pre(
 
     let (lo_u, hi_u) = bounds_u;
     let n1 = 256.min(n);
-    let ry1 = d2_and_project_out_dry(audio.target_l, audio.in_l, n1);
+    let ry1 = d2_and_project_out_dry(tgt_aligned, in_aligned, n1);
     let u_min = (coords::LOG_COORD_SCALE * 120.0_f64.ln()).max(lo_u);
     let u_max = (coords::LOG_COORD_SCALE * 46_000.0_f64.ln()).min(hi_u);
     let mut grid: Vec<(f64, f64)> = Vec::with_capacity(1_400);
@@ -120,8 +159,8 @@ pub(super) fn propose_zoh_clock_candidates_direct_op_n_pre(
     }
 
     let n2 = 768.min(n);
-    let ry2 = d2_and_project_out_dry(audio.target_l, audio.in_l, n2);
-    let ry_full = d2_and_project_out_dry(audio.target_l, audio.in_l, n);
+    let ry2 = d2_and_project_out_dry(tgt_aligned, in_aligned, n2);
+    let ry_full = d2_and_project_out_dry(tgt_aligned, in_aligned, n);
     let mut ranked: Vec<(f64, f64)> = Vec::with_capacity(finalists.len());
     for mut cu in finalists {
         let mut best_s2 = score_zoh_u(cu, n2, &ry2);
@@ -170,8 +209,17 @@ pub(super) fn propose_beta_q_candidates_direct_op_n_pre(
     warmup: usize,
     bounds_u: (f64, f64),
 ) -> Vec<f64> {
-    let n = audio.aligned_len();
-    let start = warmup.max(4).min(n);
+    let n_raw = audio.aligned_len();
+    let lag = detect_bulk_io_lag(audio.in_l, audio.target_l, warmup.min(n_raw));
+    let n = n_raw.saturating_sub(lag);
+    let in_aligned = &audio.in_l[..n];
+    let tgt_aligned = &audio.target_l[lag..lag + n];
+    let clk_phase_off = if model.pooled_q.post_mix > model.pooled_q.pre_mix {
+        lag
+    } else {
+        0
+    };
+    let start = warmup.saturating_sub(lag).max(4).min(n);
     if n <= start + 32 {
         return Vec::new();
     }
@@ -184,19 +232,21 @@ pub(super) fn propose_beta_q_candidates_direct_op_n_pre(
     let mut zoh_orth = vec![0.0_f64; n];
     let mut h0 = 0.0_f64;
     for t in 0..n {
-        zoh_orth[t] = op_zoh_only.step_forward_frame(t, audio.in_l[t], &mut h0).0;
+        zoh_orth[t] = op_zoh_only
+            .step_forward_frame(t + clk_phase_off, in_aligned[t], &mut h0)
+            .0;
     }
     {
         let mut num = 0.0_f64;
         let mut den = 0.0_f64;
         for t in start..n {
-            num += zoh_orth[t] * audio.in_l[t];
-            den += audio.in_l[t] * audio.in_l[t];
+            num += zoh_orth[t] * in_aligned[t];
+            den += in_aligned[t] * in_aligned[t];
         }
         if den > 1.0e-12 {
             let g = num / den;
             for t in start..n {
-                zoh_orth[t] -= g * audio.in_l[t];
+                zoh_orth[t] -= g * in_aligned[t];
             }
         }
     }
@@ -204,7 +254,7 @@ pub(super) fn propose_beta_q_candidates_direct_op_n_pre(
     let n_scan = 512.min(n).max(start + 16).min(n);
     let project_2basis = |sig: &[f64]| -> Vec<f64> {
         let mut r = sig[..n_scan].to_vec();
-        for basis in [audio.in_l, zoh_orth.as_slice()] {
+        for basis in [in_aligned, zoh_orth.as_slice()] {
             let mut num = 0.0_f64;
             let mut den = 0.0_f64;
             for t in start..n_scan {
@@ -220,7 +270,7 @@ pub(super) fn propose_beta_q_candidates_direct_op_n_pre(
         }
         r
     };
-    let ry = project_2basis(audio.target_l);
+    let ry = project_2basis(tgt_aligned);
     let mut q_buf = vec![0.0_f64; n_scan];
 
     let mut grid: Vec<(f64, f64)> = Vec::with_capacity(240);
@@ -230,7 +280,9 @@ pub(super) fn propose_beta_q_candidates_direct_op_n_pre(
         let op = OpNPreResolved::new_with_kappa(gamma, z_hold, kappa, beta, sample_rate_hz);
         let mut held = 0.0_f64;
         for t in 0..n_scan {
-            q_buf[t] = op.step_forward_frame(t, audio.in_l[t], &mut held).0;
+            q_buf[t] = op
+                .step_forward_frame(t + clk_phase_off, in_aligned[t], &mut held)
+                .0;
         }
         let rq = project_2basis(&q_buf);
         let mut dot = 0.0_f64;

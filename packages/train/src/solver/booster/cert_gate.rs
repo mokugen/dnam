@@ -1,6 +1,9 @@
 //! Full-coreset (`120,000`-frame) `Live 2x` + `Master 4x` tier monotonicity certification gate
-//! ensuring incremental `Full`, `Pro`, and `Ultra` candidates never regress `UattScore` or JND
-//! monotonicity outside the `48,000`-frame `L-BFGS` fit window (`ADR-0030`, `REQ-5.5`).
+//! and incremental `[16, 32, 48, 64]` `1x` `T` reflection + additive post-modal strip unlock
+//! ensuring `Full`, `Pro`, and `Ultra` candidates never regress `UattScore` or JND monotonicity
+//! outside the `48,000`-frame `L-BFGS` fit window (`ADR-0030`, `REQ-5.5`).
+
+mod lti_erb_refine;
 
 use dnam_kernels::SONA_V5_MASTER_4X_PDC;
 use dnam_vm::Tier;
@@ -12,13 +15,20 @@ use crate::solver::eval::{CORE_PDC_LIVE_2X, SonaV5EvalConfig, eval_v5_model_forw
 use crate::solver::model::{SonaV5ModelF64, SparseErTapF64, StereoTrainingPairs};
 use crate::solver::vector_fit::ErbSpectrum2048;
 
-use super::ConstructiveBoosterConfig;
-use super::acoustic_stage::{
-    eval_acoustic_complex_err_db, fit_incremental_acoustic_tier_delta,
-    fit_incremental_t_dense_only_delta,
+use lti_erb_refine::td_refl_polish::{
+    has_locked_primary_reflections, polish_free_tier_refl_slots_time_domain,
 };
-use super::seeding::eval_master4x_aligned_uatt;
-use super::wire_snap::{snap_tier_to_exact_wire, zero_init_additive_tier};
+use lti_erb_refine::{
+    fit_residual_modal_strips_erb, measure_locked_strips_erb_response,
+    populate_new_tier_reflections, solve_new_refl_gains_erb,
+};
+
+use super::ConstructiveBoosterConfig;
+use super::seeding::{dual_mode_score, eval_master4x_aligned_uatt};
+use super::wire_snap::{
+    enforce_lower_tier_lock, snap_tier_to_exact_wire, tier_new_t_refl_range,
+    zero_init_additive_tier,
+};
 
 /// Optional full-coreset (`Live 2x` + `Master 4x`) UATT evaluator pair guarding incremental tier
 /// acceptance across all 5 Schoukens/musical coreset regimes.
@@ -180,15 +190,15 @@ impl FullCoresetCertGate {
     }
 }
 
-/// Context for evaluating incremental `Node 2` acoustic delta candidates (`L_modal + T_dense + ER`
-/// and `T_dense`-only FIR fallback) at `tier` (`Full`, `Pro`, `Ultra`).
+/// Context for evaluating incremental `[16, 32, 48, 64]` `1x` `T` reflection and additive
+/// linear `[L_4 -> M_4 -> L_5]` modal strip candidates at `tier` (`Full`, `Pro`, `Ultra`).
 pub(super) struct AcousticTierSelectionCtx<'a> {
     pub cur_model: &'a SonaV5ModelF64,
+    pub prev_tier: Tier,
     pub prev_sum: &'a UattTierSummary,
     pub prev_master_sum: Option<&'a UattTierSummary>,
     pub tier: Tier,
     pub spec: &'a ErbSpectrum2048,
-    pub g0_lr: [f64; 2],
     pub er_pool: &'a [SparseErTapF64],
     pub pass1_is_pure_lti: bool,
     pub train_pairs: StereoTrainingPairs<'a>,
@@ -198,85 +208,109 @@ pub(super) struct AcousticTierSelectionCtx<'a> {
     pub cfg: &'a ConstructiveBoosterConfig,
 }
 
-/// Complex transfer-error threshold (`dB`, `> 99.994%` linear energy already explained, `8 dB`
-/// below `Ultra`'s `-34 dB` ceiling) below which nonlinear Sanathanan–Koerner pole relocation is
-/// prone to fitting near-cancelling Froissart pole-zero doublets on `fp16` quantization noise.
-const DEEP_MODAL_CONVERGENCE_DB: f64 = -42.0;
-
-/// Minimum complex transfer-error reduction (`dB`) required to accept non-zero additive acoustic
-/// taps once `base_ac_err <= DEEP_MODAL_CONVERGENCE_DB`, preventing `< 0.05 dB` noise taps from
-/// drifting past `MONOTONE_PAIR_ROUNDING_TOL` on out-of-sample holdouts.
-const DEEP_RESIDUAL_MIN_GAIN_DB: f64 = 0.50;
-
-/// Minimum complex transfer-error advantage (`dB`) over the zero-pole-ripple `T_dense` FIR delta
-/// required before accepting newly relocated `L_modal` IIR poles once `base_ac_err <=
-/// DEEP_MODAL_CONVERGENCE_DB`.
-const FROISSART_DOUBLET_MIN_MODAL_GAIN_DB: f64 = 3.0;
-
-const _: () = {
-    assert!(DEEP_MODAL_CONVERGENCE_DB <= -34.0);
-    assert!(DEEP_RESIDUAL_MIN_GAIN_DB > 0.05);
-    assert!(FROISSART_DOUBLET_MIN_MODAL_GAIN_DB >= 1.5);
-};
-
-/// Evaluates both the zero-pole-ripple `T_dense`-only FIR residual unlock and the full `Node 2`
-/// incremental residual unlock (`L_modal + T_dense + ER`), adopting whichever candidate strictly
-/// satisfies `Live 2x` + `Master 4x` JND monotonicity (on both the fit window and the full coreset
-/// when `cert_gate` is active) without fitting Froissart pole-zero doublets on deep residuals.
+/// Evaluates both the newly unlocked `[16, 32, 48, 64]` `1x` `T` reflection slice (`er_pool[range]`)
+/// and an optional additive linear `[L_4 -> M_4 -> L_5]` residual modal strip (`s_first`), adopting
+/// whichever candidate strictly satisfies `Live 2x` + `Master 4x` JND monotonicity (on both the fit
+/// window and the full coreset when `cert_gate` is active).
 pub(super) fn select_monotone_acoustic_tier_candidate(
     next_model: &mut SonaV5ModelF64,
     next_sum: &mut UattTierSummary,
     ctx: &AcousticTierSelectionCtx<'_>,
     cert_gate: Option<&FullCoresetCertGate>,
 ) -> Result<(), TrainError> {
-    let base_ac_err = eval_acoustic_complex_err_db(next_model, ctx.tier, ctx.spec, ctx.g0_lr);
-    let deep_converged = base_ac_err <= DEEP_MODAL_CONVERGENCE_DB;
-    let min_ac_gain_db = if deep_converged {
-        DEEP_RESIDUAL_MIN_GAIN_DB
-    } else {
-        0.05
-    };
-    let base_train_score = next_sum.composite_score(ctx.cfg.is_stereo, false);
+    let refl_range = tier_new_t_refl_range(ctx.tier);
+    let sr = ctx.cfg.sample_rate_hz.max(44_100.0);
+
+    let init_master = eval_master4x_aligned_uatt(
+        next_model,
+        ctx.tier,
+        ctx.train_pairs.in_l,
+        ctx.train_pairs.in_r,
+        ctx.cfg.sample_rate_hz,
+        ctx.cfg.oversample_factor,
+        ctx.uatt_master,
+    );
+    let base_dual_score = dual_mode_score(next_sum, init_master.as_ref(), ctx.cfg.is_stereo);
+    let mut best_dual_score = base_dual_score;
     let mut best_cert_score = match cert_gate {
         Some(gate) => {
             gate.eval_candidate(next_model, ctx.tier, ctx.cfg)?
                 .cert_score
         }
-        None => base_train_score,
+        None => base_dual_score,
     };
-    let mut fir_ac_err = base_ac_err;
 
-    for fir_only in [true, false] {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum AcousticCandMode {
+        ReflOnly,
+        StripsOnly,
+        StripsAndRefl,
+    }
+
+    let meas = measure_locked_strips_erb_response(ctx)?;
+
+    for mode in [
+        AcousticCandMode::ReflOnly,
+        AcousticCandMode::StripsOnly,
+        AcousticCandMode::StripsAndRefl,
+    ] {
         let mut cand = ctx.cur_model.clone();
         zero_init_additive_tier(&mut cand, ctx.tier);
-        if fir_only {
-            fit_incremental_t_dense_only_delta(
-                &mut cand,
-                ctx.cur_model,
-                ctx.tier,
-                ctx.spec,
-                ctx.g0_lr,
-                ctx.cfg.ridge_rel,
-            )?;
-        } else {
-            fit_incremental_acoustic_tier_delta(
-                &mut cand,
-                ctx.cur_model,
-                ctx.tier,
-                ctx.spec,
-                ctx.g0_lr,
-                ctx.er_pool,
-                ctx.cfg.ridge_rel,
-            )?;
-        }
-        snap_tier_to_exact_wire(&mut cand, ctx.tier)?;
-
-        let err_c = eval_acoustic_complex_err_db(&cand, ctx.tier, ctx.spec, ctx.g0_lr);
-        if fir_only {
-            fir_ac_err = err_c.min(base_ac_err);
-        } else if deep_converged && err_c + FROISSART_DOUBLET_MIN_MODAL_GAIN_DB >= fir_ac_err {
+        let pop = match mode {
+            AcousticCandMode::StripsOnly => lti_erb_refine::PopulatedReflSlice {
+                any_added: false,
+                wls_range: refl_range.start..refl_range.start,
+                used_end: refl_range.start,
+            },
+            AcousticCandMode::ReflOnly | AcousticCandMode::StripsAndRefl => {
+                populate_new_tier_reflections(&mut cand, ctx.er_pool, &refl_range, sr)
+            }
+        };
+        let can_td_polish = matches!(
+            mode,
+            AcousticCandMode::ReflOnly | AcousticCandMode::StripsAndRefl
+        ) && pop.used_end < refl_range.end
+            && has_locked_primary_reflections(&cand.t_reflections[..refl_range.start], sr);
+        if matches!(
+            mode,
+            AcousticCandMode::ReflOnly | AcousticCandMode::StripsAndRefl
+        ) && !pop.any_added
+            && !can_td_polish
+        {
             continue;
         }
+        match mode {
+            AcousticCandMode::ReflOnly => {
+                solve_new_refl_gains_erb(
+                    &mut cand,
+                    &pop.wls_range,
+                    refl_range.end,
+                    &meas.prev_l,
+                    &meas.prev_r,
+                    &meas.target_h_l,
+                    &meas.target_h_r,
+                    ctx,
+                )?;
+                polish_free_tier_refl_slots_time_domain(
+                    &mut cand,
+                    pop.used_end..refl_range.end,
+                    ctx,
+                )?;
+            }
+            AcousticCandMode::StripsOnly => {
+                fit_residual_modal_strips_erb(&mut cand, &pop, refl_range.end, &meas, ctx)?;
+            }
+            AcousticCandMode::StripsAndRefl => {
+                fit_residual_modal_strips_erb(&mut cand, &pop, refl_range.end, &meas, ctx)?;
+                polish_free_tier_refl_slots_time_domain(
+                    &mut cand,
+                    pop.used_end..refl_range.end,
+                    ctx,
+                )?;
+            }
+        }
+        enforce_lower_tier_lock(&mut cand, ctx.cur_model, ctx.tier);
+        snap_tier_to_exact_wire(&mut cand, ctx.tier)?;
 
         let fwd = eval_v5_model_forward(
             &cand,
@@ -290,36 +324,33 @@ pub(super) fn select_monotone_acoustic_tier_candidate(
         if !is_uatt_pair_monotone(ctx.prev_sum, &sum_c) {
             continue;
         }
-        let cand_train_score = sum_c.composite_score(ctx.cfg.is_stereo, false);
-        let train_better = if ctx.pass1_is_pure_lti {
-            cand_train_score <= base_train_score && err_c + min_ac_gain_db < base_ac_err
-        } else {
-            cand_train_score + 1.0e-3 < base_train_score
-        };
-        if !train_better {
-            continue;
-        }
-
-        let master_ok = match (
-            ctx.prev_master_sum,
-            eval_master4x_aligned_uatt(
-                &cand,
-                ctx.tier,
-                ctx.train_pairs.in_l,
-                ctx.train_pairs.in_r,
-                ctx.cfg.sample_rate_hz,
-                ctx.cfg.oversample_factor,
-                ctx.uatt_master,
-            ),
-        ) {
+        let cm_opt = eval_master4x_aligned_uatt(
+            &cand,
+            ctx.tier,
+            ctx.train_pairs.in_l,
+            ctx.train_pairs.in_r,
+            ctx.cfg.sample_rate_hz,
+            ctx.cfg.oversample_factor,
+            ctx.uatt_master,
+        );
+        let master_ok = match (ctx.prev_master_sum, cm_opt.as_ref()) {
             (Some(pm), Some(cm)) => {
-                is_uatt_pair_monotone(pm, &cm)
+                is_uatt_pair_monotone(pm, cm)
                     && cm.composite_score(ctx.cfg.is_stereo, false)
                         <= pm.composite_score(ctx.cfg.is_stereo, false)
             }
             _ => true,
         };
         if !master_ok {
+            continue;
+        }
+        let cand_dual_score = dual_mode_score(&sum_c, cm_opt.as_ref(), ctx.cfg.is_stereo);
+        let min_improve = if ctx.pass1_is_pure_lti {
+            1.0e-5
+        } else {
+            1.0e-3
+        };
+        if cand_dual_score + min_improve >= base_dual_score || cand_dual_score >= best_dual_score {
             continue;
         }
 
@@ -331,12 +362,8 @@ pub(super) fn select_monotone_acoustic_tier_candidate(
                 continue;
             }
             best_cert_score = cert_ev.cert_score;
-        } else if cand_train_score > best_cert_score {
-            continue;
-        } else {
-            best_cert_score = cand_train_score;
         }
-
+        best_dual_score = cand_dual_score;
         *next_model = cand;
         *next_sum = sum_c;
     }
@@ -352,7 +379,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_full_coreset_cert_gate_and_fir_only_fallback_preserve_monotonicity() {
+    fn test_full_coreset_cert_gate_and_reflection_unlock_preserve_monotonicity() {
         let sr = 48_000.0;
         let n_fit = 2_048;
         let n_full = 4_096;
@@ -367,7 +394,6 @@ mod tests {
             let t = (i as f64) / sr;
             *slot = 0.25 * (2.0 * u - 1.0) + 0.15 * (TAU * 440.0 * t).sin();
         }
-        // Pure LTI FIR with tap at lag 40 (unlocked in Full's 32..48 T_dense slice) shifted by PDC.
         let mut tgt = vec![0.0_f64; n_full];
         for i in pdc..n_full {
             let k = i - pdc;

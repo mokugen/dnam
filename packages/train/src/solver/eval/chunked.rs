@@ -1,7 +1,8 @@
-//! Streamed `16,384`-frame chunked-BPTT driver for [`SonaV5ModelF64`], direct `HB31_LIVE` `2x`
-//! `UattLossEvaluator` trajectory evaluation (`-80 dB` `band_floor`), and deterministic `0-ULP`
-//! multi-core stem sharding (`ADR-0030`, `ref[train.pipeline.webgpu-scans-and-ozaki]`,
-//! `ref[train.pipeline.backbone-trajectory-opt]`).
+//! Streamed `16,384`-frame (`1,024`-frame on `wasm32`) chunked-BPTT driver for [`SonaV5ModelF64`],
+//! direct `HB31_LIVE` `2x` / `SHARP3` `1x` `UattLossEvaluator` trajectory evaluation (`-80 dB`
+//! `band_floor`), transitive `quad_vt_causal_mask` hydration, and deterministic `0-ULP` multi-core
+//! stem sharding (`ADR-0030`, `ref[train.pipeline.webgpu-scans-and-ozaki]`,
+//! `ref[train.pipeline.backbone-trajectory-opt]`, `ref[train.isomorphism.zero-ulp-parity]`).
 
 mod frame_step;
 
@@ -9,6 +10,7 @@ use dnam_kernels::{
     OS_RATE_THRESH_192K_352K8_HZ, decim47_live_table_index, os_rate_bracket_from_sr_hz,
     sharp3_table_index,
 };
+use dnam_vm::Tier;
 use dnam_vm::bin::{DNBN_FLAG_SINGLE_INPUT, DNBN_FLAG_STEREO_OUT, DNBN_FLAG_WET_POLARITY_INV};
 
 use crate::error::TrainError;
@@ -20,15 +22,19 @@ use crate::solver::pooled::op_t_quad::adjoint::OpTQuadReverseState;
 use crate::solver::pooled::op_t_quad::forward::{
     OpTQuadChunkCheckpoint, OpTQuadStepState, OpTResolvedParams,
 };
-use crate::solver::pooled::op_t_quad::grads::OpTCbLfoContext;
+use crate::solver::pooled::op_t_quad::grads::{OpTCbLfoContext, m_series_slot};
 use crate::solver::pooled::op_t_quad::is_op_t_quad_active;
 use crate::wide_gram::Wide192Accum;
 
-use super::hb31::{CORE_PDC_BYPASS_1X, CORE_PDC_LIVE_2X, Node1BridgeParamsF64};
-use super::node2_bptt::{ResolvedLModalF64, ResolvedSparseErTapF64};
+use super::d0_front_bptt::D0FrontParamsF64;
+use super::hb31::{CORE_PDC_BYPASS_1X, CORE_PDC_LIVE_2X};
 use super::pooled_p_bptt::PooledPParamsF64;
+use super::t_refl_bptt::{TReflChunkTapeF64, TReflReverseCarryF64, pullback_t_refl_chunk_f64};
 use super::{SonaV5EvalConfig, SonaV5EvalGrads, SonaV5EvalState};
-pub(crate) use frame_step::{ChunkFrameTape, step_host_frame_forward, step_host_frame_reverse};
+pub(crate) use frame_step::{
+    ChunkFrameTape, step_host_frame_forward, step_host_frame_reverse_core_and_front,
+    step_host_frame_reverse_post_sum,
+};
 
 /// Output of [`eval_v5_model_forward`].
 #[derive(Clone, Debug)]
@@ -50,7 +56,7 @@ pub struct SonaV5BpttOutput {
     pub out_l: Vec<f64>,
     /// Rendered Right channel output (`1x` host rate).
     pub out_r: Vec<f64>,
-    /// Exact parameter gradients across all `SONA v5.0` operators.
+    /// Exact parameter gradients across all `SONA v5.0` Strip-Highway operators.
     pub grads: SonaV5EvalGrads,
     /// Terminal recursive state at the end of the sequence.
     pub final_state: SonaV5EvalState,
@@ -71,36 +77,49 @@ pub struct SonaV5ParallelStemResult {
     pub stem_outputs: Vec<(Vec<f64>, Vec<f64>)>,
 }
 
+#[inline]
+pub(crate) const fn tier_strip_range_by_idx(tier_idx: usize) -> core::ops::Range<usize> {
+    match tier_idx {
+        0 => 0..1,
+        1 => 1..2,
+        2 => 2..4,
+        _ => 4..8,
+    }
+}
+
 pub(crate) struct ResolvedEvalPlan {
-    active_strips: usize,
-    n_dense: usize,
-    n_modal: usize,
-    active_quads: usize,
-    m_core: usize,
-    f_s_core: f64,
-    pdc_samples: usize,
-    decim47_table: usize,
-    use_sharp3: bool,
-    sharp3_table: usize,
-    single_input: bool,
-    mono_out: bool,
-    mono_4lane: bool,
-    polarity_sign: f64,
-    eff_trim: f64,
-    op_t_gain: f64,
-    op_t_gain_open: bool,
-    q_node0_mix: f64,
-    q_node0_open: bool,
-    q_node2_mix: f64,
-    q_node2_open: bool,
-    q_zoh_rate_open: bool,
-    q_resolved: OpNPreResolved,
+    pub(crate) max_tier_idx: usize,
+    pub(crate) active_strips: usize,
+    pub(crate) n_refl: usize,
+    pub(crate) active_quads: usize,
+    pub(crate) m_core: usize,
+    pub(crate) f_s_core: f64,
+    pub(crate) pdc_samples: usize,
+    pub(crate) decim47_table: usize,
+    pub(crate) sharp3_table: usize,
+    pub(crate) single_input: bool,
+    pub(crate) mono_out: bool,
+    pub(crate) mono_4lane: bool,
+    pub(crate) polarity_sign: f64,
+    pub(crate) eff_trim: f64,
+    pub(crate) op_t_gain: f64,
+    pub(crate) op_t_gain_open: bool,
+    pub(crate) quad_uin_send: f64,
+    pub(crate) quad_uin_send_open: bool,
+    pub(crate) q_pre_mix: f64,
+    pub(crate) q_pre_open: bool,
+    pub(crate) q_post_mix: f64,
+    pub(crate) q_post_open: bool,
+    pub(crate) q_zoh_rate_open: bool,
+    pub(crate) q_resolved: OpNPreResolved,
+    pub(crate) d0_params: D0FrontParamsF64,
     pub(crate) p_params: PooledPParamsF64,
-    node1_params: Node1BridgeParamsF64,
-    l_modal: Vec<ResolvedLModalF64>,
-    er_taps: Vec<ResolvedSparseErTapF64>,
-    cb_masks: [u8; 4],
-    d_os_taps: [[f64; 4]; 4],
+    pub(crate) cb_masks: [u8; 4],
+    pub(crate) d_os_taps: [[f64; 4]; 4],
+    pub(crate) vt_tier_active_mask: u8,
+    pub(crate) max_vt_q: usize,
+    pub(crate) quad_vt_causal_mask: u8,
+    pub(crate) prefix_decim_mask: u8,
 }
 
 impl ResolvedEvalPlan {
@@ -111,6 +130,7 @@ impl ResolvedEvalPlan {
         in_r: &[f64],
     ) -> Self {
         let tier = cfg.tier;
+        let max_tier_idx = tier.index();
         let sr = cfg.sample_rate_hz.max(44_100.0);
         let rate_bracket = os_rate_bracket_from_sr_hz(sr as f32);
         let decim47_table = decim47_live_table_index(rate_bracket);
@@ -120,19 +140,15 @@ impl ResolvedEvalPlan {
         } else {
             1
         };
-        let use_sharp3 = m_core == 1 && (sr as f32) > OS_RATE_THRESH_192K_352K8_HZ;
         let f_s_core = sr * (m_core as f64);
+        // Match dnam-vm CoreOsModeV5::Bypass1x: m_core == 1 ALWAYS steps Sharpener3Stereo (PDC = 3).
         let pdc_samples = if m_core == 2 {
             CORE_PDC_LIVE_2X
-        } else if use_sharp3 {
-            CORE_PDC_BYPASS_1X
         } else {
-            2
+            CORE_PDC_BYPASS_1X
         };
         let active_strips = SonaV5ModelF64::tier_strip_count(tier);
-        let n_dense = SonaV5ModelF64::tier_t_dense_taps(tier);
-        let n_modal = SonaV5ModelF64::tier_l_modal_count(tier);
-        let n_er = SonaV5ModelF64::tier_t_sparse_er_count(tier);
+        let n_refl = SonaV5ModelF64::tier_t_refl_count(tier);
         let active_quads = SonaV5ModelF64::tier_transport_quad_count(tier);
 
         let single_input = (model.header_flags & DNBN_FLAG_SINGLE_INPUT) != 0;
@@ -144,8 +160,8 @@ impl ResolvedEvalPlan {
         };
         let eff_trim = polarity_sign * model.tier_gain_trim[tier.index()].clamp(0.0625, 16.0);
 
+        let d0_params = D0FrontParamsF64::from_route(&model.temporal_route, sr);
         let p_params = PooledPParamsF64::from_model(&model.pooled_p, sr, m_core);
-        let node1_params = Node1BridgeParamsF64::from_route(&model.temporal_route, sr, m_core);
 
         let op_t_raw = model.pooled_p.crossbar_op_gains[1];
         let op_t_gain = if op_t_raw.is_finite() {
@@ -155,70 +171,114 @@ impl ResolvedEvalPlan {
         };
         let op_t_gain_open = op_t_raw.is_finite() && op_t_raw > 0.0 && op_t_raw < 4.0;
 
+        let uin_raw = model.temporal_route.quad_uin_send;
+        let quad_uin_send = if uin_raw.is_finite() {
+            uin_raw.clamp(-4.0, 4.0)
+        } else {
+            0.0
+        };
+        let quad_uin_send_open = uin_raw.is_finite() && uin_raw > -4.0 && uin_raw < 4.0;
+
         let q = &model.pooled_q;
-        let q_node0_mix = q.node0_mix.clamp(0.0, 1.0);
-        let q_node0_open = q.node0_mix > 0.0 && q.node0_mix < 1.0;
-        let q_node2_mix = q.node2_mix.clamp(0.0, 1.0);
-        let q_node2_open = q.node2_mix > 0.0 && q.node2_mix < 1.0;
+        let q_pre_mix = q.pre_mix.clamp(0.0, 1.0);
+        let q_pre_open = q.pre_mix > 0.0 && q.pre_mix < 1.0;
+        let q_post_mix = q.post_mix.clamp(0.0, 1.0);
+        let q_post_open = q.post_mix > 0.0 && q.post_mix < 1.0;
         let zoh_hold = q.zoh_hold_depth_48k();
         let q_zoh_rate_open = q.zoh_rate_hz > 10.0 && q.zoh_rate_hz < 48_000.0;
         let q_resolved =
             OpNPreResolved::new_with_kappa(q.gamma_bc, zoh_hold, q.kappa_h, q.beta_q, sr);
 
-        let l_modal = model.l_modal[..n_modal]
-            .iter()
-            .map(|b| ResolvedLModalF64::from_biquad(b, sr))
-            .collect();
-        let er_taps = model.t_sparse_er[..n_er]
-            .iter()
-            .map(|t| ResolvedSparseErTapF64::from_tap(t, sr))
-            .collect();
-
+        // Transitive Strip-Highway v_T causality masks matching dnam_vm::graph::slab::hydrate::lifecycle.
+        let mut tier_reads_vt = [false; 4];
+        for (ti, slot) in tier_reads_vt.iter_mut().enumerate().take(active_quads) {
+            *slot = tier_strip_range_by_idx(ti).any(|s| model.strips[s].has_vt_return());
+        }
         let mut cb_masks = [0_u8; 4];
         let mut d_os_taps = [[0.0_f64; 4]; 4];
+        let mut direct_vt_export_mask = 0_u8;
         for q_idx in 0..active_quads {
-            let mut mask = 0_u8;
+            if !is_op_t_quad_active(&model.transport_quads[q_idx]) {
+                continue;
+            }
+            let mut raw_mask = 0_u8;
             for k in 0..4 {
                 let w = model.temporal_route.opt_to_lr[q_idx * 4 + k];
                 if w[0] != 0.0 || w[1] != 0.0 {
-                    mask |= 1 << k;
-                    d_os_taps[q_idx][k] = pdc_samples as f64;
+                    raw_mask |= 1 << k;
                 }
             }
-            cb_masks[q_idx] = mask;
+            let any_downstream_reader = tier_reads_vt[q_idx..active_quads].iter().any(|&r| r);
+            if op_t_gain != 0.0 && raw_mask != 0 && any_downstream_reader {
+                cb_masks[q_idx] = raw_mask;
+                direct_vt_export_mask |= 1_u8 << q_idx;
+                for k in 0..4 {
+                    if (raw_mask & (1 << k)) != 0 {
+                        d_os_taps[q_idx][k] = pdc_samples as f64;
+                    }
+                }
+            }
         }
+        let mut vt_tier_active_mask = 0_u8;
+        for (ti, &reads) in tier_reads_vt.iter().enumerate().take(active_quads) {
+            let prefix_exports = direct_vt_export_mask & ((1_u8 << (ti + 1)) - 1);
+            if reads && prefix_exports != 0 {
+                vt_tier_active_mask |= 1_u8 << ti;
+            }
+        }
+        let max_vt_q = if vt_tier_active_mask == 0 {
+            0
+        } else {
+            (8 - (vt_tier_active_mask.leading_zeros() as usize)).min(active_quads)
+        };
+        let mut quad_vt_causal_mask = direct_vt_export_mask;
+        for q_idx in (1..active_quads).rev() {
+            if (quad_vt_causal_mask & (1_u8 << q_idx)) == 0
+                || !is_op_t_quad_active(&model.transport_quads[q_idx])
+            {
+                continue;
+            }
+            let alpha_coupled = model.transport_quads[q_idx].alpha_sum_fb.abs() > 0.0;
+            for src in 0..q_idx {
+                let ser_coupled = m_series_slot(q_idx, src)
+                    .is_some_and(|sl| model.transport_quads[q_idx].m_series[sl].abs() > 0.0);
+                if (alpha_coupled || ser_coupled)
+                    && is_op_t_quad_active(&model.transport_quads[src])
+                {
+                    quad_vt_causal_mask |= 1_u8 << src;
+                }
+            }
+        }
+        let prefix_decim_mask = if active_quads <= 1 {
+            0
+        } else {
+            quad_vt_causal_mask & ((1_u8 << (active_quads - 1)) - 1)
+        };
 
         let inputs_equal = single_input || (in_l.len() == in_r.len() && in_l == in_r);
-        let sym_node2 = (model.g_di_lr[0] - model.g_di_lr[1]).abs() == 0.0
-            && model.t_dense_l[..n_dense] == model.t_dense_r[..n_dense]
-            && model.l_modal[..n_modal]
-                .iter()
-                .all(|m| m.w_lp_l == m.w_lp_r && m.w_bp_l == m.w_bp_r)
-            && model.t_sparse_er[..n_er]
-                .iter()
-                .all(|e| e.gain_l == e.gain_r);
+        let any_quad_active =
+            (0..active_quads).any(|q_idx| is_op_t_quad_active(&model.transport_quads[q_idx]));
         let mono_4lane = cfg.allow_mono_4lane
             && inputs_equal
             && (cfg.slot31_lr[0] - cfg.slot31_lr[1]).abs() == 0.0
             && model.is_mono_4lane_eligible(tier)
-            && sym_node2
-            && !node1_params.active
+            && !d0_params.active
             && !p_params.active
-            && q_node0_mix == 0.0
-            && q_node2_mix == 0.0
-            && op_t_gain == 0.0
-            && model.temporal_route.node0_ret_lr == [0.0; 2];
+            && q_pre_mix == 0.0
+            && q_post_mix == 0.0
+            && vt_tier_active_mask == 0
+            && !any_quad_active;
 
+        let _ = Tier::Lite;
         Self {
+            max_tier_idx,
             active_strips,
-            n_dense,
-            n_modal,
+            n_refl,
             active_quads,
             m_core,
             f_s_core,
             pdc_samples,
             decim47_table,
-            use_sharp3,
             sharp3_table,
             single_input,
             mono_out,
@@ -227,18 +287,22 @@ impl ResolvedEvalPlan {
             eff_trim,
             op_t_gain,
             op_t_gain_open,
-            q_node0_mix,
-            q_node0_open,
-            q_node2_mix,
-            q_node2_open,
+            quad_uin_send,
+            quad_uin_send_open,
+            q_pre_mix,
+            q_pre_open,
+            q_post_mix,
+            q_post_open,
             q_zoh_rate_open,
             q_resolved,
+            d0_params,
             p_params,
-            node1_params,
-            l_modal,
-            er_taps,
             cb_masks,
             d_os_taps,
+            vt_tier_active_mask,
+            max_vt_q,
+            quad_vt_causal_mask,
+            prefix_decim_mask,
         }
     }
 
@@ -274,7 +338,7 @@ struct ChunkCheckpoint {
 }
 
 /// Evaluates [`SonaV5ModelF64`] forward over `(in_l, in_r)` in `f64` using direct `HB31_LIVE`
-/// `2x` (or `1x` bypass) and automatic `1 -> 1` 4-lane mono fast path when eligible.
+/// `2x` (or `1x` + `SHARP3`) and automatic `1 -> 1` 4-lane mono fast path when eligible.
 pub fn eval_v5_model_forward(
     model: &SonaV5ModelF64,
     in_l: &[f64],
@@ -298,7 +362,7 @@ pub fn eval_v5_model_forward(
     let mut out_l = vec![0.0_f64; n];
     let mut out_r = vec![0.0_f64; n];
     for t in 0..n {
-        let (y, _) = step_host_frame_forward(
+        let (y, _, _) = step_host_frame_forward(
             t,
             in_l[t],
             in_r[t],
@@ -321,8 +385,7 @@ pub fn eval_v5_model_forward(
 }
 
 /// Evaluates [`SonaV5ModelF64`] forward and computes exact parameter gradients using streamed
-/// chunked-BPTT (`cfg.chunk_frames` default `16,384` frames, saving only recursive state
-/// checkpoints across chunk boundaries and replaying chunk-local tapes in reverse order).
+/// chunked-BPTT (`cfg.chunk_frames` default `16,384` frames, `1,024` on `wasm32`).
 pub fn eval_v5_model_chunked_bptt(
     model: &SonaV5ModelF64,
     in_l: &[f64],
@@ -351,6 +414,7 @@ pub fn eval_v5_model_chunked_bptt(
         });
     }
 
+    let sr = cfg.sample_rate_hz.max(44_100.0);
     #[cfg(target_arch = "wasm32")]
     let chunk_sz = cfg
         .chunk_frames
@@ -362,7 +426,7 @@ pub fn eval_v5_model_chunked_bptt(
         pooled_p: plan.p_params.initial_state(),
         ..SonaV5EvalState::default()
     };
-    let mut op_t_fwd = plan.init_op_t_bank(model, n, cfg.sample_rate_hz.max(44_100.0), false);
+    let mut op_t_fwd = plan.init_op_t_bank(model, n, sr, false);
     let mut out_l = vec![0.0_f64; n];
     let mut out_r = vec![0.0_f64; n];
     let mut checkpoints = Vec::with_capacity(num_chunks);
@@ -380,7 +444,7 @@ pub fn eval_v5_model_chunked_bptt(
             }),
         });
         for t in start..end {
-            let (y, _) = step_host_frame_forward(
+            let (y, _, _) = step_host_frame_forward(
                 t,
                 in_l[t],
                 in_r[t],
@@ -401,21 +465,30 @@ pub fn eval_v5_model_chunked_bptt(
     let mut op_t_rev: [Option<OpTQuadReverseState>; 4] =
         core::array::from_fn(|q| op_t_fwd[q].as_ref().map(|_| OpTQuadReverseState::new(n)));
     let mut adj_state = SonaV5EvalState::default();
+    let mut t_refl_carry = TReflReverseCarryF64::default();
     let mut grads = SonaV5EvalGrads::zero();
 
     for c in (0..num_chunks).rev() {
         let start = c * chunk_sz;
         let end = (start + chunk_sz).min(n);
+        let chunk_len = end - start;
         let ckpt = &checkpoints[c];
         let mut replay_state = ckpt.eval_state.clone();
         for q in 0..plan.active_quads {
             if let (Some(fw), Some(oc)) = (op_t_fwd[q].as_mut(), ckpt.op_t_ckpts[q].as_ref()) {
-                fw.restore_for_chunk_replay(oc, end - start);
+                fw.restore_for_chunk_replay(oc, chunk_len);
             }
         }
-        let mut chunk_tapes = Vec::with_capacity(end - start);
+        let mut t_refl_tape = TReflChunkTapeF64::begin_chunk(
+            &model.t_reflections[..],
+            plan.n_refl,
+            sr,
+            &replay_state.t_refl,
+            chunk_len,
+        );
+        let mut chunk_tapes = Vec::with_capacity(chunk_len);
         for t in start..end {
-            let (_, tape) = step_host_frame_forward(
+            let (_, y_strips, tape) = step_host_frame_forward(
                 t,
                 in_l[t],
                 in_r[t],
@@ -426,13 +499,45 @@ pub fn eval_v5_model_chunked_bptt(
                 &mut op_t_fwd,
                 true,
             );
+            t_refl_tape.push_frame(y_strips);
             chunk_tapes.push(tape.expect("chunk tape recorded"));
         }
-        for local_i in (0..(end - start)).rev() {
+
+        // Sub-pass 2A: Reverse post-sum -> q_post -> G_di * u_pdc & T_refl output adjoints.
+        let mut adj_sum_pre_q = vec![[0.0_f64; 2]; chunk_len];
+        let mut adj_refl = vec![[0.0_f64; 2]; chunk_len];
+        for local_i in (0..chunk_len).rev() {
             let t = start + local_i;
-            step_host_frame_reverse(
-                t,
+            let (asum, arefl) = step_host_frame_reverse_post_sum(
                 [adj_out_l[t], adj_out_r[t]],
+                model,
+                cfg,
+                &plan,
+                &chunk_tapes[local_i],
+                &mut adj_state,
+                &mut t_refl_carry,
+                &mut grads,
+            );
+            adj_sum_pre_q[local_i] = asum;
+            adj_refl[local_i] = arefl;
+        }
+        let mut adj_y_strips = adj_sum_pre_q.clone();
+        pullback_t_refl_chunk_f64(
+            &model.t_reflections[..],
+            &t_refl_tape,
+            &adj_refl,
+            &mut adj_y_strips,
+            &mut t_refl_carry,
+            &mut grads.t_reflections,
+        );
+
+        // Sub-pass 2B: Reverse Op-T bank -> DECIM47/SHARP3 -> Strip-Highway -> Pooled P -> Front D0/Q_pre -> v_T.
+        for local_i in (0..chunk_len).rev() {
+            let t = start + local_i;
+            step_host_frame_reverse_core_and_front(
+                t,
+                adj_sum_pre_q[local_i],
+                adj_y_strips[local_i],
                 model,
                 cfg,
                 &plan,

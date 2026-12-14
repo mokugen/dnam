@@ -1,10 +1,11 @@
 #![forbid(unsafe_code)]
 
 //! Real `wgpu` hardware parity suite verifying `CPU <-> wgpu` (`ShaderVariant::Portable` +
-//! `ShaderVariant::Subgroups`) across all five SONA v5.0 strip/readout kernels (`strip_lm_fwd_256`,
-//! `strip_lm_adj_256`, `strip_ds_fwd_256`, `strip_ds_adj_256`, `readout_downsample_256`) and
-//! Ultra `D = 194` `0-ULP` Ozaki split-64 (`ADR-0030`,
-//! `ref[train.pipeline.webgpu-scans-and-ozaki]`, `ref[train.pipeline.isomorphism-parity]`).
+//! `ShaderVariant::Subgroups`) across all five SONA v5.0 Strip-Highway kernels (`strip_lm_fwd_256`,
+//! `strip_lm_adj_256`, `strip_ds_fwd_256`, `strip_ds_adj_256`, `readout_downsample_256` with
+//! `28` features/strip + `s_core` highway accumulation/VJP) and Ultra `D = 226` `0-ULP` Ozaki
+//! split-64 (`ADR-0030`, `ref[train.pipeline.webgpu-scans-and-ozaki]`,
+//! `ref[train.pipeline.isomorphism-parity]`).
 
 use dnam_kernels::{SONA_V5_VARPRO_COLUMNS, pow2_ceil_fp32};
 use dnam_train::{
@@ -14,13 +15,13 @@ use dnam_train::{
         DS_PARAMS_VEC4_STRIDE, LM_PARAMS_VEC4_STRIDE, READOUT_DIR_ASSEMBLE_PHI,
         READOUT_DIR_CONTRACT_DOWNSAMPLE_FWD, READOUT_DIR_DOWNSAMPLE_CONTRACT_ADJ,
         READOUT_FILTER_BYPASS_1X, READOUT_FILTER_HB23_4X_TO_2X, READOUT_FILTER_HB31_LIVE_2X,
-        READOUT_FILTER_HB63_2X, READOUT_FLAG_INCLUDE_DRY_G_DI, READOUT_FLAG_MONO_4LANE,
-        READOUT_PARAMS_VEC4_STRIDE, ReadoutDownsampleUniforms, STRIP_DS_FLAG_HAS_P_CARRIER,
-        STRIP_DS_FLAG_MASTER_4X, STRIP_DS_FLAG_MONO_4LANE, STRIP_LM_FLAG_EMIT_ORTHO_TAPS,
-        STRIP_LM_FLAG_HAS_MOD_INPUTS, STRIP_LM_FLAG_MODAL_SINGLE_BIQUAD, STRIP_LM_FLAG_MONO_4LANE,
-        STRIP_LM_MODAL_BIQUAD_SHIFT, STRIP_LM_STAGE_CELL_LM, STRIP_LM_STAGE_L_MODAL_AP,
-        STRIP_LM_STAGE_L0_MS_ENTRY, STRIP_LM_STAGE_L4_TERMINAL, StripDsUniforms, StripLmUniforms,
-        ds_param_slots, lm_param_slots,
+        READOUT_FILTER_HB63_2X, READOUT_FLAG_EMIT_S_CORE, READOUT_FLAG_HAS_S_CORE_ADJ,
+        READOUT_FLAG_INCLUDE_DRY_G_DI, READOUT_FLAG_MONO_4LANE, READOUT_PARAMS_VEC4_STRIDE,
+        ReadoutDownsampleUniforms, STRIP_DS_FLAG_HAS_P_CARRIER, STRIP_DS_FLAG_MASTER_4X,
+        STRIP_DS_FLAG_MONO_4LANE, STRIP_LM_FLAG_EMIT_ORTHO_TAPS, STRIP_LM_FLAG_HAS_MOD_INPUTS,
+        STRIP_LM_FLAG_MONO_4LANE, STRIP_LM_STAGE_CELL_LM, STRIP_LM_STAGE_L0_MS_ENTRY,
+        STRIP_LM_STAGE_L5_TERMINAL, StripDsUniforms, StripLmUniforms, ds_param_slots,
+        lm_param_slots,
     },
     reduce_tile_param_grads,
 };
@@ -67,6 +68,18 @@ pub(super) fn sample_lm_params(strip: usize, ms_couple: f32) -> [[f32; 4]; LM_PA
     out[lm_param_slots::MS_COUPLE] = [ms_couple, 0.0, 0.0, 0.0];
     out[lm_param_slots::W_IN_MID] = [0.8, -0.35, 0.5 + 0.05 * s, 0.4];
     out[lm_param_slots::W_IN_SIDE] = [0.6, 0.25, -0.45, 0.35];
+    out[lm_param_slots::W_HWY_MID] = [0.30 * s, -0.20 * s, 0.25 * s, 0.15 * s];
+    out[lm_param_slots::W_HWY_SIDE] = if ms_couple > 0.0 {
+        [0.18 * s, 0.12 * s, -0.15 * s, 0.10 * s]
+    } else {
+        [0.0; 4]
+    };
+    out[lm_param_slots::W_VT_MID] = [0.22, -0.14, 0.18, 0.12];
+    out[lm_param_slots::W_VT_SIDE] = if ms_couple > 0.0 {
+        [0.10, -0.15, 0.08, 0.11]
+    } else {
+        [0.0; 4]
+    };
     out
 }
 
@@ -96,13 +109,24 @@ pub(crate) fn verify_strip_lm_cpu_gpu_parity(cpu: &CpuRunner, gpu: &WgpuRunner, 
     let num_tiles = 2_usize;
     let num_strips = 2_usize;
 
-    // 1. L0_MS_ENTRY + CELL_LM (LTV + EMIT_ORTHO_TAPS) + L4_TERMINAL forward & 3-pass adjoint.
-    let stem_in: Vec<[f32; 4]> = (0..num_frames)
-        .map(|t| {
-            let ph = (t as f32) * 0.083;
-            [0.6 * ph.sin(), -0.45 * (1.27 * ph).cos(), 0.0, 0.0]
-        })
-        .collect();
+    // 1. 3-source Strip-Highway L0_MS_ENTRY (2*vec4/frame stereo: [u_L, u_R, s_L, s_R], [v_L, v_R, 0, 0])
+    //    forward & 3-pass adjoint parity.
+    let mut stem_in = vec![[0.0_f32; 4]; num_frames * 2];
+    for t in 0..num_frames {
+        let ph = (t as f32) * 0.083;
+        stem_in[t * 2] = [
+            0.6 * ph.sin(),
+            -0.45 * (1.27 * ph).cos(),
+            0.35 * (0.63 * ph).cos(),
+            -0.28 * (0.91 * ph).sin(),
+        ];
+        stem_in[t * 2 + 1] = [
+            0.22 * (1.41 * ph).sin(),
+            -0.18 * (1.13 * ph).cos(),
+            0.0,
+            0.0,
+        ];
+    }
     let mut params = Vec::new();
     for s in 0..num_strips {
         params.extend_from_slice(&sample_lm_params(s, 0.35));
@@ -129,10 +153,45 @@ pub(crate) fn verify_strip_lm_cpu_gpu_parity(cpu: &CpuRunner, gpu: &WgpuRunner, 
     let (e_l0, p_l0) = max_vec4_err(&l0_c.outputs, &l0_g.outputs);
     assert!(
         e_l0 <= 1.0e-4 * p_l0,
-        "L0 fwd parity {e_l0}/{p_l0} ({label})"
+        "L0 3-source highway fwd parity {e_l0}/{p_l0} ({label})"
+    );
+    let up_l0: Vec<[f32; 4]> = (0..num_strips * num_frames * 2)
+        .map(|i| {
+            let ph = (i as f32) * 0.061;
+            [0.32 * ph.sin(), -0.24 * ph.cos(), 0.19, -0.14]
+        })
+        .collect();
+    let l0_adj_in = StripLmAdjInput {
+        uniforms: u_l0,
+        inputs: &stem_in,
+        mod_inputs: &[],
+        stage_params: &params,
+        tile_checkpoints: &l0_g.tile_checkpoints,
+        upstream_adjs: &up_l0,
+        exit_state_adjs: None,
+    };
+    let l0_ac = cpu.strip_lm_adj_256(&l0_adj_in).unwrap();
+    let l0_ag = gpu.strip_lm_adj_256(&l0_adj_in).unwrap();
+    let (e_l0d, p_l0d) = max_vec4_err(&l0_ac.downstream_adjs, &l0_ag.downstream_adjs);
+    let g0_c = reduce_tile_param_grads(
+        &l0_ac.param_grads,
+        num_strips,
+        num_tiles,
+        LM_PARAMS_VEC4_STRIDE,
+    );
+    let g0_g = reduce_tile_param_grads(
+        &l0_ag.param_grads,
+        num_strips,
+        num_tiles,
+        LM_PARAMS_VEC4_STRIDE,
+    );
+    let (e_l0g, p_l0g) = max_vec4_err(&g0_c, &g0_g);
+    assert!(
+        e_l0d <= 2.0e-4 * p_l0d && e_l0g <= 2.0e-4 * p_l0g,
+        "L0 3-source highway adj down={e_l0d}/{p_l0d} grad={e_l0g}/{p_l0g} ({label})"
     );
 
-    // CELL_LM with audio-rate modulation + EMIT_ORTHO_TAPS
+    // 2. CELL_LM (L_2 & L_4) with audio-rate modulation + EMIT_ORTHO_TAPS ([LP, BP] = 4*vec4/frame stereo)
     let mut mod_in = vec![[0.0_f32; 4]; num_strips * num_frames * 4];
     for s in 0..num_strips {
         for t in 0..num_frames {
@@ -165,7 +224,7 @@ pub(crate) fn verify_strip_lm_cpu_gpu_parity(cpu: &CpuRunner, gpu: &WgpuRunner, 
         "CELL_LM fwd {e_cf}/{p_cf} aux {e_ca}/{p_ca} ({label})"
     );
 
-    let up_adj: Vec<[f32; 4]> = (0..num_strips * num_frames * (2 + 6))
+    let up_adj: Vec<[f32; 4]> = (0..num_strips * num_frames * (2 + 4))
         .map(|i| {
             let ph = (i as f32) * 0.053;
             [
@@ -188,8 +247,18 @@ pub(crate) fn verify_strip_lm_cpu_gpu_parity(cpu: &CpuRunner, gpu: &WgpuRunner, 
     let cadj_c = cpu.strip_lm_adj_256(&cell_adj_in).unwrap();
     let cadj_g = gpu.strip_lm_adj_256(&cell_adj_in).unwrap();
     let (e_cd, p_cd) = max_vec4_err(&cadj_c.downstream_adjs, &cadj_g.downstream_adjs);
-    let g_c = reduce_tile_param_grads(&cadj_c.param_grads, num_strips, num_tiles, 16);
-    let g_g = reduce_tile_param_grads(&cadj_g.param_grads, num_strips, num_tiles, 16);
+    let g_c = reduce_tile_param_grads(
+        &cadj_c.param_grads,
+        num_strips,
+        num_tiles,
+        LM_PARAMS_VEC4_STRIDE,
+    );
+    let g_g = reduce_tile_param_grads(
+        &cadj_g.param_grads,
+        num_strips,
+        num_tiles,
+        LM_PARAMS_VEC4_STRIDE,
+    );
     let (e_cg, p_cg) = max_vec4_err(&g_c, &g_g);
     let (e_ce, p_ce) = max_vec4_err(&cadj_c.entry_state_adjs, &cadj_g.entry_state_adjs);
     assert!(
@@ -197,32 +266,56 @@ pub(crate) fn verify_strip_lm_cpu_gpu_parity(cpu: &CpuRunner, gpu: &WgpuRunner, 
         "CELL_LM adj down={e_cd}/{p_cd} grad={e_cg}/{p_cg} entry={e_ce}/{p_ce} ({label})"
     );
 
-    // L4_TERMINAL + MONO_4LANE 0-ULP vs centered stereo
-    let u_l4 = StripLmUniforms {
+    // 3. L5_TERMINAL ([LP, BP, HP] = 6*vec4/frame stereo) forward + adjoint & MONO_4LANE 0-ULP parity
+    let u_l5 = StripLmUniforms {
         num_strips: 1,
-        stage_mode: STRIP_LM_STAGE_L4_TERMINAL,
+        stage_mode: STRIP_LM_STAGE_L5_TERMINAL,
         mode_flags: 0,
         ..u_l0
     };
-    let l4_in = StripLmFwdInput {
-        uniforms: u_l4,
+    let l5_in = StripLmFwdInput {
+        uniforms: u_l5,
         inputs: &l0_c.outputs[..num_frames * 2],
         mod_inputs: &[],
-        stage_params: &params[..16],
+        stage_params: &params[..LM_PARAMS_VEC4_STRIDE],
         init_checkpoints: None,
     };
-    let l4_c = cpu.strip_lm_fwd_256(&l4_in).unwrap();
-    let l4_g = gpu.strip_lm_fwd_256(&l4_in).unwrap();
-    let (e_l4, p_l4) = max_vec4_err(&l4_c.outputs, &l4_g.outputs);
-    assert!(e_l4 <= 1.0e-4 * p_l4, "L4 fwd {e_l4}/{p_l4} ({label})");
-
-    let centered: Vec<[f32; 4]> = (0..256)
-        .map(|t| {
-            let v = 0.55 * ((t as f32) * 0.091).sin();
-            [v, v, 0.0, 0.0]
-        })
+    let l5_c = cpu.strip_lm_fwd_256(&l5_in).unwrap();
+    let l5_g = gpu.strip_lm_fwd_256(&l5_in).unwrap();
+    let (e_l5, p_l5) = max_vec4_err(&l5_c.outputs, &l5_g.outputs);
+    assert!(e_l5 <= 1.0e-4 * p_l5, "L5 fwd {e_l5}/{p_l5} ({label})");
+    let up_l5: Vec<[f32; 4]> = (0..num_frames * 6)
+        .map(|i| [(i as f32 * 0.09).sin() * 0.3, -0.2, 0.15, -0.1])
         .collect();
-    let pm0 = sample_lm_params(0, 0.0);
+    let l5_adj_in = StripLmAdjInput {
+        uniforms: u_l5,
+        inputs: &l0_c.outputs[..num_frames * 2],
+        mod_inputs: &[],
+        stage_params: &params[..LM_PARAMS_VEC4_STRIDE],
+        tile_checkpoints: &l5_g.tile_checkpoints,
+        upstream_adjs: &up_l5,
+        exit_state_adjs: None,
+    };
+    let l5_ac = cpu.strip_lm_adj_256(&l5_adj_in).unwrap();
+    let l5_ag = gpu.strip_lm_adj_256(&l5_adj_in).unwrap();
+    let (e_l5d, p_l5d) = max_vec4_err(&l5_ac.downstream_adjs, &l5_ag.downstream_adjs);
+    let (e_l5g, p_l5g) = max_vec4_err(&l5_ac.param_grads, &l5_ag.param_grads);
+    assert!(
+        e_l5d <= 2.0e-4 * p_l5d && e_l5g <= 2.0e-4 * p_l5g,
+        "L5 adj down={e_l5d}/{p_l5d} grad={e_l5g}/{p_l5g} ({label})"
+    );
+
+    let mut centered_st = vec![[0.0_f32; 4]; 256 * 2];
+    let mut centered_mo = vec![[0.0_f32; 4]; 256];
+    for t in 0..256 {
+        let u = 0.55 * ((t as f32) * 0.091).sin();
+        let s = 0.25 * ((t as f32) * 0.073).cos();
+        let v = 0.15 * ((t as f32) * 0.059).sin();
+        centered_st[t * 2] = [u, u, s, s];
+        centered_st[t * 2 + 1] = [v, v, 0.0, 0.0];
+        centered_mo[t] = [u, s, v, 0.0];
+    }
+    let pm0 = sample_lm_params(1, 0.0);
     let st_out = gpu
         .strip_lm_fwd_256(&StripLmFwdInput {
             uniforms: StripLmUniforms {
@@ -235,7 +328,7 @@ pub(crate) fn verify_strip_lm_cpu_gpu_parity(cpu: &CpuRunner, gpu: &WgpuRunner, 
                 stage_mode: STRIP_LM_STAGE_L0_MS_ENTRY,
                 mode_flags: 0,
             },
-            inputs: &centered,
+            inputs: &centered_st,
             mod_inputs: &[],
             stage_params: &pm0,
             init_checkpoints: None,
@@ -253,7 +346,7 @@ pub(crate) fn verify_strip_lm_cpu_gpu_parity(cpu: &CpuRunner, gpu: &WgpuRunner, 
                 stage_mode: STRIP_LM_STAGE_L0_MS_ENTRY,
                 mode_flags: STRIP_LM_FLAG_MONO_4LANE,
             },
-            inputs: &centered,
+            inputs: &centered_mo,
             mod_inputs: &[],
             stage_params: &pm0,
             init_checkpoints: None,
@@ -268,60 +361,6 @@ pub(crate) fn verify_strip_lm_cpu_gpu_parity(cpu: &CpuRunner, gpu: &WgpuRunner, 
             );
         }
     }
-
-    // L_MODAL_AP multi-tile forward + single-biquad adjoint
-    let mut p_mod = [[0.0_f32; 4]; 16];
-    p_mod[lm_param_slots::G_BASE] = [0.08, 0.22, 0.55, 1.1];
-    p_mod[lm_param_slots::K_BASE] = [0.4, 0.55, 0.7, 0.5];
-    let u_mod = StripLmUniforms {
-        num_frames: num_frames as u32,
-        num_tiles: num_tiles as u32,
-        num_strips: 1,
-        num_stems: 1,
-        tile_start: 0,
-        pass_mode: 0,
-        stage_mode: STRIP_LM_STAGE_L_MODAL_AP,
-        mode_flags: 0,
-    };
-    let m_fwd_in = StripLmFwdInput {
-        uniforms: u_mod,
-        inputs: &stem_in,
-        mod_inputs: &[],
-        stage_params: &p_mod,
-        init_checkpoints: None,
-    };
-    let mf_c = cpu.strip_lm_fwd_256(&m_fwd_in).unwrap();
-    let mf_g = gpu.strip_lm_fwd_256(&m_fwd_in).unwrap();
-    let (e_mo, p_mo) = max_vec4_err(&mf_c.outputs, &mf_g.outputs);
-    let (e_ma, p_ma) = max_vec4_err(&mf_c.aux_outputs, &mf_g.aux_outputs);
-    assert!(
-        e_mo <= 1.0e-4 * p_mo && e_ma <= 1.0e-4 * p_ma,
-        "L_MODAL_AP fwd {e_mo}/{p_mo} ap={e_ma}/{p_ma} ({label})"
-    );
-    let up_m: Vec<[f32; 4]> = (0..num_frames * 5)
-        .map(|i| [(i as f32 * 0.09).sin() * 0.3, -0.2, 0.15, -0.1])
-        .collect();
-    let u_mod_bq = StripLmUniforms {
-        mode_flags: STRIP_LM_FLAG_MODAL_SINGLE_BIQUAD | (2 << STRIP_LM_MODAL_BIQUAD_SHIFT),
-        ..u_mod
-    };
-    let m_adj_in = StripLmAdjInput {
-        uniforms: u_mod_bq,
-        inputs: &stem_in,
-        mod_inputs: &[],
-        stage_params: &p_mod,
-        tile_checkpoints: &mf_g.tile_checkpoints,
-        upstream_adjs: &up_m,
-        exit_state_adjs: None,
-    };
-    let madj_c = cpu.strip_lm_adj_256(&m_adj_in).unwrap();
-    let madj_g = gpu.strip_lm_adj_256(&m_adj_in).unwrap();
-    let (e_md, p_md) = max_vec4_err(&madj_c.downstream_adjs, &madj_g.downstream_adjs);
-    let (e_mg, p_mg) = max_vec4_err(&madj_c.param_grads, &madj_g.param_grads);
-    assert!(
-        e_md <= 2.0e-4 * p_md && e_mg <= 2.0e-4 * p_mg,
-        "L_MODAL_AP adj down={e_md}/{p_md} grad={e_mg}/{p_mg} ({label})"
-    );
 }
 
 pub(crate) fn verify_strip_ds_cpu_gpu_parity(cpu: &CpuRunner, gpu: &WgpuRunner, label: &str) {
@@ -395,8 +434,18 @@ pub(crate) fn verify_strip_ds_cpu_gpu_parity(cpu: &CpuRunner, gpu: &WgpuRunner, 
         let ac = cpu.strip_ds_adj_256(&adj_in).unwrap();
         let ag = gpu.strip_ds_adj_256(&adj_in).unwrap();
         let (ed, pd) = max_vec4_err(&ac.downstream_adjs, &ag.downstream_adjs);
-        let gc = reduce_tile_param_grads(&ac.param_grads, num_strips, num_tiles, 16);
-        let gg = reduce_tile_param_grads(&ag.param_grads, num_strips, num_tiles, 16);
+        let gc = reduce_tile_param_grads(
+            &ac.param_grads,
+            num_strips,
+            num_tiles,
+            DS_PARAMS_VEC4_STRIDE,
+        );
+        let gg = reduce_tile_param_grads(
+            &ag.param_grads,
+            num_strips,
+            num_tiles,
+            DS_PARAMS_VEC4_STRIDE,
+        );
         let (eg, pg) = max_vec4_err(&gc, &gg);
         let (eb, pb) = max_vec4_err(&ac.entry_boundary_adjs, &ag.entry_boundary_adjs);
         assert!(
@@ -469,27 +518,33 @@ pub(crate) fn verify_readout_and_ultra_ozaki_parity(
 ) {
     let num_core = 512_usize;
     let num_strips = 2_usize;
-    let l2: Vec<[f32; 4]> = (0..num_strips * num_core * 6)
+    let l2: Vec<[f32; 4]> = (0..num_strips * num_core * 4)
         .map(|i| {
             let t = i as f32 * 0.053;
             [t.sin() * 0.4, t.cos() * 0.3, (0.7 * t).sin() * 0.25, -0.15]
         })
         .collect();
-    let l4: Vec<[f32; 4]> = (0..num_strips * num_core * 6)
+    let l4: Vec<[f32; 4]> = (0..num_strips * num_core * 4)
         .map(|i| {
             let t = i as f32 * 0.071;
             [t.cos() * 0.35, -t.sin() * 0.3, (0.6 * t).cos() * 0.2, 0.18]
         })
         .collect();
+    let l5: Vec<[f32; 4]> = (0..num_strips * num_core * 6)
+        .map(|i| {
+            let t = i as f32 * 0.043;
+            [0.3 * t.sin(), -0.25 * t.cos(), 0.22 * (1.2 * t).sin(), 0.14]
+        })
+        .collect();
     let mut ro_p = vec![[0.0_f32; 4]; num_strips * READOUT_PARAMS_VEC4_STRIDE];
     for s in 0..num_strips {
         let pb = s * READOUT_PARAMS_VEC4_STRIDE;
-        for k in 0..12 {
-            ro_p[pb + k] = [0.22 - 0.02 * k as f32, -0.14, 0.16, -0.09];
+        for k in 0..14 {
+            ro_p[pb + k] = [0.22 - 0.015 * k as f32, -0.14, 0.16, -0.09];
         }
-        ro_p[pb + 12] = [0.9 - 0.1 * s as f32, 0.0, 0.0, 0.0];
+        ro_p[pb + 14] = [0.9 - 0.1 * s as f32, 0.0, 0.0, 0.0];
     }
-    let dry: Vec<[f32; 4]> = (0..num_core)
+    let dry: Vec<[f32; 4]> = (0..num_core * 2)
         .map(|t| {
             let ph = t as f32 * 0.09;
             [0.5 * ph.sin(), -0.4 * ph.cos(), 0.0, 0.0]
@@ -514,43 +569,47 @@ pub(crate) fn verify_readout_and_ultra_ozaki_parity(
             num_stems: 1,
             dir_mode: READOUT_DIR_CONTRACT_DOWNSAMPLE_FWD,
             filter_mode: filter,
-            mode_flags: 0,
-            feature_dim: 50,
+            mode_flags: READOUT_FLAG_EMIT_S_CORE,
+            feature_dim: 58,
         };
         let fwd_in = ReadoutDownsampleInput {
             uniforms: u_fwd,
             l2_taps: &l2,
             l4_taps: &l4,
+            l5_taps: &l5,
             readout_params: &ro_p,
             dry_or_upstream_adj: &[],
         };
         let fc = cpu.readout_downsample_256(&fwd_in).unwrap();
         let fg = gpu.readout_downsample_256(&fwd_in).unwrap();
         let (ef, pf) = max_f32_err(&fc.primary_out, &fg.primary_out);
+        let (esc, psc) = max_vec4_err(&fc.s_core_or_l5_adj_out, &fg.s_core_or_l5_adj_out);
         assert!(
-            ef <= 1.0e-5 * pf,
-            "Readout fwd filter={filter} err={ef}/{pf} ({label})"
+            ef <= 1.0e-5 * pf && esc <= 1.0e-5 * psc,
+            "Readout fwd filter={filter} err={ef}/{pf} s_core={esc}/{psc} ({label})"
         );
 
-        let up_adj = &dry[..num_out];
+        let up_adj = &dry[..num_out + num_core];
         let adj_in = ReadoutDownsampleInput {
             uniforms: ReadoutDownsampleUniforms {
                 dir_mode: READOUT_DIR_DOWNSAMPLE_CONTRACT_ADJ,
+                mode_flags: READOUT_FLAG_HAS_S_CORE_ADJ,
                 ..u_fwd
             },
             l2_taps: &l2,
             l4_taps: &l4,
+            l5_taps: &l5,
             readout_params: &ro_p,
             dry_or_upstream_adj: up_adj,
         };
         let ac = cpu.readout_downsample_256(&adj_in).unwrap();
         let ag = gpu.readout_downsample_256(&adj_in).unwrap();
         let (ep, pp) = max_f32_err(&ac.primary_out, &ag.primary_out);
-        let (el4, pl4) = max_vec4_err(&ac.l4_adj_out, &ag.l4_adj_out);
+        let (el5, pl5) = max_vec4_err(&ac.s_core_or_l5_adj_out, &ag.s_core_or_l5_adj_out);
         let (ew, pw) = max_vec4_err(&ac.weight_grads, &ag.weight_grads);
         assert!(
-            ep <= 1.0e-5 * pp && el4 <= 1.0e-5 * pl4 && ew <= 2.0e-4 * pw,
-            "Readout adj filter={filter} p={ep}/{pp} l4={el4}/{pl4} w={ew}/{pw} ({label})"
+            ep <= 1.0e-5 * pp && el5 <= 1.0e-5 * pl5 && ew <= 2.0e-4 * pw,
+            "Readout adj filter={filter} p={ep}/{pp} l5={el5}/{pl5} w={ew}/{pw} ({label})"
         );
 
         let phi_in = ReadoutDownsampleInput {
@@ -561,8 +620,9 @@ pub(crate) fn verify_readout_and_ultra_ozaki_parity(
             },
             l2_taps: &l2,
             l4_taps: &l4,
+            l5_taps: &l5,
             readout_params: &[],
-            dry_or_upstream_adj: &dry,
+            dry_or_upstream_adj: &dry[..num_core],
         };
         let pc = cpu.readout_downsample_256(&phi_in).unwrap();
         let pg = gpu.readout_downsample_256(&phi_in).unwrap();
@@ -574,8 +634,9 @@ pub(crate) fn verify_readout_and_ultra_ozaki_parity(
     }
 
     // Mono readout path through TrainRunner::auto_detect
-    let l2_m = &l2[..num_core * 3];
-    let l4_m = &l4[..num_core * 3];
+    let l2_m = &l2[..num_core * 2];
+    let l4_m = &l4[..num_core * 2];
+    let l5_m = &l5[..num_core * 3];
     let auto = TrainRunner::auto_detect();
     let mo_phi = auto
         .readout_downsample_256(&ReadoutDownsampleInput {
@@ -587,19 +648,20 @@ pub(crate) fn verify_readout_and_ultra_ozaki_parity(
                 dir_mode: READOUT_DIR_ASSEMBLE_PHI,
                 filter_mode: READOUT_FILTER_HB31_LIVE_2X,
                 mode_flags: READOUT_FLAG_MONO_4LANE | READOUT_FLAG_INCLUDE_DRY_G_DI,
-                feature_dim: 25,
+                feature_dim: 29,
             },
             l2_taps: l2_m,
             l4_taps: l4_m,
+            l5_taps: l5_m,
             readout_params: &[],
-            dry_or_upstream_adj: &dry,
+            dry_or_upstream_adj: &dry[..num_core],
         })
         .unwrap();
-    assert_eq!(mo_phi.primary_out.len(), 25 * (num_core / 2));
+    assert_eq!(mo_phi.primary_out.len(), 29 * (num_core / 2));
 
-    // Ultra D = 194 (<= 256) Ozaki split-64 0-ULP parity
+    // Ultra D = 226 (<= 256) Ozaki split-64 0-ULP parity
     let dim_ultra = SONA_V5_VARPRO_COLUMNS[3];
-    assert_eq!(dim_ultra, 194);
+    assert_eq!(dim_ultra, 226);
     let n_oz = 256_usize;
     let tc = 2_usize;
     let mut feats = vec![0.0_f32; dim_ultra * n_oz];
@@ -633,6 +695,6 @@ pub(crate) fn verify_readout_and_ultra_ozaki_parity(
         .unwrap();
     assert_eq!(
         s64_g.split64_words, s64_c.split64_words,
-        "Ultra D=194 Ozaki split-64 0-ULP mismatch ({label})"
+        "Ultra D=226 Ozaki split-64 0-ULP mismatch ({label})"
     );
 }

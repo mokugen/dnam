@@ -113,7 +113,7 @@ pub(crate) fn verify_unlocked_7atom_manifold_cpu_gpu_parity(
         "7-atom CELL_LM fwd parity {e_lf}/{p_lf} ({label})"
     );
 
-    let up_lm: Vec<[f32; 4]> = (0..num_strips * num_frames * 8)
+    let up_lm: Vec<[f32; 4]> = (0..num_strips * num_frames * 6)
         .map(|i| {
             let ph = (i as f32) * 0.047;
             [
@@ -146,8 +146,18 @@ pub(crate) fn verify_unlocked_7atom_manifold_cpu_gpu_parity(
             exit_state_adjs: None,
         })
         .unwrap();
-    let gl_c = reduce_tile_param_grads(&lm_ac.param_grads, num_strips, num_tiles, 16);
-    let gl_g = reduce_tile_param_grads(&lm_ag.param_grads, num_strips, num_tiles, 16);
+    let gl_c = reduce_tile_param_grads(
+        &lm_ac.param_grads,
+        num_strips,
+        num_tiles,
+        LM_PARAMS_VEC4_STRIDE,
+    );
+    let gl_g = reduce_tile_param_grads(
+        &lm_ag.param_grads,
+        num_strips,
+        num_tiles,
+        LM_PARAMS_VEC4_STRIDE,
+    );
     let (e_lg, p_lg) = max_vec4_err(&gl_c, &gl_g);
     assert!(
         e_lg <= 2.0e-4 * p_lg,

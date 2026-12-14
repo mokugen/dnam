@@ -1,7 +1,7 @@
-//! 7-Atom reduced-manifold single-tier parameter packing/unpacking (`W_ro`, `G_di`, and linear
-//! `T_sparse_ER` tap gains eliminated via `VarPro`), Krein–Cayley contractive `M_0..M_3`
-//! parameterization, and Block-Diagonal Empirical-Fisher preconditioned `L-BFGS` optimizer with
-//! wire-snapped Straight-Through Estimator (`STE`) polish (`ADR-0030`,
+//! 7-Atom Strip-Highway reduced-manifold single-tier parameter packing/unpacking (`W_ro`, `G_di`,
+//! and linear `1x` `T` reflection tap gains eliminated via `VarPro`), Krein–Cayley contractive
+//! `M_0..M_4` parameterization, and Block-Diagonal Empirical-Fisher preconditioned `L-BFGS`
+//! optimizer with wire-snapped Straight-Through Estimator (`STE`) polish (`ADR-0030`,
 //! `ref[train.pipeline.backbone-trajectory-opt]`, `ref[train.pipeline.joint-qat-monotone-and-stat]`).
 
 mod cayley_m;
@@ -23,7 +23,7 @@ pub struct TierParamMask {
     pub tier: Tier,
     /// `true` when model is stereo (`w_in_side`, `ms_couple`, and `stereo_link` unlocked).
     pub is_stereo: bool,
-    /// Include `Node 2` acoustic delta parameters (`T_dense` and `L_modal`) in this tier.
+    /// Include active continuous-lag `[16..64]` `1x` `T` reflection delays & HF damping poles in this tier.
     pub opt_acoustic: bool,
 }
 
@@ -179,18 +179,15 @@ mod tests {
         model.strips[0].stages_l[0].env_w_k = [0.9; 4];
         model.pooled_p.crossbar_op_gains[0] = 0.5;
         model.pooled_p.phasor_freq_hz[0] = 5.0;
-        model.t_sparse_er[0] = SparseErTapF64 {
+        model.t_reflections[0] = SparseErTapF64 {
             delay_samples_48k: 144.0,
             gain_l: 0.15,
             gain_r: -0.12,
             damp_log2_fc_hz: 11.5,
         };
         let mut grads = SonaV5EvalGrads::default();
-        grads.t_dense_l[0] = 0.05;
-        grads.t_dense_r[0] = -0.04;
-        grads.l_modal[0].log2_fc_hz = 0.01;
-        grads.l_modal[0].w_lp_l = 0.03;
-        grads.l_modal[0].w_lp_r = 0.02;
+        grads.t_reflections[0].delay_samples_48k = 0.02;
+        grads.t_reflections[0].damp_log2_fc_hz = -0.01;
 
         for is_stereo in [false, true] {
             let mask = TierParamMask {
@@ -206,14 +203,14 @@ mod tests {
                 x[k] = (x[k] + 0.01).clamp(lo[k], hi[k]);
             }
             let mut m2 = model.clone();
-            m2.strips[0].w_ro_lr = [[0.0; 24]; 2];
+            m2.strips[0].w_ro_lr = [[0.0; 28]; 2];
             m2.g_di_lr = [0.0; 2];
-            m2.t_sparse_er[0].gain_l = 0.0;
+            m2.t_reflections[0].gain_l = 0.0;
             unpack_tier_params(&mut m2, mask, &x);
             // Confirm W_ro, G_di, and ER tap gains are strictly excluded from reduced-manifold L-BFGS!
-            assert_eq!(m2.strips[0].w_ro_lr, [[0.0; 24]; 2]);
+            assert_eq!(m2.strips[0].w_ro_lr, [[0.0; 28]; 2]);
             assert_eq!(m2.g_di_lr, [0.0; 2]);
-            assert_eq!(m2.t_sparse_er[0].gain_l, 0.0);
+            assert_eq!(m2.t_reflections[0].gain_l, 0.0);
             // Confirm L_0 causal env_w_* == 0.0 invariant is strictly enforced!
             assert_eq!(m2.strips[0].stages_l[0].env_w_g, [0.0; 4]);
             assert_eq!(m2.strips[0].stages_l[0].env_w_k, [0.0; 4]);

@@ -1,17 +1,14 @@
 //! Closed-form `< 0.1 ms` Zone+ERB `f64` `uplo='U'` Cholesky projection of active unlocked
-//! linear `T_sparse_ER` reflection tap gains (`ADR-0030`, `ref[train.pipeline.nested-varpro-schur]`).
+//! linear `[16, 32, 48, 64]` `1x` `T` reflection tap gains (`ADR-0030`,
+//! `ref[train.pipeline.nested-varpro-schur]`).
 
-use dnam_kernels::{ER_SPARSE_RING_CAP, ER_SPARSE_RING_MASK};
 use dnam_vm::bin::{DNBN_FLAG_SINGLE_INPUT, DNBN_FLAG_STEREO_OUT, DNBN_FLAG_WET_POLARITY_INV};
 
 use crate::error::TrainError;
-use crate::solver::booster::tier_new_er_range;
+use crate::solver::booster::tier_new_t_refl_range;
 use crate::solver::eval::SonaV5EvalConfig;
-use crate::solver::eval::node2_bptt::{
-    Node2CabAndErStateF64, Node2Step1Params, ResolvedLModalF64, ResolvedSparseErTapF64,
-    step_node2_cab_and_er_forward,
-};
-use crate::solver::model::SonaV5ModelF64;
+use crate::solver::eval::t_refl_bptt::{TReflStateF64, step_t_refl_forward_f64};
+use crate::solver::model::{NUM_SPARSE_ER_TAPS_ULTRA, SonaV5ModelF64, SparseErTapF64};
 
 use super::super::basis::{
     SONA_V5_AUX_COL, SONA_V5_G_DI_COL, SonaV5BasisMatrix, pack_model_readout_weights,
@@ -21,32 +18,42 @@ use super::fast_proj::{
 };
 
 impl PreweightedVarProContext {
-    /// Solves unlocked active linear `T_sparse_ER` tap gains (`delay_samples_48k > 0.0` inside
-    /// `tier_new_er_range(eval_cfg.tier)`) in `< 0.1 ms` via closed-form Zone+ERB `f64` `uplo='U'`
-    /// Cholesky against the current `s_cab` trajectory.
+    /// Solves unlocked active linear `[16, 32, 48, 64]` `1x` `T` reflection tap gains
+    /// (`delay_samples_48k > 0.0` inside `tier_new_t_refl_range(eval_cfg.tier)`) in `< 0.1 ms`
+    /// via closed-form Zone+ERB `f64` `uplo='U'` Cholesky against the current `y_strips` trajectory.
     pub fn project_active_er_gains_uplo_u(
         &self,
         model: &mut SonaV5ModelF64,
         phi_1x: &SonaV5BasisMatrix,
         eval_cfg: &SonaV5EvalConfig,
     ) -> Result<bool, TrainError> {
+        if eval_cfg.t_refl_gain == 0.0 {
+            return Ok(false);
+        }
         let er_range = if self.unlock_from_col == 0 {
-            0..SonaV5ModelF64::tier_t_sparse_er_count(eval_cfg.tier)
+            0..SonaV5ModelF64::tier_t_refl_count(eval_cfg.tier)
         } else {
-            tier_new_er_range(eval_cfg.tier)
+            tier_new_t_refl_range(eval_cfg.tier)
         };
         let active_indices: Vec<usize> = er_range
             .clone()
-            .filter(|&r| model.t_sparse_er[r].delay_samples_48k > 0.0)
+            .filter(|&r| model.t_reflections[r].delay_samples_48k > 0.0)
             .collect();
         if active_indices.is_empty() {
             return Ok(false);
         }
 
         let n = self.num_frames.min(phi_1x.num_frames);
-        let s_cab = reconstruct_s_cab_trajectory(model, phi_1x, eval_cfg, n);
-        let (er_basis, base_l, base_r) =
-            extract_er_tap_basis(model, &s_cab, &er_range, &active_indices, eval_cfg, n);
+        let y_strips = reconstruct_y_strips_trajectory(model, phi_1x, eval_cfg, n);
+        let (er_basis, base_l, base_r) = extract_t_refl_tap_basis(
+            model,
+            phi_1x,
+            &y_strips,
+            &er_range,
+            &active_indices,
+            eval_cfg,
+            n,
+        );
 
         let er_w = weight_basis_columns(
             &er_basis,
@@ -92,144 +99,117 @@ impl PreweightedVarProContext {
             )?
         };
         for (k, &r) in active_indices.iter().enumerate() {
-            model.t_sparse_er[r].gain_l = gl[k].clamp(-2.0, 2.0);
-            model.t_sparse_er[r].gain_r = gr[k].clamp(-2.0, 2.0);
+            model.t_reflections[r].gain_l = gl[k].clamp(-2.0, 2.0);
+            model.t_reflections[r].gain_r = gr[k].clamp(-2.0, 2.0);
         }
         Ok(true)
     }
 }
 
-fn reconstruct_s_cab_trajectory(
+fn reconstruct_y_strips_trajectory(
     model: &SonaV5ModelF64,
     phi_1x: &SonaV5BasisMatrix,
     eval_cfg: &SonaV5EvalConfig,
     n: usize,
 ) -> Vec<[f64; 2]> {
-    let n_dense = SonaV5ModelF64::tier_t_dense_taps(eval_cfg.tier);
-    let n_modal = SonaV5ModelF64::tier_l_modal_count(eval_cfg.tier);
     let (wl, wr) = pack_model_readout_weights(model, eval_cfg.tier);
-
-    let mut s_core_l = vec![0.0_f64; n];
-    let mut s_core_r = vec![0.0_f64; n];
+    let mut y_strips = vec![[0.0_f64; 2]; n];
     for c in 0..phi_1x.dim {
         if c == SONA_V5_G_DI_COL || c == SONA_V5_AUX_COL {
             continue;
         }
         if wl[c] != 0.0 {
             let cl = phi_1x.col_l(c);
-            for i in 0..n {
-                s_core_l[i] += wl[c] * cl[i];
+            for (i, ys) in y_strips.iter_mut().enumerate().take(n) {
+                ys[0] += wl[c] * cl[i];
             }
         }
         if wr[c] != 0.0 {
             let cr = phi_1x.col_r(c);
-            for i in 0..n {
-                s_core_r[i] += wr[c] * cr[i];
+            for (i, ys) in y_strips.iter_mut().enumerate().take(n) {
+                ys[1] += wr[c] * cr[i];
             }
         }
     }
-    let u_pdc_l = phi_1x.col_l(SONA_V5_G_DI_COL);
-    let u_pdc_r = phi_1x.col_r(SONA_V5_G_DI_COL);
-    let l_modal: Vec<ResolvedLModalF64> = (0..n_modal)
-        .map(|i| ResolvedLModalF64::from_biquad(&model.l_modal[i], eval_cfg.sample_rate_hz))
-        .collect();
-    let s1_params = Node2Step1Params {
-        n_dense,
-        t_dense_l: &model.t_dense_l,
-        t_dense_r: &model.t_dense_r,
-        n_modal,
-        l_modal: &l_modal,
-        g_di_lr: [0.0, 0.0],
-        pdc_samples: 0,
-        mono_fast: false,
-    };
-    let mut n2_state = Node2CabAndErStateF64::default();
-    let mut s_cab = vec![[0.0_f64; 2]; n];
-    for t in 0..n {
-        let (cab, _, _) = step_node2_cab_and_er_forward(
-            &mut n2_state,
-            [s_core_l[t], s_core_r[t]],
-            [0.0, 0.0],
-            &s1_params,
-            &[],
-            false,
-        );
-        s_cab[t] = [
-            cab[0] + model.g_di_lr[0] * u_pdc_l[t],
-            cab[1] + model.g_di_lr[1] * u_pdc_r[t],
-        ];
-    }
-    s_cab
+    y_strips
 }
 
-fn extract_er_tap_basis(
+#[allow(clippy::too_many_arguments)]
+fn extract_t_refl_tap_basis(
     model: &SonaV5ModelF64,
-    s_cab: &[[f64; 2]],
+    phi_1x: &SonaV5BasisMatrix,
+    y_strips: &[[f64; 2]],
     er_range: &core::ops::Range<usize>,
     active_indices: &[usize],
     eval_cfg: &SonaV5EvalConfig,
     n: usize,
 ) -> (SonaV5BasisMatrix, Vec<f64>, Vec<f64>) {
-    let n_er = SonaV5ModelF64::tier_t_sparse_er_count(eval_cfg.tier);
     let polarity_sign = if (model.header_flags & DNBN_FLAG_WET_POLARITY_INV) != 0 {
         -1.0
     } else {
         1.0
     };
     let scale = polarity_sign * model.tier_gain_trim[eval_cfg.tier.index()].clamp(0.0625, 16.0);
-    let all_taps: Vec<ResolvedSparseErTapF64> = (0..n_er)
-        .map(|r| {
-            let mut unit = model.t_sparse_er[r];
-            if r >= er_range.start && r < er_range.end {
-                unit.gain_l = 1.0;
-                unit.gain_r = 1.0;
-            }
-            ResolvedSparseErTapF64::from_tap(&unit, eval_cfg.sample_rate_hz)
-        })
-        .collect();
+    let g_refl = eval_cfg.t_refl_gain;
+    let sr = eval_cfg.sample_rate_hz.max(44_100.0);
 
-    let m_er = active_indices.len();
+    // 1. Base contribution: y_strips + G_di * u_pdc + locked prefix reflections (< er_range.start).
+    let u_pdc_l = phi_1x.col_l(SONA_V5_G_DI_COL);
+    let u_pdc_r = phi_1x.col_r(SONA_V5_G_DI_COL);
     let mut base_l = vec![0.0_f64; n];
     let mut base_r = vec![0.0_f64; n];
+    let mut locked_st = TReflStateF64::default();
+    let n_locked = er_range.start.min(NUM_SPARSE_ER_TAPS_ULTRA);
+    for t in 0..n {
+        let locked_acc = if n_locked > 0 {
+            step_t_refl_forward_f64(
+                &model.t_reflections[..],
+                n_locked,
+                sr,
+                [0.0, 0.0],
+                0,
+                y_strips[t],
+                &mut locked_st,
+            )
+            .1
+        } else {
+            [0.0, 0.0]
+        };
+        base_l[t] =
+            scale * (y_strips[t][0] + model.g_di_lr[0] * u_pdc_l[t] + g_refl * locked_acc[0]);
+        base_r[t] =
+            scale * (y_strips[t][1] + model.g_di_lr[1] * u_pdc_r[t] + g_refl * locked_acc[1]);
+    }
+
+    // 2. Per-tap Catmull-Rom + 1-pole damped reflection column for each unlocked active tap.
+    let m_er = active_indices.len();
     let mut cols_l = vec![0.0_f64; m_er * n];
     let mut cols_r = vec![0.0_f64; m_er * n];
-    let mut ring = vec![[0.0_f64; 2]; ER_SPARSE_RING_CAP];
-    let mut damp = vec![[0.0_f64; 2]; n_er];
-    let mut pos = 0_usize;
+    let mut unit_taps = [SparseErTapF64::default(); NUM_SPARSE_ER_TAPS_ULTRA];
+    let mut tap_st = TReflStateF64::default();
 
-    for t in 0..n {
-        ring[pos] = s_cab[t];
-        let mut locked_acc = [0.0_f64; 2];
-        for (r, tap) in all_taps.iter().enumerate() {
-            if !tap.active {
-                continue;
-            }
-            let x0 = ring[pos.wrapping_sub(tap.d_int) & ER_SPARSE_RING_MASK];
-            let x1 = ring[pos.wrapping_sub(tap.d_int + 1) & ER_SPARSE_RING_MASK];
-            let one_m_f = 1.0 - tap.frac;
-            let one_m_p = 1.0 - tap.damp_p;
-            let mut y = [0.0_f64; 2];
-            for ch in 0..2 {
-                let raw = one_m_f * x0[ch] + tap.frac * x1[ch];
-                y[ch] = if tap.has_damp {
-                    let ny = one_m_p * raw + tap.damp_p * damp[r][ch];
-                    damp[r][ch] = ny;
-                    ny
-                } else {
-                    raw
-                };
-            }
-            if r < er_range.start {
-                locked_acc[0] += tap.gain[0] * y[0];
-                locked_acc[1] += tap.gain[1] * y[1];
-            } else if let Some(k) = active_indices.iter().position(|&idx| idx == r) {
-                cols_l[k * n + t] = scale * y[0];
-                cols_r[k * n + t] = scale * y[1];
-            }
+    for (k, &r) in active_indices.iter().enumerate() {
+        unit_taps[0] = SparseErTapF64 {
+            delay_samples_48k: model.t_reflections[r].delay_samples_48k,
+            gain_l: 1.0,
+            gain_r: 1.0,
+            damp_log2_fc_hz: model.t_reflections[r].damp_log2_fc_hz,
+        };
+        tap_st.y_strips_ring_l.fill(0.0);
+        tap_st.y_strips_ring_r.fill(0.0);
+        tap_st.y_strips_pos = 0;
+        tap_st.damp_state_l[0] = 0.0;
+        tap_st.damp_state_r[0] = 0.0;
+
+        let cl = &mut cols_l[k * n..(k + 1) * n];
+        let cr = &mut cols_r[k * n..(k + 1) * n];
+        let eff = scale * g_refl;
+        for (t, &ys) in y_strips.iter().enumerate().take(n) {
+            let (_, acc) =
+                step_t_refl_forward_f64(&unit_taps, 1, sr, [0.0, 0.0], 0, ys, &mut tap_st);
+            cl[t] = eff * acc[0];
+            cr[t] = eff * acc[1];
         }
-        pos = (pos + 1) & ER_SPARSE_RING_MASK;
-        base_l[t] = scale * (eval_cfg.tank_dry_mix * s_cab[t][0] + locked_acc[0]);
-        base_r[t] = scale * (eval_cfg.tank_dry_mix * s_cab[t][1] + locked_acc[1]);
     }
 
     (
@@ -252,6 +232,7 @@ mod tests {
 
     use dnam_vm::Tier;
 
+    use crate::solver::booster::set_strip_unity_passthrough_with_gain;
     use crate::solver::eval::eval_v5_model_forward;
     use crate::solver::model::{SparseErTapF64, StereoTrainingPairs};
     use crate::solver::varpro::extract_v5_basis_matrix_1x;
@@ -271,14 +252,15 @@ mod tests {
         let mut ref_m = SonaV5ModelF64::new(sr);
         ref_m.oversample_factor = 1;
         ref_m.header_flags = DNBN_FLAG_STEREO_OUT;
-        ref_m.g_di_lr = [0.8, 0.75];
-        ref_m.t_sparse_er[0] = SparseErTapF64 {
-            delay_samples_48k: 48.0,
+        set_strip_unity_passthrough_with_gain(&mut ref_m.strips[0], [0.8, 0.75]);
+        ref_m.g_di_lr = [0.1, -0.08];
+        ref_m.t_reflections[0] = SparseErTapF64 {
+            delay_samples_48k: 48.375,
             gain_l: 0.35,
             gain_r: -0.28,
             damp_log2_fc_hz: 11.5,
         };
-        ref_m.t_sparse_er[1] = SparseErTapF64 {
+        ref_m.t_reflections[1] = SparseErTapF64 {
             delay_samples_48k: 96.5,
             gain_l: -0.22,
             gain_r: 0.19,
@@ -307,18 +289,18 @@ mod tests {
         .unwrap();
 
         let mut fit_m = ref_m.clone();
-        fit_m.t_sparse_er[0].gain_l = 0.0;
-        fit_m.t_sparse_er[0].gain_r = 0.0;
-        fit_m.t_sparse_er[1].gain_l = 0.0;
-        fit_m.t_sparse_er[1].gain_r = 0.0;
+        fit_m.t_reflections[0].gain_l = 0.0;
+        fit_m.t_reflections[0].gain_r = 0.0;
+        fit_m.t_reflections[1].gain_l = 0.0;
+        fit_m.t_reflections[1].gain_r = 0.0;
         let phi = extract_v5_basis_matrix_1x(&fit_m, &in_l, &in_r, &eval_cfg).unwrap();
         assert!(
             ctx.project_active_er_gains_uplo_u(&mut fit_m, &phi, &eval_cfg)
                 .unwrap()
         );
-        assert!((fit_m.t_sparse_er[0].gain_l - 0.35).abs() < 1.0e-4);
-        assert!((fit_m.t_sparse_er[0].gain_r + 0.28).abs() < 1.0e-4);
-        assert!((fit_m.t_sparse_er[1].gain_l + 0.22).abs() < 1.0e-4);
-        assert!((fit_m.t_sparse_er[1].gain_r - 0.19).abs() < 1.0e-4);
+        assert!((fit_m.t_reflections[0].gain_l - 0.35).abs() < 1.0e-4);
+        assert!((fit_m.t_reflections[0].gain_r + 0.28).abs() < 1.0e-4);
+        assert!((fit_m.t_reflections[1].gain_l + 0.22).abs() < 1.0e-4);
+        assert!((fit_m.t_reflections[1].gain_r - 0.19).abs() < 1.0e-4);
     }
 }

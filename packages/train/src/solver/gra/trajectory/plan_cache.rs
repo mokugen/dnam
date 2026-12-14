@@ -7,7 +7,7 @@ use dnam_vm::control::gra::GRA_OUT_DELTA_DIM;
 
 use crate::solver::eval::chunked::ResolvedEvalPlan;
 use crate::solver::eval::{
-    LModalBiquadGradsF64, PooledPGradsF64, SonaV5EvalConfig, SonaV5EvalGrads, SonaV5EvalState,
+    D0FrontGradsF64, PooledPGradsF64, SonaV5EvalConfig, SonaV5EvalGrads, SonaV5EvalState,
     SonaV5StripGradsF64, SparseErTapGradsF64,
 };
 use crate::solver::model::SonaV5ModelF64;
@@ -34,31 +34,23 @@ pub(super) fn sentinel_pair_for_equality(inputs_equal: bool) -> (&'static [f64],
 
 pub(super) fn reset_eval_grads_for_tier(g: &mut SonaV5EvalGrads, tier: dnam_vm::Tier) {
     let n_strips = SonaV5ModelF64::tier_strip_count(tier);
-    let n_dense = SonaV5ModelF64::tier_t_dense_taps(tier);
-    let n_modal = SonaV5ModelF64::tier_l_modal_count(tier);
-    let n_er = SonaV5ModelF64::tier_t_sparse_er_count(tier);
+    let n_refl = SonaV5ModelF64::tier_t_refl_count(tier);
     let n_quads = SonaV5ModelF64::tier_transport_quad_count(tier);
     g.strips[..n_strips].fill(SonaV5StripGradsF64::zero());
-    g.t_dense_l[..n_dense].fill(0.0);
-    g.t_dense_r[..n_dense].fill(0.0);
-    g.l_modal[..n_modal].fill(LModalBiquadGradsF64::default());
-    g.t_sparse_er[..n_er].fill(SparseErTapGradsF64::default());
+    g.t_reflections[..n_refl].fill(SparseErTapGradsF64::default());
     g.transport_quads[..n_quads].fill(OpTQuadAdjointGrads::default());
     g.g_di_lr = [0.0; 2];
     g.tier_gain_trim = 0.0;
     g.pooled_p = PooledPGradsF64::default();
+    g.d0_front = D0FrontGradsF64::default();
     g.d_op_t_gain = 0.0;
-    g.d_node0_ret_lr = [0.0; 2];
     g.d_opt_to_lr = [[0.0; 2]; 16];
-    g.d_node1_send_lr = [0.0; 2];
-    g.d_node1_ret_lr = [0.0; 2];
-    g.d_node1_fb_gain = 0.0;
-    g.d_node1_tau_fb_48k = 0.0;
+    g.d_quad_uin_send = 0.0;
     g.d_pooled_q = OpNPreGrads::default();
     g.d_q_zoh_rate_hz = 0.0;
-    g.d_q_node0_mix = 0.0;
-    g.d_q_node2_mix = 0.0;
-    g.d_tank_dry_mix = 0.0;
+    g.d_q_pre_mix = 0.0;
+    g.d_q_post_mix = 0.0;
+    g.d_t_refl_gain = 0.0;
     g.d_wet_scale = 0.0;
     g.d_slot31_lr = [0.0; 2];
 }
@@ -69,7 +61,7 @@ pub(super) fn reset_eval_grads_for_tier(g: &mut SonaV5EvalGrads, tier: dnam_vm::
 struct ResolvedPlanKey {
     phasor_freq_bits: [u64; 4],
     pooled_q_bits: [u64; 3],
-    l_modal_ctrl_bits: [u64; 2],
+    d0_makeup_bits: u64,
     mono_flags: u8,
 }
 
@@ -79,22 +71,10 @@ impl ResolvedPlanKey {
         base_model: &SonaV5ModelF64,
         eff_model: &SonaV5ModelF64,
         eff_cfg: &SonaV5EvalConfig,
-        gra_81: &[f64; GRA_OUT_DELTA_DIM],
+        _gra_81: &[f64; GRA_OUT_DELTA_DIM],
     ) -> Self {
-        let n_modal = SonaV5ModelF64::tier_l_modal_count(eff_cfg.tier);
-        let has_active_modal = base_model.l_modal[..n_modal].iter().any(|m| {
-            m.b_gamma != 0.0
-                && (m.w_lp_l != 0.0 || m.w_lp_r != 0.0 || m.w_bp_l != 0.0 || m.w_bp_r != 0.0)
-        });
-        let l_modal_ctrl_bits = if has_active_modal {
-            [
-                gra_81[10].clamp(-4.0, 4.0).to_bits(),
-                gra_81[11].clamp(-0.8, 2.0).to_bits(),
-            ]
-        } else {
-            [0, 0]
-        };
-        let has_active_q = eff_model.pooled_q.node0_mix > 0.0 || eff_model.pooled_q.node2_mix > 0.0;
+        let d0_makeup_bits = eff_model.temporal_route.sense_vca_params[4].to_bits();
+        let has_active_q = eff_model.pooled_q.pre_mix > 0.0 || eff_model.pooled_q.post_mix > 0.0;
         let pooled_q_bits = if has_active_q {
             [
                 eff_model.pooled_q.gamma_bc.to_bits(),
@@ -120,7 +100,7 @@ impl ResolvedPlanKey {
         Self {
             phasor_freq_bits,
             pooled_q_bits,
-            l_modal_ctrl_bits,
+            d0_makeup_bits,
             mono_flags: slot31_sym | (mono_eligible << 1),
         }
     }

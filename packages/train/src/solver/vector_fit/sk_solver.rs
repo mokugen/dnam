@@ -5,10 +5,15 @@
 
 use core::f64::consts::PI;
 
-use dnam_kernels::{L_MODAL_MAX_K, L_MODAL_MIN_K};
-
 use crate::linalg::cholesky::solve_uplo_u_cholesky;
 use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
+
+/// Minimum admissible TPT-SVF modal damping `k = 1 / Q` (`Q <= 100.0`).
+pub const L_MODAL_MIN_K: f32 = 0.01;
+/// Maximum admissible TPT-SVF modal damping `k = 1 / Q` (`Q >= 0.25`).
+pub const L_MODAL_MAX_K: f32 = 4.0;
+
+const _: () = assert!(L_MODAL_MIN_K > 0.0 && L_MODAL_MIN_K < L_MODAL_MAX_K);
 
 /// Relocated passive bilinear-domain biquad pole `(log2_fc_hz, k)` ready for `L_modal`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -145,19 +150,33 @@ pub(super) fn relocate_poles_vector_fitting_warm(
             .collect();
     }
 
-    // Subsample uniformly along the ERB axis to at most 256 bins during iterative pole relocation
-    // so 3 iterations stay well under ~0.7 ms, while residue + FIR solves use all 2,048 ERB bins.
-    let stride = (n_all / 256).max(1);
-    let mut omegas = Vec::with_capacity(n_all.div_ceil(stride));
-    let mut h_sub = Vec::with_capacity(n_all.div_ceil(stride));
-    let mut w_sub = Vec::with_capacity(n_all.div_ceil(stride));
-    let mut idx = 0_usize;
-    while idx < n_all {
+    // Filter strictly to excited bins (`weights > 1e-9`) so zeroed unexcited stopband bins
+    // (e.g. `> 18 kHz` on bandlimited stimuli) never inject a fake step discontinuity at the
+    // passband edge, then subsample uniformly along the active ERB support to <= 256 bins.
+    let active_indices: Vec<usize> = (0..n_all).filter(|&i| weights[i] > 1.0e-9).collect();
+    if active_indices.len() < 4 {
+        return init_starting_poles(freqs_hz, m, sample_rate_hz)
+            .into_iter()
+            .map(|p| p.to_modal_pole(sample_rate_hz))
+            .collect();
+    }
+    let active_f_bounds = [
+        freqs_hz[active_indices[0]],
+        freqs_hz[*active_indices.last().expect("len >= 4")],
+    ];
+    let n_act = active_indices.len();
+    let stride = (n_act / 256).max(1);
+    let mut omegas = Vec::with_capacity(n_act.div_ceil(stride));
+    let mut h_sub = Vec::with_capacity(n_act.div_ceil(stride));
+    let mut w_sub = Vec::with_capacity(n_act.div_ceil(stride));
+    let mut a_pos = 0_usize;
+    while a_pos < n_act {
+        let idx = active_indices[a_pos];
         let f = freqs_hz[idx].clamp(10.0, 0.48 * sample_rate_hz);
         omegas.push((PI * f / sample_rate_hz).tan());
         h_sub.push(h_target[idx]);
-        w_sub.push(weights[idx].max(1.0e-6).sqrt());
-        idx += stride;
+        w_sub.push(weights[idx].sqrt());
+        a_pos += stride;
     }
     let n_sub = omegas.len();
     let n_poles = 2 * m;
@@ -174,7 +193,7 @@ pub(super) fn relocate_poles_vector_fitting_warm(
             .iter()
             .map(|p| SPlanePair::from_fc_k(2.0_f64.powf(p.log2_fc_hz), p.k, sample_rate_hz))
             .collect(),
-        _ => init_starting_poles(freqs_hz, m, sample_rate_hz),
+        _ => init_starting_poles(&active_f_bounds, m, sample_rate_hz),
     };
     let iters = num_iters.clamp(1, 6);
 

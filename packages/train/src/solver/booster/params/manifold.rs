@@ -1,28 +1,28 @@
-//! 7-Atom reduced-manifold single-tier parameter packing, unpacking, and exact analytical
-//! chain-rule gradient pullback (`ADR-0030`, `ref[train.pipeline.backbone-trajectory-opt]`,
+//! 7-Atom Strip-Highway reduced-manifold single-tier parameter packing, unpacking, and exact
+//! analytical chain-rule gradient pullback (`ADR-0030`, `ref[train.pipeline.backbone-trajectory-opt]`,
 //! `ref[train.pipeline.joint-qat-monotone-and-stat]`).
 //!
-//! Eliminates all `48` collinear linear `W_ro` floats per strip, `G_di`, and linear `T_sparse_ER`
-//! tap gains from first-order `L-BFGS` coordinates (projected in `< 0.5 ms` closed form by
-//! `PreweightedVarProContext`), while unlocking:
-//! - Krein–Cayley contractive `M_0..M_3` (`||M_c||_2 <= 1`, `M_c(0) = I_4`) + `ms_couple_c`,
-//! - Full bidirectional dynamic `D_0..D_3` (`log tau_att`, `log tau_rel`, `beta_rect`,
-//!   `beta_signed`, `stereo_link`, `log vca_threshold`, `log vca_knee`, `vca_l_scale`,
-//!   `vca_slope`, `vca_b_makeup`, `b_dyn`, and `w_p`),
-//! - Causal `L_1..L_3` LTV couplings `(env_w_g, env_w_k, p_w_g)` (preserving `L_0.env_w_* == 0.0`).
+//! Eliminates all `56` collinear linear `W_ro` floats per strip, `G_di`, and linear `1x` `T`
+//! reflection tap gains from first-order `L-BFGS` coordinates (projected in `< 0.5 ms` closed form
+//! by `PreweightedVarProContext`), while unlocking:
+//! - Causal 3-source Strip-Highway M/S ingress (`w_in_*`, `w_hwy_*` on `s >= 1`, tier-causal `w_vt_*`),
+//! - Coupled `[L_0..L_5]` (`L_0..L_4` 3-tap folded tone + causal `L_1..L_5` LTV couplings),
+//! - Krein–Cayley contractive `M_0..M_4` (`||M_c||_2 <= 1`) + `ms_couple_c`,
+//! - Bidirectional dynamic `D_0..D_3` and algebraic waveshaper `S_0..S_3`,
+//! - Continuous-lag `[16..64]` `1x` `T` reflection delays (`delay_samples_48k`) & HF damping poles.
 
 use dnam_kernels::{
-    L_MODAL_MAX_K, L_MODAL_MIN_K, MAX_DYN_D_B_DYN, MAX_DYN_D_BETA, MAX_DYN_D_W_P,
-    MAX_LTV_OCT_WEIGHT, MAX_LTV_TPT_K_BASE, MAX_LTV_TPT_W_K, MAX_MIX_M_MS_COUPLE,
-    MAX_SHAPE_S_DRIVE, MAX_SHAPE_S_G_EVEN, SONA_V5_CELLS_PER_STRIP, SONA_V5_STAGES_L,
+    MAX_DYN_D_B_DYN, MAX_DYN_D_BETA, MAX_DYN_D_W_P, MAX_LTV_OCT_WEIGHT, MAX_LTV_TPT_K_BASE,
+    MAX_LTV_TPT_W_K, MAX_MIX_M_MS_COUPLE, MAX_SHAPE_S_DRIVE, MAX_SHAPE_S_G_EVEN,
+    SONA_V5_CELLS_PER_STRIP, SONA_V5_STAGES_L, SONA_V5_STAGES_M,
 };
+use dnam_vm::Tier;
 
 use crate::solver::eval::{PooledPParamsF64, SonaV5EvalGrads};
 use crate::solver::model::{MAX_LOG2_FC_HZ, MIN_LOG2_FC_HZ, SonaV5ModelF64, StripDStageF64};
+use crate::solver::pooled::op_t_quad::is_op_t_quad_active;
 
-use super::super::wire_snap::{
-    tier_new_l_modal_range, tier_new_strip_range, tier_new_t_dense_range,
-};
+use super::super::wire_snap::{tier_new_strip_range, tier_new_t_refl_range};
 use super::TierParamMask;
 use super::cayley_m::{
     KREIN_CAYLEY_M4_DIM, decode_contractive_m4, encode_contractive_m4,
@@ -40,6 +40,10 @@ const THETA_LIN_SHIFT: f64 = 1.0e-3;
 const THETA_LIN_MAX: f64 = 8.0;
 const C_KNEE_MIN: f64 = 1.0e-3;
 const C_KNEE_MAX: f64 = 16.0;
+const T_REFL_OPT_MIN_DELAY_48K: f64 = 1.5;
+const T_REFL_OPT_MAX_DELAY_48K: f64 = 4_094.0;
+const T_REFL_OPT_MIN_DAMP_LOG2: f64 = 4.0;
+const T_REFL_OPT_MAX_DAMP_LOG2: f64 = 17.5;
 
 #[inline]
 fn model_has_active_pooled_p(model: &SonaV5ModelF64) -> bool {
@@ -49,6 +53,21 @@ fn model_has_active_pooled_p(model: &SonaV5ModelF64) -> bool {
         usize::from(model.oversample_factor.max(1)),
     )
     .active
+}
+
+#[inline]
+fn model_has_active_vt_for_tier(model: &SonaV5ModelF64, tier: Tier) -> bool {
+    if model.pooled_p.crossbar_op_gains[1].abs() <= 1.0e-12 {
+        return false;
+    }
+    let max_q = SonaV5ModelF64::tier_transport_quad_count(tier);
+    (0..max_q).any(|q| {
+        is_op_t_quad_active(&model.transport_quads[q])
+            && (0..4).any(|k| {
+                let w = model.temporal_route.opt_to_lr[q * 4 + k];
+                w[0].abs() > 1.0e-12 || w[1].abs() > 1.0e-12
+            })
+    })
 }
 
 #[inline]
@@ -167,14 +186,15 @@ impl ParamPacker {
 }
 
 /// Packs active single-tier reduced-manifold parameters (`theta_red`) and outer box bounds
-/// `(lo, hi)` from `model`, excluding `[W_ro, G_di]` and linear `T_sparse_ER` tap gains.
+/// `(lo, hi)` from `model`, excluding `[W_ro, G_di]` and linear `1x` `T` reflection tap gains.
 #[must_use]
 pub fn pack_tier_params(
     model: &SonaV5ModelF64,
     mask: TierParamMask,
 ) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     let has_p = model_has_active_pooled_p(model);
-    let mut p = ParamPacker::with_capacity(512);
+    let has_vt = model_has_active_vt_for_tier(model, mask.tier);
+    let mut p = ParamPacker::with_capacity(640);
 
     let max_k = f64::from(MAX_LTV_TPT_K_BASE);
     let max_oct = f64::from(MAX_LTV_OCT_WEIGHT);
@@ -196,30 +216,50 @@ pub fn pack_tier_params(
                 p.push_tanh(st.w_in_side[l], -4.0, 4.0);
             }
         }
+        if s > 0 {
+            for l in 0..4 {
+                p.push_tanh(st.w_hwy_mid[l], -4.0, 4.0);
+            }
+            if mask.is_stereo {
+                for l in 0..4 {
+                    p.push_tanh(st.w_hwy_side[l], -4.0, 4.0);
+                }
+            }
+        }
+        if has_vt {
+            for l in 0..4 {
+                p.push_tanh(st.w_vt_mid[l], -4.0, 4.0);
+            }
+            if mask.is_stereo {
+                for l in 0..4 {
+                    p.push_tanh(st.w_vt_side[l], -4.0, 4.0);
+                }
+            }
+        }
         for i in 0..SONA_V5_STAGES_L {
             for l in 0..4 {
                 p.push_tanh(st.stages_l[i].log2_fc_hz[l], MIN_LOG2_FC_HZ, MAX_LOG2_FC_HZ);
                 p.push_tanh(st.stages_l[i].k[l], 0.05, max_k);
             }
-            if i < SONA_V5_CELLS_PER_STRIP {
+            if i < SONA_V5_STAGES_M {
                 for l in 0..4 {
                     p.push_tanh(st.stages_l[i].c_u[l], -4.0, 4.0);
                     p.push_tanh(st.stages_l[i].c_lp[l], -4.0, 4.0);
                     p.push_tanh(st.stages_l[i].c_bp[l], -4.0, 4.0);
                 }
-                if i > 0 {
-                    for l in 0..4 {
-                        p.push_tanh(st.stages_l[i].env_w_g[l], -max_oct, max_oct);
-                        p.push_lin(st.stages_l[i].env_w_k[l], 0.0, max_wk);
-                        if has_p {
-                            p.push_tanh(st.stages_l[i].p_w_g[l], -max_oct, max_oct);
-                        }
+            }
+            if i > 0 {
+                for l in 0..4 {
+                    p.push_tanh(st.stages_l[i].env_w_g[l], -max_oct, max_oct);
+                    p.push_lin(st.stages_l[i].env_w_k[l], 0.0, max_wk);
+                    if has_p {
+                        p.push_tanh(st.stages_l[i].p_w_g[l], -max_oct, max_oct);
                     }
                 }
             }
         }
-        for c in 0..SONA_V5_CELLS_PER_STRIP {
-            let u_m = encode_contractive_m4(&st.stages_m[c].cols);
+        for m in 0..SONA_V5_STAGES_M {
+            let u_m = encode_contractive_m4(&st.stages_m[m].cols);
             for (k, &uk) in u_m.iter().enumerate() {
                 if is_krein_cayley_chol_diag_slot(k) {
                     let (u_d, lo_d, hi_d) =
@@ -232,9 +272,10 @@ pub fn pack_tier_params(
                 }
             }
             if mask.is_stereo {
-                p.push_lin(st.stages_m[c].ms_couple, 0.0, max_ms);
+                p.push_lin(st.stages_m[m].ms_couple, 0.0, max_ms);
             }
-
+        }
+        for c in 0..SONA_V5_CELLS_PER_STRIP {
             let ds = &st.stages_d[c];
             for l in 0..4 {
                 let rate = if lane_uses_tau_rel(ds, l) {
@@ -275,21 +316,21 @@ pub fn pack_tier_params(
     }
 
     if mask.opt_acoustic {
-        for k in tier_new_t_dense_range(mask.tier) {
-            p.push_lin(model.t_dense_l[k], -2.0, 2.0);
-            if mask.is_stereo {
-                p.push_lin(model.t_dense_r[k], -2.0, 2.0);
-            }
-        }
-        for m in tier_new_l_modal_range(mask.tier) {
-            let b = &model.l_modal[m];
-            p.push_tanh(b.log2_fc_hz, MIN_LOG2_FC_HZ, MAX_LOG2_FC_HZ);
-            p.push_tanh(b.k, f64::from(L_MODAL_MIN_K), f64::from(L_MODAL_MAX_K));
-            p.push_lin(b.w_lp_l, -8.0, 8.0);
-            p.push_lin(b.w_bp_l, -8.0, 8.0);
-            if mask.is_stereo {
-                p.push_lin(b.w_lp_r, -8.0, 8.0);
-                p.push_lin(b.w_bp_r, -8.0, 8.0);
+        for r in tier_new_t_refl_range(mask.tier) {
+            let tap = &model.t_reflections[r];
+            if tap.delay_samples_48k > 0.0 {
+                p.push_lin(
+                    tap.delay_samples_48k,
+                    T_REFL_OPT_MIN_DELAY_48K,
+                    T_REFL_OPT_MAX_DELAY_48K,
+                );
+                if tap.damp_log2_fc_hz > 0.0 {
+                    p.push_tanh(
+                        tap.damp_log2_fc_hz,
+                        T_REFL_OPT_MIN_DAMP_LOG2,
+                        T_REFL_OPT_MAX_DAMP_LOG2,
+                    );
+                }
             }
         }
     }
@@ -298,9 +339,10 @@ pub fn pack_tier_params(
 }
 
 /// Unpacks reduced-manifold vector `x` back into `model` (touching strictly `mask.tier`'s owned
-/// reduced-manifold parameters while leaving `[W_ro, G_di]` and `T_sparse_ER` gains to `VarPro`).
+/// reduced-manifold parameters while leaving `[W_ro, G_di]` and `T_refl` gains to `VarPro`).
 pub fn unpack_tier_params(model: &mut SonaV5ModelF64, mask: TierParamMask, x: &[f64]) {
     let has_p = model_has_active_pooled_p(model);
+    let has_vt = model_has_active_vt_for_tier(model, mask.tier);
     let mut idx = 0_usize;
     let mut next = || {
         let v = x[idx];
@@ -330,37 +372,68 @@ pub fn unpack_tier_params(model: &mut SonaV5ModelF64, mask: TierParamMask, x: &[
         } else {
             st.w_in_side = [0.0; 4];
         }
+        if s > 0 {
+            for l in 0..4 {
+                st.w_hwy_mid[l] = decode_tanh_box_and_deriv(next(), -4.0, 4.0).0;
+            }
+            if mask.is_stereo {
+                for l in 0..4 {
+                    st.w_hwy_side[l] = decode_tanh_box_and_deriv(next(), -4.0, 4.0).0;
+                }
+            } else {
+                st.w_hwy_side = [0.0; 4];
+            }
+        } else {
+            st.w_hwy_mid = [0.0; 4];
+            st.w_hwy_side = [0.0; 4];
+        }
+        if has_vt {
+            for l in 0..4 {
+                st.w_vt_mid[l] = decode_tanh_box_and_deriv(next(), -4.0, 4.0).0;
+            }
+            if mask.is_stereo {
+                for l in 0..4 {
+                    st.w_vt_side[l] = decode_tanh_box_and_deriv(next(), -4.0, 4.0).0;
+                }
+            } else {
+                st.w_vt_side = [0.0; 4];
+            }
+        } else {
+            st.w_vt_mid = [0.0; 4];
+            st.w_vt_side = [0.0; 4];
+        }
+
         for i in 0..SONA_V5_STAGES_L {
             for l in 0..4 {
                 st.stages_l[i].log2_fc_hz[l] =
                     decode_tanh_box_and_deriv(next(), MIN_LOG2_FC_HZ, MAX_LOG2_FC_HZ).0;
                 st.stages_l[i].k[l] = decode_tanh_box_and_deriv(next(), 0.05, max_k).0;
             }
-            if i < SONA_V5_CELLS_PER_STRIP {
+            if i < SONA_V5_STAGES_M {
                 for l in 0..4 {
                     st.stages_l[i].c_u[l] = decode_tanh_box_and_deriv(next(), -4.0, 4.0).0;
                     st.stages_l[i].c_lp[l] = decode_tanh_box_and_deriv(next(), -4.0, 4.0).0;
                     st.stages_l[i].c_bp[l] = decode_tanh_box_and_deriv(next(), -4.0, 4.0).0;
                 }
-                if i == 0 {
-                    st.stages_l[0].env_w_g = [0.0; 4];
-                    st.stages_l[0].env_w_k = [0.0; 4];
-                } else {
-                    for l in 0..4 {
-                        st.stages_l[i].env_w_g[l] =
+            }
+            if i == 0 {
+                st.stages_l[0].env_w_g = [0.0; 4];
+                st.stages_l[0].env_w_k = [0.0; 4];
+            } else {
+                for l in 0..4 {
+                    st.stages_l[i].env_w_g[l] =
+                        decode_tanh_box_and_deriv(next(), -max_oct, max_oct).0;
+                    st.stages_l[i].env_w_k[l] = next().clamp(0.0, max_wk);
+                    if has_p {
+                        st.stages_l[i].p_w_g[l] =
                             decode_tanh_box_and_deriv(next(), -max_oct, max_oct).0;
-                        st.stages_l[i].env_w_k[l] = next().clamp(0.0, max_wk);
-                        if has_p {
-                            st.stages_l[i].p_w_g[l] =
-                                decode_tanh_box_and_deriv(next(), -max_oct, max_oct).0;
-                        } else {
-                            st.stages_l[i].p_w_g[l] = 0.0;
-                        }
+                    } else {
+                        st.stages_l[i].p_w_g[l] = 0.0;
                     }
                 }
             }
         }
-        for c in 0..SONA_V5_CELLS_PER_STRIP {
+        for m in 0..SONA_V5_STAGES_M {
             let mut u_m = [0.0_f64; KREIN_CAYLEY_M4_DIM];
             for (k, slot) in u_m.iter_mut().enumerate() {
                 *slot = if is_krein_cayley_chol_diag_slot(k) {
@@ -372,13 +445,14 @@ pub fn unpack_tier_params(model: &mut SonaV5ModelF64, mask: TierParamMask, x: &[
                     next().clamp(-M_CAYLEY_CHOL_OFFDIAG_MAX, M_CAYLEY_CHOL_OFFDIAG_MAX)
                 };
             }
-            st.stages_m[c].cols = decode_contractive_m4(&u_m);
-            st.stages_m[c].ms_couple = if mask.is_stereo {
+            st.stages_m[m].cols = decode_contractive_m4(&u_m);
+            st.stages_m[m].ms_couple = if mask.is_stereo {
                 next().clamp(0.0, max_ms)
             } else {
                 0.0
             };
-
+        }
+        for c in 0..SONA_V5_CELLS_PER_STRIP {
             let ds = &mut st.stages_d[c];
             for l in 0..4 {
                 let use_rel = lane_uses_tau_rel(ds, l);
@@ -422,31 +496,19 @@ pub fn unpack_tier_params(model: &mut SonaV5ModelF64, mask: TierParamMask, x: &[
     }
 
     if mask.opt_acoustic {
-        for k in tier_new_t_dense_range(mask.tier) {
-            model.t_dense_l[k] = next().clamp(-2.0, 2.0);
-            model.t_dense_r[k] = if mask.is_stereo {
-                next().clamp(-2.0, 2.0)
-            } else {
-                model.t_dense_l[k]
-            };
-        }
-        for m in tier_new_l_modal_range(mask.tier) {
-            let b = &mut model.l_modal[m];
-            b.log2_fc_hz = decode_tanh_box_and_deriv(next(), MIN_LOG2_FC_HZ, MAX_LOG2_FC_HZ).0;
-            b.k = decode_tanh_box_and_deriv(
-                next(),
-                f64::from(L_MODAL_MIN_K),
-                f64::from(L_MODAL_MAX_K),
-            )
-            .0;
-            b.w_lp_l = next().clamp(-8.0, 8.0);
-            b.w_bp_l = next().clamp(-8.0, 8.0);
-            if mask.is_stereo {
-                b.w_lp_r = next().clamp(-8.0, 8.0);
-                b.w_bp_r = next().clamp(-8.0, 8.0);
-            } else {
-                b.w_lp_r = b.w_lp_l;
-                b.w_bp_r = b.w_bp_l;
+        for r in tier_new_t_refl_range(mask.tier) {
+            let tap = &mut model.t_reflections[r];
+            if tap.delay_samples_48k > 0.0 {
+                tap.delay_samples_48k =
+                    next().clamp(T_REFL_OPT_MIN_DELAY_48K, T_REFL_OPT_MAX_DELAY_48K);
+                if tap.damp_log2_fc_hz > 0.0 {
+                    tap.damp_log2_fc_hz = decode_tanh_box_and_deriv(
+                        next(),
+                        T_REFL_OPT_MIN_DAMP_LOG2,
+                        T_REFL_OPT_MAX_DAMP_LOG2,
+                    )
+                    .0;
+                }
             }
         }
     }
@@ -461,7 +523,8 @@ pub fn pack_tier_grads(
     mask: TierParamMask,
 ) -> Vec<f64> {
     let has_p = model_has_active_pooled_p(model);
-    let mut g = Vec::with_capacity(512);
+    let has_vt = model_has_active_vt_for_tier(model, mask.tier);
+    let mut g = Vec::with_capacity(640);
     let pull_tanh = |v: f64, gv: f64, l: f64, h: f64| -> f64 {
         let u = encode_tanh_box(v, l, h);
         gv * decode_tanh_box_and_deriv(u, l, h).1
@@ -485,6 +548,26 @@ pub fn pack_tier_grads(
                 g.push(pull_tanh(st.w_in_side[l], sg.w_in_side[l], -4.0, 4.0));
             }
         }
+        if s > 0 {
+            for l in 0..4 {
+                g.push(pull_tanh(st.w_hwy_mid[l], sg.w_hwy_mid[l], -4.0, 4.0));
+            }
+            if mask.is_stereo {
+                for l in 0..4 {
+                    g.push(pull_tanh(st.w_hwy_side[l], sg.w_hwy_side[l], -4.0, 4.0));
+                }
+            }
+        }
+        if has_vt {
+            for l in 0..4 {
+                g.push(pull_tanh(st.w_vt_mid[l], sg.w_vt_mid[l], -4.0, 4.0));
+            }
+            if mask.is_stereo {
+                for l in 0..4 {
+                    g.push(pull_tanh(st.w_vt_side[l], sg.w_vt_side[l], -4.0, 4.0));
+                }
+            }
+        }
         for i in 0..SONA_V5_STAGES_L {
             for l in 0..4 {
                 g.push(pull_tanh(
@@ -500,7 +583,7 @@ pub fn pack_tier_grads(
                     max_k,
                 ));
             }
-            if i < SONA_V5_CELLS_PER_STRIP {
+            if i < SONA_V5_STAGES_M {
                 for l in 0..4 {
                     g.push(pull_tanh(
                         st.stages_l[i].c_u[l],
@@ -521,30 +604,30 @@ pub fn pack_tier_grads(
                         4.0,
                     ));
                 }
-                if i > 0 {
-                    for l in 0..4 {
+            }
+            if i > 0 {
+                for l in 0..4 {
+                    g.push(pull_tanh(
+                        st.stages_l[i].env_w_g[l],
+                        sg.stages_l[i].env_w_g[l],
+                        -max_oct,
+                        max_oct,
+                    ));
+                    g.push(sg.stages_l[i].env_w_k[l]);
+                    if has_p {
                         g.push(pull_tanh(
-                            st.stages_l[i].env_w_g[l],
-                            sg.stages_l[i].env_w_g[l],
+                            st.stages_l[i].p_w_g[l],
+                            sg.stages_l[i].p_w_g[l],
                             -max_oct,
                             max_oct,
                         ));
-                        g.push(sg.stages_l[i].env_w_k[l]);
-                        if has_p {
-                            g.push(pull_tanh(
-                                st.stages_l[i].p_w_g[l],
-                                sg.stages_l[i].p_w_g[l],
-                                -max_oct,
-                                max_oct,
-                            ));
-                        }
                     }
                 }
             }
         }
-        for c in 0..SONA_V5_CELLS_PER_STRIP {
-            let u_m = encode_contractive_m4(&st.stages_m[c].cols);
-            let gm_u = pullback_contractive_m4(&u_m, &sg.stages_m[c].cols);
+        for m in 0..SONA_V5_STAGES_M {
+            let u_m = encode_contractive_m4(&st.stages_m[m].cols);
+            let gm_u = pullback_contractive_m4(&u_m, &sg.stages_m[m].cols);
             for (k, &gk) in gm_u.iter().enumerate() {
                 if is_krein_cayley_chol_diag_slot(k) {
                     let (u_d, _, _) =
@@ -561,9 +644,10 @@ pub fn pack_tier_grads(
                 }
             }
             if mask.is_stereo {
-                g.push(sg.stages_m[c].ms_couple);
+                g.push(sg.stages_m[m].ms_couple);
             }
-
+        }
+        for c in 0..SONA_V5_CELLS_PER_STRIP {
             let ds = &st.stages_d[c];
             let dg = &sg.stages_d[c];
             for l in 0..4 {
@@ -616,44 +700,19 @@ pub fn pack_tier_grads(
     }
 
     if mask.opt_acoustic {
-        for k in tier_new_t_dense_range(mask.tier) {
-            g.push(if mask.is_stereo {
-                grads.t_dense_l[k]
-            } else {
-                grads.t_dense_l[k] + grads.t_dense_r[k]
-            });
-            if mask.is_stereo {
-                g.push(grads.t_dense_r[k]);
-            }
-        }
-        for m in tier_new_l_modal_range(mask.tier) {
-            let b = &model.l_modal[m];
-            let bg = &grads.l_modal[m];
-            g.push(pull_tanh(
-                b.log2_fc_hz,
-                bg.log2_fc_hz,
-                MIN_LOG2_FC_HZ,
-                MAX_LOG2_FC_HZ,
-            ));
-            g.push(pull_tanh(
-                b.k,
-                bg.k,
-                f64::from(L_MODAL_MIN_K),
-                f64::from(L_MODAL_MAX_K),
-            ));
-            g.push(if mask.is_stereo {
-                bg.w_lp_l
-            } else {
-                bg.w_lp_l + bg.w_lp_r
-            });
-            g.push(if mask.is_stereo {
-                bg.w_bp_l
-            } else {
-                bg.w_bp_l + bg.w_bp_r
-            });
-            if mask.is_stereo {
-                g.push(bg.w_lp_r);
-                g.push(bg.w_bp_r);
+        for r in tier_new_t_refl_range(mask.tier) {
+            let tap = &model.t_reflections[r];
+            let tg = &grads.t_reflections[r];
+            if tap.delay_samples_48k > 0.0 {
+                g.push(tg.delay_samples_48k);
+                if tap.damp_log2_fc_hz > 0.0 {
+                    g.push(pull_tanh(
+                        tap.damp_log2_fc_hz,
+                        tg.damp_log2_fc_hz,
+                        T_REFL_OPT_MIN_DAMP_LOG2,
+                        T_REFL_OPT_MAX_DAMP_LOG2,
+                    ));
+                }
             }
         }
     }
@@ -692,16 +751,13 @@ mod tests {
         model.oversample_factor = 1;
         model.header_flags = DNBN_FLAG_STEREO_OUT;
         seed_strip_at_erb_peak(&mut model.strips[0], 680.0, 0, sr, false);
-        // Seed non-trivial off-diagonal Cholesky & skew entries on M_0, then apply a large
-        // negative step (-4.2) across all M_0 coordinates (which previously crossed L_jj < 0
-        // and sign-flipped Cholesky columns by -1x).
         let u_seed = [
             0.25, -0.18, 0.14, -0.22, 0.16, -0.11, 0.07, -0.42, 0.07, 0.31, -0.27, 0.07, 0.19,
             -0.24, 0.28, 0.07,
         ];
         model.strips[0].stages_m[0].cols = decode_contractive_m4(&u_seed);
-        model.strips[0].w_ro_lr[0][12..16].copy_from_slice(&[0.55, -0.35, 0.42, -0.38]);
-        model.strips[0].w_ro_lr[1][12..16].copy_from_slice(&[-0.48, 0.31, -0.29, 0.44]);
+        model.strips[0].w_ro_lr[0][16..20].copy_from_slice(&[0.55, -0.35, 0.42, -0.38]);
+        model.strips[0].w_ro_lr[1][16..20].copy_from_slice(&[-0.48, 0.31, -0.29, 0.44]);
 
         let mask = TierParamMask {
             tier: Tier::Lite,
@@ -709,17 +765,15 @@ mod tests {
             opt_acoustic: false,
         };
         let (mut x, lo, hi) = pack_tier_params(&model, mask);
-        // Locate M_0's 16 coordinates (right after w_in_mid[4] + w_in_side[4] + L_0..L_4).
-        // L_0: 8 + 12 = 20; L_1..L_3: 3 * (8 + 12 + 8) = 84; L_4: 8 -> offset = 8 + 20 + 84 + 8 = 120.
-        let m0_off = 120_usize;
+        // Locate M_0's 16 coordinates (right after w_in_mid[4] + w_in_side[4] + L_0..L_5):
+        // w_in: 8; L_0: 8 + 12 = 20; L_1..L_4: 4 * (8 + 12 + 8) = 112; L_5: 8 + 8 = 16 -> offset = 156.
+        let m0_off = 156_usize;
         for &diag_slot in &[6_usize, 8, 11, 15] {
             let idx = m0_off + diag_slot;
-            // Drive diagonal coordinate near the lower edge `ln(5.1e-2)` via a large negative step.
             x[idx] = (5.1e-2_f64.ln()).clamp(lo[idx], hi[idx]);
         }
         unpack_tier_params(&mut model, mask, &x);
 
-        // Verify exact 1-to-1 roundtrip bijection (`pack(unpack(x)) == x`) and strict positivity.
         let u_enc = encode_contractive_m4(&model.strips[0].stages_m[0].cols);
         for &diag_slot in &[6_usize, 8, 11, 15] {
             assert!(
@@ -738,7 +792,6 @@ mod tests {
             );
         }
 
-        // Verify central FD (< 1e-6) across all 16 M_0 coordinates near the lower diagonal edge.
         let cfg = SonaV5EvalConfig {
             tier: Tier::Lite,
             sample_rate_hz: sr,
@@ -774,8 +827,6 @@ mod tests {
             );
         }
 
-        // Also verify the worst adversarial hypercube corner (all 4 diagonals at lo, chained
-        // sub-diagonals at +/-M_CAYLEY_CHOL_OFFDIAG_MAX) never collapses or sign-flips Cholesky.
         let mut x_corner = x.clone();
         for &diag_slot in &[6_usize, 8, 11, 15] {
             x_corner[m0_off + diag_slot] = lo[m0_off + diag_slot];

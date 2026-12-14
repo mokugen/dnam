@@ -1,16 +1,19 @@
-//! Exact analytic Gauss–Newton pole refinement `(ln g_m, k_m)` for AP-chained `L_modal`
-//! biquads directly under the undeconvolved cascade objective
-//! `||(1 + T_dense + L_modal) * (1 + T_sparse_ER) - H_BLA||_W^2` (`ADR-0030`,
-//! `ref[dsp.op-m.kautz.pole-extraction]`).
+//! Exact analytic Gauss–Newton pole refinement `(ln g_m, k_m)` for coupled `[L_4 -> M_4 -> L_5]`
+//! (`8` biquads across 4 unitary all-pass lanes) directly under the undeconvolved cascade objective
+//! `||(g_0 + H_modal) * (1 + T_refl) - H_BLA||_W^2` (`ADR-0030`,
+//! `ref[dsp.op-m.kautz.coupled-form]`, `ref[dsp.op-m.kautz.pole-extraction]`).
 
 use core::f64::consts::PI;
 
-use dnam_kernels::{L_MODAL_MAX_K, L_MODAL_MIN_K, MIN_TPT_G};
+use dnam_kernels::MIN_TPT_G;
+use dnam_vm::bin::STRIP_POST_S3_MODAL_BIQUADS;
 
 use crate::error::TrainError;
 use crate::linalg::cholesky::solve_uplo_u_cholesky;
-use crate::solver::model::LModalBiquadF64;
+use crate::solver::vector_fit::sk_solver::{L_MODAL_MAX_K, L_MODAL_MIN_K};
 use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
+
+use super::CoupledModalBiquadF64;
 
 #[inline(always)]
 fn c_mul(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
@@ -31,26 +34,22 @@ fn c_div(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
     ]
 }
 
-/// Inputs for analytic Gauss–Newton refinement of `L_modal` poles `(ln g_m, k_m)`.
+/// Inputs for analytic Gauss–Newton refinement of `[L_4 -> M_4 -> L_5]` poles `(ln g_m, k_m)`.
 pub(crate) struct ModalPoleGnCtx<'a> {
     pub freqs_hz: &'a [f64],
-    pub t_dense_l: &'a [[f64; 2]],
-    pub t_dense_r: &'a [[f64; 2]],
+    pub g0_lr: [f64; 2],
     pub er_l: &'a [[f64; 2]],
     pub er_r: &'a [[f64; 2]],
     pub h_bla_l: &'a [[f64; 2]],
     pub h_bla_r: &'a [[f64; 2]],
     pub weights: &'a [f64],
-    pub sample_rate_hz: f64,
+    pub core_sr_hz: f64,
     pub num_iters: usize,
 }
 
-/// Evaluates `L_modal`, its linear basis `(v_lp, v_bp)`, and its exact per-biquad Jacobians w.r.t.
-/// `(ln g_j, k_j)` at a single bin `omega = tan(pi * f / fs)` for one channel using the unitary
-/// all-pass identity `A_j^{-1} = A_j*`.
 #[allow(clippy::too_many_arguments)]
-fn eval_modal_and_jac_bin(
-    biquads: &[LModalBiquadF64],
+fn eval_coupled_modal_and_jac_bin(
+    biquads: &[CoupledModalBiquadF64],
     g_vec: &[f64],
     k_vec: &[f64],
     omega: f64,
@@ -60,13 +59,12 @@ fn eval_modal_and_jac_bin(
     out_jac_lng: &mut [[f64; 2]],
     out_jac_k: &mut [[f64; 2]],
 ) -> [f64; 2] {
-    let m = biquads.len();
-    let mut u_in = [[0.0_f64; 2]; 32];
-    let mut ap = [[0.0_f64; 2]; 32];
-    let mut h_lp = [[0.0_f64; 2]; 32];
-    let mut h_bp = [[0.0_f64; 2]; 32];
-    let mut contrib = [[0.0_f64; 2]; 32];
-    let mut u = [1.0_f64, 0.0];
+    let m = biquads.len().min(STRIP_POST_S3_MODAL_BIQUADS);
+    let mut u_in = [[0.0_f64; 2]; STRIP_POST_S3_MODAL_BIQUADS];
+    let mut ap_l4 = [[1.0_f64, 0.0]; 4];
+    let mut h_lp = [[0.0_f64; 2]; STRIP_POST_S3_MODAL_BIQUADS];
+    let mut h_bp = [[0.0_f64; 2]; STRIP_POST_S3_MODAL_BIQUADS];
+    let mut contrib = [[0.0_f64; 2]; STRIP_POST_S3_MODAL_BIQUADS];
     let mut total = [0.0_f64, 0.0];
 
     for j in 0..m {
@@ -77,15 +75,19 @@ fn eval_modal_and_jac_bin(
         let lp = [g * g * d[0] * inv_d, -g * g * d[1] * inv_d];
         let g_om = g * omega;
         let bp = [g_om * d[1] * inv_d, g_om * d[0] * inv_d];
-        let a_j = [1.0 - 2.0 * k * bp[0], -2.0 * k * bp[1]];
+        let lane = j & 3;
+        let is_l5 = j >= 4;
+        let u = if is_l5 { ap_l4[lane] } else { [1.0_f64, 0.0] };
+        if !is_l5 {
+            ap_l4[lane] = [1.0 - 2.0 * k * bp[0], -2.0 * k * bp[1]];
+        }
 
         u_in[j] = u;
-        ap[j] = a_j;
         h_lp[j] = lp;
         h_bp[j] = bp;
 
         let b = &biquads[j];
-        let bg = b.b_gamma.clamp(-64.0, 64.0);
+        let bg = b.b_gamma.clamp(0.0625, 64.0);
         let wlp = (bg * if is_right { b.w_lp_r } else { b.w_lp_l }).clamp(-64.0, 64.0);
         let wbp = (bg * if is_right { b.w_bp_r } else { b.w_bp_l }).clamp(-64.0, 64.0);
         let v_lp = c_mul(u, lp);
@@ -96,12 +98,9 @@ fn eval_modal_and_jac_bin(
         contrib[j] = cj;
         total[0] += cj[0];
         total[1] += cj[1];
-        u = c_mul(u, a_j);
     }
 
-    // Reverse suffix-sum sweep: S_{j+1} = sum_{r > j} contrib[r], and dS_{j+1}/dA_j = S_{j+1} * A_j*.
-    let mut suffix = [0.0_f64, 0.0];
-    for j in (0..m).rev() {
+    for j in 0..m {
         let g = g_vec[j];
         let k = k_vec[j];
         let d = [g * g - omega * omega, k * g * omega];
@@ -109,29 +108,18 @@ fn eval_modal_and_jac_bin(
         let bp = h_bp[j];
         let dd_dg = [2.0 * g, k * omega];
 
-        // dH_lp/dg = (2*g - H_lp * dD/dg) / D
         let lp_dd = c_mul(lp, dd_dg);
         let dlp_dg = c_div([2.0 * g - lp_dd[0], -lp_dd[1]], d);
-        // dH_lp/dk = -H_lp * H_bp
         let dlp_dk_raw = c_mul(lp, bp);
         let dlp_dk = [-dlp_dk_raw[0], -dlp_dk_raw[1]];
 
-        // dH_bp/dg = (j*omega - H_bp * dD/dg) / D
         let bp_dd = c_mul(bp, dd_dg);
         let dbp_dg = c_div([-bp_dd[0], omega - bp_dd[1]], d);
-        // dH_bp/dk = -H_bp^2
         let bp2 = c_mul(bp, bp);
         let dbp_dk = [-bp2[0], -bp2[1]];
 
-        // dA/dg = -2*k * dH_bp/dg; dA/dk = -2*H_bp - 2*k * dH_bp/dk
-        let da_dg = [-2.0 * k * dbp_dg[0], -2.0 * k * dbp_dg[1]];
-        let da_dk = [
-            -2.0 * bp[0] - 2.0 * k * dbp_dk[0],
-            -2.0 * bp[1] - 2.0 * k * dbp_dk[1],
-        ];
-
         let b = &biquads[j];
-        let bg = b.b_gamma.clamp(-64.0, 64.0);
+        let bg = b.b_gamma.clamp(0.0625, 64.0);
         let wlp = (bg * if is_right { b.w_lp_r } else { b.w_lp_l }).clamp(-64.0, 64.0);
         let wbp = (bg * if is_right { b.w_bp_r } else { b.w_bp_l }).clamp(-64.0, 64.0);
 
@@ -149,46 +137,48 @@ fn eval_modal_and_jac_bin(
                 wlp * dlp_dk[1] + wbp * dbp_dk[1],
             ],
         );
-        let s_tilde = c_mul(suffix, c_conj(ap[j]));
-        let down_dg = c_mul(s_tilde, da_dg);
-        let down_dk = c_mul(s_tilde, da_dk);
 
-        // Chain rule d/d(ln g) = g * d/dg.
+        let (down_dg, down_dk) = if j < 4 && j + 4 < m {
+            let da_dg = [-2.0 * k * dbp_dg[0], -2.0 * k * dbp_dg[1]];
+            let da_dk = [
+                -2.0 * bp[0] - 2.0 * k * dbp_dk[0],
+                -2.0 * bp[1] - 2.0 * k * dbp_dk[1],
+            ];
+            let s_tilde = c_mul(contrib[j + 4], c_conj(ap_l4[j]));
+            (c_mul(s_tilde, da_dg), c_mul(s_tilde, da_dk))
+        } else {
+            ([0.0, 0.0], [0.0, 0.0])
+        };
+
         out_jac_lng[j] = [
             g * (local_dg[0] + down_dg[0]),
             g * (local_dg[1] + down_dg[1]),
         ];
         out_jac_k[j] = [local_dk[0] + down_dk[0], local_dk[1] + down_dk[1]];
-
-        suffix[0] += contrib[j][0];
-        suffix[1] += contrib[j][1];
     }
     total
 }
 
-/// Refines `L_modal` pole coordinates `(log2_fc_hz, k)` in place via exact analytic
-/// Levenberg–Marquardt Gauss–Newton steps directly on the cascade error
-/// `||(1 + T_dense + L_modal) * (1 + T_er) - H_BLA||_W^2`.
-pub(crate) fn refine_l_modal_poles_gn(
-    biquads: &mut [LModalBiquadF64],
+/// Refines coupled `[L_4 -> M_4 -> L_5]` pole coordinates `(log2_fc_hz, k)` in place via exact
+/// analytic Levenberg–Marquardt Gauss–Newton steps directly on the cascade error
+/// `||(g_0 + H_modal) * (1 + T_refl) - H_BLA||_W^2`.
+pub(crate) fn refine_coupled_modal_poles_gn(
+    biquads: &mut [CoupledModalBiquadF64],
     ctx: &ModalPoleGnCtx<'_>,
 ) -> Result<(), TrainError> {
-    let m = biquads.len().min(32);
+    let m = biquads.len().min(STRIP_POST_S3_MODAL_BIQUADS);
     if m == 0 || ctx.num_iters == 0 {
         return Ok(());
     }
-    let sr = ctx.sample_rate_hz;
+    let sr = ctx.core_sr_hz.max(8_000.0);
     let n_all = ctx
         .freqs_hz
         .len()
-        .min(ctx.t_dense_l.len())
-        .min(ctx.t_dense_r.len())
         .min(ctx.er_l.len())
         .min(ctx.er_r.len())
         .min(ctx.h_bla_l.len())
         .min(ctx.h_bla_r.len())
         .min(ctx.weights.len());
-    // Subsample to <= 512 ERB bins (zero comb aliasing on <= 1,020-sample delays, < 0.2 ms/iter).
     let stride = (n_all / 512).max(1);
     let sub_idx: Vec<usize> = (0..n_all).step_by(stride).collect();
     let omegas: Vec<f64> = sub_idx
@@ -197,7 +187,13 @@ pub(crate) fn refine_l_modal_poles_gn(
         .collect();
     let sw_vec: Vec<f64> = sub_idx
         .iter()
-        .map(|&i| ctx.weights[i].max(1.0e-12).sqrt())
+        .map(|&i| {
+            if ctx.weights[i] > 0.0 {
+                ctx.weights[i].sqrt()
+            } else {
+                0.0
+            }
+        })
         .collect();
 
     let min_g = f64::from(MIN_TPT_G);
@@ -217,8 +213,6 @@ pub(crate) fn refine_l_modal_poles_gn(
         .map(|b| b.k.clamp(min_k, max_k))
         .collect();
 
-    // Jointly solve [dw_lp_l, dw_bp_l (2*m), dw_lp_r, dw_bp_r (2*m), d_lng, dk (2*m)] so poles
-    // and linear residues move together without Q^2 alternating coordinate-descent zigzagging.
     let d_w = 2 * m;
     let dim = 6 * m;
     let mut gram = vec![0.0_f64; uplo_u_packed_len(dim)];
@@ -231,15 +225,15 @@ pub(crate) fn refine_l_modal_poles_gn(
     let mut jac_k = vec![[0.0_f64; 2]; m];
 
     let mut lambda = 1.0e-3_f64;
-    let eval_cost = |bqs: &[LModalBiquadF64], gv: &[f64], kv: &[f64]| -> f64 {
-        let mut vl = [[0.0_f64; 2]; 32];
-        let mut vb = [[0.0_f64; 2]; 32];
-        let mut jl = [[0.0_f64; 2]; 32];
-        let mut jk = [[0.0_f64; 2]; 32];
+    let eval_cost = |bqs: &[CoupledModalBiquadF64], gv: &[f64], kv: &[f64]| -> f64 {
+        let mut vl = [[0.0_f64; 2]; STRIP_POST_S3_MODAL_BIQUADS];
+        let mut vb = [[0.0_f64; 2]; STRIP_POST_S3_MODAL_BIQUADS];
+        let mut jl = [[0.0_f64; 2]; STRIP_POST_S3_MODAL_BIQUADS];
+        let mut jk = [[0.0_f64; 2]; STRIP_POST_S3_MODAL_BIQUADS];
         let mut loss = 0.0_f64;
         for (si, &i) in sub_idx.iter().enumerate() {
             let om = omegas[si];
-            let ml = eval_modal_and_jac_bin(
+            let ml = eval_coupled_modal_and_jac_bin(
                 bqs,
                 gv,
                 kv,
@@ -250,7 +244,7 @@ pub(crate) fn refine_l_modal_poles_gn(
                 &mut jl[..m],
                 &mut jk[..m],
             );
-            let mr = eval_modal_and_jac_bin(
+            let mr = eval_coupled_modal_and_jac_bin(
                 bqs,
                 gv,
                 kv,
@@ -261,14 +255,8 @@ pub(crate) fn refine_l_modal_poles_gn(
                 &mut jl[..m],
                 &mut jk[..m],
             );
-            let hl = [
-                1.0 + ctx.t_dense_l[i][0] + ml[0],
-                ctx.t_dense_l[i][1] + ml[1],
-            ];
-            let hr = [
-                1.0 + ctx.t_dense_r[i][0] + mr[0],
-                ctx.t_dense_r[i][1] + mr[1],
-            ];
+            let hl = [ctx.g0_lr[0] + ml[0], ml[1]];
+            let hr = [ctx.g0_lr[1] + mr[0], mr[1]];
             let el = [1.0 + ctx.er_l[i][0], ctx.er_l[i][1]];
             let er = [1.0 + ctx.er_r[i][0], ctx.er_r[i][1]];
             let pl = c_mul(hl, el);
@@ -295,7 +283,7 @@ pub(crate) fn refine_l_modal_poles_gn(
             let el_w = [el[0] * sw, el[1] * sw];
             let er_w = [er[0] * sw, er[1] * sw];
 
-            let ml = eval_modal_and_jac_bin(
+            let ml = eval_coupled_modal_and_jac_bin(
                 &biquads[..m],
                 &g_vec,
                 &k_vec,
@@ -306,17 +294,13 @@ pub(crate) fn refine_l_modal_poles_gn(
                 &mut jac_lng,
                 &mut jac_k,
             );
-            let hl = [
-                1.0 + ctx.t_dense_l[i][0] + ml[0],
-                ctx.t_dense_l[i][1] + ml[1],
-            ];
-            let pl = c_mul(hl, el);
+            let pl = c_mul([ctx.g0_lr[0] + ml[0], ml[1]], el);
             let res_l = [
                 (ctx.h_bla_l[i][0] - pl[0]) * sw,
                 (ctx.h_bla_l[i][1] - pl[1]) * sw,
             ];
             for j in 0..m {
-                let bg = biquads[j].b_gamma.clamp(-64.0, 64.0);
+                let bg = biquads[j].b_gamma.clamp(0.0625, 64.0);
                 let vl_e = c_mul(v_lp[j], el_w);
                 let vb_e = c_mul(v_bp[j], el_w);
                 row_l[2 * j] = [bg * vl_e[0], bg * vl_e[1]];
@@ -327,7 +311,7 @@ pub(crate) fn refine_l_modal_poles_gn(
                 row_l[2 * d_w + 2 * j + 1] = c_mul(jac_k[j], el_w);
             }
 
-            let mr = eval_modal_and_jac_bin(
+            let mr = eval_coupled_modal_and_jac_bin(
                 &biquads[..m],
                 &g_vec,
                 &k_vec,
@@ -338,17 +322,13 @@ pub(crate) fn refine_l_modal_poles_gn(
                 &mut jac_lng,
                 &mut jac_k,
             );
-            let hr = [
-                1.0 + ctx.t_dense_r[i][0] + mr[0],
-                ctx.t_dense_r[i][1] + mr[1],
-            ];
-            let pr = c_mul(hr, er);
+            let pr = c_mul([ctx.g0_lr[1] + mr[0], mr[1]], er);
             let res_r = [
                 (ctx.h_bla_r[i][0] - pr[0]) * sw,
                 (ctx.h_bla_r[i][1] - pr[1]) * sw,
             ];
             for j in 0..m {
-                let bg = biquads[j].b_gamma.clamp(-64.0, 64.0);
+                let bg = biquads[j].b_gamma.clamp(0.0625, 64.0);
                 let vl_e = c_mul(v_lp[j], er_w);
                 let vb_e = c_mul(v_bp[j], er_w);
                 row_r[2 * j] = [0.0, 0.0];
@@ -359,7 +339,6 @@ pub(crate) fn refine_l_modal_poles_gn(
                 row_r[2 * d_w + 2 * j + 1] = c_mul(jac_k[j], er_w);
             }
 
-            // Exploit zero L-weight x R-weight cross-block while accumulating Gram & RHS.
             for c in 0..d_w {
                 let lc = row_l[c];
                 rhs[c] += lc[0] * res_l[0] + lc[1] * res_l[1];
@@ -400,7 +379,6 @@ pub(crate) fn refine_l_modal_poles_gn(
             }
         }
 
-        // Damped LM step with per-column relative damping and monotone acceptance.
         let mut accepted = false;
         for _bt in 0..3 {
             let mut g_damped = gram.clone();
@@ -455,10 +433,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_ap_modal_pole_jacobian_matches_central_fd() {
+    fn test_coupled_l45_modal_pole_jacobian_matches_central_fd() {
         let sr = 48_000.0;
         let biquads = [
-            LModalBiquadF64 {
+            CoupledModalBiquadF64 {
                 log2_fc_hz: 180.0_f64.log2(),
                 k: 0.22,
                 b_gamma: 1.0,
@@ -466,27 +444,51 @@ mod tests {
                 w_lp_r: -0.20,
                 w_bp_l: -0.25,
                 w_bp_r: 0.30,
-                ..LModalBiquadF64::default()
             },
-            LModalBiquadF64 {
-                log2_fc_hz: 920.0_f64.log2(),
+            CoupledModalBiquadF64 {
+                log2_fc_hz: 620.0_f64.log2(),
                 k: 0.18,
                 b_gamma: 1.0,
                 w_lp_l: -0.28,
                 w_lp_r: 0.15,
                 w_bp_l: 0.40,
                 w_bp_r: -0.32,
-                ..LModalBiquadF64::default()
             },
-            LModalBiquadF64 {
-                log2_fc_hz: 3_100.0_f64.log2(),
+            CoupledModalBiquadF64 {
+                log2_fc_hz: 1_540.0_f64.log2(),
                 k: 0.25,
                 b_gamma: 1.0,
                 w_lp_l: 0.19,
                 w_lp_r: 0.24,
                 w_bp_l: -0.17,
                 w_bp_r: 0.21,
-                ..LModalBiquadF64::default()
+            },
+            CoupledModalBiquadF64 {
+                log2_fc_hz: 3_600.0_f64.log2(),
+                k: 0.30,
+                b_gamma: 1.0,
+                w_lp_l: -0.14,
+                w_lp_r: 0.19,
+                w_bp_l: 0.22,
+                w_bp_r: -0.18,
+            },
+            CoupledModalBiquadF64 {
+                log2_fc_hz: 910.0_f64.log2(),
+                k: 0.20,
+                b_gamma: 1.0,
+                w_lp_l: 0.26,
+                w_lp_r: -0.22,
+                w_bp_l: -0.31,
+                w_bp_r: 0.28,
+            },
+            CoupledModalBiquadF64 {
+                log2_fc_hz: 2_450.0_f64.log2(),
+                k: 0.27,
+                b_gamma: 1.0,
+                w_lp_l: -0.21,
+                w_lp_r: 0.17,
+                w_bp_l: 0.18,
+                w_bp_r: -0.25,
             },
         ];
         let g_vec: Vec<f64> = biquads
@@ -495,11 +497,11 @@ mod tests {
             .collect();
         let k_vec: Vec<f64> = biquads.iter().map(|b| b.k).collect();
         let omega = (PI * 740.0 / sr).tan();
-        let mut v_lp = vec![[0.0; 2]; 3];
-        let mut v_bp = vec![[0.0; 2]; 3];
-        let mut jac_lng = vec![[0.0; 2]; 3];
-        let mut jac_k = vec![[0.0; 2]; 3];
-        let _ = eval_modal_and_jac_bin(
+        let mut v_lp = vec![[0.0; 2]; 6];
+        let mut v_bp = vec![[0.0; 2]; 6];
+        let mut jac_lng = vec![[0.0; 2]; 6];
+        let mut jac_k = vec![[0.0; 2]; 6];
+        let _ = eval_coupled_modal_and_jac_bin(
             &biquads,
             &g_vec,
             &k_vec,
@@ -512,16 +514,16 @@ mod tests {
         );
 
         let eps = 1.0e-6_f64;
-        let mut dv_a = vec![[0.0; 2]; 3];
-        let mut dv_b = vec![[0.0; 2]; 3];
-        let mut dummy_a = vec![[0.0; 2]; 3];
-        let mut dummy_b = vec![[0.0; 2]; 3];
-        for j in 0..3 {
+        let mut dv_a = vec![[0.0; 2]; 6];
+        let mut dv_b = vec![[0.0; 2]; 6];
+        let mut dummy_a = vec![[0.0; 2]; 6];
+        let mut dummy_b = vec![[0.0; 2]; 6];
+        for j in 0..6 {
             let mut gp = g_vec.clone();
             let mut gm = g_vec.clone();
             gp[j] *= eps.exp();
             gm[j] *= (-eps).exp();
-            let vp = eval_modal_and_jac_bin(
+            let vp = eval_coupled_modal_and_jac_bin(
                 &biquads,
                 &gp,
                 &k_vec,
@@ -532,7 +534,7 @@ mod tests {
                 &mut dummy_a,
                 &mut dummy_b,
             );
-            let vm = eval_modal_and_jac_bin(
+            let vm = eval_coupled_modal_and_jac_bin(
                 &biquads,
                 &gm,
                 &k_vec,
@@ -556,7 +558,7 @@ mod tests {
             let mut km = k_vec.clone();
             kp[j] += eps;
             km[j] -= eps;
-            let vp = eval_modal_and_jac_bin(
+            let vp = eval_coupled_modal_and_jac_bin(
                 &biquads,
                 &g_vec,
                 &kp,
@@ -567,7 +569,7 @@ mod tests {
                 &mut dummy_a,
                 &mut dummy_b,
             );
-            let vm = eval_modal_and_jac_bin(
+            let vm = eval_coupled_modal_and_jac_bin(
                 &biquads,
                 &g_vec,
                 &km,

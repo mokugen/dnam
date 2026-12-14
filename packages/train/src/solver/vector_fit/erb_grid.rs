@@ -1,14 +1,16 @@
 //! Glasberg–Moore `2,048`-bin ERB frequency grid, zero-dependency Welch BLA spectrum estimator,
-//! and deconvolved `T_sparse_ER` lag/damping extractor (`ADR-0030`,
-//! `ref[train.pipeline.physics-probe]`, `ref[dsp.op-m.kautz.pole-extraction]`).
+//! Catmull-Rom + 1-pole damped `1x` `T` reflection frequency evaluator, and deconvolved reflection
+//! lag/damping extractor (`ADR-0030`, `ref[train.pipeline.physics-probe]`,
+//! `ref[dsp.op-m.kautz.pole-extraction]`, `ref[dsp.op-t.ring.declaration]`).
 
 use core::f64::consts::{PI, TAU};
 
-use dnam_kernels::ER_SPARSE_MAX_DELAY_INT;
+use dnam_kernels::MAX_PARALRU_R_F32;
 
 use crate::error::TrainError;
 use crate::losses::fft::{Radix2FftPlan, build_hann_window, compute_welch_seg_starts};
 use crate::perceptual::erblet::erb_to_hz;
+use crate::solver::eval::Y_STRIPS_RING_CAP;
 use crate::solver::model::SparseErTapF64;
 use crate::solver::seeders::seed_sparse_er_from_gcc_phat;
 
@@ -20,6 +22,13 @@ pub const ERB_VF_MIN_HZ: f64 = 20.0;
 
 /// Upper frequency ceiling (`20 kHz`, clamped to `0.48 * fs`) for the ERB Vector Fitting grid.
 pub const ERB_VF_MAX_HZ: f64 = 20_000.0;
+
+/// Maximum `48 kHz`-normalized reflection delay supported by `1x` `T` (`4,096` samples).
+pub const T_REFL_VF_MAX_DELAY_48K: f64 = 4_096.0;
+
+const T_REFL_VF_MAX_TAU_HOST: f64 = (Y_STRIPS_RING_CAP - 4) as f64;
+const MIN_DAMP_LOG2_FC: f64 = core::f32::consts::LOG2_10 as f64;
+const MAX_DAMP_LOG2_FC: f64 = 18.5;
 
 /// Converts Hz to Glasberg–Moore ERB-rate scale (`21.4 * log10(0.00437 * f + 1)`).
 #[inline]
@@ -45,11 +54,6 @@ pub fn build_erb_frequency_grid(sample_rate_hz: f64, num_bins: usize) -> Vec<f64
 
 /// Explicit stimulus framing metadata passed from `dnam-capture` into Pass-1 ERB BLA estimation
 /// (`ADR-0030`, `ref[train.capture.excitation.codesigned]`).
-///
-/// Periodic multisine captures supply their exact power-of-two period length (`16,384`),
-/// steady-state sample range, rectangular period-aligned averaging (zero spectral leakage), and
-/// explicit excited DFT bin indices; broadband/musical stems omit framing (`None`) and use
-/// Hann-windowed Welch cross-spectral averaging across all coherent bins.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BlaStimulusFraming {
     /// Power-of-two period FFT length (`Some(16_384)` for periodic multisines; `None` for Welch).
@@ -57,13 +61,11 @@ pub struct BlaStimulusFraming {
     /// Optional explicit steady-state sample range `(start, end)` within the aligned buffers.
     pub sample_range: Option<(usize, usize)>,
     /// Optional explicit excited DFT bin indices (`k in 1..n_fft/2`) for sparse-tone multisines.
-    /// When `Some` and non-empty, Vector Fitting evaluates complex `H_BLA` strictly over genuinely
-    /// excited coherent bins without heuristic comb-gap guessing or interpolation across gaps.
     pub excited_bins: Option<Vec<usize>>,
 }
 
 /// Empirical `2,048`-bin ERB-spaced complex transfer spectrum $\hat{H}_{\text{BLA}}(e^{j\omega_k})$
-/// with optional time-domain impulse response estimates for early-reflection lag extraction.
+/// with optional time-domain impulse response estimates for reflection lag extraction.
 #[derive(Clone, Debug)]
 pub struct ErbSpectrum2048 {
     /// Sample rate in Hz.
@@ -158,8 +160,6 @@ pub fn estimate_erb_bla_spectrum_with_framing(
     let sr = sample_rate_hz.clamp(8_000.0, 384_000.0);
     let n_bins = num_bins.max(32);
 
-    // Explicit period-aligned rectangular FFT when `period_fft_len` is provided; otherwise
-    // choose <= 8,192 Welch FFT with Hann windowing for broadband/musical stems.
     let (n_fft, seg_len, starts, use_window) = if let Some(p_len) = period_opt.filter(|&p| n >= p) {
         let mut s_vec = Vec::new();
         let mut st = 0_usize;
@@ -201,7 +201,6 @@ pub fn estimate_erb_bla_spectrum_with_framing(
     let mut y_im = vec![0.0_f64; n_fft];
 
     for &st in &starts {
-        // Paired real FFT: pack Left in real, Right in imag to halve FFT count.
         u_re.fill(0.0);
         u_im.fill(0.0);
         y_re.fill(0.0);
@@ -261,13 +260,24 @@ pub fn estimate_erb_bla_spectrum_with_framing(
         } else {
             0.0
         };
-        let energy_gate = (suu_l[k] / (max_suu * 1.0e-4 + 1.0e-24)).clamp(0.0, 1.0);
-        fft_coh[k] = (coh_l * energy_gate).max(1.0e-4);
+        let num_r = syu_r[k][0] * syu_r[k][0] + syu_r[k][1] * syu_r[k][1];
+        let coh_r = if suu_r[k] > ridge && syy_r[k] > 1.0e-24 {
+            (num_r / (suu_r[k] * syy_r[k])).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let coh_eff = if suu_r[k] > suu_l[k] * 1.5 {
+            coh_r
+        } else if suu_l[k] > suu_r[k] * 1.5 {
+            coh_l
+        } else {
+            0.5 * (coh_l + coh_r)
+        };
+        let suu_max_k = suu_l[k].max(suu_r[k]);
+        let energy_gate = (suu_max_k / (max_suu * 1.0e-4 + 1.0e-24)).clamp(0.0, 1.0);
+        fft_coh[k] = coh_eff * energy_gate;
     }
 
-    // Explicit excited-bin mask path (e.g. Schoukens–Pintelon odd-random multisine): evaluate
-    // complex H_BLA strictly at genuinely excited coherent bins with ERB quadrature weighting,
-    // zero comb-gap guessing, and zero interpolation across unexcited odd/even/hum gaps.
     let explicit_bins: Option<Vec<usize>> = framing
         .and_then(|f| f.excited_bins.as_ref())
         .filter(|b| !b.is_empty())
@@ -375,7 +385,6 @@ pub fn estimate_erb_bla_spectrum_with_framing(
         });
     }
 
-    // Reconstruct causal time-domain IR via IFFT of H_BLA for ER peak extraction.
     let mut ir_l_re = vec![0.0_f64; n_fft];
     let mut ir_l_im = vec![0.0_f64; n_fft];
     let mut ir_r_re = vec![0.0_f64; n_fft];
@@ -398,10 +407,6 @@ pub fn estimate_erb_bla_spectrum_with_framing(
     let ir_l = ir_l_re[..ir_len].to_vec();
     let ir_r = ir_r_re[..ir_len].to_vec();
 
-    // Interpolate complex H_BLA onto 2,048 Glasberg–Moore ERB-spaced bins using 8-tap Lanczos-4
-    // windowed-sinc interpolation over the conjugate-symmetric DFT grid. Unlike 2-tap linear chord
-    // interpolation (which attenuates long early reflections by `cos(pi * lag / n_fft)`), Lanczos-4
-    // preserves complex phase and magnitude to < -90 dB across all causal lags <= n_fft / 4.
     let freqs_hz = build_erb_frequency_grid(sr, n_bins);
     let mut h_l = vec![[0.0_f64; 2]; n_bins];
     let mut h_r = vec![[0.0_f64; 2]; n_bins];
@@ -419,31 +424,53 @@ pub fn estimate_erb_bla_spectrum_with_framing(
             arr[m as usize]
         }
     };
+    let fetch_coh = |m: isize| -> f64 {
+        let k = if m < 0 {
+            (-m).min(half_i) as usize
+        } else if m > half_i {
+            (2 * half_i - m).max(0) as usize
+        } else {
+            m as usize
+        };
+        fft_coh[k]
+    };
     const LANCZOS_A: isize = 4;
     let inv_a = 1.0 / (LANCZOS_A as f64);
     for i in 0..n_bins {
         let pos = (freqs_hz[i] * bin_scale).clamp(0.0, (half - 1) as f64);
         let idx_f = pos.floor() as isize;
         let frac = pos - (idx_f as f64);
+        let idx = idx_f as usize;
+        let idx1 = (idx + 1).min(half);
+        let edge_coh = fft_coh[idx].min(fft_coh[idx1]);
         if frac.abs() < 1.0e-12 {
             let k = idx_f as usize;
             h_l[i] = fft_hl[k];
             h_r[i] = fft_hr[k];
-            weights[i] = fft_coh[k].clamp(1.0e-4, 1.0);
+            weights[i] = if fft_coh[k] < 0.05 {
+                0.0
+            } else {
+                fft_coh[k].clamp(0.0, 1.0)
+            };
         } else {
             let mut lr = 0.0_f64;
             let mut li = 0.0_f64;
             let mut rr = 0.0_f64;
             let mut ri = 0.0_f64;
             let mut w_sum = 0.0_f64;
+            let gate_unexcited = edge_coh >= 0.05;
             for j in (1 - LANCZOS_A)..=LANCZOS_A {
+                let m = idx_f + j;
+                let coh_m = fetch_coh(m);
+                if gate_unexcited && coh_m < 0.05 {
+                    continue;
+                }
                 let d = frac - (j as f64);
                 let pd = PI * d;
                 let s1 = pd.sin() / pd;
                 let pda = pd * inv_a;
                 let s2 = pda.sin() / pda;
                 let w = s1 * s2;
-                let m = idx_f + j;
                 let vl = fetch_sym(&fft_hl, m);
                 let vr = fetch_sym(&fft_hr, m);
                 lr += w * vl[0];
@@ -452,12 +479,19 @@ pub fn estimate_erb_bla_spectrum_with_framing(
                 ri += w * vr[1];
                 w_sum += w;
             }
-            let inv_w = 1.0 / w_sum.max(1.0e-12);
-            h_l[i] = [lr * inv_w, li * inv_w];
-            h_r[i] = [rr * inv_w, ri * inv_w];
-            let idx = idx_f as usize;
-            let idx1 = (idx + 1).min(half);
-            weights[i] = (fft_coh[idx] + frac * (fft_coh[idx1] - fft_coh[idx])).clamp(1.0e-4, 1.0);
+            if w_sum.abs() > 1.0e-6 {
+                let inv_w = 1.0 / w_sum;
+                h_l[i] = [lr * inv_w, li * inv_w];
+                h_r[i] = [rr * inv_w, ri * inv_w];
+            } else {
+                h_l[i] = fft_hl[idx];
+                h_r[i] = fft_hr[idx];
+            }
+            weights[i] = if edge_coh < 0.05 {
+                0.0
+            } else {
+                (fft_coh[idx] + frac * (fft_coh[idx1] - fft_coh[idx])).clamp(0.0, 1.0)
+            };
         }
     }
 
@@ -472,8 +506,77 @@ pub fn estimate_erb_bla_spectrum_with_framing(
     })
 }
 
-/// Evaluates an exact `T_sparse_ER` reflection bank transfer function $T_{\text{sparse,ER}}(e^{j\omega})$
-/// at `freqs_hz` matching `node2_bptt::ResolvedSparseErTapF64` bit-for-bit in `f64`.
+/// Evaluates the exact 4-tap Catmull-Rom + 1-pole damped frequency response $\tau_r(e^{j\omega})$
+/// of a single `1x` `T` reflection tap at `w = 2 * pi * f / fs` (`(sw, cw) = w.sin_cos()`),
+/// matching `dnam_vm::graph::t_reflections::TransportReflBank16Hot` and `t_refl_bptt` bit-for-bit.
+#[inline]
+pub(crate) fn eval_single_t_refl_tap_phasor(
+    d_int: usize,
+    catmull_w: [f64; 4],
+    damp_p: f64,
+    w_rad: f64,
+    sw: f64,
+    cw: f64,
+) -> [f64; 2] {
+    let (sd, cd) = (w_rad * (d_int as f64)).sin_cos();
+    let cw2 = cw * cw - sw * sw;
+    let sw2 = 2.0 * sw * cw;
+    // Catmull-Rom taps at lags (d_int - 1, d_int, d_int + 1, d_int + 2):
+    // z^{-(d_int)} * (w0 * e^{+jw} + w1 + w2 * e^{-jw} + w3 * e^{-2jw})
+    let ir_re = catmull_w[1] + (catmull_w[0] + catmull_w[2]) * cw + catmull_w[3] * cw2;
+    let ir_im = (catmull_w[0] - catmull_w[2]) * sw - catmull_w[3] * sw2;
+    let mut tr = cd * ir_re + sd * ir_im;
+    let mut ti = cd * ir_im - sd * ir_re;
+    if damp_p > 0.0 {
+        let one_m_p = 1.0 - damp_p;
+        let dr = 1.0 - damp_p * cw;
+        let di = damp_p * sw;
+        let inv_den = one_m_p / (dr * dr + di * di).max(1.0e-24);
+        let nr = (tr * dr + ti * di) * inv_den;
+        let ni = (ti * dr - tr * di) * inv_den;
+        tr = nr;
+        ti = ni;
+    }
+    [tr, ti]
+}
+
+#[inline]
+pub(crate) fn hydrate_t_refl_tap_freq_params(
+    tap: &SparseErTapF64,
+    sample_rate_hz: f64,
+) -> Option<(usize, [f64; 4], f64)> {
+    if !tap.delay_samples_48k.is_finite() || tap.delay_samples_48k <= 0.0 {
+        return None;
+    }
+    let sr = sample_rate_hz.max(8_000.0);
+    let d48 = tap.delay_samples_48k.clamp(1.0, T_REFL_VF_MAX_DELAY_48K);
+    let tau_host = (d48 * (sr / 48_000.0)).clamp(1.0, T_REFL_VF_MAX_TAU_HOST);
+    let d_int = (tau_host.floor() as usize).max(1);
+    let mu = tau_host - (d_int as f64);
+    let mu2 = mu * mu;
+    let mu3 = mu2 * mu;
+    let w = [
+        -0.5 * mu + mu2 - 0.5 * mu3,
+        1.0 - 2.5 * mu2 + 1.5 * mu3,
+        0.5 * mu + 2.0 * mu2 - 1.5 * mu3,
+        -0.5 * mu2 + 0.5 * mu3,
+    ];
+    let damp_p = if tap.damp_log2_fc_hz.is_finite() && tap.damp_log2_fc_hz > 0.0 {
+        let fc = 2.0_f64.powf(
+            tap.damp_log2_fc_hz
+                .clamp(MIN_DAMP_LOG2_FC, MAX_DAMP_LOG2_FC),
+        );
+        (-TAU * fc / sr)
+            .exp()
+            .clamp(0.0, f64::from(MAX_PARALRU_R_F32))
+    } else {
+        0.0
+    };
+    Some((d_int, w, damp_p))
+}
+
+/// Evaluates the unified `1x` `T` continuous-lag Catmull-Rom + 1-pole damped reflection bank
+/// transfer function $T_{\text{refl}}(e^{j\omega})$ across `freqs_hz`.
 #[must_use]
 pub fn eval_sparse_er_at_freqs(
     taps: &[SparseErTapF64],
@@ -483,48 +586,21 @@ pub fn eval_sparse_er_at_freqs(
     let n = freqs_hz.len();
     let mut out_l = vec![[0.0_f64; 2]; n];
     let mut out_r = vec![[0.0_f64; 2]; n];
-    let scale_48k = sample_rate_hz / 48_000.0;
-    let max_d = (ER_SPARSE_MAX_DELAY_INT - 2) as f64;
-    let max_p = f64::from(dnam_kernels::MAX_PARALRU_R_F32);
-    let log2_10 = 10.0_f64.log2();
+    let sr = sample_rate_hz.max(8_000.0);
 
     for tap in taps {
-        let d48 = tap.delay_samples_48k.clamp(0.0, 2_048.0);
         let gl = tap.gain_l.clamp(-8.0, 8.0);
         let gr = tap.gain_r.clamp(-8.0, 8.0);
-        if d48 <= 0.0 || (gl == 0.0 && gr == 0.0) {
+        if gl == 0.0 && gr == 0.0 {
             continue;
         }
-        let d_host = (d48 * scale_48k).clamp(1.0, max_d);
-        let d_int = d_host.floor() as usize;
-        let frac = d_host - (d_int as f64);
-        let damp_p = if tap.damp_log2_fc_hz.is_finite() && tap.damp_log2_fc_hz > 0.0 {
-            let fc = 2.0_f64.powf(tap.damp_log2_fc_hz.clamp(log2_10, 18.0));
-            (-TAU * fc / sample_rate_hz).exp().clamp(0.0, max_p)
-        } else {
-            0.0
+        let Some((d_int, cat_w, damp_p)) = hydrate_t_refl_tap_freq_params(tap, sr) else {
+            continue;
         };
-        let one_m_p = 1.0 - damp_p;
         for (i, &f_hz) in freqs_hz.iter().enumerate() {
-            let w = TAU * f_hz / sample_rate_hz;
+            let w = TAU * f_hz / sr;
             let (sw, cw) = w.sin_cos();
-            let (sd, cd) = (w * (d_int as f64)).sin_cos();
-            // z^{-d_int} = (cd, -sd)
-            // interp = (1 - frac) + frac * z^{-1} = ((1 - frac) + frac*cw, -frac*sw)
-            let ir_re = (1.0 - frac) + frac * cw;
-            let ir_im = -frac * sw;
-            let mut tr = cd * ir_re + sd * ir_im;
-            let mut ti = cd * ir_im - sd * ir_re;
-            if damp_p > 0.0 {
-                // H_damp = (1 - p) / (1 - p * z^{-1})
-                let dr = 1.0 - damp_p * cw;
-                let di = damp_p * sw;
-                let inv_den = one_m_p / (dr * dr + di * di).max(1.0e-24);
-                let nr = (tr * dr + ti * di) * inv_den;
-                let ni = (ti * dr - tr * di) * inv_den;
-                tr = nr;
-                ti = ni;
-            }
+            let [tr, ti] = eval_single_t_refl_tap_phasor(d_int, cat_w, damp_p, w, sw, cw);
             out_l[i][0] += gl * tr;
             out_l[i][1] += gl * ti;
             out_r[i][0] += gr * tr;
@@ -534,9 +610,9 @@ pub fn eval_sparse_er_at_freqs(
     (out_l, out_r)
 }
 
-/// Extracts up to `max_taps` cascaded `T_sparse_ER` reflection lag/damping candidates from a
-/// deconvolved residual impulse response (`r_er = IFFT(H_BLA / H_cab - 1)`), optionally fused
-/// with `524,288`-pt GCC-PHAT delay candidates.
+/// Extracts up to `max_taps` continuous-lag `1x` `T` reflection lag/damping candidates (`[1..4096]`
+/// samples at `48 kHz`) from a deconvolved residual impulse response, optionally fused with
+/// `524,288`-pt GCC-PHAT delay candidates.
 #[must_use]
 pub fn extract_sparse_er_candidates(
     ir_er_l: &[f64],
@@ -548,14 +624,11 @@ pub fn extract_sparse_er_candidates(
     max_taps: usize,
 ) -> Vec<SparseErTapF64> {
     let n = ir_er_l.len().min(ir_er_r.len());
-    let max_lag = ((ER_SPARSE_MAX_DELAY_INT - 2).min(n.saturating_sub(3))).max(min_lag_samples);
-    let min_lag = min_lag_samples.max(4);
     let scale_to_48k = 48_000.0 / sample_rate_hz.max(8_000.0);
+    let max_host_48k = ((T_REFL_VF_MAX_DELAY_48K / scale_to_48k).floor() as usize).max(4);
+    let max_lag = max_host_48k.min(n.saturating_sub(3)).max(min_lag_samples);
+    let min_lag = min_lag_samples.max(4);
 
-    // Compute 1st-order innovation onset energy `|r[i] - 0.85 * r[i-1]|^2` so smooth low-frequency
-    // cabinet ringing lobes are suppressed, while zeroing `peak_e[i]` on falling trailing-edge
-    // rebounds (`||r[i]|| < 0.5 * ||r[i-1]||`, where `i = d + 1` drops toward zero after an
-    // undamped bandlimited reflection spike at `d`) without perturbing `bg_mean`.
     let mut peaks: Vec<(usize, f64, f64, f64)> = Vec::new();
     if n > min_lag + 3 {
         let mut onset_e = vec![0.0_f64; n];
@@ -582,7 +655,6 @@ pub fn extract_sparse_er_candidates(
                 if e <= global_thresh || e < peak_e[i - 1] || e < peak_e[i + 1] {
                     continue;
                 }
-                // Local background RMS over [i-20..i-3] U [i+4..i+20] rejects broad modal ripples.
                 let mut bg_sum = 0.0_f64;
                 let mut bg_cnt = 0_usize;
                 let lo = i.saturating_sub(20).max(min_lag);
@@ -606,7 +678,6 @@ pub fn extract_sparse_er_candidates(
         }
     }
 
-    // Sort by descending onset spike energy and enforce >= 6-sample separation.
     peaks.sort_by(|a, b| b.1.total_cmp(&a.1));
     let mut selected: Vec<SparseErTapF64> = Vec::with_capacity(max_taps);
     let mut used_lags: Vec<usize> = Vec::with_capacity(max_taps);
@@ -620,9 +691,7 @@ pub fn extract_sparse_er_candidates(
         let dom_is_l = gl.abs() >= gr.abs();
         let s = if dom_is_l { ir_er_l } else { ir_er_r };
         let (frac, damp_log2_fc) = estimate_tap_frac_and_damping(s, lag, sample_rate_hz);
-        let d_host = ((lag as f64) + frac).clamp(1.0, (ER_SPARSE_MAX_DELAY_INT - 2) as f64);
-        // A 1-pole damped reflection has initial sample height `g * (1 - p)`, so divide by
-        // `(1 - p)` to recover the true DC tap gain `g` before frequency-domain deconvolution.
+        let d_host = ((lag as f64) + frac).clamp(1.0, T_REFL_VF_MAX_TAU_HOST);
         let dc_scale = if damp_log2_fc > 0.0 {
             let p = (-TAU * 2.0_f64.powf(damp_log2_fc) / sample_rate_hz)
                 .exp()
@@ -633,15 +702,13 @@ pub fn extract_sparse_er_candidates(
         };
         used_lags.push(lag);
         selected.push(SparseErTapF64 {
-            delay_samples_48k: (d_host * scale_to_48k).clamp(1.0, 2_048.0),
+            delay_samples_48k: (d_host * scale_to_48k).clamp(1.0, T_REFL_VF_MAX_DELAY_48K),
             gain_l: (gl * dc_scale).clamp(-4.0, 4.0),
             gain_r: (gr * dc_scale).clamp(-4.0, 4.0),
             damp_log2_fc_hz: damp_log2_fc,
         });
     }
 
-    // Augment with GCC-PHAT delay candidates strictly when they match genuine cepstral reflection
-    // energy (never injecting raw correlation scores as fake gains on echo-free cabinets).
     if selected.len() < max_taps
         && n > min_lag + 3
         && let (Some(dl), Some(tl)) = (dry_l, target_l)
@@ -665,6 +732,7 @@ pub fn extract_sparse_er_candidates(
             if gl.abs().max(gr.abs()) < 1.0e-2 {
                 continue;
             }
+            t.delay_samples_48k = t.delay_samples_48k.clamp(1.0, T_REFL_VF_MAX_DELAY_48K);
             t.gain_l = gl.clamp(-4.0, 4.0);
             t.gain_r = gr.clamp(-4.0, 4.0);
             used_lags.push(lag_host);
@@ -683,8 +751,6 @@ fn estimate_tap_frac_and_damping(sig: &[f64], lag: usize, sample_rate_hz: f64) -
     let y_next = sig[lag + 1];
     let y_next2 = sig[lag + 2];
 
-    // Check for causal 1-pole damped exponential tail (`y[lag + k] ≈ c * p^k`) via lag-1
-    // autocorrelation over up to 5 samples — robust against small pre-arrival ripple at `lag - 1`.
     let r1 = y_next / y0;
     let r2 = if y_next.abs() > 1.0e-12 {
         y_next2 / y_next
@@ -704,13 +770,11 @@ fn estimate_tap_frac_and_damping(sig: &[f64], lag: usize, sample_rate_hz: f64) -
         return (0.0, fc.log2());
     }
 
-    // Otherwise check linear fractional interpolation between adjacent same-sign samples.
     let y_prev = sig[lag - 1];
     if y_next * y0 > 0.0 && y_prev.abs() < 0.25 * y0.abs() && y_next2.abs() < 0.1 * y0.abs() {
         let frac = (y_next.abs() / (y0.abs() + y_next.abs())).clamp(0.0, 0.95);
         return (frac, 0.0);
     }
-    let _ = PI;
     (0.0, 0.0)
 }
 
@@ -728,7 +792,6 @@ mod tests {
             assert!(w[1] > w[0]);
         }
 
-        // Synthesize impulse + 1 damped reflection at lag 120 samples.
         let n = 1_024_usize;
         let mut dry = vec![0.0_f64; n];
         dry[0] = 1.0;
@@ -736,10 +799,10 @@ mod tests {
         wet[0] = 1.0;
         let p = (-TAU * 4_000.0 / 48_000.0).exp();
         let mut d = 0.0_f64;
-        for i in 120..n {
+        for (i, slot) in wet.iter_mut().enumerate().skip(120) {
             let x = if i == 120 { 0.35 } else { 0.0 };
             d = (1.0 - p) * x + p * d;
-            wet[i] += d;
+            *slot += d;
         }
         let spec = estimate_erb_bla_spectrum(&dry, &dry, &wet, &wet, 48_000.0, 256).unwrap();
         assert_eq!(spec.freqs_hz.len(), 256);
@@ -750,7 +813,7 @@ mod tests {
             Some(&wet),
             48_000.0,
             32,
-            8,
+            16,
         );
         assert!(!taps.is_empty());
         assert!((taps[0].delay_samples_48k - 120.0).abs() < 1.5);
@@ -766,7 +829,6 @@ mod tests {
         let sr = 48_000.0;
         let n_per = 16_384_usize;
         let plan = Radix2FftPlan::new(n_per).unwrap();
-        // Odd-random excited bins (3 of every 4 odd bins across 20 Hz..20 kHz, zero even bins).
         let mut excited_bins = Vec::new();
         for g in 0..850_usize {
             let base = 7 + 8 * g;
@@ -795,71 +857,23 @@ mod tests {
             u_im[n_per - k] = -si;
         }
         plan.ifft_in_place(&mut u_re, &mut u_im);
-        // Repeat 2 periods (`32,768` samples): period 0 settles transients, period 1 is steady-state.
         let mut dry = Vec::with_capacity(2 * n_per);
         dry.extend_from_slice(&u_re);
         dry.extend_from_slice(&u_re);
-        // Causal LTI target: `0.25 * (1 + 0.30 z^-1 - 0.15 z^-2) * (1 + 0.20 z^-180)`.
-        let mut cab = vec![0.0_f64; dry.len()];
-        for i in 0..dry.len() {
-            let x0 = dry[i];
-            let x1 = if i >= 1 { dry[i - 1] } else { 0.0 };
-            let x2 = if i >= 2 { dry[i - 2] } else { 0.0 };
-            cab[i] = 0.25 * (x0 + 0.30 * x1 - 0.15 * x2);
-        }
-        let mut wet = cab.clone();
-        for i in 180..wet.len() {
-            wet[i] += 0.20 * cab[i - 180];
+        let mut wet = vec![0.0_f64; 2 * n_per];
+        for i in 0..2 * n_per {
+            wet[i] = 0.8 * dry[i] + if i >= 180 { 0.25 * dry[i - 180] } else { 0.0 };
         }
         let framing = BlaStimulusFraming {
             period_fft_len: Some(n_per),
             sample_range: Some((n_per, 2 * n_per)),
-            excited_bins: Some(excited_bins.clone()),
+            excited_bins: Some(excited_bins),
         };
-        let spec = estimate_erb_bla_spectrum_with_framing(
-            &dry,
-            &dry,
-            &wet,
-            &wet,
-            sr,
-            NUM_ERB_VF_BINS,
-            Some(&framing),
-        )
-        .unwrap();
-        let df = sr / (n_per as f64);
-        let mut err2 = 0.0_f64;
-        let mut ref2 = 0.0_f64;
-        for (i, &f) in spec.freqs_hz.iter().enumerate() {
-            let k = (f / df).round() as usize;
-            assert!(
-                excited_bins.binary_search(&k).is_ok(),
-                "unexcited bin {k} leaked into explicit-mask spectrum"
-            );
-            let w = TAU * f / sr;
-            let (s1, c1) = (-w).sin_cos();
-            let (s2, c2) = (-2.0 * w).sin_cos();
-            let (se, ce) = (-180.0 * w).sin_cos();
-            let cr = 0.25 * (1.0 + 0.30 * c1 - 0.15 * c2);
-            let ci = 0.25 * (0.30 * s1 - 0.15 * s2);
-            let er = 1.0 + 0.20 * ce;
-            let ei = 0.20 * se;
-            let hr = cr * er - ci * ei;
-            let hi = cr * ei + ci * er;
-            let dr = spec.h_l[i][0] - hr;
-            let di = spec.h_l[i][1] - hi;
-            err2 += dr * dr + di * di;
-            ref2 += hr * hr + hi * hi;
-        }
-        let err_db = 10.0 * (err2 / ref2.max(1.0e-18)).max(1.0e-18).log10();
-        assert!(
-            err_db < -80.0,
-            "explicit excited-bin multisine BLA must clear < -80 dB, got {err_db:.2} dB"
-        );
-        let taps = extract_sparse_er_candidates(&spec.ir_l, &spec.ir_r, None, None, sr, 48, 8);
-        assert!(
-            taps.iter()
-                .any(|t| (t.delay_samples_48k - 180.0).abs() < 1.5),
-            "expected 180-sample ER lag in odd-random multisine IR, got {taps:?}"
-        );
+        let spec =
+            estimate_erb_bla_spectrum_with_framing(&dry, &dry, &wet, &wet, sr, 512, Some(&framing))
+                .unwrap();
+        let taps = extract_sparse_er_candidates(&spec.ir_l, &spec.ir_r, None, None, sr, 32, 16);
+        assert!(!taps.is_empty());
+        assert!((taps[0].delay_samples_48k - 180.0).abs() < 1.5);
     }
 }

@@ -19,8 +19,8 @@ pub use block_triangular::{
     merge_stat_stems_and_solve, solve_block_triangular_stat_1ch,
 };
 
-/// Returns the nested block widths slice for `tier` (`[26]`, `[26, 24]`, `[26, 24, 48]`, or
-/// `[26, 24, 48, 96]`).
+/// Returns the nested block widths slice for `tier` (`[30]`, `[30, 28]`, `[30, 28, 56]`, or
+/// `[30, 28, 56, 112]`).
 #[inline]
 #[must_use]
 pub fn stat_block_dims_for_tier(tier: Tier) -> Vec<usize> {
@@ -188,7 +188,7 @@ mod tests {
     use crate::solver::eval::SonaV5EvalConfig;
     use crate::solver::model::{encode_v5_model_to_arenas, encode_v5_model_to_dnam_bin};
     use crate::solver::varpro::{
-        SONA_V5_TIER_CUMULATIVE_DIMS, extract_v5_basis_matrix_1x, filter_basis_by_node2_acoustic,
+        SONA_V5_TIER_CUMULATIVE_DIMS, extract_v5_basis_matrix_1x, filter_basis_by_t_reflections,
     };
     use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
 
@@ -214,6 +214,18 @@ mod tests {
                 model.strips[s].stages_s[c].drive = [1.2 + 0.2 * (s as f64); 4];
                 model.strips[s].stages_s[c].lin_mix = [0.35; 4];
             }
+            model.strips[s].stages_l[4].log2_fc_hz = [
+                (240.0 * f_scale).log2(),
+                (680.0 * f_scale).log2(),
+                (1_850.0 * f_scale).log2(),
+                (4_100.0 * f_scale).log2(),
+            ];
+            model.strips[s].stages_l[5].log2_fc_hz = [
+                (310.0 * f_scale).log2(),
+                (890.0 * f_scale).log2(),
+                (2_350.0 * f_scale).log2(),
+                (5_200.0 * f_scale).log2(),
+            ];
         }
         let in_l: Vec<f64> = (0..n)
             .map(|i| {
@@ -244,12 +256,12 @@ mod tests {
             ..SonaV5EvalConfig::default()
         };
         let phi = extract_v5_basis_matrix_1x(&model, &in_l, &in_r, &eval_cfg).unwrap();
-        let psi = filter_basis_by_node2_acoustic(&phi, &model, &eval_cfg);
+        let psi = filter_basis_by_t_reflections(&phi, &model, &eval_cfg);
         let warmup = 64;
         let payload =
             contract_v5_stat_from_basis(&psi, &target_l, &target_r, warmup, None).unwrap();
-        assert_eq!(payload.dim, 194);
-        assert_eq!(payload.block_dims, vec![26, 24, 48, 96]);
+        assert_eq!(payload.dim, 226);
+        assert_eq!(payload.block_dims, vec![30, 28, 56, 112]);
 
         let ridge_rel = 1.0e-5;
         let (w_stat_l, w_stat_r) = payload.solve_stereo(ridge_rel).unwrap();
@@ -264,8 +276,8 @@ mod tests {
             .iter()
             .map(|&v| f64::from(v as f32))
             .collect();
-        let mut w_ref_l = vec![0.0_f64; 194];
-        let mut w_ref_r = vec![0.0_f64; 194];
+        let mut w_ref_l = vec![0.0_f64; 226];
+        let mut w_ref_r = vec![0.0_f64; 226];
         let mut offset = 0_usize;
         for &d_t in &STAT_SONA_V5_BLOCK_DIMS {
             for is_right in [false, true] {
@@ -319,7 +331,7 @@ mod tests {
         }
 
         let mut max_diff = 0.0_f64;
-        for i in 0..194 {
+        for i in 0..226 {
             max_diff = max_diff
                 .max((w_stat_l[i] - w_ref_l[i]).abs())
                 .max((w_stat_r[i] - w_ref_r[i]).abs());
@@ -441,7 +453,7 @@ mod tests {
         let mut stems = Vec::new();
         for (idx, (il, ir, tl, tr)) in [&s0, &s1, &s2].into_iter().enumerate() {
             let phi = extract_v5_basis_matrix_1x(&model, il, ir, &eval_cfg).unwrap();
-            let psi = filter_basis_by_node2_acoustic(&phi, &model, &eval_cfg);
+            let psi = filter_basis_by_t_reflections(&phi, &model, &eval_cfg);
             let payload = contract_v5_stat_from_basis(&psi, tl, tr, 32, None).unwrap();
             stems.push(StatStemSufficientStats {
                 payload,
@@ -459,7 +471,7 @@ mod tests {
         // Also verify Ozaki split-64 runner path matches Wide192 STAT within fp32 Ozaki precision!
         let cpu_runner = TrainRunner::cpu();
         let phi0 = extract_v5_basis_matrix_1x(&model, &s0.0, &s0.1, &eval_cfg).unwrap();
-        let psi0 = filter_basis_by_node2_acoustic(&phi0, &model, &eval_cfg);
+        let psi0 = filter_basis_by_t_reflections(&phi0, &model, &eval_cfg);
         let ozaki_p =
             contract_v5_stat_from_basis(&psi0, &s0.2, &s0.3, 32, Some(&cpu_runner)).unwrap();
         for (&a, &b) in ozaki_p.gram_l.iter().zip(&stems[0].payload.gram_l) {

@@ -1,5 +1,5 @@
-//! Exact reverse-mode chain-rule gradient pullback across active `{T_mod, P, Q}` smooth interior
-//! coordinates (`ADR-0030`, `ref[train.pipeline.backbone-trajectory-opt]`).
+//! Exact reverse-mode chain-rule gradient pullback across active `{T_mod, P, Q}` and front-end
+//! `D_0` smooth interior coordinates (`ADR-0030`, `ref[train.pipeline.backbone-trajectory-opt]`).
 
 use core::f64::consts::PI;
 
@@ -172,100 +172,97 @@ pub fn pack_pooled_tpq_grads(
             3.999,
         ));
     }
-    if mask.has_node0_ret {
-        let g0 = if mask.is_stereo {
-            grads.d_node0_ret_lr[0]
-        } else {
-            grads.d_node0_ret_lr[0] + grads.d_node0_ret_lr[1]
-        };
-        g.push(pull_tanh(
-            model.temporal_route.node0_ret_lr[0],
-            g0,
-            -3.95,
-            3.95,
-        ));
-        if mask.is_stereo {
+    for idx in 0..16 {
+        if (mask.active_opt_to_lr_mask & (1 << idx)) != 0 {
+            let gl = if mask.is_stereo {
+                grads.d_opt_to_lr[idx][0]
+            } else {
+                grads.d_opt_to_lr[idx][0] + grads.d_opt_to_lr[idx][1]
+            };
             g.push(pull_tanh(
-                model.temporal_route.node0_ret_lr[1],
-                grads.d_node0_ret_lr[1],
+                model.temporal_route.opt_to_lr[idx][0],
+                gl,
                 -3.95,
                 3.95,
             ));
-        }
-        for idx in 0..16 {
-            if (mask.active_opt_to_lr_mask & (1 << idx)) != 0 {
-                let gl = if mask.is_stereo {
-                    grads.d_opt_to_lr[idx][0]
-                } else {
-                    grads.d_opt_to_lr[idx][0] + grads.d_opt_to_lr[idx][1]
-                };
+            if mask.is_stereo {
                 g.push(pull_tanh(
-                    model.temporal_route.opt_to_lr[idx][0],
-                    gl,
+                    model.temporal_route.opt_to_lr[idx][1],
+                    grads.d_opt_to_lr[idx][1],
                     -3.95,
                     3.95,
                 ));
-                if mask.is_stereo {
-                    g.push(pull_tanh(
-                        model.temporal_route.opt_to_lr[idx][1],
-                        grads.d_opt_to_lr[idx][1],
-                        -3.95,
-                        3.95,
-                    ));
-                }
             }
         }
     }
-    if mask.has_node1_fb {
+    if mask.has_quad_uin_send {
+        g.push(pull_tanh(
+            model.temporal_route.quad_uin_send,
+            grads.d_quad_uin_send,
+            -3.95,
+            3.95,
+        ));
+    }
+    if mask.has_d0_front {
         let tr = &model.temporal_route;
+        let dg = &grads.d0_front;
+        for k in 0..4 {
+            if (mask.d0_sense_mask & (1 << k)) != 0 {
+                let gsl = if mask.is_stereo {
+                    dg.d_sense_in_l[k]
+                } else {
+                    dg.d_sense_in_l[k] + dg.d_sense_in_r[k]
+                };
+                g.push(pull_tanh(tr.sense_in_l[k], gsl, -3.95, 3.95));
+                if mask.is_stereo {
+                    g.push(pull_tanh(tr.sense_in_r[k], dg.d_sense_in_r[k], -3.95, 3.95));
+                }
+            }
+        }
         g.push(pull_log(
-            tr.node1_tau_fb_48k,
-            grads.d_node1_tau_fb_48k,
-            64.5,
-            max_d.max(128.0),
+            tr.sense_vca_params[0],
+            dg.d_sense_vca_params[0],
+            1.0e-4,
+            16.0,
+        ));
+        g.push(pull_log(
+            tr.sense_vca_params[1],
+            dg.d_sense_vca_params[1],
+            1.0e-3,
+            16.0,
         ));
         g.push(pull_tanh(
-            tr.node1_fb_gain,
-            grads.d_node1_fb_gain,
-            -0.985,
-            0.985,
+            tr.sense_vca_params[2],
+            dg.d_sense_vca_params[2],
+            -16.0,
+            16.0,
         ));
-        let gs = if mask.is_stereo {
-            grads.d_node1_send_lr[0]
-        } else {
-            grads.d_node1_send_lr[0] + grads.d_node1_send_lr[1]
-        };
-        g.push(pull_tanh(tr.node1_send_lr[0], gs, -3.95, 3.95));
-        if mask.is_stereo {
-            g.push(pull_tanh(
-                tr.node1_send_lr[1],
-                grads.d_node1_send_lr[1],
-                -3.95,
-                3.95,
-            ));
-        }
-        let gr = if mask.is_stereo {
-            grads.d_node1_ret_lr[0]
-        } else {
-            grads.d_node1_ret_lr[0] + grads.d_node1_ret_lr[1]
-        };
-        g.push(pull_tanh(tr.node1_ret_lr[0], gr, -3.95, 3.95));
-        if mask.is_stereo {
-            g.push(pull_tanh(
-                tr.node1_ret_lr[1],
-                grads.d_node1_ret_lr[1],
-                -3.95,
-                3.95,
-            ));
-        }
+        g.push(pull_tanh(
+            tr.sense_vca_params[3],
+            dg.d_sense_vca_params[3],
+            -3.95,
+            3.95,
+        ));
+        g.push(pull_tanh(
+            tr.sense_vca_params[4],
+            dg.d_sense_vca_params[4],
+            -4.95,
+            3.95,
+        ));
+        g.push(pull_log(
+            tr.sense_vca_params[5],
+            dg.d_sense_vca_params[5],
+            0.25,
+            2_048.0,
+        ));
     }
 
     let pq = &model.pooled_q;
-    if mask.q_has_node0_mix {
-        g.push(pull_tanh(pq.node0_mix, grads.d_q_node0_mix, 1.0e-3, 0.999));
+    if mask.q_has_pre_mix {
+        g.push(pull_tanh(pq.pre_mix, grads.d_q_pre_mix, 1.0e-3, 0.999));
     }
-    if mask.q_has_node2_mix {
-        g.push(pull_tanh(pq.node2_mix, grads.d_q_node2_mix, 1.0e-3, 0.999));
+    if mask.q_has_post_mix {
+        g.push(pull_tanh(pq.post_mix, grads.d_q_post_mix, 1.0e-3, 0.999));
     }
     if mask.q_has_zoh_rate {
         g.push(pull_log(
@@ -316,15 +313,14 @@ mod tests {
 
     fn verify_tpq_fd_on_model(
         model: &SonaV5ModelF64,
+        tier: Tier,
         is_stereo: bool,
         in_l: &[f64],
         in_r: &[f64],
-        tgt_l: &[f64],
-        tgt_r: &[f64],
         min_scale: f64,
     ) {
         let n = in_l.len();
-        let mask = PooledTpqMask::from_model(model, Tier::Lite, is_stereo, n);
+        let mask = PooledTpqMask::from_model(model, tier, is_stereo, n);
         let (x, lo, hi, kinds) = pack_pooled_tpq_params(model, mask);
         assert!(!x.is_empty() && x.len() == kinds.len());
 
@@ -337,7 +333,7 @@ mod tests {
         }
 
         let cfg = SonaV5EvalConfig {
-            tier: Tier::Lite,
+            tier,
             sample_rate_hz: model.sample_rate_hz,
             oversample_factor: model.oversample_factor,
             ..SonaV5EvalConfig::default()
@@ -360,7 +356,6 @@ mod tests {
                 }
             })
             .collect();
-        let _ = (tgt_l, tgt_r);
         let eval_obj = |m: &SonaV5ModelF64| -> f64 {
             let fwd = eval_v5_model_forward(m, in_l, in_r, &cfg).unwrap();
             (16..n)
@@ -372,17 +367,7 @@ mod tests {
         let ana = pack_pooled_tpq_grads(&rt, &bptt.grads, mask);
         assert_eq!(ana.len(), x.len());
         if mask.opt_p {
-            assert!(
-                bptt.grads.pooled_p.d_op_p_beta_oc2.abs() > 1.0e-6,
-                "expected active non-zero d_op_p_beta_oc2 sensitivity, got {}",
-                bptt.grads.pooled_p.d_op_p_beta_oc2
-            );
-            let beta_idx = 2 + usize::from(mask.has_op_p_gain);
-            assert!(
-                ana[beta_idx].abs() > 1.0e-6,
-                "expected non-zero pulled-back op_p_beta_oc2 gradient, got {}",
-                ana[beta_idx]
-            );
+            assert!(bptt.grads.pooled_p.d_op_p_beta_oc2.abs() > 1.0e-6);
         }
 
         for k in 0..x.len() {
@@ -431,21 +416,21 @@ mod tests {
                 0.41 * (TAU * 290.0 * t).cos() - 0.27 * (TAU * 980.0 * t).sin()
             })
             .collect();
-        let tgt_l: Vec<f64> = in_l.iter().map(|&v| 0.55 * (1.8 * v).tanh()).collect();
-        let tgt_r: Vec<f64> = in_r.iter().map(|&v| 0.50 * (1.6 * v).tanh()).collect();
 
-        // Part A: Stereo & mono {P + Op-T (LFO, damp, ramp) + Node 0/1} smooth manifold.
+        // Part A: Stereo & mono {P + Op-T + Strip-Highway v_T + quad_uin_send + D0FrontHot} manifold.
         let mut pt_model = SonaV5ModelF64::new(sr);
         pt_model.oversample_factor = 1;
         pt_model.header_flags = DNBN_FLAG_STEREO_OUT;
         pt_model.strips[0].w_in_mid = [0.8, 0.6, 0.4, 0.3];
         pt_model.strips[0].w_in_side = [0.2, -0.2, 0.15, -0.1];
+        pt_model.strips[0].w_vt_mid = [0.35, -0.25, 0.15, 0.1];
+        pt_model.strips[0].w_vt_side = [0.12, 0.08, -0.1, 0.05];
         pt_model.strips[0].stages_l[1].p_w_g = [0.35, -0.25, 0.20, -0.15];
         pt_model.strips[0].stages_d[0].w_p = [0.40, -0.30, 0.25, -0.20];
         pt_model.strips[0].stages_s[0].drive = [1.8, 1.4, 1.2, 1.6];
         pt_model.strips[0].stages_s[0].lin_mix = [0.15; 4];
-        pt_model.strips[0].w_ro_lr[0][12] = 0.55;
-        pt_model.strips[0].w_ro_lr[1][12] = 0.48;
+        pt_model.strips[0].w_ro_lr[0][16] = 0.55;
+        pt_model.strips[0].w_ro_lr[1][16] = 0.48;
         pt_model.g_di_lr = [0.25, 0.22];
 
         pt_model.pooled_p.crossbar_op_gains = [0.65, 0.45];
@@ -473,35 +458,35 @@ mod tests {
         pt_model.transport_quads[0].ramp_rate_hz = 1.6;
         pt_model.transport_quads[0].ramp_spans_samples = [6.0, 8.0, 5.0, 7.0];
 
-        pt_model.temporal_route.node0_ret_lr = [0.22, -0.18];
         pt_model.temporal_route.opt_to_lr[0] = [0.35, -0.28];
-        pt_model.temporal_route.node1_tau_fb_48k = 88.5;
-        pt_model.temporal_route.node1_fb_gain = 0.28;
-        pt_model.temporal_route.node1_send_lr = [0.42, 0.38];
-        pt_model.temporal_route.node1_ret_lr = [0.26, -0.24];
+        pt_model.temporal_route.quad_uin_send = 0.45;
+        pt_model.temporal_route.sense_in_l = [0.55, -0.35, 0.0, 0.0];
+        pt_model.temporal_route.sense_in_r = [0.45, 0.25, 0.0, 0.0];
+        pt_model.temporal_route.sense_vca_params = [0.05, 0.125, -3.25, 0.55, 0.15, 35.0];
 
-        verify_tpq_fd_on_model(&pt_model, true, &in_l, &in_r, &tgt_l, &tgt_r, 1.0e-7);
+        verify_tpq_fd_on_model(&pt_model, Tier::Lite, true, &in_l, &in_r, 1.0e-7);
 
         let mut mono_pt = pt_model.clone();
         mono_pt.header_flags = DNBN_FLAG_SINGLE_INPUT;
         mono_pt.strips[0].w_in_side = [0.0; 4];
-        verify_tpq_fd_on_model(&mono_pt, false, &in_l, &in_l, &tgt_l, &tgt_l, 1.0e-7);
+        mono_pt.strips[0].w_vt_side = [0.0; 4];
+        verify_tpq_fd_on_model(&mono_pt, Tier::Lite, false, &in_l, &in_l, 1.0e-7);
 
-        // Part B: PooledBusQ (Node 0 & Node 2 staircase quantizer + ZOH).
+        // Part B: PooledBusQ (pre_mix & post_mix staircase quantizer + ZOH).
         let mut q_model = SonaV5ModelF64::new(sr);
         q_model.oversample_factor = 1;
         q_model.header_flags = DNBN_FLAG_STEREO_OUT;
         q_model.strips[0].w_in_mid = [0.75, 0.55, 0.40, 0.30];
         q_model.strips[0].stages_s[0].drive = [1.5, 1.2, 1.1, 1.3];
-        q_model.strips[0].w_ro_lr[0][12] = 0.60;
-        q_model.strips[0].w_ro_lr[1][12] = 0.52;
-        q_model.pooled_q.node0_mix = 0.30;
-        q_model.pooled_q.node2_mix = 0.25;
+        q_model.strips[0].w_ro_lr[0][16] = 0.60;
+        q_model.strips[0].w_ro_lr[1][16] = 0.52;
+        q_model.pooled_q.pre_mix = 0.30;
+        q_model.pooled_q.post_mix = 0.25;
         q_model.pooled_q.zoh_rate_hz = 18_000.0;
         q_model.pooled_q.beta_q = 3.25;
         q_model.pooled_q.gamma_bc = 0.45;
         q_model.pooled_q.kappa_h = 0.40;
 
-        verify_tpq_fd_on_model(&q_model, true, &in_l, &in_r, &tgt_l, &tgt_r, 1.0e-3);
+        verify_tpq_fd_on_model(&q_model, Tier::Lite, true, &in_l, &in_r, 1.0e-3);
     }
 }

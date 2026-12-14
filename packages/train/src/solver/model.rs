@@ -1,7 +1,8 @@
 //! Stack-safe double-precision (`f64`) universal `SONA v5.0` model container ([`SonaV5ModelF64`]),
-//! homogeneous `[1, 2, 4, 8]` `StereoVec8` strips, AP-chained `L_modal`, `T_dense`, `T_sparse_ER`,
-//! `Node 0..2` pooled `{T, P, Q}`, unified Arena 0 `ControlBusV5Wire`, and exact `.dnam-bin` v5.0
-//! wire round-trip (`ADR-0030`, `ref[container.dnam.tensor-directory]`).
+//! homogeneous `[1, 2, 4, 8]` `28`-feature Strip-Highway strips, `[16, 32, 48, 64]` `1x` `T`
+//! continuous-lag damped reflections, `[1, 2, 3, 4]` `TransportQuad`s, `1x` `D_0` front sensory
+//! VCA, unified Arena 0 `ControlBusV5Wire`, and exact `.dnam-bin` v5.0 wire round-trip
+//! (`ADR-0030`, `ref[container.dnam.tensor-directory]`).
 
 pub mod pooled;
 pub mod strip;
@@ -15,9 +16,9 @@ use dnam_vm::bin::{
 use dnam_vm::math::TANK_DC_BLOCKER_48K_F32;
 
 pub use pooled::{
-    LModalBiquadF64, NUM_L_MODAL_BIQUADS_ULTRA, NUM_SPARSE_ER_TAPS_ULTRA, NUM_T_DENSE_TAPS_ULTRA,
-    NUM_TRANSPORT_QUADS_ULTRA, PooledBusPF64, PooledQuantizerF64, SparseErTapF64,
-    StageTemporalRouteF64, TransportQuadF64,
+    NUM_SPARSE_ER_TAPS_ULTRA, NUM_T_REFL_TAPS_ULTRA, NUM_TRANSPORT_QUADS_ULTRA, PooledBusPF64,
+    PooledQuantizerF64, SparseErTapF64, TransportQuadF64, TransportReflectionTapF64,
+    UnifiedTemporalRouteF64,
 };
 pub use strip::{
     DEFAULT_LOG2_FC_1KHZ, MAX_LOG2_FC_HZ, MIN_LOG2_FC_HZ, SonaV5StripF64, StripDStageF64,
@@ -36,24 +37,22 @@ pub const SONA_V5_STRIPS_ULTRA: usize = SONA_V5_STRIPS_PER_TIER[3];
 /// execute safely inside `2 MiB` stacks.
 pub const SONA_V5_MODEL_MAX_STACK_BYTES: usize = 16_384;
 
-/// Cumulative `T_dense` early FIR tap counts across `[Lite, Full, Pro, Ultra]`.
-pub const T_DENSE_TAPS_PER_TIER: [usize; 4] = [32, 48, 96, 128];
-/// Cumulative AP-chained `L_modal` biquad counts across `[Lite, Full, Pro, Ultra]`.
-pub const L_MODAL_BIQUADS_PER_TIER: [usize; 4] = [8, 16, 24, 32];
-/// Cumulative `T_sparse_ER` reflection tap counts across `[Lite, Full, Pro, Ultra]`.
-pub const SPARSE_ER_TAPS_PER_TIER: [usize; 4] = [8, 16, 24, 32];
+/// Cumulative `1x` `T` continuous-lag damped reflection tap counts across `[Lite, Full, Pro, Ultra]`.
+pub const T_REFL_TAPS_PER_TIER: [usize; 4] = [16, 32, 48, 64];
+/// Compatibility alias for [`T_REFL_TAPS_PER_TIER`] (`[16, 32, 48, 64]`).
+pub const SPARSE_ER_TAPS_PER_TIER: [usize; 4] = T_REFL_TAPS_PER_TIER;
 /// Cumulative `Op-T` `TransportQuad` counts across `[Lite, Full, Pro, Ultra]`.
 pub const TRANSPORT_QUADS_PER_TIER: [usize; 4] = [1, 2, 3, 4];
 
 /// Complete stack-safe `SONA v5.0` 4-tier causally nested model in host `binary64`.
 ///
-/// All large parameter arrays (`strips[8]`, `t_dense[128]`, `l_modal[32]`, `t_sparse_er[32]`,
-/// `transport_quads[4]`, `control_bus`) are heap-boxed so `size_of::<SonaV5ModelF64>() <= 16 KiB`.
+/// All large parameter arrays (`strips[8]`, `t_reflections[64]`, `transport_quads[4]`,
+/// `control_bus`) are heap-boxed so `size_of::<SonaV5ModelF64>() <= 16 KiB`.
 #[derive(Clone, Debug)]
 pub struct SonaV5ModelF64 {
     /// Reference training sample rate in Hz (`48_000.0` canonical).
     pub sample_rate_hz: f64,
-    /// Canonical core oversampling base factor (`2` live `HB31_LIVE`; `4` Master; `1` bypass).
+    /// Canonical core oversampling base factor (`2` live `DECIM47_LIVE`; `4` Master; `1` bypass).
     pub oversample_factor: u16,
     /// Binary header flags (`DNBN_FLAG_STEREO_OUT`, `DNBN_FLAG_SINGLE_INPUT`,
     /// `DNBN_FLAG_WET_POLARITY_INV`, `DNBN_FLAG_AUTO_UNITY`).
@@ -66,7 +65,7 @@ pub struct SonaV5ModelF64 {
     pub g_di_lr: [f64; 2],
     /// `Op-T` `48 kHz` stereo wet DC blocker pole (`5 Hz` default).
     pub dc_blocker_pole_5hz: f64,
-    /// Control-plane anti-zipper ramp scale (`(0.0, 1.0]`, default `0.0625`).
+    /// Control-plane anti-zipper ramp scale (`(0.0, 1.0]`, default `0.25`).
     pub anti_zipper_ramp_scale: f64,
     /// Declared tail decay time in milliseconds.
     pub tail_time_ms: f64,
@@ -76,23 +75,17 @@ pub struct SonaV5ModelF64 {
     pub declared_max_delay_48k: u32,
     /// 8-byte content hash prefix embedded in the `.dnam-bin` header.
     pub content_hash_prefix: [u8; 8],
-    /// Pooled `P` carrier & sub-octave bus parameters (`Node 0..2`).
+    /// Pooled `P` carrier & sub-octave bus parameters.
     pub pooled_p: PooledBusPF64,
-    /// Pooled `Q` quantizer + clocked ZOH parameters (`Node 0` / `Node 2`).
+    /// Pooled `Q` quantizer + clocked ZOH parameters (`pre_mix` / `post_mix`).
     pub pooled_q: PooledQuantizerF64,
-    /// Stage-addressable pooled `T` routing (`Node 0`, `Node 1` `tau_fb >= 64`, `Node 2`).
-    pub temporal_route: StageTemporalRouteF64,
-    /// Eight homogeneous `[L -> M -> D -> S] x 4 + L_4` strips (`[1, 2, 4, 8]` across tiers).
+    /// Unified `1x` `T` `v_T` tap projection, `1x` `D_0` front sensory VCA, and `u_in -> Quad` send.
+    pub temporal_route: UnifiedTemporalRouteF64,
+    /// Eight homogeneous `[L -> M -> D -> S] x 4 + [L_4 -> M_4 -> L_5]` strips (`[1, 2, 4, 8]` across tiers).
     pub strips: Box<[SonaV5StripF64; SONA_V5_STRIPS_ULTRA]>,
-    /// Left `T_dense` monic early FIR taps (`[32, 48, 96, 128]` across tiers).
-    pub t_dense_l: Box<[f64; NUM_T_DENSE_TAPS_ULTRA]>,
-    /// Right `T_dense` monic early FIR taps (`[32, 48, 96, 128]` across tiers).
-    pub t_dense_r: Box<[f64; NUM_T_DENSE_TAPS_ULTRA]>,
-    /// AP-chained `L_modal` biquads (`[8, 16, 24, 32]` across tiers).
-    pub l_modal: Box<[LModalBiquadF64; NUM_L_MODAL_BIQUADS_ULTRA]>,
-    /// Cascaded `T_sparse_ER` reflection taps (`[8, 16, 24, 32]` across tiers).
-    pub t_sparse_er: Box<[SparseErTapF64; NUM_SPARSE_ER_TAPS_ULTRA]>,
-    /// Pooled `T_sparse_Mod` `Op-T` transport quads (`[1, 2, 3, 4]` across tiers).
+    /// Unified `1x` `T` continuous-lag damped reflection taps (`[16, 32, 48, 64]` across tiers).
+    pub t_reflections: Box<[TransportReflectionTapF64; NUM_T_REFL_TAPS_ULTRA]>,
+    /// Pooled `Op-T` transport quads (`[1, 2, 3, 4]` across tiers).
     pub transport_quads: Box<[TransportQuadF64; NUM_TRANSPORT_QUADS_ULTRA]>,
     /// Unified all-tier Arena 0 `D = 16` `ControlBusV5Wire` (`11,968 B`, heap-boxed).
     pub control_bus: Box<ControlBusV5Wire>,
@@ -123,19 +116,16 @@ impl SonaV5ModelF64 {
             tier_gain_trim: [1.0; 4],
             g_di_lr: [0.0; 2],
             dc_blocker_pole_5hz: f64::from(TANK_DC_BLOCKER_48K_F32),
-            anti_zipper_ramp_scale: 0.0625,
+            anti_zipper_ramp_scale: 0.25,
             tail_time_ms: 10.0,
             switch_xfade_samples: 64,
             declared_max_delay_48k: 128,
             content_hash_prefix: [0; 8],
             pooled_p: PooledBusPF64::default(),
             pooled_q: PooledQuantizerF64::default(),
-            temporal_route: StageTemporalRouteF64::default(),
+            temporal_route: UnifiedTemporalRouteF64::default(),
             strips: Box::new([SonaV5StripF64::identity(); SONA_V5_STRIPS_ULTRA]),
-            t_dense_l: Box::new([0.0; NUM_T_DENSE_TAPS_ULTRA]),
-            t_dense_r: Box::new([0.0; NUM_T_DENSE_TAPS_ULTRA]),
-            l_modal: Box::new([LModalBiquadF64::neutral(); NUM_L_MODAL_BIQUADS_ULTRA]),
-            t_sparse_er: Box::new([SparseErTapF64::default(); NUM_SPARSE_ER_TAPS_ULTRA]),
+            t_reflections: Box::new([TransportReflectionTapF64::default(); NUM_T_REFL_TAPS_ULTRA]),
             transport_quads: Box::new([TransportQuadF64::default(); NUM_TRANSPORT_QUADS_ULTRA]),
             control_bus: Box::new(ControlBusV5Wire::inactive_default()),
             controls: Vec::new(),
@@ -150,25 +140,18 @@ impl SonaV5ModelF64 {
         SONA_V5_STRIPS_PER_TIER[tier.index()]
     }
 
-    /// Returns the cumulative active `T_dense` tap count for `tier` (`[32, 48, 96, 128]`).
+    /// Returns the cumulative active `1x` `T` reflection tap count for `tier` (`[16, 32, 48, 64]`).
     #[inline]
     #[must_use]
-    pub const fn tier_t_dense_taps(tier: Tier) -> usize {
-        T_DENSE_TAPS_PER_TIER[tier.index()]
+    pub const fn tier_t_refl_count(tier: Tier) -> usize {
+        T_REFL_TAPS_PER_TIER[tier.index()]
     }
 
-    /// Returns the cumulative active `L_modal` biquad count for `tier` (`[8, 16, 24, 32]`).
-    #[inline]
-    #[must_use]
-    pub const fn tier_l_modal_count(tier: Tier) -> usize {
-        L_MODAL_BIQUADS_PER_TIER[tier.index()]
-    }
-
-    /// Returns the cumulative active `T_sparse_ER` tap count for `tier` (`[8, 16, 24, 32]`).
+    /// Compatibility alias for [`Self::tier_t_refl_count`] (`[16, 32, 48, 64]`).
     #[inline]
     #[must_use]
     pub const fn tier_t_sparse_er_count(tier: Tier) -> usize {
-        SPARSE_ER_TAPS_PER_TIER[tier.index()]
+        Self::tier_t_refl_count(tier)
     }
 
     /// Returns the cumulative active `Op-T` transport quad count for `tier` (`[1, 2, 3, 4]`).
@@ -178,21 +161,23 @@ impl SonaV5ModelF64 {
         TRANSPORT_QUADS_PER_TIER[tier.index()]
     }
 
-    /// Returns `true` when `Node 0` or `Node 1` temporal feedback routes couple back into the core.
+    /// Returns `true` when `opt_to_lr` top-of-frame `v_T` tap weights couple into active strips.
     #[inline]
     #[must_use]
     pub fn is_temporal_crossbar_coupled(&self) -> bool {
-        self.temporal_route
-            .node0_ret_lr
-            .iter()
-            .chain(&self.temporal_route.node1_ret_lr)
-            .any(|&v| v.abs() > 1.0e-12)
-            || self
+        self.pooled_p.crossbar_op_gains[1].abs() > 1.0e-12
+            && self
                 .temporal_route
                 .opt_to_lr
                 .iter()
                 .flatten()
                 .any(|&v| v.abs() > 1.0e-12)
+            && self.strips.iter().any(|s| {
+                s.w_vt_mid
+                    .iter()
+                    .chain(&s.w_vt_side)
+                    .any(|&w| w.abs() > 1.0e-12)
+            })
     }
 
     /// Returns `true` when every active strip at `tier` satisfies the `1->1` 4-lane mono fast-path.
@@ -220,8 +205,7 @@ impl SonaV5ModelF64 {
             f64::from(dnam_kernels::MAX_PARALRU_R_F32),
             f64::from(TANK_DC_BLOCKER_48K_F32),
         );
-        self.anti_zipper_ramp_scale =
-            clamp_finite(self.anti_zipper_ramp_scale, 1.0e-4, 1.0, 0.0625);
+        self.anti_zipper_ramp_scale = clamp_finite(self.anti_zipper_ramp_scale, 1.0e-4, 1.0, 0.25);
         self.tail_time_ms = clamp_finite(self.tail_time_ms, 0.0, 60_000.0, 10.0);
 
         self.pooled_p.clamp_stability_bounds();
@@ -232,14 +216,7 @@ impl SonaV5ModelF64 {
         for strip in self.strips.iter_mut() {
             strip.clamp_stability_bounds();
         }
-        for i in 0..NUM_T_DENSE_TAPS_ULTRA {
-            self.t_dense_l[i] = clamp_finite(self.t_dense_l[i], -16.0, 16.0, 0.0);
-            self.t_dense_r[i] = clamp_finite(self.t_dense_r[i], -16.0, 16.0, 0.0);
-        }
-        for modal in self.l_modal.iter_mut() {
-            modal.clamp_stability_bounds();
-        }
-        for tap in self.t_sparse_er.iter_mut() {
+        for tap in self.t_reflections.iter_mut() {
             tap.clamp_stability_bounds();
         }
         for quad in self.transport_quads.iter_mut() {
@@ -294,9 +271,10 @@ mod tests {
         assert_eq!(SonaV5ModelF64::tier_strip_count(Tier::Full), 2);
         assert_eq!(SonaV5ModelF64::tier_strip_count(Tier::Pro), 4);
         assert_eq!(SonaV5ModelF64::tier_strip_count(Tier::Ultra), 8);
-        assert_eq!(SonaV5ModelF64::tier_l_modal_count(Tier::Ultra), 32);
-        assert_eq!(SonaV5ModelF64::tier_t_dense_taps(Tier::Pro), 96);
-        assert_eq!(SonaV5ModelF64::tier_t_sparse_er_count(Tier::Full), 16);
+        assert_eq!(SonaV5ModelF64::tier_t_refl_count(Tier::Lite), 16);
+        assert_eq!(SonaV5ModelF64::tier_t_refl_count(Tier::Full), 32);
+        assert_eq!(SonaV5ModelF64::tier_t_refl_count(Tier::Pro), 48);
+        assert_eq!(SonaV5ModelF64::tier_t_refl_count(Tier::Ultra), 64);
         assert_eq!(SonaV5ModelF64::tier_transport_quad_count(Tier::Lite), 1);
 
         let mut model = SonaV5ModelF64::default();
@@ -304,9 +282,9 @@ mod tests {
         model.strips[0].stages_m[0].ms_couple = 0.5;
         assert!(!model.is_mono_4lane_eligible(Tier::Lite));
 
-        model.temporal_route.node1_tau_fb_48k = 12.0; // below 64 -> clamped to 64
+        model.t_reflections[0].delay_samples_48k = 0.25; // below 1.0 -> clamped inactive (0.0)
         model.clamp_stability_bounds();
-        assert_eq!(model.temporal_route.node1_tau_fb_48k, 64.0);
+        assert_eq!(model.t_reflections[0].delay_samples_48k, 0.0);
 
         let mut tq = TransportQuadF64::default();
         assert_eq!(

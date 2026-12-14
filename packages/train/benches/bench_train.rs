@@ -5,12 +5,12 @@
 use std::hint::black_box;
 
 use dnam_train::{
-    ErbSpectrum2048, ErbVectorFitConfig, GRAS_FLAG_ENABLED, GRAS_UPLO_U_81_LEN,
-    GraBiboProjectionBounds, GraParamsF64, GrasResolveConfig, GrasVaultSummaryWire,
-    LModalBiquadF64, NUM_ERB_VF_BINS, STAT_SONA_V5_BLOCK_DIMS, SonaV5BasisMatrix, SonaV5EvalConfig,
-    SonaV5ModelF64, VarProConfig, build_erb_frequency_grid, contract_256d_gram_tiled_wide192,
-    eval_acoustic_transfer_at_bins, eval_v5_model_chunked_bptt, eval_v5_model_forward,
-    fit_acoustic_erb_vector_fit, project_gra_weights_bibo_hull_81,
+    CoupledModalBiquadF64, ErbSpectrum2048, ErbVectorFitConfig, GRAS_FLAG_ENABLED,
+    GRAS_UPLO_U_81_LEN, GraBiboProjectionBounds, GraParamsF64, GrasResolveConfig,
+    GrasVaultSummaryWire, NUM_ERB_VF_BINS, STAT_SONA_V5_BLOCK_DIMS, SonaV5BasisMatrix,
+    SonaV5EvalConfig, SonaV5ModelF64, SparseErTapF64, VarProConfig, build_erb_frequency_grid,
+    contract_256d_gram_tiled_wide192, eval_post_modal_and_refl_at_bins, eval_v5_model_chunked_bptt,
+    eval_v5_model_forward, fit_acoustic_erb_vector_fit, project_gra_weights_bibo_hull_81,
     resolve_gra_from_vault_gras_zero_wav, solve_block_triangular_stat_1ch,
     solve_preweighted_varpro_uplo_u, solve_uplo_u_cholesky_2ch, uplo_u_index, uplo_u_packed_len,
 };
@@ -104,7 +104,7 @@ fn bench_erb_vector_fit_2048(c: &mut Criterion) {
     let sr = 48_000.0;
     let freqs = build_erb_frequency_grid(sr, NUM_ERB_VF_BINS);
     let biquads = [
-        LModalBiquadF64 {
+        CoupledModalBiquadF64 {
             log2_fc_hz: 110.0_f64.log2(),
             k: 0.22,
             b_gamma: 1.0,
@@ -112,9 +112,8 @@ fn bench_erb_vector_fit_2048(c: &mut Criterion) {
             w_lp_r: 0.25,
             w_bp_l: -0.18,
             w_bp_r: -0.19,
-            ..LModalBiquadF64::default()
         },
-        LModalBiquadF64 {
+        CoupledModalBiquadF64 {
             log2_fc_hz: 640.0_f64.log2(),
             k: 0.14,
             b_gamma: 1.0,
@@ -122,9 +121,8 @@ fn bench_erb_vector_fit_2048(c: &mut Criterion) {
             w_lp_r: 0.17,
             w_bp_l: 0.21,
             w_bp_r: 0.22,
-            ..LModalBiquadF64::default()
         },
-        LModalBiquadF64 {
+        CoupledModalBiquadF64 {
             log2_fc_hz: 2_950.0_f64.log2(),
             k: 0.20,
             b_gamma: 1.0,
@@ -132,13 +130,15 @@ fn bench_erb_vector_fit_2048(c: &mut Criterion) {
             w_lp_r: 0.15,
             w_bp_l: -0.22,
             w_bp_r: -0.23,
-            ..LModalBiquadF64::default()
         },
     ];
-    let t_dense: Vec<f64> = (0..16)
-        .map(|k| 0.12 * (-0.28 * (k as f64)).exp() * ((k as f64) * 0.9 + 0.4).cos())
-        .collect();
-    let (h_l, h_r) = eval_acoustic_transfer_at_bins(&t_dense, &t_dense, &biquads, &[], &freqs, sr);
+    let refls = [SparseErTapF64 {
+        delay_samples_48k: 18.5,
+        gain_l: 0.18,
+        gain_r: 0.15,
+        damp_log2_fc_hz: 12.0,
+    }];
+    let (h_l, h_r) = eval_post_modal_and_refl_at_bins([1.0, 1.0], &biquads, &refls, &freqs, sr, sr);
     let spec = ErbSpectrum2048 {
         sample_rate_hz: sr,
         freqs_hz: freqs,
@@ -149,9 +149,8 @@ fn bench_erb_vector_fit_2048(c: &mut Criterion) {
         ir_r: Vec::new(),
     };
     let cfg = ErbVectorFitConfig {
-        num_l_modal: 16,
-        num_t_dense: 64,
-        max_sparse_er: 0,
+        num_modal_biquads: 8,
+        max_t_reflections: 0,
         ..ErbVectorFitConfig::default()
     };
     c.bench_function("erb_vector_fit_2048_cab", |b| {
@@ -164,7 +163,7 @@ fn bench_erb_vector_fit_2048(c: &mut Criterion) {
 
 fn bench_varpro_uplo_u_lite(c: &mut Criterion) {
     let n = 4_096_usize;
-    let dim = 26_usize;
+    let dim = 30_usize;
     let mut cols_l = vec![0.0_f64; dim * n];
     for col in 0..dim {
         for i in 0..n {
@@ -182,7 +181,7 @@ fn bench_varpro_uplo_u_lite(c: &mut Criterion) {
     let y_l: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.041).sin()).collect();
     let y_r: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.053).cos()).collect();
     let vp_cfg = VarProConfig::default();
-    c.bench_function("varpro_uplo_u_26d_4096f", |b| {
+    c.bench_function("varpro_uplo_u_30d_4096f", |b| {
         b.iter(|| {
             solve_preweighted_varpro_uplo_u(
                 black_box(&psi_w),
@@ -197,8 +196,8 @@ fn bench_varpro_uplo_u_lite(c: &mut Criterion) {
     });
 }
 
-fn bench_stat_block_triangular_194d(c: &mut Criterion) {
-    let dim = 194_usize;
+fn bench_stat_block_triangular_226d(c: &mut Criterion) {
+    let dim = 226_usize;
     let mut gram = vec![0.0_f64; uplo_u_packed_len(dim)];
     for col in 0..dim {
         for row in 0..=col {
@@ -210,7 +209,7 @@ fn bench_stat_block_triangular_194d(c: &mut Criterion) {
         }
     }
     let rhs: Vec<f64> = (0..dim).map(|i| ((i as f64) * 0.37).sin()).collect();
-    c.bench_function("stat_block_triangular_194d", |b| {
+    c.bench_function("stat_block_triangular_226d", |b| {
         b.iter(|| {
             solve_block_triangular_stat_1ch(
                 black_box(&gram),
@@ -305,7 +304,7 @@ criterion_group!(
     bench_sona_v5_forward_and_bptt,
     bench_erb_vector_fit_2048,
     bench_varpro_uplo_u_lite,
-    bench_stat_block_triangular_194d,
+    bench_stat_block_triangular_226d,
     bench_gra_bibo_and_gras_zero_wav
 );
 criterion_main!(benches);

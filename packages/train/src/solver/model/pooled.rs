@@ -1,14 +1,14 @@
-//! Double-precision (`f64`) pooled `Node 0..2` operators (`PooledBusPF64`, `PooledQuantizerF64`,
-//! `StageTemporalRouteF64`, `TransportQuadF64`), AP-chained `LModalBiquadF64`, and `SparseErTapF64`
+//! Double-precision (`f64`) pooled `{P, Q, T}` operators (`PooledBusPF64`, `PooledQuantizerF64`,
+//! `UnifiedTemporalRouteF64`, `TransportQuadF64`, and `[16, 32, 48, 64]` `TransportReflectionTapF64`)
 //! matching `dnam_vm::bin` v5.0 wire blocks (`ADR-0030`, `ref[container.dnam.tensor-directory]`).
 
 use dnam_kernels::{
-    MAX_LTV_TPT_K_BASE, MAX_PARALRU_R_F32, OP_N_PRE_MAX_ZOH_HOLD_DEPTH, TANK_MAX_G_LIN_F32,
-    TANK_MAX_SIGMA_SAT_F32,
+    LOG_VCA_MAX_OCT, LOG_VCA_MIN_OCT, MAX_PARALRU_R_F32, OP_N_PRE_MAX_ZOH_HOLD_DEPTH,
+    TANK_MAX_G_LIN_F32, TANK_MAX_SIGMA_SAT_F32,
 };
 use dnam_vm::bin::{
-    LModalSvfQuadWire, NODE1_MIN_TAU_FB_48K, PooledQuantizerRouteWire, SparseErBank8Wire,
-    StageTemporalNodeRouteWire, TransportQuadWire,
+    PooledQuantizerRouteWire, T_REFL_BANK_TAPS, TransportQuadWire, TransportReflectionBank16Wire,
+    UnifiedTemporalRouteWire,
 };
 use dnam_vm::math::TANK_DC_BLOCKER_48K_F32;
 use zerocopy::FromZeros;
@@ -16,164 +16,64 @@ use zerocopy::byteorder::little_endian::{F32, U16};
 
 use crate::control::stability::{MIN_DELAY_CROSSBAR_SAMP, MIN_DELAY_STANDALONE_SAMP};
 
-use super::strip::{
-    DEFAULT_LOG2_FC_1KHZ, MAX_LOG2_FC_HZ, MIN_LOG2_FC_HZ, clamp_finite, decode_fp16, encode_fp16,
-};
+use super::strip::{MAX_LOG2_FC_HZ, MIN_LOG2_FC_HZ, clamp_finite, decode_fp16, encode_fp16};
 
 /// Maximum number of `Op-T` transport quads in `Tier::Ultra` (`4`).
 pub const NUM_TRANSPORT_QUADS_ULTRA: usize = 4;
-/// Maximum number of AP-chained `L_modal` biquads in `Tier::Ultra` (`32`).
-pub const NUM_L_MODAL_BIQUADS_ULTRA: usize = 32;
-/// Maximum number of `T_sparse_ER` reflection taps in `Tier::Ultra` (`32`).
-pub const NUM_SPARSE_ER_TAPS_ULTRA: usize = 32;
-/// Maximum number of `T_dense` early FIR taps in `Tier::Ultra` (`128`).
-pub const NUM_T_DENSE_TAPS_ULTRA: usize = 128;
+/// Maximum number of `1x` `T` continuous-lag reflection taps in `Tier::Ultra` (`64`).
+pub const NUM_T_REFL_TAPS_ULTRA: usize = 4 * T_REFL_BANK_TAPS;
+/// Compatibility alias for [`NUM_T_REFL_TAPS_ULTRA`] (`64`).
+pub const NUM_SPARSE_ER_TAPS_ULTRA: usize = NUM_T_REFL_TAPS_ULTRA;
 
-/// High-precision (`f64`) single All-Pass-Chained ZDF `TPT-SVF` modal biquad (`L_modal`).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LModalBiquadF64 {
-    /// Continuous-time resonance cutoff `log2(fc_hz)`.
-    pub log2_fc_hz: f64,
-    /// Passive linear `TPT-SVF` damping `k` (`[0.01, 8.0]`).
-    pub k: f64,
-    /// `48 kHz`-normalized onset delay in samples (`u16`).
-    pub onset_delay_samp_48k: u16,
-    /// Stereo cross-coupling weight `c_cross` (`[-1.0, 1.0]`).
-    pub c_cross: f64,
-    /// Input excitation scale `b_gamma` (`binary32`).
-    pub b_gamma: f64,
-    /// Binary32 lowpass Left readout weight.
-    pub w_lp_l: f64,
-    /// Binary32 lowpass Right readout weight.
-    pub w_lp_r: f64,
-    /// Binary32 bandpass Left readout weight.
-    pub w_bp_l: f64,
-    /// Binary32 bandpass Right readout weight.
-    pub w_bp_r: f64,
-}
-
-impl Default for LModalBiquadF64 {
-    fn default() -> Self {
-        Self::neutral()
-    }
-}
-
-impl LModalBiquadF64 {
-    /// Returns a zero-output, stable-pole default `L_modal` biquad (`fc = 1 kHz`, `k = 1/sqrt(2)`).
-    #[must_use]
-    pub fn neutral() -> Self {
-        Self {
-            log2_fc_hz: DEFAULT_LOG2_FC_1KHZ,
-            k: core::f64::consts::FRAC_1_SQRT_2,
-            onset_delay_samp_48k: 0,
-            c_cross: 0.0,
-            b_gamma: 0.0,
-            w_lp_l: 0.0,
-            w_lp_r: 0.0,
-            w_bp_l: 0.0,
-            w_bp_r: 0.0,
-        }
-    }
-
-    /// Clamps modal biquad parameters onto passive `TPT-SVF` stability bounds.
-    pub fn clamp_stability_bounds(&mut self) {
-        self.log2_fc_hz = clamp_finite(
-            self.log2_fc_hz,
-            MIN_LOG2_FC_HZ,
-            MAX_LOG2_FC_HZ,
-            DEFAULT_LOG2_FC_1KHZ,
-        );
-        self.k = clamp_finite(
-            self.k,
-            0.01,
-            f64::from(MAX_LTV_TPT_K_BASE),
-            core::f64::consts::FRAC_1_SQRT_2,
-        );
-        self.c_cross = clamp_finite(self.c_cross, -1.0, 1.0, 0.0);
-        self.b_gamma = clamp_finite(self.b_gamma, -64.0, 64.0, 0.0);
-        self.w_lp_l = clamp_finite(self.w_lp_l, -64.0, 64.0, 0.0);
-        self.w_lp_r = clamp_finite(self.w_lp_r, -64.0, 64.0, 0.0);
-        self.w_bp_l = clamp_finite(self.w_bp_l, -64.0, 64.0, 0.0);
-        self.w_bp_r = clamp_finite(self.w_bp_r, -64.0, 64.0, 0.0);
-    }
-
-    /// Packs 4 consecutive modal biquads into one `128 B` [`LModalSvfQuadWire`].
-    #[must_use]
-    pub fn pack_quad_wire(quad: &[Self; 4]) -> LModalSvfQuadWire {
-        let mut w = LModalSvfQuadWire::new_zeroed();
-        for (l, b) in quad.iter().enumerate() {
-            let mut c = *b;
-            c.clamp_stability_bounds();
-            w.log2_fc_hz[l] = F32::new(c.log2_fc_hz as f32);
-            w.k_fp16[l] = encode_fp16(c.k);
-            w.onset_delay_samp_48k[l] = U16::new(c.onset_delay_samp_48k);
-            w.c_cross_fp16[l] = encode_fp16(c.c_cross);
-            w.b_gamma[l] = F32::new(c.b_gamma as f32);
-            w.w_lp_l[l] = F32::new(c.w_lp_l as f32);
-            w.w_lp_r[l] = F32::new(c.w_lp_r as f32);
-            w.w_bp_l[l] = F32::new(c.w_bp_l as f32);
-            w.w_bp_r[l] = F32::new(c.w_bp_r as f32);
-        }
-        w
-    }
-
-    /// Unpacks one [`LModalSvfQuadWire`] into 4 `LModalBiquadF64` entries.
-    #[must_use]
-    pub fn unpack_quad_wire(w: &LModalSvfQuadWire) -> [Self; 4] {
-        core::array::from_fn(|l| Self {
-            log2_fc_hz: f64::from(w.log2_fc_hz[l].get()),
-            k: decode_fp16(w.k_fp16[l]),
-            onset_delay_samp_48k: w.onset_delay_samp_48k[l].get(),
-            c_cross: decode_fp16(w.c_cross_fp16[l]),
-            b_gamma: f64::from(w.b_gamma[l].get()),
-            w_lp_l: f64::from(w.w_lp_l[l].get()),
-            w_lp_r: f64::from(w.w_lp_r[l].get()),
-            w_bp_l: f64::from(w.w_bp_l[l].get()),
-            w_bp_r: f64::from(w.w_bp_r[l].get()),
-        })
-    }
-}
-
-/// High-precision (`f64`) single cascaded early-reflection tap (`T_sparse_ER`).
+/// High-precision (`f64`) single continuous-lag damped `1x` `T` reflection tap
+/// (`[16, 32, 48, 64]` cumulative across `Lite..Ultra`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct SparseErTapF64 {
-    /// Continuous-time `48 kHz`-normalized fractional reflection lag (`>= 0.0`, `0.0` = inactive).
+pub struct TransportReflectionTapF64 {
+    /// Continuous-time `48 kHz`-normalized fractional reflection lag (`0.0` = inactive, else `>= 1.0`).
     pub delay_samples_48k: f64,
     /// Left channel reflection tap gain.
     pub gain_l: f64,
     /// Right channel reflection tap gain.
     pub gain_r: f64,
-    /// Continuous-time one-pole damping cutoff `log2(fc_hz)` (`0.0` = full-band).
+    /// Continuous-time one-pole damping cutoff `log2(fc_hz)` (`<= 0.0` = full-band bypass).
     pub damp_log2_fc_hz: f64,
 }
 
-impl SparseErTapF64 {
-    /// Clamps early-reflection tap parameters onto safe bounds.
+/// Compatibility alias for [`TransportReflectionTapF64`].
+pub type SparseErTapF64 = TransportReflectionTapF64;
+
+impl TransportReflectionTapF64 {
+    /// Clamps reflection tap parameters onto admissible `dnam-vm` bounds.
     pub fn clamp_stability_bounds(&mut self) {
-        self.delay_samples_48k = clamp_finite(self.delay_samples_48k, 0.0, 240_000.0, 0.0);
+        self.delay_samples_48k =
+            if self.delay_samples_48k.is_finite() && self.delay_samples_48k >= 1.0 {
+                self.delay_samples_48k.min(240_000.0)
+            } else {
+                0.0
+            };
         self.gain_l = clamp_finite(self.gain_l, -16.0, 16.0, 0.0);
         self.gain_r = clamp_finite(self.gain_r, -16.0, 16.0, 0.0);
-        self.damp_log2_fc_hz = clamp_finite(self.damp_log2_fc_hz, 0.0, MAX_LOG2_FC_HZ, 0.0);
+        self.damp_log2_fc_hz = clamp_finite(self.damp_log2_fc_hz, 0.0, 18.5, 0.0);
     }
 
-    /// Packs 8 reflection taps into one `128 B` [`SparseErBank8Wire`].
+    /// Packs `16` reflection taps into one `256 B` [`TransportReflectionBank16Wire`].
     #[must_use]
-    pub fn pack_bank8_wire(taps: &[Self; 8]) -> SparseErBank8Wire {
-        let mut w = SparseErBank8Wire::new_zeroed();
+    pub fn pack_bank16_wire(taps: &[Self; T_REFL_BANK_TAPS]) -> TransportReflectionBank16Wire {
+        let mut w = TransportReflectionBank16Wire::new_zeroed();
         for (i, t) in taps.iter().enumerate() {
             let mut c = *t;
             c.clamp_stability_bounds();
             w.delay_samples_48k[i] = F32::new(c.delay_samples_48k as f32);
+            w.damp_log2_fc_hz[i] = F32::new(c.damp_log2_fc_hz as f32);
             w.gain_l_f32[i] = F32::new(c.gain_l as f32);
             w.gain_r_f32[i] = F32::new(c.gain_r as f32);
-            w.damp_log2_fc_hz[i] = F32::new(c.damp_log2_fc_hz as f32);
         }
         w
     }
 
-    /// Unpacks one [`SparseErBank8Wire`] into 8 `SparseErTapF64` entries.
+    /// Unpacks one [`TransportReflectionBank16Wire`] into `16` `TransportReflectionTapF64` entries.
     #[must_use]
-    pub fn unpack_bank8_wire(w: &SparseErBank8Wire) -> [Self; 8] {
+    pub fn unpack_bank16_wire(w: &TransportReflectionBank16Wire) -> [Self; T_REFL_BANK_TAPS] {
         core::array::from_fn(|i| Self {
             delay_samples_48k: f64::from(w.delay_samples_48k[i].get()),
             gain_l: f64::from(w.gain_l_f32[i].get()),
@@ -258,7 +158,7 @@ impl PooledBusPF64 {
     }
 }
 
-/// High-precision (`f64`) pooled `Q` (`Op-N[Pre]`) quantizer + clocked ZOH + `Node 0`/`Node 2` routing.
+/// High-precision (`f64`) pooled `Q` (`Op-N[Pre]`) quantizer + clocked ZOH + pre-core/post-sum routing.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PooledQuantizerF64 {
     /// Bit-depth crush depth `gamma_bc` (`[0.0, 1.0]`).
@@ -269,10 +169,10 @@ pub struct PooledQuantizerF64 {
     pub beta_q: f64,
     /// Hermite smoothing curvature `kappa_h` (`[0.0, 1.0]`).
     pub kappa_h: f64,
-    /// `Node 0` pre-core quantizer send/blend weight (`[0.0, 1.0]`).
-    pub node0_mix: f64,
-    /// `Node 2` post-core quantizer send/blend weight (`[0.0, 1.0]`).
-    pub node2_mix: f64,
+    /// Pre-core `1x` quantizer blend weight (`[0.0, 1.0]`).
+    pub pre_mix: f64,
+    /// Post-sum `1x` quantizer blend weight (`[0.0, 1.0]`).
+    pub post_mix: f64,
 }
 
 impl PooledQuantizerF64 {
@@ -296,8 +196,8 @@ impl PooledQuantizerF64 {
         };
         self.beta_q = clamp_finite(self.beta_q, 0.0, 16.0, 0.0);
         self.kappa_h = clamp_finite(self.kappa_h, 0.0, 1.0, 0.0);
-        self.node0_mix = clamp_finite(self.node0_mix, 0.0, 1.0, 0.0);
-        self.node2_mix = clamp_finite(self.node2_mix, 0.0, 1.0, 0.0);
+        self.pre_mix = clamp_finite(self.pre_mix, 0.0, 1.0, 0.0);
+        self.post_mix = clamp_finite(self.post_mix, 0.0, 1.0, 0.0);
     }
 
     /// Packs into [`PooledQuantizerRouteWire`].
@@ -310,8 +210,8 @@ impl PooledQuantizerF64 {
             zoh_rate_hz: F32::new(c.zoh_rate_hz as f32),
             beta_q_fp16: encode_fp16(c.beta_q),
             kappa_h_fp16: encode_fp16(c.kappa_h),
-            node0_mix_fp16: encode_fp16(c.node0_mix),
-            node2_mix_fp16: encode_fp16(c.node2_mix),
+            pre_mix_fp16: encode_fp16(c.pre_mix),
+            post_mix_fp16: encode_fp16(c.post_mix),
             reserved: [0; 16],
         }
     }
@@ -324,105 +224,78 @@ impl PooledQuantizerF64 {
             zoh_rate_hz: f64::from(w.zoh_rate_hz.get()),
             beta_q: decode_fp16(w.beta_q_fp16),
             kappa_h: decode_fp16(w.kappa_h_fp16),
-            node0_mix: decode_fp16(w.node0_mix_fp16),
-            node2_mix: decode_fp16(w.node2_mix_fp16),
+            pre_mix: decode_fp16(w.pre_mix_fp16),
+            post_mix: decode_fp16(w.post_mix_fp16),
         }
     }
 }
 
-/// High-precision (`f64`) stage-addressable pooled `T` routing (`Node 0`, `Node 1` mid-strip
-/// `tau_fb >= 64` wavefront feedback, and `Node 2` wet + `opt_to_lr`).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct StageTemporalRouteF64 {
-    /// `Node 0` pre-core temporal send gain `[L, R]`.
-    pub node0_send_lr: [f64; 2],
-    /// `Node 0` pre-core temporal return gain `[L, R]`.
-    pub node0_ret_lr: [f64; 2],
-    /// `Node 1` mid-strip feedback send gain `[L, R]`.
-    pub node1_send_lr: [f64; 2],
-    /// `Node 1` mid-strip feedback return gain `[L, R]`.
-    pub node1_ret_lr: [f64; 2],
-    /// `Node 1` continuous-time `48 kHz`-normalized feedback lag (`0.0` = inactive, or `>= 64.0`).
-    pub node1_tau_fb_48k: f64,
-    /// `Node 1` feedback loop gain (`[-0.999, 0.999]`).
-    pub node1_fb_gain: f64,
-    /// `Node 2` wet tank output scale (`[-4.0, 4.0]`, default `1.0`).
-    pub node2_wet_scale: f64,
-    /// `16` transport line-to-output `[L, R]` routing weights.
+/// High-precision (`f64`) unified `1x` `T` `v_T -> Strip` top-of-frame tap projection, `1x` `D_0`
+/// front sensory detector/VCA configuration, and direct `u_in -> TransportQuad` send.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct UnifiedTemporalRouteF64 {
+    /// `16` transport line-to-`v_T` `[L, R]` top-of-frame routing weights (`[-4.0, 4.0]`).
     pub opt_to_lr: [[f64; 2]; 16],
+    /// `4`-lane `1x` `D_0` front sensory detector Left input mix weights (`[-4.0, 4.0]`).
+    pub sense_in_l: [f64; 4],
+    /// `4`-lane `1x` `D_0` front sensory detector Right input mix weights (`[-4.0, 4.0]`).
+    pub sense_in_r: [f64; 4],
+    /// `1x` `D_0` front sensory VCA parameters `[theta_lin, c_knee, l_scale, slope, b_makeup, tau_rel_inv_hz]`.
+    pub sense_vca_params: [f64; 6],
+    /// Direct `1x` `u_in -> TransportQuad` injection weight (`[-2.0, 2.0]`).
+    pub quad_uin_send: f64,
 }
 
-impl Default for StageTemporalRouteF64 {
-    fn default() -> Self {
-        Self {
-            node0_send_lr: [0.0; 2],
-            node0_ret_lr: [0.0; 2],
-            node1_send_lr: [0.0; 2],
-            node1_ret_lr: [0.0; 2],
-            node1_tau_fb_48k: 0.0,
-            node1_fb_gain: 0.0,
-            node2_wet_scale: 1.0,
-            opt_to_lr: [[0.0; 2]; 16],
-        }
-    }
-}
-
-impl StageTemporalRouteF64 {
-    /// Clamps `Node 0..2` temporal routing parameters onto admissible `dnam-vm` bounds.
+impl UnifiedTemporalRouteF64 {
+    /// Clamps unified `1x` `T` / `D_0` front sensory routing parameters onto admissible `dnam-vm` bounds.
     pub fn clamp_stability_bounds(&mut self) {
-        for ch in 0..2 {
-            self.node0_send_lr[ch] = clamp_finite(self.node0_send_lr[ch], -4.0, 4.0, 0.0);
-            self.node0_ret_lr[ch] = clamp_finite(self.node0_ret_lr[ch], -4.0, 4.0, 0.0);
-            self.node1_send_lr[ch] = clamp_finite(self.node1_send_lr[ch], -4.0, 4.0, 0.0);
-            self.node1_ret_lr[ch] = clamp_finite(self.node1_ret_lr[ch], -4.0, 4.0, 0.0);
-        }
-        let min_tau = f64::from(NODE1_MIN_TAU_FB_48K);
-        self.node1_tau_fb_48k = if self.node1_tau_fb_48k.is_finite() && self.node1_tau_fb_48k > 0.0
-        {
-            self.node1_tau_fb_48k.clamp(min_tau, 240_000.0)
-        } else {
-            0.0
-        };
-        let max_g = f64::from(TANK_MAX_G_LIN_F32);
-        self.node1_fb_gain = clamp_finite(self.node1_fb_gain, -max_g, max_g, 0.0);
-        self.node2_wet_scale = clamp_finite(self.node2_wet_scale, -4.0, 4.0, 1.0);
         for row in &mut self.opt_to_lr {
             for w in row {
                 *w = clamp_finite(*w, -4.0, 4.0, 0.0);
             }
         }
+        for k in 0..4 {
+            self.sense_in_l[k] = clamp_finite(self.sense_in_l[k], -4.0, 4.0, 0.0);
+            self.sense_in_r[k] = clamp_finite(self.sense_in_r[k], -4.0, 4.0, 0.0);
+        }
+        self.sense_vca_params[0] = clamp_finite(self.sense_vca_params[0], 0.0, 65_504.0, 0.0);
+        self.sense_vca_params[1] = clamp_finite(self.sense_vca_params[1], 0.0, 65_504.0, 0.0);
+        self.sense_vca_params[2] = clamp_finite(self.sense_vca_params[2], -40.0, 40.0, 0.0);
+        self.sense_vca_params[3] = clamp_finite(self.sense_vca_params[3], -4.0, 4.0, 0.0);
+        self.sense_vca_params[4] = clamp_finite(
+            self.sense_vca_params[4],
+            f64::from(LOG_VCA_MIN_OCT),
+            f64::from(LOG_VCA_MAX_OCT),
+            0.0,
+        );
+        self.sense_vca_params[5] = clamp_finite(self.sense_vca_params[5], 0.0, 4_096.0, 0.0);
+        self.quad_uin_send = clamp_finite(self.quad_uin_send, -2.0, 2.0, 0.0);
     }
 
-    /// Packs into [`StageTemporalNodeRouteWire`].
+    /// Packs into [`UnifiedTemporalRouteWire`].
     #[must_use]
-    pub fn to_wire(&self) -> StageTemporalNodeRouteWire {
+    pub fn to_wire(&self) -> UnifiedTemporalRouteWire {
         let mut c = *self;
         c.clamp_stability_bounds();
-        StageTemporalNodeRouteWire {
-            node0_send_lr_fp16: c.node0_send_lr.map(encode_fp16),
-            node0_ret_lr_fp16: c.node0_ret_lr.map(encode_fp16),
-            node1_send_lr_fp16: c.node1_send_lr.map(encode_fp16),
-            node1_ret_lr_fp16: c.node1_ret_lr.map(encode_fp16),
-            node1_tau_fb_48k: F32::new(c.node1_tau_fb_48k as f32),
-            node1_fb_gain_fp16: encode_fp16(c.node1_fb_gain),
-            node2_wet_scale_fp16: encode_fp16(c.node2_wet_scale),
+        UnifiedTemporalRouteWire {
             opt_to_lr_fp16: c.opt_to_lr.map(|r| r.map(encode_fp16)),
-            reserved: [0; 8],
+            sense_in_l_fp16: c.sense_in_l.map(encode_fp16),
+            sense_in_r_fp16: c.sense_in_r.map(encode_fp16),
+            sense_vca_params_fp16: c.sense_vca_params.map(encode_fp16),
+            quad_uin_send_fp16: encode_fp16(c.quad_uin_send),
+            reserved: U16::new(0),
         }
     }
 
-    /// Unpacks from [`StageTemporalNodeRouteWire`].
+    /// Unpacks from [`UnifiedTemporalRouteWire`].
     #[must_use]
-    pub fn from_wire(w: &StageTemporalNodeRouteWire) -> Self {
+    pub fn from_wire(w: &UnifiedTemporalRouteWire) -> Self {
         Self {
-            node0_send_lr: w.node0_send_lr_fp16.map(decode_fp16),
-            node0_ret_lr: w.node0_ret_lr_fp16.map(decode_fp16),
-            node1_send_lr: w.node1_send_lr_fp16.map(decode_fp16),
-            node1_ret_lr: w.node1_ret_lr_fp16.map(decode_fp16),
-            node1_tau_fb_48k: f64::from(w.node1_tau_fb_48k.get()),
-            node1_fb_gain: decode_fp16(w.node1_fb_gain_fp16),
-            node2_wet_scale: decode_fp16(w.node2_wet_scale_fp16),
             opt_to_lr: w.opt_to_lr_fp16.map(|r| r.map(decode_fp16)),
+            sense_in_l: w.sense_in_l_fp16.map(decode_fp16),
+            sense_in_r: w.sense_in_r_fp16.map(decode_fp16),
+            sense_vca_params: w.sense_vca_params_fp16.map(decode_fp16),
+            quad_uin_send: decode_fp16(w.quad_uin_send_fp16),
         }
     }
 }
@@ -431,7 +304,7 @@ impl StageTemporalRouteF64 {
 /// `dnam_vm::bin::TransportQuadWire` (`ref[dsp.op-t.ring.declaration]`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TransportQuadF64 {
-    /// Nominal per-lane fractional delays (`>= 5.0`, or `>= 42.0` when crossbar-coupled).
+    /// Nominal per-lane fractional delays (`>= 5.0` crossbar-coupled, `>= 4.0` standalone).
     pub delay_samples: [f64; 4],
     /// Grain/pitch ramp spans in samples.
     pub ramp_spans_samples: [f64; 4],
@@ -789,71 +662,48 @@ mod tests {
 
     #[test]
     fn test_pooled_blocks_and_transport_wire_roundtrip() {
-        let modal = [
-            LModalBiquadF64 {
-                log2_fc_hz: 8.5,
-                k: 0.125,
-                onset_delay_samp_48k: 12,
-                c_cross: -0.25,
-                b_gamma: 0.5,
-                w_lp_l: 0.2,
-                w_lp_r: -0.1,
-                w_bp_l: 0.3,
-                w_bp_r: 0.4,
-            },
-            LModalBiquadF64::neutral(),
-            LModalBiquadF64::neutral(),
-            LModalBiquadF64::neutral(),
-        ];
-        let mw = LModalBiquadF64::pack_quad_wire(&modal);
-        let mdec = LModalBiquadF64::unpack_quad_wire(&mw);
-        assert!((mdec[0].log2_fc_hz - 8.5).abs() < 1.0e-6);
-        assert!((mdec[0].w_bp_r - 0.4).abs() < 1.0e-6);
-
-        let mut er = [SparseErTapF64::default(); 8];
-        er[0] = SparseErTapF64 {
-            delay_samples_48k: 128.5,
+        let mut taps = [TransportReflectionTapF64::default(); T_REFL_BANK_TAPS];
+        taps[0] = TransportReflectionTapF64 {
+            delay_samples_48k: 16.5,
             gain_l: 0.25,
-            gain_r: -0.15,
-            damp_log2_fc_hz: 12.0,
+            gain_r: -0.125,
+            damp_log2_fc_hz: 11.5,
         };
-        let erw = SparseErTapF64::pack_bank8_wire(&er);
-        let erd = SparseErTapF64::unpack_bank8_wire(&erw);
-        assert!((erd[0].delay_samples_48k - 128.5).abs() < 1.0e-6);
+        let bank = TransportReflectionTapF64::pack_bank16_wire(&taps);
+        let unpacked = TransportReflectionTapF64::unpack_bank16_wire(&bank);
+        assert_eq!(unpacked[0], taps[0]);
 
         let q = PooledQuantizerF64 {
-            gamma_bc: 0.5,
-            zoh_rate_hz: 12_000.0,
+            gamma_bc: 0.25,
+            zoh_rate_hz: 24_000.0,
             beta_q: 4.0,
-            kappa_h: 0.25,
-            node0_mix: 1.0,
-            node2_mix: 0.0,
+            kappa_h: 0.5,
+            pre_mix: 0.25,
+            post_mix: 0.125,
         };
-        assert!((q.zoh_hold_depth_48k() - 0.75).abs() < 1.0e-12);
-        let qd = PooledQuantizerF64::from_wire(&q.to_wire());
-        assert!((qd.zoh_rate_hz - 12_000.0).abs() < 1.0e-3);
+        assert!((q.zoh_hold_depth_48k() - 0.5).abs() < 1.0e-12);
+        let qw = q.to_wire();
+        assert_eq!(PooledQuantizerF64::from_wire(&qw), q);
 
-        let r = StageTemporalRouteF64 {
-            node1_tau_fb_48k: 96.0,
-            node1_fb_gain: 0.5,
-            node1_send_lr: [0.25, -0.25],
-            node1_ret_lr: [0.5, 0.5],
-            ..StageTemporalRouteF64::default()
-        };
-        let rd = StageTemporalRouteF64::from_wire(&r.to_wire());
-        assert!((rd.node1_tau_fb_48k - 96.0).abs() < 1.0e-6);
-        assert!((rd.node1_fb_gain - 0.5).abs() < 1.0e-3);
+        let mut tr = UnifiedTemporalRouteF64::default();
+        tr.opt_to_lr[0] = [0.5, -0.5];
+        tr.sense_in_l = [0.5, 0.0, 0.0, 0.0];
+        tr.sense_in_r = [0.5, 0.0, 0.0, 0.0];
+        tr.sense_vca_params = [0.125, 0.25, -4.0, 0.5, 0.0, 20.0];
+        tr.quad_uin_send = 0.5;
+        let trw = tr.to_wire();
+        assert_eq!(UnifiedTemporalRouteF64::from_wire(&trw), tr);
 
         let tq = TransportQuadF64 {
-            delay_samples: [32.0, 48.0, 64.0, 96.0],
-            g_loop: 0.65,
-            lfo_rate_hz: 2.5,
-            lfo_depths: [1.0, 2.0, 1.5, 0.5],
-            ext_f32: true,
+            delay_samples: [24.0, 36.0, 48.0, 64.0],
+            g_loop: 0.5,
+            wet_tap_l: [0.5, 0.0, 0.0, 0.0],
+            wet_tap_r: [0.0, 0.5, 0.0, 0.0],
             ..TransportQuadF64::default()
         };
-        let tqd = TransportQuadF64::from_wire(&tq.to_wire(false));
-        assert!(tqd.ext_f32);
-        assert!((tqd.g_loop - 0.65).abs() < 1.0e-6);
+        let tqw = tq.to_wire(true);
+        let tq_dec = TransportQuadF64::from_wire(&tqw);
+        assert_eq!(tq_dec.delay_samples, tq.delay_samples);
+        assert_eq!(tq_dec.g_loop, tq.g_loop);
     }
 }

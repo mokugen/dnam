@@ -14,11 +14,11 @@ use core::f64::consts::TAU;
 use std::time::Instant;
 
 use dnam_train::{
-    PooledTpqMask, PreweightedVarProContext, SonaV5EvalConfig, SonaV5ModelF64, StereoTrainingPairs,
-    TierParamMask, TpqCoordKind, decode_contractive_m4, eval_v5_model_chunked_bptt,
-    eval_v5_model_forward, pack_pooled_tpq_grads, pack_pooled_tpq_params, pack_tier_grads,
-    pack_tier_params, seed_staggered_dynamic_stage, spectral_norm_4x4, unpack_pooled_tpq_params,
-    unpack_tier_params,
+    PooledTpqMask, PreweightedVarProContext, SonaV5EvalConfig, SonaV5ModelF64, SparseErTapF64,
+    StereoTrainingPairs, TierParamMask, TpqCoordKind, decode_contractive_m4,
+    eval_v5_model_chunked_bptt, eval_v5_model_forward, pack_pooled_tpq_grads,
+    pack_pooled_tpq_params, pack_tier_grads, pack_tier_params, seed_staggered_dynamic_stage,
+    spectral_norm_4x4, unpack_pooled_tpq_params, unpack_tier_params,
 };
 use dnam_vm::Tier;
 use dnam_vm::bin::{DNBN_FLAG_SINGLE_INPUT, DNBN_FLAG_STEREO_OUT};
@@ -48,25 +48,25 @@ fn build_interior_7atom_manifold_model(sr: f64, is_stereo: bool) -> SonaV5ModelF
     } else {
         [0.0; 4]
     };
-    for s in 0..5 {
+    for s in 0..6 {
         let sf = s as f64;
         st.stages_l[s].log2_fc_hz = [7.4 + 0.25 * sf, 8.9 + 0.2 * sf, 10.4 + 0.15 * sf, 11.7];
         st.stages_l[s].k = [0.55, 0.72, 0.95, 0.62];
         st.stages_l[s].c_lp = [0.45, -0.30, 0.35, -0.25];
         st.stages_l[s].c_bp = [0.30, 0.40, -0.25, 0.35];
         st.stages_l[s].c_u = [0.55, 0.65, 0.75, 0.60];
-        if (1..=3).contains(&s) {
-            st.stages_l[s].env_w_g = [0.55 - 0.1 * sf, -0.40, 0.35, -0.25];
+        if (1..=5).contains(&s) {
+            st.stages_l[s].env_w_g = [0.55 - 0.08 * sf, -0.40, 0.35, -0.25];
             st.stages_l[s].env_w_k = [0.45, 0.30, 0.38, 0.22];
             st.stages_l[s].p_w_g = [0.32, -0.28, 0.22, -0.18];
         }
     }
 
-    for c in 0..4 {
-        let cf = (c as f64) + 1.0;
+    for m_idx in 0..5 {
+        let cf = (m_idx as f64) + 1.0;
         let u_cayley = [
-            0.22 * cf * 0.4,
-            -0.18 * cf * 0.3,
+            0.22 * cf * 0.3,
+            -0.18 * cf * 0.25,
             0.14,
             -0.20,
             0.12,
@@ -82,9 +82,11 @@ fn build_interior_7atom_manifold_model(sr: f64, is_stereo: bool) -> SonaV5ModelF
             0.06,
             0.12,
         ];
-        st.stages_m[c].cols = decode_contractive_m4(&u_cayley);
-        st.stages_m[c].ms_couple = if is_stereo { 0.22 + 0.06 * cf } else { 0.0 };
+        st.stages_m[m_idx].cols = decode_contractive_m4(&u_cayley);
+        st.stages_m[m_idx].ms_couple = if is_stereo { 0.20 + 0.05 * cf } else { 0.0 };
+    }
 
+    for c in 0..4 {
         seed_staggered_dynamic_stage(&mut st.stages_d[c]);
         st.stages_d[c].tau_rel_inv_hz = [0.0, 0.0, 140.0, 80.0];
         st.stages_d[c].beta_rect = [0.85, 0.70, 0.90, 0.65];
@@ -94,7 +96,7 @@ fn build_interior_7atom_manifold_model(sr: f64, is_stereo: bool) -> SonaV5ModelF
         } else {
             [0.0; 4]
         };
-        st.stages_d[c].vca_theta_lin = [0.0015, 0.0018, 0.0012, 0.0010];
+        st.stages_d[c].vca_theta_lin = [1.0e-5, 1.2e-5, 1.0e-5, 1.0e-5];
         st.stages_d[c].vca_c_knee = [0.08, 0.10, 0.09, 0.12];
         st.stages_d[c].vca_l_scale = [-4.2, -4.0, -4.1, -3.8];
         // Lanes 0,2 test compression (`slope > 0`); lanes 1,3 test downward noise gate (`slope < 0`).
@@ -109,7 +111,7 @@ fn build_interior_7atom_manifold_model(sr: f64, is_stereo: bool) -> SonaV5ModelF
         st.stages_s[c].lin_mix = [0.22, 0.28, 0.20, 0.25];
     }
 
-    for f in 0..24 {
+    for f in 0..28 {
         let w0 = 0.22 * (((f as f64) * 0.41 + 0.7).sin());
         let w1 = if is_stereo {
             0.20 * (((f as f64) * 0.57 - 0.4).cos())
@@ -125,31 +127,19 @@ fn build_interior_7atom_manifold_model(sr: f64, is_stereo: bool) -> SonaV5ModelF
         [0.24, 0.24]
     };
 
-    for i in 0..32 {
-        let dec = (-0.09 * (i as f64)).exp();
-        m.t_dense_l[i] = 0.03 * dec * ((i as f64) * 0.33).sin();
-        m.t_dense_r[i] = if is_stereo {
-            -0.025 * dec * ((i as f64) * 0.29).cos()
+    for e in 0..4 {
+        let ef = e as f64;
+        let gl = 0.06 * (ef + 0.5).cos();
+        let gr = if is_stereo {
+            -0.05 * (ef + 0.8).sin()
         } else {
-            m.t_dense_l[i]
+            gl
         };
-    }
-    for j in 0..4 {
-        let jf = j as f64;
-        m.l_modal[j].log2_fc_hz = 7.8 + 0.65 * jf;
-        m.l_modal[j].k = 0.42 + 0.08 * jf;
-        m.l_modal[j].b_gamma = 1.0;
-        m.l_modal[j].w_lp_l = 0.04 * (jf + 0.5).cos();
-        m.l_modal[j].w_bp_l = 0.035 * (jf + 0.3).sin();
-        m.l_modal[j].w_lp_r = if is_stereo {
-            -0.03 * (jf + 0.8).sin()
-        } else {
-            m.l_modal[j].w_lp_l
-        };
-        m.l_modal[j].w_bp_r = if is_stereo {
-            0.028 * (jf + 0.4).cos()
-        } else {
-            m.l_modal[j].w_bp_l
+        m.t_reflections[e] = SparseErTapF64 {
+            delay_samples_48k: 12.25 + 6.5 * ef,
+            gain_l: gl,
+            gain_r: gr,
+            damp_log2_fc_hz: 11.2 + 0.3 * ef,
         };
     }
     m
@@ -160,7 +150,7 @@ fn test_unlocked_7atom_reduced_manifold_and_envelope_varpro_central_fd_below_1e6
     // verify[train.pipeline.backbone-trajectory-opt]
     // verify[train.pipeline.nested-varpro-schur]
     let sr = 48_000.0;
-    let n = 320_usize;
+    let n = 256_usize;
     let in_l: Vec<f64> = (0..n)
         .map(|i| {
             let t = (i as f64) / sr;
@@ -214,7 +204,7 @@ fn test_unlocked_7atom_reduced_manifold_and_envelope_varpro_central_fd_below_1e6
         unpack_tier_params(&mut rt, mask, &x);
         assert_eq!(rt.strips[0].stages_l[0].env_w_g, [0.0; 4]);
         assert_eq!(rt.strips[0].stages_l[0].env_w_k, [0.0; 4]);
-        for c in 0..4 {
+        for c in 0..5 {
             assert!(spectral_norm_4x4(&rt.strips[0].stages_m[c].cols) <= 1.0 + 1.0e-12);
         }
 
@@ -223,7 +213,7 @@ fn test_unlocked_7atom_reduced_manifold_and_envelope_varpro_central_fd_below_1e6
         let ana = pack_tier_grads(&rt, &bptt.grads, mask);
         assert_eq!(ana.len(), x.len());
 
-        let eps = 3.0e-6_f64;
+        let eps = 3.6e-6_f64;
         for k in 0..x.len() {
             assert!(x[k] >= lo[k] && x[k] <= hi[k]);
             let mut xp = x.clone();
@@ -300,7 +290,7 @@ fn test_unlocked_7atom_reduced_manifold_and_envelope_varpro_central_fd_below_1e6
     .unwrap();
     let ana_vp = pack_tier_grads(&vp_model, &bptt_vp.grads, vp_mask);
 
-    let vp_eps = 2.0e-6_f64;
+    let vp_eps = 3.6e-6_f64;
     for k in 0..x_vp.len() {
         let mut xp = x_vp.clone();
         let mut xm = x_vp.clone();
@@ -377,6 +367,83 @@ fn test_unlocked_7atom_reduced_manifold_and_envelope_varpro_central_fd_below_1e6
             rel < 1.0e-6,
             "TPQ central-FD mismatch at k={k}: ana={:.10e} fd={:.10e} rel={rel:.3e}",
             ana_tp[k],
+            fd
+        );
+    }
+
+    // Part D: `Tier::Full` Strip-Highway `w_hwy_*` (`s_core_<t`), tier-causal `w_vt_*` (`v_T`),
+    // and upper-tier `1x` `T` reflections (`t_reflections[16..20]`) central-FD (< 1e-6).
+    let mut full_model = build_interior_7atom_manifold_model(sr, true);
+    full_model.pooled_p.crossbar_op_gains[1] = 0.42;
+    full_model.transport_quads[0].delay_samples = [48.5, 64.25, 82.75, 104.5];
+    full_model.transport_quads[0].input_gains = [0.40, -0.30, 0.25, 0.20];
+    full_model.transport_quads[0].g_loop = 0.24;
+    full_model.transport_quads[1].delay_samples = [56.25, 72.5, 91.25, 118.75];
+    full_model.transport_quads[1].input_gains = [0.35, 0.28, -0.22, 0.18];
+    full_model.transport_quads[1].g_loop = 0.20;
+    full_model.temporal_route.opt_to_lr[0] = [0.45, 0.20];
+    full_model.temporal_route.opt_to_lr[4] = [-0.30, 0.40];
+    full_model.strips[1] = full_model.strips[0];
+    full_model.strips[1].w_in_mid = [0.45, 0.35, -0.30, 0.25];
+    full_model.strips[1].w_hwy_mid = [0.35, -0.28, 0.25, -0.20];
+    full_model.strips[1].w_hwy_side = [-0.20, 0.22, -0.16, 0.18];
+    full_model.strips[1].w_vt_mid = [0.32, -0.26, 0.22, -0.18];
+    full_model.strips[1].w_vt_side = [-0.18, 0.20, -0.15, 0.16];
+    for e in 16..20 {
+        let ef = (e - 16) as f64;
+        full_model.t_reflections[e] = SparseErTapF64 {
+            delay_samples_48k: 18.5 + 7.25 * ef,
+            gain_l: 0.05 * (ef + 0.3).cos(),
+            gain_r: -0.045 * (ef + 0.6).sin(),
+            damp_log2_fc_hz: 11.4 + 0.25 * ef,
+        };
+    }
+    let full_cfg = SonaV5EvalConfig {
+        tier: Tier::Full,
+        ..cfg
+    };
+    let full_mask = TierParamMask {
+        tier: Tier::Full,
+        is_stereo: true,
+        opt_acoustic: true,
+    };
+    let n_f = 192_usize;
+    let (xf, lof, hif) = pack_tier_params(&full_model, full_mask);
+    unpack_tier_params(&mut full_model, full_mask, &xf);
+    let bptt_f = eval_v5_model_chunked_bptt(
+        &full_model,
+        &in_l[..n_f],
+        &in_r[..n_f],
+        &adj_l[..n_f],
+        &adj_r[..n_f],
+        &full_cfg,
+    )
+    .unwrap();
+    let ana_f = pack_tier_grads(&full_model, &bptt_f.grads, full_mask);
+    let eps_f = 4.2e-6_f64;
+    for k in 0..xf.len() {
+        assert!(xf[k] >= lof[k] && xf[k] <= hif[k]);
+        let mut xp = xf.clone();
+        let mut xm = xf.clone();
+        xp[k] += eps_f;
+        xm[k] -= eps_f;
+        let mut mp = full_model.clone();
+        let mut mm = full_model.clone();
+        unpack_tier_params(&mut mp, full_mask, &xp);
+        unpack_tier_params(&mut mm, full_mask, &xm);
+        let fp = eval_v5_model_forward(&mp, &in_l[..n_f], &in_r[..n_f], &full_cfg).unwrap();
+        let fm = eval_v5_model_forward(&mm, &in_l[..n_f], &in_r[..n_f], &full_cfg).unwrap();
+        let diff_f: f64 = (24..n_f)
+            .map(|i| {
+                (fp.out_l[i] - fm.out_l[i]) * adj_l[i] + (fp.out_r[i] - fm.out_r[i]) * adj_r[i]
+            })
+            .sum();
+        let fd = diff_f / (2.0 * eps_f);
+        let rel = (ana_f[k] - fd).abs() / ana_f[k].abs().max(fd.abs()).max(1.0e-3);
+        assert!(
+            rel < 1.0e-6,
+            "Tier::Full Strip-Highway FD mismatch at k={k}: ana={:.10e} fd={:.10e} rel={rel:.3e}",
+            ana_f[k],
             fd
         );
     }

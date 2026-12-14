@@ -9,10 +9,10 @@ use super::VEC4_BYTES;
 use crate::error::TrainError;
 use crate::gpu::abi::{
     DS_CKPT_VEC4_STRIDE, DS_EXIT_ADJ_VEC4_STRIDE, DS_PARAMS_VEC4_STRIDE, DS_TILE_ADJ_VEC4_STRIDE,
-    READOUT_DIR_ASSEMBLE_PHI, READOUT_DIR_CONTRACT_DOWNSAMPLE_FWD,
-    READOUT_DIR_DOWNSAMPLE_CONTRACT_ADJ, READOUT_FLAG_INCLUDE_DRY_G_DI, READOUT_FLAG_MONO_4LANE,
-    READOUT_PARAMS_VEC4_STRIDE, STRIP_DS_FLAG_HAS_P_CARRIER, STRIP_DS_FLAG_MONO_4LANE,
-    StripDsUniforms, TILE_FRAMES,
+    GPU_FEATURES_PER_STRIP, READOUT_DIR_ASSEMBLE_PHI, READOUT_DIR_CONTRACT_DOWNSAMPLE_FWD,
+    READOUT_DIR_DOWNSAMPLE_CONTRACT_ADJ, READOUT_FLAG_EMIT_S_CORE, READOUT_FLAG_INCLUDE_DRY_G_DI,
+    READOUT_FLAG_MONO_4LANE, READOUT_PARAMS_VEC4_STRIDE, STRIP_DS_FLAG_HAS_P_CARRIER,
+    STRIP_DS_FLAG_MONO_4LANE, StripDsUniforms, TILE_FRAMES,
 };
 use crate::gpu::arena::kernels::upload_or_dummy;
 use crate::gpu::arena::{
@@ -399,18 +399,28 @@ pub(in super::super::super) fn readout_downsample_256(
     let total_ss = num_stems * num_strips;
     let is_mono = (u.mode_flags & READOUT_FLAG_MONO_4LANE) != 0;
     let include_dry = (u.mode_flags & READOUT_FLAG_INCLUDE_DRY_G_DI) != 0;
-    let taps_stride = if is_mono { 3 } else { 6 };
-    let need_taps = total_ss * num_core * taps_stride;
-    if input.l2_taps.len() < need_taps || input.l4_taps.len() < need_taps {
+    let emit_s_core = (u.mode_flags & READOUT_FLAG_EMIT_S_CORE) != 0;
+    let ortho_taps_stride = if is_mono { 2 } else { 4 };
+    let l5_taps_stride = if is_mono { 3 } else { 6 };
+    let need_ortho = total_ss * num_core * ortho_taps_stride;
+    let need_l5 = total_ss * num_core * l5_taps_stride;
+    if input.l2_taps.len() < need_ortho
+        || input.l4_taps.len() < need_ortho
+        || input.l5_taps.len() < need_l5
+    {
         return Err(TrainError::InvalidDimensions {
             context: "readout_downsample_256(taps)",
-            expected: need_taps,
-            actual: input.l2_taps.len().min(input.l4_taps.len()),
+            expected: need_l5,
+            actual: input
+                .l2_taps
+                .len()
+                .min(input.l4_taps.len())
+                .min(input.l5_taps.len()),
         });
     }
 
     let num_core_tiles = num_core.div_ceil(TILE_FRAMES);
-    let (primary_f32_len, l4_adj_len, wgrad_len, wg) = match u.dir_mode {
+    let (primary_f32_len, s_core_or_l5_adj_len, wgrad_len, wg) = match u.dir_mode {
         READOUT_DIR_CONTRACT_DOWNSAMPLE_FWD => {
             if input.readout_params.len() < total_ss * READOUT_PARAMS_VEC4_STRIDE {
                 return Err(TrainError::InvalidDimensions {
@@ -420,9 +430,10 @@ pub(in super::super::super) fn readout_downsample_256(
                 });
             }
             let out_ch = if is_mono { 1 } else { 2 };
+            let s_core_len = if emit_s_core { num_stems * num_core } else { 0 };
             (
                 num_stems * num_out * out_ch,
-                0,
+                s_core_len,
                 0,
                 (num_core_tiles as u32, 1, num_stems as u32),
             )
@@ -436,15 +447,15 @@ pub(in super::super::super) fn readout_downsample_256(
                 });
             }
             (
-                need_taps * 4,
-                need_taps,
+                2 * need_ortho * 4,
+                need_l5,
                 total_ss * num_core_tiles * READOUT_PARAMS_VEC4_STRIDE,
                 (num_core_tiles as u32, num_strips as u32, num_stems as u32),
             )
         }
         READOUT_DIR_ASSEMBLE_PHI => {
             let feat_dim = u.feature_dim as usize;
-            let min_dim = num_strips * 24
+            let min_dim = num_strips * GPU_FEATURES_PER_STRIP
                 + if include_dry {
                     if is_mono { 1 } else { 2 }
                 } else {
@@ -498,7 +509,7 @@ pub(in super::super::super) fn readout_downsample_256(
             queue,
             &mut st.strip_in,
             &mut st.dummy_tiny,
-            &input.l2_taps[..need_taps],
+            &input.l2_taps[..need_ortho],
             limits,
             alloc,
         )?;
@@ -507,7 +518,16 @@ pub(in super::super::super) fn readout_downsample_256(
             queue,
             &mut st.strip_mod,
             &mut st.dummy_tiny,
-            &input.l4_taps[..need_taps],
+            &input.l4_taps[..need_ortho],
+            limits,
+            alloc,
+        )?;
+        let b_l5 = upload_or_dummy(
+            dev,
+            queue,
+            &mut st.strip_aux,
+            &mut st.dummy_tiny,
+            &input.l5_taps[..need_l5],
             limits,
             alloc,
         )?;
@@ -531,14 +551,18 @@ pub(in super::super::super) fn readout_downsample_256(
         )?;
 
         let primary_bytes = primary_f32_len * size_of::<f32>();
-        let l4_adj_bytes = l4_adj_len.max(1) * VEC4_BYTES;
+        let s_core_or_l5_adj_bytes = s_core_or_l5_adj_len.max(1) * VEC4_BYTES;
         let wgrad_bytes = wgrad_len.max(1) * VEC4_BYTES;
         let b_primary =
             st.strip_out
                 .ensure_storage(dev, primary_bytes as u64, cap, budget, alloc)?;
-        let b_l4_adj =
-            st.strip_down_adj
-                .ensure_storage(dev, l4_adj_bytes as u64, cap, budget, alloc)?;
+        let b_s_core_or_l5_adj = st.strip_down_adj.ensure_storage(
+            dev,
+            s_core_or_l5_adj_bytes as u64,
+            cap,
+            budget,
+            alloc,
+        )?;
         let b_wgrad = st
             .strip_grads
             .ensure_storage(dev, wgrad_bytes as u64, cap, budget, alloc)?;
@@ -547,8 +571,10 @@ pub(in super::super::super) fn readout_downsample_256(
             label: Some("arena_readout_downsample"),
         });
         encoder.clear_buffer(&b_primary, 0, Some(primary_bytes as u64));
-        if l4_adj_len > 0 {
-            encoder.clear_buffer(&b_l4_adj, 0, Some(l4_adj_bytes as u64));
+        if s_core_or_l5_adj_len > 0 {
+            encoder.clear_buffer(&b_s_core_or_l5_adj, 0, Some(s_core_or_l5_adj_bytes as u64));
+        }
+        if wgrad_len > 0 {
             encoder.clear_buffer(&b_wgrad, 0, Some(wgrad_bytes as u64));
         }
 
@@ -560,7 +586,14 @@ pub(in super::super::super) fn readout_downsample_256(
             wg,
             u.as_bytes(),
             &[
-                &b_l2, &b_l4, &b_params, &b_dry, &b_primary, &b_l4_adj, &b_wgrad,
+                &b_l2,
+                &b_l4,
+                &b_l5,
+                &b_params,
+                &b_dry,
+                &b_primary,
+                &b_s_core_or_l5_adj,
+                &b_wgrad,
             ],
         );
 
@@ -574,16 +607,18 @@ pub(in super::super::super) fn readout_downsample_256(
             &mut st.allocated_bytes,
         )?;
         let mut rbs = vec![rb_primary];
-        if l4_adj_len > 0 {
+        if s_core_or_l5_adj_len > 0 {
             rbs.push(encode_readback_copy(
                 dev,
                 &mut encoder,
-                &b_l4_adj,
+                &b_s_core_or_l5_adj,
                 &mut st.readbacks[1],
-                l4_adj_len * VEC4_BYTES,
+                s_core_or_l5_adj_len * VEC4_BYTES,
                 limits,
                 &mut st.allocated_bytes,
             )?);
+        }
+        if wgrad_len > 0 {
             rbs.push(encode_readback_copy(
                 dev,
                 &mut encoder,
@@ -599,17 +634,22 @@ pub(in super::super::super) fn readout_downsample_256(
 
     let out = finish_readbacks(ctx, encoder, staging, &mut st_guard)?;
     drop(st_guard);
+    let mut rb_idx = 1_usize;
+    let s_core_or_l5_adj_out = if s_core_or_l5_adj_len > 0 {
+        let v = read_vec4_vec(&out[rb_idx])?;
+        rb_idx += 1;
+        v
+    } else {
+        Vec::new()
+    };
+    let weight_grads = if wgrad_len > 0 {
+        read_vec4_vec(&out[rb_idx])?
+    } else {
+        Vec::new()
+    };
     Ok(ReadoutDownsampleOutput {
         primary_out: read_f32_vec(&out[0])?,
-        l4_adj_out: if l4_adj_len > 0 {
-            read_vec4_vec(&out[1])?
-        } else {
-            Vec::new()
-        },
-        weight_grads: if wgrad_len > 0 {
-            read_vec4_vec(&out[2])?
-        } else {
-            Vec::new()
-        },
+        s_core_or_l5_adj_out,
+        weight_grads,
     })
 }

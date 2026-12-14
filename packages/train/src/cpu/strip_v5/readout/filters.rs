@@ -16,6 +16,15 @@ use crate::gpu::abi::{
 };
 
 #[inline(always)]
+pub(super) fn dot8_fixed_tree(lp: [f32; 4], bp: [f32; 4], w_lp: [f32; 4], w_bp: [f32; 4]) -> f32 {
+    let a0 = lp[0] * w_lp[0] + bp[0] * w_bp[0];
+    let a1 = lp[1] * w_lp[1] + bp[1] * w_bp[1];
+    let a2 = lp[2] * w_lp[2] + bp[2] * w_bp[2];
+    let a3 = lp[3] * w_lp[3] + bp[3] * w_bp[3];
+    (a0 + a1) + (a2 + a3)
+}
+
+#[inline(always)]
 pub(super) fn dot12_fixed_tree(
     lp: [f32; 4],
     bp: [f32; 4],
@@ -24,10 +33,10 @@ pub(super) fn dot12_fixed_tree(
     w_bp: [f32; 4],
     w_hp: [f32; 4],
 ) -> f32 {
-    let a0 = lp[0] * w_lp[0] + bp[0] * w_bp[0] + hp[0] * w_hp[0];
-    let a1 = lp[1] * w_lp[1] + bp[1] * w_bp[1] + hp[1] * w_hp[1];
-    let a2 = lp[2] * w_lp[2] + bp[2] * w_bp[2] + hp[2] * w_hp[2];
-    let a3 = lp[3] * w_lp[3] + bp[3] * w_bp[3] + hp[3] * w_hp[3];
+    let a0 = (lp[0] * w_lp[0] + bp[0] * w_bp[0]) + hp[0] * w_hp[0];
+    let a1 = (lp[1] * w_lp[1] + bp[1] * w_bp[1]) + hp[1] * w_hp[1];
+    let a2 = (lp[2] * w_lp[2] + bp[2] * w_bp[2]) + hp[2] * w_hp[2];
+    let a3 = (lp[3] * w_lp[3] + bp[3] * w_bp[3]) + hp[3] * w_hp[3];
     (a0 + a1) + (a2 + a3)
 }
 
@@ -204,29 +213,21 @@ pub(super) fn eval_hb_transpose(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-pub(super) fn eval_l2_binomial_dot12_ch(
+pub(super) fn eval_l2_binomial_dot8_ch(
     ss_idx: usize,
     m_core: usize,
     num_core: usize,
-    taps_stride: usize,
+    ortho_taps_stride: usize,
     ch_off: usize,
     is_master4x: bool,
     l2_taps: &[[f32; 4]],
     w_lp: [f32; 4],
     w_bp: [f32; 4],
-    w_hp: [f32; 4],
 ) -> f32 {
     let dot_at = |lag: usize| -> f32 {
         if m_core >= lag {
-            let f2 = (ss_idx * num_core + (m_core - lag)) * taps_stride + ch_off;
-            dot12_fixed_tree(
-                l2_taps[f2],
-                l2_taps[f2 + 1],
-                l2_taps[f2 + 2],
-                w_lp,
-                w_bp,
-                w_hp,
-            )
+            let f2 = (ss_idx * num_core + (m_core - lag)) * ortho_taps_stride + ch_off;
+            dot8_fixed_tree(l2_taps[f2], l2_taps[f2 + 1], w_lp, w_bp)
         } else {
             0.0
         }
@@ -240,9 +241,31 @@ pub(super) fn eval_l2_binomial_dot12_ch(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(super) fn eval_total_core_adj(
+    up_y: &[f32],
+    s_core_adj: &[f32],
+    m_core: usize,
+    num_core: usize,
+    filter: u32,
+    mode_flags: u32,
+) -> f32 {
+    if m_core >= num_core {
+        return 0.0;
+    }
+    let mut adj = eval_hb_transpose(up_y, m_core, filter, mode_flags);
+    if let Some(&sc) = s_core_adj.get(m_core) {
+        adj += flush_zero(sc);
+    }
+    flush_zero(adj)
+}
+
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 pub(super) fn eval_l2_binomial_transpose(
-    up: &[f32],
+    up_y: &[f32],
+    s_core_adj: &[f32],
     m_core: usize,
     num_core: usize,
     filter: u32,
@@ -250,11 +273,14 @@ pub(super) fn eval_l2_binomial_transpose(
     is_master4x: bool,
 ) -> f32 {
     let at = |shift: usize| -> f32 {
-        if m_core + shift < num_core {
-            eval_hb_transpose(up, m_core + shift, filter, mode_flags)
-        } else {
-            0.0
-        }
+        eval_total_core_adj(
+            up_y,
+            s_core_adj,
+            m_core + shift,
+            num_core,
+            filter,
+            mode_flags,
+        )
     };
     if is_master4x {
         let (a0, a1, a2, a3, a4) = (at(0), at(1), at(2), at(3), at(4));
@@ -314,6 +340,7 @@ mod tests {
         for is_m4 in [false, true] {
             let v = eval_l2_binomial_transpose(
                 &up,
+                &[],
                 12,
                 num_core,
                 READOUT_FILTER_HB31_LIVE_2X,
