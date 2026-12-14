@@ -231,7 +231,7 @@ SONA v5.0 contains no fixed runtime crossover or discrete hysteretic noise gate 
 
 Crossbar `anti_zipper_ramp_scale` defaults to 0.25 (exact 4-frame microchunk step `4 / K_ctrl = 0.25` when `K_ctrl = 16` at 44.1/48 kHz) whenever non-finite or at most `1.0e-7`.
 
-Multi-band compression, gating, ducking, and sidechain keying are learned directly from continuous weights across `sense_in_l/r`, `sense_svf_g/k`, `sense_tone_*`, `sense_svf_g_oct`, and `sense_lru_*` / `sense_vca_*`, with zero hardcoded frequency constants.
+Multi-band compression, gating, ducking, and sidechain keying are learned directly from continuous weights across `sense_in_l_fp16`, `sense_in_r_fp16`, `D_0` `vca_params_fp16` (`UnifiedLogKneeVca`), and strip `L_0..L_5` / `D_0..D_3` couplings, with zero hardcoded frequency constants.
 
 ---
 
@@ -249,7 +249,7 @@ Multi-band compression, gating, ducking, and sidechain keying are learned direct
 
 On every VM frame at $f_{s,\mathrm{vm}} = f_{s,\mathrm{host}}$, the Top-of-Frame Crossbar and Causal Strip-Highway ingress execute sequentially before `CoreOversampler` and the seven-atom strip stack. First `D_0` sensing steps on `(x_L, x_R)` to compute `e[0..4]`, `g_vca`, and `block_vca_gain[0..4]`, followed by optional pre-core Q (`quantize -> ZOH`) yielding host-rate `u_in`.
 
-Next, unified 1× `Op-T` reads causal top-of-frame temporal return $v_T$ at $\tau \ge 4$ host frames (`tau_ring_cb = tau_eff - D_os >= 4.0`, keeping self-feedback at $\tau_{\min} = 5.0$ frames), constrained strictly to tier-causal quads $q \le t(s)$ so 4-frame microchunking preserves 0-ULP `process(1) == process(4)` parity and 0-ULP lower-tier truncation (`REQ-5.6`).
+Next, unified 1× `Op-T` reads causal top-of-frame temporal return $v_T$ at $\tau \ge 4.0$ host frames (keeping self-feedback at $\tau \ge 5.0$ host frames), constrained strictly to tier-causal quads $q \le t(s)$ so 4-frame microchunking preserves 0-ULP `process(1) == process(4)` parity and 0-ULP lower-tier truncation (`REQ-5.6`).
 
 Top-of-frame return vector $v_T$ applies memoryless `SO(4)` scattering `Q(theta_eff)` ahead of the stateful per-quad Schroeder all-pass ring, preserving identical dispersion across pure-return, mixed feedback/wet/freeze, and 384 kHz configurations.
 
@@ -494,7 +494,7 @@ $$g_{\text{core}} = \tan\left(\frac{\pi f_c}{f_{s,\text{core}}}\right), \qquad r
 
 Native $f_{s,\mathrm{core}}$ `Op-P` (H1, pre-T1 `g_trk` LPF, T1+, Q0.32 phasors) and strip `L_0..L_5` TPT-SVF stages (including the coupled post-S_3 `[L_4 -> M_4 -> L_5]` modal tail) prewarp at $f_{s,\mathrm{core}}$, whereas `D_0` sensing (§2.6), pre/post Q (`inc_q32` scaled by $48000 / f_{s,\mathrm{vm}}$ + `log2_rho_zoh`), and unified 1× T reflection damping poles adapt at $f_{s,\mathrm{vm}}$. At 48 kHz 1×, stored parameters run directly; at `K_ctrl` ticks, all blocks retune dynamically with 0-FDIV / 0-libm arithmetic.
 
-All cold setup and ZOH rate conversions across host alignment, D_0 sensing, strip TPT-SVF, ParaLRU, Q, unified 1× Op-T, `ro_pole_48k`, and ControlBus execute deterministic math-library-free 64-bit and 32-bit routines without FDIV or FSQRT:
+All cold setup and ZOH rate conversions across host alignment, D_0 sensing, strip TPT-SVF, ParaLRU, Q, unified 1× Op-T, and ControlBus execute deterministic math-library-free 64-bit and 32-bit routines without FDIV or FSQRT:
 
 ```text
 // Cold-Boundary Math-Library-Free Transcendental Reference (FP_CONTRACT OFF, 0 FDIV, 0 FSQRT)
@@ -566,9 +566,9 @@ kaiser_sinc (all 1/k! and INV_M_SQ[m] = 1/(m*m) are compile-time f64 constants f
 
 `r[dsp.zoh.router-detector]`
 
-$$\delta_{\text{align},ch}^{\text{samples}}(f_{s,\text{vm}}) = \frac{\delta_{\text{align},ch}^{\text{samples}}(f_{s,\text{train}})}{\rho_{\text{vm}}}, \qquad \alpha_{\text{rel},k}' = \mathrm{clamp}\big(\alpha_{\text{rel},k}^{\rho_{\text{vm}}}, 0, r_{\max}\big), \qquad g_{\text{sense},k}' = \tan\big(\rho_{\text{vm}}\arctan(g_{\text{sense},k})\big)$$
+$$\delta_{\text{align},ch}^{\text{samples}}(f_{s,\text{vm}}) = \frac{\delta_{\text{align},ch}^{\text{samples}}(f_{s,\text{train}})}{\rho_{\text{vm}}}, \qquad \alpha_{\text{rel},k}' = \mathrm{clamp}\Big(1 - e^{-\tau_{\mathrm{rel,inv},k} / f_{s,\mathrm{vm}}},\ 0,\ r_{\max}\Big)$$
 
-`D_0` front-end sensing additionally averages `e[0..4]` through a 16-sample CIC integrator before latching `ControlBus` `q3` at every `K_ctrl` boundary (`K_ctrl = 16` at 44.1/48 kHz) and dynamically rescales `sense_svf_g_oct[0..4]` with 0-FDIV clamping inside `[-4.0, +4.0]` octaves.
+D_0 front-end sensing additionally averages stereo-symmetric `0.5 * (|e_{0,L}| + |e_{0,R}|)` through a `K_ctrl`-sample CIC integrator before latching ControlBus `q3` at every control boundary (stride 16 at 44.1/48 kHz) and modulates Log-Knee VCA makeup bias via `stage_targets[30]` (`sense_vca_log_bias_delta`) inside `[-5.0, +4.0]` octaves.
 
 ### 9.3 Seven-Atom Core `TPT-SVF`, `Op-P` & `ParaLRU` ZOH Adaptation
 
@@ -579,7 +579,7 @@ For each `ParaLRU` lane at $f_{s,\mathrm{core}}$ with $\beta = 1 - \alpha_{\text
 $$\alpha_{\text{rel}}' = \mathrm{clamp}\big(\alpha_{\text{rel}}^{\rho_{\text{core}}}, 0, r_{\max}\big), \qquad \beta' = \mathrm{clamp}\left(\beta \frac{1 - a_{\text{atk}}^{\rho_{\text{core}}}}{1 - a_{\text{atk}}}, 0, 1\right), \qquad \alpha_{\text{atk}}' = 1 - \beta'$$
 $$\kappa' = \mathrm{clamp}\left(\frac{1 - (1 - \kappa\beta)^{\rho_{\text{core}}}}{\beta'}, 0, 1\right) \ (\beta' > 10^{-12}, \text{ else } \kappa), \qquad R_{\text{ac}}(f_{s,\text{core}}) = \big(R_{\text{ac}}(f_{s,\text{train}})\big)^{\rho_{\text{core}}}$$
 
-Strip `L_0..L_5` `TPT-SVF` stages rescale via tangent prewarping `rescale_tpt_svf_g_zoh` with $g_{\mathrm{core}} = \tan(\pi f_c / f_{s,\mathrm{core}})$, and LinearReadout conditioning adapts `ro_pole_48k` via $\rho_{\mathrm{core}}$. Native `f_{s,core}` `Op-P` adapts its upstream 5 Hz DC blocker and 50 Hz pre-T1 `g_trk` LPF (`1 - exp(-2*pi*50 / f_{s,core})`) directly at $f_{s,\mathrm{core}}$, while T1+ phase-difference features run rate-invariantly across 44.1–384 kHz.
+Strip `L_0..L_5` TPT-SVF stages rescale via tangent prewarping `prewarp_tan_pi_f_over_fs_f32` with $g_{\mathrm{core}} = \tan(\pi f_c / f_{s,\mathrm{core}})$ across all 28 strip readout features (`W_ro[28]` and `W_ro_head[8][2][28]`). Native core-rate Op-P adapts its upstream 5 Hz DC blocker and 50 Hz pre-T1 `g_trk` LPF (`1 - exp(-2*pi*50 / f_{s,core})`) directly at $f_{s,\mathrm{core}}$, while T1+ phase-difference features run rate-invariantly across 44.1–384 kHz.
 
 ### 9.4 `Op-T` Delays, All-Pass Diffusers, Crossfades & DC Blocker
 

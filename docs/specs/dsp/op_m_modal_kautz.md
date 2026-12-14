@@ -40,7 +40,9 @@ For requirements and architectural context, see [sona_architecture.md](../archit
 
 `r[dsp.op-m.recurrence.symplectic]`
 
-Inside the CoreOversampler (Live 2× 31-tap `HB31_LIVE` / Master 4× 63/23-tap symmetric linear-phase HB-FIR, 1× bypass at 352.8–384 kHz) seven-atom interleaved strip core, resonant, crossover, and cabinet modal TPT-SVF filters occupy 6 stages per strip (`L_0..L_5` across 1, 2, 4, or 8 strips = 24, 48, 96, or 192 scalar TPT-SVF biquads per channel across Lite..Ultra). Stage 0 supports 1-step Predictor-Corrector passive PHS (`k_eff[n] = k + k_nl * min(v_1lin[n]², 64.0)`), while remaining stages run linear passive 2×2 ZDF trapezoidal state-variable filters with zero `FDIV`, `log`, or `exp` instructions in the audio loop.
+Inside the CoreOversampler (Live 2× 31-tap `HB31_LIVE` / Master 4× 63/23-tap symmetric linear-phase HB-FIR, 1× bypass at 352.8–384 kHz) seven-atom interleaved strip core, resonant, crossover, and cabinet modal TPT-SVF filters occupy 6 stages per strip (`L_0..L_5` across 1, 2, 4, or 8 strips = 24, 48, 96, or 192 scalar TPT-SVF biquads per channel across Lite..Ultra).
+
+Downstream stages `L_1..L_5` support causal envelope and carrier modulation (`g[n] = g_base * exp2_clamped5(w_g * e_{c-1}[n] + w_p * p_carrier[n])` and `k_eff[n] = k + w_k * max(e_{c-1}[n], 0)`), while all six stages run passive 2×2 ZDF trapezoidal state-variable filters with zero `FDIV`, `log`, or `exp` instructions in the audio loop.
 
 For a mode with cutoff frequency $f_c[n]$, prewarped ZOH tangent gain $g[n] = \tan(\pi f_c[n] / f_{s,\text{eff}}) > 0$, damping $k[n] = 1/Q[n] \ge 0$, $a_1 = 1 / (1 + g(g + k))$, $a_2 = g a_1$, and $a_3 = g a_2$, the nodal update and state transition follow:
 

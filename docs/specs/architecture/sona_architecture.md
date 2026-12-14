@@ -47,7 +47,7 @@ Every resonant and modal pole—spanning pre-EQ, tone stacks, wah sweeps, speake
 
 A single unified 1× pooled temporal delay bus T pairs 16, 32, 48, or 64 continuous-lag damped reflection taps with 1 to 4 modulated/feedback quads and 0, 8, 12, or 16 Schroeder FDN stages driven by the unified Arena 0 D = 16 ControlBus GRA (81 targets).
 
-A unified runtime spans web, desktop, and DAW plugin hosts alongside asynchronous off-main-thread Web Workers and deterministic multi-core CPU/WebGPU training workers (`REQ-4.3`), cleanly decoupled from the lean <= 4,032 B Lite hot L1D real-time audio-thread VM (`REQ-6.1`).
+A unified runtime spans web, desktop, and DAW plugin hosts alongside asynchronous off-main-thread Web Workers and deterministic multi-core CPU/WebGPU training workers (`REQ-4.3`), cleanly decoupled from the lean 4,032 B Lite hot L1D real-time audio-thread VM (`SONA_V5_HOT_L1D_BYTES` = 4,032 / 6,528 / 11,520 / 20,480 B across Lite..Ultra, `REQ-6.1`).
 
 For implementation-agnostic requirements, see [system_goals_and_requirements.md](../../requirements/system_goals_and_requirements.md). For psychoacoustic quality tiers, see [psychoacoustic_quality_and_tiers.md](psychoacoustic_quality_and_tiers.md). For architectural rationales and trade-offs, see [ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md), [ADR-0026](../../adr/0026-core-only-multirate-offline-and-crossbar-latency-invariance.md), [ADR-0027](../../adr/0027-min-phase-erblet-uatt-metrics-and-advisory-fidelity.md), [ADR-0022](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [ADR-0015](../../adr/0015-realtime-host-concurrency-spsc-and-telemetry-seqlock.md), [ADR-0019](../../adr/0019-simd-kernel-architecture-and-realtime-execution-optimizations.md), and [ADR-0020](../../adr/0020-modular-monorepo-and-dnam-proj-container.md).
 
@@ -256,14 +256,14 @@ SONA v5.0 scales core capacity by pure 2× geometric doubling at 1, 2, 4, or 8 h
 
 ```text
 SONA v5.0 Pure 2x Geometric Strip-Highway Hierarchy ([L -> M -> D -> S] x 4 + [L_4 -> M_4 -> L_5]):
-+----------+--------+--------------+------------------+-----------------------+----------------------------+
-| Tier     | Strips | Stereo Lanes | Convex VarPro D  | Strip Biquads & 1x T  | Live 2x Hot L1D vs Ceiling |
-+----------+--------+--------------+------------------+-----------------------+----------------------------+
-| Lite     |   1    |  8 (4L + 4R) |  28 + 2 =  30    |  24 Biq, 16 Ref, 1 Qd | <= 4,032 B <=  4,608 B     |
-| Full     |   2    | 16 (8L + 8R) |  56 + 2 =  58    |  48 Biq, 32 Ref, 2 Qd | <= 6,528 B <=  8,192 B     |
-| Pro      |   4    | 32 (16L+16R) | 112 + 2 = 114    |  96 Biq, 48 Ref, 3 Qd | <=11,520 B <= 16,384 B     |
-| Ultra    |   8    | 64 (32L+32R) | 224 + 2 = 226    | 192 Biq, 64 Ref, 4 Qd | <=20,480 B <= 32,768 B     |
-+----------+--------+--------------+------------------+-----------------------+----------------------------+
++----------+--------+--------------+------------------+-----------------------+----------------------------+-----------------+
+| Tier     | Strips | Stereo Lanes | Convex VarPro D  | Strip Biquads & 1x T  | Hot L1D vs Ceiling         | .dnam-bin Arena |
++----------+--------+--------------+------------------+-----------------------+----------------------------+-----------------+
+| Lite     |   1    |  8 (4L + 4R) |  28 + 2 =  30    |  24 Biq, 16 Ref, 1 Qd |  4,032 B <=  4,608 B ( 63) |    15,552 B     |
+| Full     |   2    | 16 (8L + 8R) |  56 + 2 =  58    |  48 Biq, 32 Ref, 2 Qd |  6,528 B <=  8,192 B (102) |    18,624 B     |
+| Pro      |   4    | 32 (16L+16R) | 112 + 2 = 114    |  96 Biq, 48 Ref, 3 Qd | 11,520 B <= 16,384 B (180) |    24,320 B     |
+| Ultra    |   8    | 64 (32L+32R) | 224 + 2 = 226    | 192 Biq, 64 Ref, 4 Qd | 20,480 B <= 32,768 B (320) |    35,264 B     |
++----------+--------+--------------+------------------+-----------------------+----------------------------+-----------------+
 ```
 
 Every strip emits 28 orthogonal readout features (8 binomially delay-matched `[LP, BP]` taps from `L_2` + 8 `[LP, BP]` taps from `L_4` at 0 completion delay + 12 `[LP, BP, HP]` taps from `L_5` at 0 completion delay) plus 2 `G_di` dry columns, giving 30 / 58 / 114 / 226 <= 256 convex VarPro/STAT columns across Lite..Ultra.
@@ -329,7 +329,7 @@ $$(a_{\text{second}}, \tilde{b}_{\text{second}}) \circ (a_{\text{first}}, \tilde
 
 Weights use a four-tier causally nested delta layout across Arena 0..3 stored in fixed-capacity 64-byte-aligned continuous-time binary arenas (`version_major = 5, version_minor = 0`, `"sona"` FourCC).
 
-All four tiers use compile-time fixed capacities tuned inside the 64 KiB ARM Cortex-A76 L1D cache budget (`REQ-5.1`, `REQ-5.2`). Arena 0 is self-contained for Lite (1 strip = 8 stereo lanes, 24 coupled biquads/ch including 8 post-`S_3` modal biquads in `[L_4 -> M_4 -> L_5]`, 16 continuous-lag damped T reflection taps, T Quad 0, pooled P and Q, binary32 `W_ro_0` over 28 features, and the complete all-tier D = 16 ControlBus GRA + TSYN).
+All four tiers use compile-time fixed capacities (`SONA_V5_HOT_L1D_BYTES` = 4,032 / 6,528 / 11,520 / 20,480 B hot L1D; `ARENA_TIER_BYTES` = 15,552 / 18,624 / 24,320 / 35,264 B cumulative wire arenas) tuned inside the 64 KiB ARM Cortex-A76 L1D cache budget (`REQ-5.1`, `REQ-5.2`). Arena 0 (15,552 B = 243 CL) is self-contained for Lite: 512 B metadata and pooled P/Q, 2,624 B Strip 0 (8 stereo lanes, 24 coupled biquads/ch including 8 post-`S_3` modal biquads in `[L_4 -> M_4 -> L_5]`, binary32 `W_ro_0` over 28 features), 256 B for 16 continuous-lag damped T reflection taps, 192 B T Quad 0, and 11,968 B unified all-tier D = 16 ControlBus GRA.
 
 Stripping a container to Lite (`REQ-5.6`) truncates directly at `tier_end_offsets[0]` with zero byte mutation while preserving 100% of 16-knob ControlBus rank, 0.000000 ULP Strip 0 and Quad 0 invariance across Lite..Ultra, and full live-carrier Tardos + `SO(4)`/`SO(8)` buyer watermarking (`REQ-8.5`).
 
@@ -337,7 +337,8 @@ Arena 1..3 hold strictly additive deltas for Full (+1 strip reading frozen `s_co
 
 | Parameter | Lite (Arena 0) | Full (Arena 0..1) | Pro (Arena 0..2) | Ultra (Arena 0..3) |
 | :--- | :---: | :---: | :---: | :---: |
-| **Active Hot Working Set vs L1D Ceiling** | <= 4,032 B <= 4,608 B (<= 63 CL, 16× <= 63.0 KiB <= 64 KiB) | <= 8,192 B ceiling | <= 16,384 B ceiling | <= 32,768 B ceiling |
+| **Active Hot Working Set (`SONA_V5_HOT_L1D_BYTES`)** | 4,032 B <= 4,608 B (63 CL, 16× = 63.0 KiB <= 64 KiB) | 6,528 B <= 8,192 B (102 CL) | 11,520 B <= 16,384 B (180 CL) | 20,480 B <= 32,768 B (320 CL) |
+| **Cumulative `.dnam-bin` Arena (`ARENA_TIER_BYTES`)** | 15,552 B (243 CL) | 18,624 B (+3,072 B, 291 CL) | 24,320 B (+5,696 B, 380 CL) | 35,264 B (+10,944 B, 551 CL) |
 | **Homogeneous Strips & Stereo Lanes** | 1 strip (8 lanes: 4L + 4R) | 2 strips (16 lanes, reads tiers < 1) | 4 strips (32 lanes, reads tiers < 2) | 8 strips (64 lanes, reads tiers < 3) |
 | **Coupled Strip `L` Biquads / Post-`S_3` Modal** | 24 biquads/ch (8 post-`S_3`) | 48 biquads/ch (16 post-`S_3`) | 96 biquads/ch (32 post-`S_3`) | 192 biquads/ch (64 post-`S_3`) |
 | **Convex VarPro / STAT Columns** | 30 (28 + 2 `G_di`) | 58 (56 + 2 `G_di`) | 114 (112 + 2 `G_di`) | 226 (224 + 2 `G_di` <= 256) |
@@ -357,10 +358,10 @@ $$t_{\text{A76+LV2}}(t, B) = \kappa_{\text{cache}} \left(\alpha_{\text{uarch}}(t
 
 | Tier Profile | Target 1× A76 Budget (85–90% Utilization) | Active Hot Working Set vs 64 KiB L1D | Normative Serial Core Budget (1× A76 @ 80% RT Cap) | Safe Serial (2× A76 Cores) | Real-Time Instruction Invariant |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **Lite** (1 strip, 24 biquads/ch, 28 features, 16 `T` reflections, 1 `T` quad @ `HB31_LIVE`/`DECIM47_LIVE` 2×) | <= 1,000 ns/sample (~772 ns stereo / ~434 ns mono) | 16 × ActiveHot <= 64,512 B (<= 63.0 KiB <= 64 KiB) | **>= 14×** (<= 1,190 ns/sample) | **>= 28×** | Zero FDIV, FSQRT, IDIV/UDIV/SDIV, math-lib, allocs, locks, or syscalls (`REQ-6.2`, `REQ-6.3`) |
-| **Full** (2 strips, 48 biquads/ch, 56 features, 32 `T` reflections, 2 `T` quads) | <= 1,800 ns/sample (~1,258 ns stereo) | <= 8,192 B ceiling | **>= 8×** (<= 2,083 ns/sample) | **>= 16×** | Core-Only `HB31_LIVE`/`DECIM47_LIVE` 2× (`<= 0.023 dB <= 20 kHz`) & `Master` 4× (`HB63+23`/`DECIM63_MASTER` + `Box2`) |
-| **Pro** (4 strips, 96 biquads/ch, 112 features, 48 `T` reflections, 3 `T` quads) | <= 3,600 ns/sample (~2,208 ns stereo) | <= 16,384 B ceiling | **>= 4×** (<= 4,166 ns/sample) | **>= 8×** | Mastering reference capacity (32 post-`S_3` coupled modal biquads/ch, 48 `T` reflections, 12 delay lines + shimmer) |
-| **Ultra** (8 strips, 192 biquads/ch, 224 features, 64 `T` reflections, 4 `T` quads) | <= 7,200 ns/sample (~3,818 ns stereo) | <= 32,768 B ceiling | **>= 2×** (<= 8,333 ns/sample) + Master | **>= 4×** | Dual-rig workstation max (up to 16 serial nonlinear stages) + `Master` 4× + 16 Schroeder stages (44.1..384 kHz) + unitary freeze |
+| **Lite** (1 strip, 24 biquads/ch, 28 features, 16 `T` reflections, 1 `T` quad @ `HB31_LIVE`/`DECIM47_LIVE` 2×) | <= 1,000 ns/sample (~772 ns stereo / ~434 ns mono) | 4,032 B <= 4,608 B (16× = 64,512 B = 63.0 KiB <= 64 KiB) | **>= 14×** (<= 1,190 ns/sample) | **>= 28×** | Zero FDIV, FSQRT, IDIV/UDIV/SDIV, math-lib, allocs, locks, or syscalls (`REQ-6.2`, `REQ-6.3`) |
+| **Full** (2 strips, 48 biquads/ch, 56 features, 32 `T` reflections, 2 `T` quads) | <= 1,800 ns/sample (~1,258 ns stereo) | 6,528 B <= 8,192 B ceiling | **>= 8×** (<= 2,083 ns/sample) | **>= 16×** | Core-Only `HB31_LIVE`/`DECIM47_LIVE` 2× (`<= 0.023 dB <= 20 kHz`) & `Master` 4× (`HB63+23`/`DECIM63_MASTER` + `Box2`) |
+| **Pro** (4 strips, 96 biquads/ch, 112 features, 48 `T` reflections, 3 `T` quads) | <= 3,600 ns/sample (~2,208 ns stereo) | 11,520 B <= 16,384 B ceiling | **>= 4×** (<= 4,166 ns/sample) | **>= 8×** | Mastering reference capacity (32 post-`S_3` coupled modal biquads/ch, 48 `T` reflections, 12 delay lines + shimmer) |
+| **Ultra** (8 strips, 192 biquads/ch, 224 features, 64 `T` reflections, 4 `T` quads) | <= 7,200 ns/sample (~3,818 ns stereo) | 20,480 B <= 32,768 B ceiling | **>= 2×** (<= 8,333 ns/sample) + Master | **>= 4×** | Dual-rig workstation max (up to 16 serial nonlinear stages) + `Master` 4× + 16 Schroeder stages (44.1..384 kHz) + unitary freeze |
 
 For prior-art LV2 instance comparisons and architectural trade-offs, see [ADR-0022](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md) and [ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md).
 
@@ -390,11 +391,11 @@ The strip-major hot working-set slab packs hot weights and recursive states cont
 |   1. Hot Header & Scalars + D_0 Sensing + Pooled P (328 B) + Pooled Q (36 B) + Live OS (504 B)    |
 |   2. Strip 0 Hot State & Params ([L -> M -> D -> S] x 4 + [L_4 -> M_4 -> L_5], f32 W_ro[28]=224B) |
 |   3. Unified 1x T Lite: 16 Continuous-Lag Damped Reflections + T Quad 0 (64-fr Inline, 728 B)     |
-|   --- End of Lite 2x Prefix: <= 4,032 B (<= 63 CL, 16x <= 63.0 KiB <= 64 KiB L1D, <= 4,608 B) ----|
-|   4. Higher-Tier Hot Extensions (<= 8,192 / 16,384 / 32,768 B L1D Ceilings):                      |
-|      - Full Delta:  Strip 1 (reads s_core_<1), T Reflections[16..32], T Quad 1                    |
-|      - Pro Delta:   Strips 2..3 (read s_core_<2), T Reflections[32..48], T Quad 2                 |
-|      - Ultra Delta: Strips 4..7 (read s_core_<3), T Reflections[48..64], T Quad 3                 |
+|   --- End of Lite 2x Prefix: 4,032 B == 63 CL (16x = 63.0 KiB <= 64 KiB L1D, <= 4,608 B) ---------|
+|   4. Higher-Tier Hot Extensions (6,528 / 11,520 / 20,480 B <= 8,192 / 16,384 / 32,768 B Ceilings): |
+|      - Full Delta (+2,496 B = 6,528 B):   Strip 1 (reads s_core_<1), T Reflections[16..32], Quad 1 |
+|      - Pro Delta  (+4,992 B = 11,520 B):  Strips 2..3 (read s_core_<2), T Reflections[32..48], Q2  |
+|      - Ultra Delta (+8,960 B = 20,480 B): Strips 4..7 (read s_core_<3), T Reflections[48..64], Q3  |
 +---------------------------------------------------------------------------------------------------+
 | COLD TAIL [ActiveHot..) — Zero L1D Footprint on Hot 48 kHz Audio Loops:                           |
 |   - Master Cold Oversampler (HB63+z^-1+HB23 + DECIM63_MASTER + Box2/L2 regs) + 3/2-Chunk Ctrl Ring|
@@ -406,7 +407,7 @@ The strip-major hot working-set slab packs hot weights and recursive states cont
 
 | Lite 2× True-Hot State Component | Byte Allocation | Architectural Role |
 | :--- | :---: | :--- |
-| **Hot Header, `D_0` Sensing, Scalars & Align Pad** | <= 228 B | Eliminates per-frame cold spills across highway/temporal gains, `g_strip`, `G_di`, and 64 B pad |
+| **Hot Header, `D_0` Sensing, `4× Q0.32` Phasors, Scalars & Pad** | 228 B | 48 B `D_0` sensing, 32 B phasors, highway/temporal gains, `G_di`, and 59 B tail pad |
 | **Strip 0 Hot State (`[L -> M -> D -> S] × 4 + [L_4 -> M_4 -> L_5]`)** | 784 B | 8-lane stereo integrators across 6 `L` stages, `D` envelopes, `S` `AlgADAA1` prev samples, `L_2` delay |
 | **Strip 0 Hot Params (incl. `f32` `W_ro_L/R[28]`)** | 1,264 B | Hoisted 6-`L` / 5-`M` / 4-`D` / 4-`S` params, 3-source M/S ingress weights, and 224 B `f32` `W_ro` |
 | **Pooled Atom `P` (`H1` + `g_trk` + `T1+`)** | 328 B | Post-upsampler `f_{s,core}` Hilbert and sub-octave bus shared across all strips |
@@ -414,7 +415,7 @@ The strip-major hot working-set slab packs hot weights and recursive states cont
 | **Live 2× Oversampler (`HB31_LIVE` + `DECIM47_LIVE`) + 1× `SHARP3`** | 504 B | 120 B `HB31_LIVE` up + 368 B `DECIM47_LIVE` down + 16 B 3-tap sharpener (252 B in 1Ch mono) |
 | **Unified 1× `T` Damped Reflection Bank (16 taps)** | 160 B | Continuous-lag damped reflection descriptors and 1-pole damping states (`tau >= 1` host frame, O(K)) |
 | **Unified 1× `T` Quad 0 & 64-Frame Inline Ring** | 728 B | 512 B 64-frame binary16 inline ring + 216 B Quad 0 routing/limiter/B-spline/AM registers |
-| **Total Lite 2× Active-Hot Working Set** | **<= 4,032 B** | **<= 63 CL, 16× serial <= 64,512 B = 63.0 KiB <= 64 KiB L1D (strictly <= 4,608 B ceiling)** |
+| **Total Lite 2× Active-Hot Working Set** | **4,032 B** | **63 CL exact (`SONA_V5_HOT_L1D_BYTES` = 4,032 / 6,528 / 11,520 / 20,480 B <= 4,608 / 8,192 / 16,384 / 32,768 B)** |
 
 ### 2.4 Computational Efficiency & Verification
 
@@ -706,7 +707,7 @@ Continuous-time sample-rate-invariant wire units hydrate once at load (including
 
 Compiled GPU compute shaders execute fused L+M (4,096 B SRAM) and D+S (2,064 B SRAM) scans, pre-downsample `W_ro * Phi` contraction, and 32-bit Ozaki reductions inside <= 15.0 KiB SRAM and <= 1.5 GiB WebGPU / <= 512 MiB async WASM Worker Pool budgets (`REQ-4.2`, `REQ-4.3`).
 
-Execution-ordered cache-locked working sets (<= 4,032 B <= 4,608 B Lite 2×, <= 63 CL, 16× <= 63.0 KiB <= 64 KiB, inside 8,192 / 16,384 / 32,768 B ceilings) and 64-byte-aligned v5.0 arenas keep `.dnam-bin` Arena 0 control-complete (D = 16, `REQ-5.6`) with live-carrier Tardos + intra-tier `SO(k)` + `SO(4)`/`SO(8)` buyer watermarking (`REQ-8.5`).
+Execution-ordered cache-locked working sets (`SONA_V5_HOT_L1D_BYTES` = 4,032 / 6,528 / 11,520 / 20,480 B inside 4,608 / 8,192 / 16,384 / 32,768 B ceilings) and 64-byte-aligned v5.0 arenas (`ARENA_TIER_BYTES` = 15,552 / 18,624 / 24,320 / 35,264 B) keep `.dnam-bin` Arena 0 control-complete (D = 16, `REQ-5.6`) with live-carrier Tardos + intra-tier `SO(k)` + `SO(4)`/`SO(8)` buyer watermarking (`REQ-8.5`).
 
 ### 5.8 Canonical SONA Requirement Realization Matrix (`REQ-1`–`REQ-8.8`)
 
@@ -722,7 +723,7 @@ Execution-ordered cache-locked working sets (<= 4,032 B <= 4,608 B Lite 2×, <= 
 | **`REQ-3`** | **Capture Vault Editing & Capsule Persistence** | Single-file `.dnam-proj` v5.0 (`DNPJ`), 2.0–2.5 s 32-bit float `INPC`/`STMC` capsules, Block-Triangular `[30..226]` `STAT` (< 0.2 ms) + 81-D `GRAS` (< 10 ms), HTTP Range sync, and Two-Path Vault editing. | [iterative_resume_and_caching.md](../training/iterative_resume_and_caching.md), [project_container_format.md](../containers/project_container_format.md) |
 | **`REQ-4`** | **Portable 32-Bit WebGPU + 64-Bit Host Training** | Single-source portable kernels + compiled GPU shaders (4,096 B `L+M` / 2,064 B `D+S` SRAM), async WASM Worker Pool + multi-core CPU pool (`REQ-4.3`), and Ozaki + Zone/ERB VarPro. | [webgpu_and_varpro_solver.md §3](../training/webgpu_and_varpro_solver.md#3-wide-significand-gram-contraction--cross-platform-accuracy) |
 | **`REQ-5`** | **Multi-Tier Slimmable Scaling** | Compile-time nested `[1, 2, 4, 8]` strips (8 / 16 / 32 / 64 lanes), progressive cached wire-snapped boosting, zero-mutation `.dnam-bin` truncation, 48-fr crossfade, and Arena 0 D = 16 Lite rank preservation. | [sona_architecture.md §2–§3](#2-4-tier-slimmable-simd-hierarchy-lite--full--pro--ultra), [dnam_binary_format.md](../containers/dnam_binary_format.md) |
-| **`REQ-6`** | **Embedded Real-Time Execution** | `>= 16×` Lite 2× (<= 4,032 B <= 4,608 B, <= 63.0 KiB L1D) inside 8,192 / 16,384 / 32,768 B ceilings @ 48 kHz on Cortex-A76, 4-frame micro-chunks (0-ULP `1 == 4 == 16`), zero FDIV/FSQRT/IDIV/allocs. | [sona_architecture.md §1–§2](#1-executive-summary--core-architectural-pillars) |
+| **`REQ-6`** | **Embedded Real-Time Execution** | `>= 16×` Lite 2× (4,032 / 6,528 / 11,520 / 20,480 B hot L1D inside 4,608 / 8,192 / 16,384 / 32,768 B ceilings) @ 48 kHz on Cortex-A76, 4-frame micro-chunks (0-ULP `1 == 4 == 16`), zero FDIV/FSQRT/IDIV/allocs. | [sona_architecture.md §1–§2](#1-executive-summary--core-architectural-pillars) |
 | **`REQ-7`** | **Unclipped 32-Bit Signal Chain, Topologies & Stability** | ±100.0 (+40 dBFS) certified unclipped envelope, ±1e9 all-finite safety guards, 1→1 (4-lane fast path)/2→1/1→2/2→2 topologies (0-ULP Mid/Side parity), and 3-phase control clamping. | [router_and_crossbar_topology.md](../dsp/router_and_crossbar_topology.md), [control_space_audit.md](../training/control_space_audit.md) |
 | **`REQ-8.1`–`REQ-8.8`** | **Provenance, Enclave DRM, Watermarking & Compact Containers** | RFC 8785 JCS header digest, suite-agile `DAU2`/`DAI2`/`DSA2` RFC 10073 signatures, SLH-DSA-SHAKE-192s OEM roots, ML-KEM-1024 + P-384 HPKE, live-carrier Tardos + intra-tier `SO(k)` + `SO(4)`/`SO(8)` buyer gauge (`<= -110 dB` null), < 0.1 ms `.dnam-prev`, and v5.0 containers. | [provenance_and_enclave_drm.md](../security/provenance_and_enclave_drm.md), [watermarking_and_marketplace.md](../security/watermarking_and_marketplace.md), [dnam_binary_format.md](../containers/dnam_binary_format.md) |
 

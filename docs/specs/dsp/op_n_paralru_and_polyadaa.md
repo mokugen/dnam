@@ -345,21 +345,17 @@ The ratio $(1 - a_{\text{atk}}^{\rho_{\text{sr}}}) / (1 - a_{\text{atk}})$ appro
 
 ---
 
-### 4.1 3-Tap Folded `TPT-SVF` Tone, Predictor-Corrector `PHS` & 2-Block `LR4`
+### 4.1 3-Tap Folded `TPT-SVF` Tone, Causal LTV Modulation & Multi-Stage `LR4`
 
 `r[dsp.op-n.core.tpt-tone-basis]`
 
-Each 2×2 ZDF TPT-SVF mode clamps $g \in [10^{-5}, 64.0]$, optimized in $\log(f_c / f_s)$ and $\log k$, with cutoff relation $f_c = (f_s/\pi)\arctan(g)$ and effective linear damping $k \in [0.0, 8.0]$. To eliminate 80 redundant zero Hessian eigenvalues at Ultra while saving 4 vector ops/quad, Blocks 1..3 collapse the 5-tap basis into **3 orthogonal folded coefficients (`c_lp, c_bp, c_u`)**, whereas Block 0 retains `(c_lp, c_bp, c_kbp, c_u)`.
+Each 2×2 ZDF TPT-SVF mode across all six strip filter stages (`L_0..L_5`) clamps $g \in [10^{-5}, 64.0]$, optimized in $\log_2(f_c)$ and $\log k$, with cutoff relation $f_c = (f_s/\pi)\arctan(g)$ and effective passive damping $k \in [0.01, 8.0]$. Stages L_0..L_4 fold their nodal combination into three orthogonal tone coefficients (`c_lp, c_bp, c_u`), while terminal L_5 directly feeds 12 LP/BP/HP taps into the 28-feature strip readout alongside 8 binomially delay-matched LP/BP taps from L_2 and 8 zero-delay LP/BP taps from L_4.
 
-On Stage 0 strip cells, nonlinear diode-bandpass damping $k_{\mathrm{nl}} \in [0.0, 16.0]$ executes as a **1-step Predictor-Corrector Passive PHS**: Pass A steps the linear TPT-SVF to obtain $v_{1,\mathrm{lin}}[n]$, and Pass B runs passive LTV TPT-SVF with $E[n] = \min(v_{1,\mathrm{lin}}[n]^2, 64.0)$ and $k_{\mathrm{eff}}[n] = k + k_{\mathrm{nl}} E[n]$, guaranteeing $\Vert \mathbf{M}_n \Vert_2 \le 1$ and $O(\log_2 N)$ 256-thread GPU parallelism.
+On downstream stages `L_1..L_5`, causal envelope and pooled-carrier couplings modulate cutoff `g[n] = g_base * exp2_clamped5(w_g * e_{c-1}[n] + w_p * p_car[n])` and passive damping $k_{\mathrm{eff}}[n] = k + w_k \max(e_{c-1}[n], 0)$ with $w_k \ge 0$ (`L_0` holds `env_w_g == 0` and `env_w_k == 0`, while `L_4..L_5` read `e_3` plus 3 kHz `z_stage` shifts), guaranteeing $\Vert \mathbf{A}_{\mathrm{tpt}}[n] \Vert_2 \le 1$ and $O(\log_2 N)$ 256-thread GPU parallelism.
 
-Because $H_{\text{LR4-Mid}}(s) = [H_{\text{HP2}}(s/\omega_{\text{lo}})\cdot H_{\text{LP2}}(s/\omega_{\text{hi}})]^2$ factors into two distinct complex-conjugate pole pairs, partial-fraction decomposition realizes $H_{\text{HP2}} \cdot H_{\text{LP2}}$ as a 2-lane parallel TPT-SVF sum in Block 0 squared in Block 1 (-285.69 dB exactness), leaving Block 2 for drive and Block 3 for post-tilt.
+Because $H_{\text{LR4-Mid}}(s) = [H_{\text{HP2}}(s/\omega_{\text{lo}})\cdot H_{\text{LP2}}(s/\omega_{\text{hi}})]^2$ factors into two distinct complex-conjugate pole pairs, partial-fraction decomposition realizes $H_{\text{HP2}} \cdot H_{\text{LP2}}$ as a 2-lane parallel TPT-SVF sum in `L_0` squared in `L_1` (-285.69 dB exactness), leaving `L_2..L_3` for interleaved drive/shaping and coupled `[L_4 -> M_4 -> L_5]` for speaker/cabinet modal resonance across `[1, 2, 4, 8]` nested strips (`REQ-1.9`, `REQ-5.1`–`REQ-5.3`).
 
-To lift series filter depth from 4 to 5 layers without adding a 4×4 front mixing matrix, **Block-0 Matched Front SVF Pre-Bank** (`[1, 2, 2, 3]` = 1 / 2 / 2 / 3 linear folded 3-tap TPT-SVF quads = 4 / 8 / 8 / 12 lanes) pairs strictly 1:1 upstream of Block-0 quads `{0, 4, 8}` (`Front 0 -> q0`, `+Front 1 -> q4`, `+Front 2 -> q8`), preserving all 4 nonlinear stages and strict Lite ⊂ Full ⊂ Pro ⊂ Ultra nesting (REQ-1.9, REQ-5.1–REQ-5.3).
-
-Each Front SVF quad packs `(c_lp, c_bp, c_u)`, svf_g, and svf_k_fp16 (112 B hot = 64 B stereo state + 48 B params, 48 B wire + 16 B zeroed pad) with zero nonlinear damping. Inactive quads bypass at 0-ULP via `FLAG_FRONT_SVF_ACTIVE` (`[c_lp=0, c_bp=0, c_u=1]` at 0.0 ns/sample). Active quads bypass Box2 in Master 4×, rescale via `rescale_tpt_svf_g_zoh`, modulate 1:1 via `eval_svf_g_oct` (0 B control growth), and dispatch on GPU via `BLOCK_IDX_DIRECT_LINEAR` (+0 B SRAM).
-
-On Blocks 1..3 where $k_{\mathrm{nl}} = 0$, GPU forward scans execute constant-M register-squaring stereo scans (`M^(2^k)` in 4 registers, scanning both L and R in one pass inside 4,096 B <= 6,144 B SRAM), while `pass0` binary-tree reductions save 216 barriers per tile (596 -> ~220) inside <= 15.0 KiB SRAM.
+When audio-rate modulation weights `(w_g, w_k, w_p)` are zero on a strip stage, GPU `strip_lm_fwd_256` executes constant-`M` register-squaring stereo scans (`M^(2^k)` in 4 registers, scanning both L and R simultaneously inside 4,096 B workgroup SRAM), while LTV-modulated stages run 2-way-contracted 256-frame `2×2` associative scans inside the exact same 4,096 B SRAM budget (`<= 15,360 B` ceiling).
 
 ---
 

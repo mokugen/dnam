@@ -66,7 +66,7 @@ Each `TransportQuad` serializes in the tier arena as a 192-byte little-endian de
 
 | Wire Offset | Bytes | LE Type | Field Name | Clean-Room Role & Cold-Load Constraint |
 | :---: | :---: | :--- | :--- | :--- |
-| 0..16 | 16 | `f32le[4]` | `delay_samples[4]` | 48 kHz base per-lane delays (`[5.0, 240,000.0]` on self-feedback `TransportQuad`s; serialized `tau_eff` in `[42.0, 240,000.0]` on crossbar taps) |
+| 0..16 | 16 | `f32le[4]` | `delay_samples[4]` | 48 kHz base per-lane delays (`[5.0, 240,000.0]` on self-feedback `TransportQuad`s; `[4.0, 240,000.0]` on tier-causal `v_T -> Strip` returns) |
 | 16..32 | 16 | `f32le[4]` | `ramp_spans_samples[4]` | 48 kHz base ramp spans per lane decoupled at `<= 48,000.0` (1.0 s @ 48 kHz; `f32` avoids `fp16` overflow across 44.1..384 kHz; modulatable via ControlBus) |
 | 32..56 | 24 | 6 × `f32le` | `g_loop`, `r_dc`, `damp_pole`, `lfo_rate_hz`, `ramp_rate_hz`, `reserved_52_56` | Bipolar loop feedback in `[-0.9990, +0.9990]`, 5 Hz DC pole, HF damp pole, LFO rate `[0, 16]` Hz, ramp rate `[-64.0, +64.0]` Hz, and reserved 0.0 at 52..56 |
 | 56..112 | 56 | 7 × `u16le[4]` | `lfo_depths_fp16[4]`, `lfo_phase_off_q16[4]`, `ramp_phase_off_q16[4]`, `input_gains_fp16[4]`, `wet_tap_l_fp16[4]`, `wet_tap_r_fp16[4]`, `allpass_g_fp16[4]` | Per-lane LFO depths/offsets, ramp phase offsets, injection gains, L/R wet tap gains, and Schroeder `allpass_g` in `[-0.75, 0.75]` |
@@ -104,7 +104,7 @@ Active `TransportQuad` blocks rescale and clamp runtime parameters at cold load 
 
 | Parameter | Clamped Cold-Load Domain | Notes & Invariants |
 | :--- | :--- | :--- |
-| `delay_samples[0..4]` | `[5.0, max_tau]` self-FB; `[42.0 - D_os, max_tau]` crossbar (`[4.0, max_tau]` standalone) | ZOH-rescaled by `1 / rho_vm` from 48 kHz (`[5.0, 240,000.0]` self-FB or `[42.0, 240,000.0]` crossbar); `max_tau = cap - 3` if modulated else `cap - 2` |
+| `delay_samples[0..4]` | `[5.0, max_tau]` self-FB; `[4.0, max_tau]` `v_T -> Strip` return or standalone | ZOH-rescaled by `1 / rho_vm` from 48 kHz (`[5.0, 240,000.0]` self-FB or `[4.0, 240,000.0]` `v_T -> Strip` return); `max_tau = cap - 3` if modulated else `cap - 2` |
 | `ramp_spans_samples[0..4]` | `[0.0, min(48_000.0 / rho_vm, max_span)]` samples | ZOH-rescaled by `1 / rho_vm` from `[0.0, 48,000.0]` decoupled ramp-span cap on cold load and modulatable via `ramp_span_scale[q]`; `max_span = max(0.0, max_tau - 5.0)` |
 | `allpass_delays[0..4]` | Rate-scaled across 44.1..384 kHz | 48 kHz `u8 <= 255`; 0 sets `A_k` to unity with `y_1,k = x_1,k` and zero cold ring accesses while `R_even`/`R_odd` still run whenever not in full hold, with `[0; 4]` allocating 0 B cold ring RAM; nonzero lengths expand via `max(1, round(D_48k / rho_vm))` |
 | `allpass_g_fp16[0..4]` | `[-0.75, 0.75]` | Per-lane Schroeder all-pass coefficients tapered by `(1 - mu_freeze)` during feedback recirculation |
@@ -138,11 +138,11 @@ Inside each active transport quad, `lfo_phase_q32` and `ramp_phase_q32` execute 
 
 Per-lane LFO output $s_{\phi,k}$ evaluates `q32_smooth_sin` using per-lane `lfo_rate_ratio_fp16[k]` multipliers on `lfo_phase_q32` plus `lfo_phase_off_q16[k]`, enabling polyrhythmic chorus ratios. Sawtooth phase $\phi_{\mathrm{ramp},k} \in [0, 1)$ evaluates at `ramp_phase_q32 + (u32(ramp_phase_off_q16[k]) << 16)` ahead of increment wraps, while paired LFO quadrature `(c_k, s_k)` drives optional quadrature AM (`am_depth` in 2 FMAs/sample) on wet taps.
 
-Each VM frame combines cold ZOH-rescaled `delay_samples[k]`, per-quad octave scaling `delay_oct[q]`, LFO and modulatable ramp sweeps `(ramp_spans_samples[k] * ramp_span_scale[q]) * (phi_ramp,k - 0.5)`, and `tank_delay_mod` (stage_targets[12] in 48 kHz samples converted via 1 / rho_vm), subtracting `D_os` on crossbar taps and clamping to `[tau_floor, max_tau]` (tau_floor = 5.0):
+Each VM frame combines cold ZOH-rescaled `delay_samples[k]`, per-quad octave scaling `delay_oct[q]`, LFO and modulatable ramp sweeps `(ramp_spans_samples[k] * ramp_span_scale[q]) * (phi_ramp,k - 0.5)`, and `tank_delay_mod` (stage_targets[12] in 48 kHz samples converted via 1 / rho_vm), clamping to `[tau_floor, max_tau]`:
 
-$$\tau_k[n] = \mathrm{clamp}\left(D_k \cdot 2^{\mathrm{clamp}(\Delta_{\mathrm{oct},q}, -3.0, +3.0)} + d_{\mathrm{lfo},k} s_{\phi,k} + S_{\mathrm{span},k,q}\big(\phi_{\mathrm{ramp},k} - 0.5\big) + \Delta_{\mathrm{ctrl,48k}} \cdot \frac{1}{\rho_{\mathrm{vm}}} - D_{\mathrm{os,tap}},\ 5.0,\ \tau_{\max}\right)$$
+$$\tau_k[n] = \mathrm{clamp}\left(D_k \cdot 2^{\mathrm{clamp}(\Delta_{\mathrm{oct},q}, -3.0, +3.0)} + d_{\mathrm{lfo},k} s_{\phi,k} + S_{\mathrm{span},k,q}\big(\phi_{\mathrm{ramp},k} - 0.5\big) + \Delta_{\mathrm{ctrl,48k}} \cdot \frac{1}{\rho_{\mathrm{vm}}},\ \tau_{\mathrm{floor}},\ \tau_{\max}\right)$$
 
-Here $D_{\mathrm{os,tap}} = D_{\mathrm{os}}$ on causal crossbar taps (serialized $\tau_{\mathrm{eff}} \ge 42.0$ ) and $0$ on self-feedback rings; $\Delta_{\mathrm{oct}} =$ `stage_targets[17]` (`op_t_delay_scale_oct`) clamps to `2^clamp(stage_targets[17], -3.0, +3.0)`, while $\Delta_{\mathrm{ctrl,48k}} =$ `stage_targets[12]` rescales 48 kHz samples into VM frames. Upper bound $\tau_{\max} = \mathtt{cap} - 3$ applies when modulated (LFO depths, ramp spans, `|stage_targets[17]| > 1.0e-6`, or $|\Delta_{\mathrm{ctrl,48k}}| > 10^{-6}$ nonzero), and $\tau_{\max} = \mathtt{cap} - 2$ otherwise.
+Here $\tau_{\mathrm{floor}} = 4.0$ host frames on causal Top-of-Frame `v_T -> Strip` returns across tier-causal quads $q \le t(s)$ and $\tau_{\mathrm{floor}} = 5.0$ host frames on self-feedback rings; $\Delta_{\mathrm{oct}} =$ `stage_targets[17]` (`op_t_delay_scale_oct`) clamps to `2^clamp(stage_targets[17], -3.0, +3.0)`, while $\Delta_{\mathrm{ctrl,48k}} =$ `stage_targets[12]` rescales 48 kHz samples into VM frames. Upper bound $\tau_{\max} = \mathtt{cap} - 3$ applies when modulated (LFO depths, ramp spans, `|stage_targets[17]| > 1.0e-6`, or $|\Delta_{\mathrm{ctrl,48k}}| > 10^{-6}$ nonzero), and $\tau_{\max} = \mathtt{cap} - 2$ otherwise.
 
 For each lane $\tau_k = D_{\mathrm{int},k} + \mu_k$, modulated Catmull-Rom readout blends linear and cubic interpolation via `half_alpha_cubic_fp16`, denoted $\alpha_{\mathrm{half}}[g]$, computed at cold load and 3 kHz ticks from `g_loop,eff` using a 2-step Newton-Raphson reciprocal of `max(|g_loop,eff|, 0.5)` and scaled by `(1.0 - mu_freeze)` so passive freeze reaches lossless non-expansive hold at $\mu_{\mathrm{freeze}} = 1.0$:
 
@@ -162,7 +162,7 @@ On full hold (`mu_freeze >= 1.0 - 1.0e-6` or bit 2 `HOST_WRITE_LOCK` set), the e
 
 When active, any lane with zero `allpass_delays` evaluates $A_k(z) = 1$ with zero cold ring accesses while `R_even` and `R_odd` execute; when all four delays are 0, `H(z)` collapses to lossless memoryless `SO(4)` rotation, preserving 0-ULP identity at zero scattering angle.
 
-Top-of-Frame crossbar taps read `cb_v_read` at `tau_ring_cb = tau_eff - D_os` through memoryless `SO(4)` scattering `Q(theta_eff)` ahead of the stateful Schroeder all-pass ring, keeping crossbar dispersion invariant across pure-crossbar, mixed feedback/wet/freeze, and 384 kHz modes without duplicating cold all-pass storage.
+Top-of-Frame `v_T -> Strip` taps read `cb_v_read` at lag $\tau \ge 4.0$ host frames across tier-causal quads $q \le t(s)$ through memoryless `SO(4)` scattering `Q(theta_eff)` ahead of the stateful Schroeder all-pass ring, keeping return dispersion invariant across pure-return, mixed feedback/wet/freeze, and 384 kHz modes without duplicating cold all-pass storage.
 
 Feedback conditioning applies cold-precomputed `inv_sigma_23` and `sigma_sat = clamp(sigma_knee, 1.0e-3, 4.0)` in one unity-slope cubic saturator (`V_ceil = 4.0`, zero loop reciprocal) ahead of pairwise 2×2 Givens rotation `R_block2(psi)` and passive convex mixing $\mathbf{M}_{\mathrm{fb}}(\alpha, \beta) = \alpha \mathbf{H}_4(\mathbf{1}) + (1 - \alpha)(\cos\beta \mathbf{I}_4 + \sin\beta \mathbf{J}_{2\times 2})$, where $\Vert \mathbf{M}_{\mathrm{fb}} \Vert_2 \le 1$.
 
@@ -225,7 +225,7 @@ At effective sample rate $f_{\mathrm{eff}} = M 2^{e-52}$, cold initialization co
 
 $$D_{\mathrm{eff}} = \left\lceil \frac{D_{\mathrm{ref}} f_{\mathrm{eff}}}{48000} \right\rceil, \qquad L = D_{\mathrm{eff}} + 2, \qquad B = 64 \left\lceil \frac{aL}{64} \right\rceil$$
 
-The 2-sample guard preserves the oldest 4-tap Catmull-Rom neighbor while maintaining $\tau_{\mathrm{ring}}[n] \ge 5.0$ on self-feedback `TransportQuad`s, $\tau_{\mathrm{eff}} \ge 42.0$ on crossbar taps, and $\tau[n] \ge 4.0$ on standalone single-sample rings. Crossbar reads finish across all active heads before end-of-frame writes update the ring.
+The 2-sample guard preserves the oldest 4-tap Catmull-Rom neighbor while maintaining $\tau[n] \ge 5.0$ host frames on self-feedback `TransportQuad`s and $\tau[n] \ge 4.0$ host frames on Top-of-Frame `v_T -> Strip` returns and standalone single-sample rings. Top-of-Frame reads finish across all active tier-causal quads before end-of-frame writes update the ring.
 
 #### 1.1.3 Host Memory-Ceiling Admission
 
@@ -256,7 +256,7 @@ In compact transport quads, the End-of-Frame write `ring[wr] = sat_write(w_ring)
 
 Standalone delay positions store an integer sample lag $D_{\mathrm{int}}$ plus an unsigned `Q0.32` fractional word rather than a single `f32` total delay, preventing sub-sample quantization drift on multi-second lines. Converting only the fractional part via $\mu = \mathtt{f32}(\mathrm{frac}) \cdot 2^{-32} \in [0.0, 1.0)$ carries any rounding overflow 1.0 to $(D_{\mathrm{int}} + 1, 0.0)$ and clamps total lag strictly inside `[4.0, L - 2.0]` for standalone rings.
 
-For transport quads executed in 4-frame causal micro-chunks, clamping self-feedback ring lag to `delay_int >= 5` (`tau_min = 5.0` keeping `i_m1 = write_idx + 1 - delay_int <= write_idx - 4`) and Top-of-Frame `v_T` Strip-Highway return lag to `tau_ring_cb = tau_eff - D_os >= 4.0` (`tau_eff >= 42.0` under Master `D_os = 38`, read prior to end-of-frame ring writes across tier-causal quads `q <= t(s)`) preserves exact 0-ULP equivalence between 1-frame and 4-frame micro-chunk stepping.
+For transport quads executed in 4-frame causal micro-chunks, clamping self-feedback ring lag to `delay_int >= 5` (τ ≥ 5.0 host frames, keeping `i_m1 = write_idx + 1 - delay_int <= write_idx - 4`) and Top-of-Frame `v_T -> Strip` return lag to $\tau \ge 4.0$ host frames—read prior to end-of-frame ring writes across tier-causal quads `q <= t(s)`—preserves exact 0-ULP equivalence between 1-frame and 4-frame micro-chunk stepping.
 
 #### 1.1.6 `fp16` Write Saturation Telemetry
 
@@ -447,7 +447,7 @@ Evaluating the branchless 32-bit triangle fold yields $u_A = 1 - |2\phi_A - 1| \
 
 $$H(\phi_A) = u_A^2\big(3 - 2u_A\big), \qquad H(\phi_B) = 1.0 - H(\phi_A), \qquad H(\phi_A) + H(\phi_B) \equiv 1.000000000000$$
 
-For a 100 ms grain at 48 kHz with $G = 4{,}800$ and +24 semitones where $\nu = -3$, half-span $|\nu|G/2 = 7{,}200$ samples requires $D_c \ge 7{,}205$ for the 5-sample self-feedback ring floor (reaching $14{,}405$ samples) or $D_{c,\mathrm{eff}} \ge 7{,}242$ for Top-of-Frame `tau_eff >= 42.0` (`tau_ring_cb = tau_eff - D_os >= 4.0` at Master `D_os = 38`, reaching $14{,}404$ ring samples), both needing ring capacity $\ge 14{,}408$ (power-of-two `cap >= 16,384` in transport quads).
+For a 100 ms grain at 48 kHz with $G = 4{,}800$ and +24 semitones where $\nu = -3$, half-span $|\nu|G/2 = 7{,}200$ samples requires $D_c \ge 7{,}205$ for the 5.0-frame self-feedback ring floor—reaching $14{,}405$ samples—or $D_c \ge 7{,}204$ for the 4.0-frame Top-of-Frame `v_T -> Strip` return floor—reaching $14{,}404$ samples—both needing ring capacity $\ge 14{,}408$ (`cap >= 16,384` in transport quads).
 
 ### 2.3 Continuous Barberpole Frequency Sweep (`Family 6`)
 

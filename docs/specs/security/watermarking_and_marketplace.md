@@ -56,7 +56,7 @@ Because clamped AlgADAA1(4096) odd/even channels preserve parity, 1-pole ballist
 
 | SONA Wire Target | Per-Arena Strip Span | Sign-Flip Transformation |
 | :--- | :--- | :--- |
-| Seven-Atom Strip (`[L -> M -> D -> S] × 4 + [L_4 -> M_4 -> L_5]`) | 1 / 1 / 2 / 4 added strips in Arena 0..3 (1 / 2 / 4 / 8 cum.) | Multiply `w_in_mid/side`, `w_in_hwy`, `w_in_t`, and `lru_bias_drive_fp16[l]` by `s[lane]` (nonzero sign-bit XOR); toggle bit `l` of explicit `u16` `rect_sign_mask` whenever `s[lane] < 0.0`; multiply contractive `M_0..M_4` entries by `s_dst * s_src`; leave `svf_k_nl`, `lin_mix`, and `g_strip[0..8]` untouched |
+| Seven-Atom Strip (`[L -> M -> D -> S] × 4 + [L_4 -> M_4 -> L_5]`) | 1 / 1 / 2 / 4 added strips in Arena 0..3 (1 / 2 / 4 / 8 cum.) | Multiply `w_in_mid/side`, `w_in_hwy`, `w_in_t`, and `lru_bias_drive_fp16[l]` by `s[lane]` (nonzero sign-bit XOR); toggle bit `l` of explicit `u16` `rect_sign_mask` whenever `s[lane] < 0.0`; multiply contractive `M_0..M_4` entries by `s_dst * s_src`; leave `lin_mix` and `g_strip[0..8]` untouched |
 | Strip-Highway & Crossbar Coupling | Arena 0..3 strip coupling matrices | Multiply odd inter-stage weights by `s_dst * s_src` and even/LRU weights by `s_dst`; leave scalar `g_strip[0..8]` gates untouched |
 | `LinearReadout` Odd Linear Readout & `W_ro_head` | 28 features per strip in Arena 0..3 | Multiply odd `W_ro[28]` / `W_ro_head[8][2][28]` columns by `s[lane]`; leave even/LRU columns untouched (activating `StarCenter`-muted lanes cleanly via `0 + delta != 0`) |
 
