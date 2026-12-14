@@ -1,10 +1,11 @@
 #![forbid(unsafe_code)]
 
-//! Fused `SONA v5.0` `24`-feature orthogonal `[LP, BP, HP]` strip readout assembly, pre-downsample
-//! `W_ro * Phi` contraction (`HB31_LIVE` / `HB63` / `HB23` `2Ch` stereo & `1Ch` mono), and exact
-//! FIR-transpose reverse-mode adjoint kernel (`readout_downsample_256`, exact `2,560 B` workgroup
-//! SRAM = `2 x 320 x f32`; `ADR-0030`, `REQ-4.2`, `ref[train.pipeline.webgpu-scans-and-ozaki]`,
-//! `ref[arch.bounce.oversampling]`).
+//! Fused `SONA v5.0` `28`-feature (`8` binomial `L_2` + `8` `L_4` + `12` `L_5`) strip readout
+//! assembly, pre-downsample `W_ro * Phi` contraction (emitting optional core-rate `s_core` plus
+//! decimated `HB31_LIVE` / `HB63` / `HB23` `2Ch` stereo & `1Ch` mono `y_strips`), and exact
+//! FIR-transpose + `adj_s_core` reverse-mode adjoint kernel (`readout_downsample_256`, exact
+//! `2,560 B` workgroup SRAM = `2 x 320 x f32`; `ADR-0030`, `REQ-4.2`,
+//! `ref[train.pipeline.webgpu-scans-and-ozaki]`, `ref[arch.bounce.oversampling]`).
 
 mod adjoint;
 mod assemble;
@@ -13,12 +14,12 @@ use crate::abi::{
     READOUT_DIR_ASSEMBLE_PHI, READOUT_DIR_CONTRACT_DOWNSAMPLE_FWD,
     READOUT_DIR_DOWNSAMPLE_CONTRACT_ADJ, READOUT_DOWNSAMPLE_BUF_FLOATS,
     READOUT_DOWNSAMPLE_HALO_FRAMES, READOUT_FILTER_BYPASS_1X, READOUT_FILTER_HB23_4X_TO_2X,
-    READOUT_FILTER_HB31_LIVE_2X, READOUT_FILTER_HB63_2X, READOUT_FLAG_MONO_4LANE,
-    READOUT_FLAG_RATE_MASK, READOUT_FLAG_RATE_SHIFT, READOUT_PARAMS_VEC4_STRIDE,
-    ReadoutDownsampleUniforms, TILE_FRAMES,
+    READOUT_FILTER_HB31_LIVE_2X, READOUT_FILTER_HB63_2X, READOUT_FLAG_EMIT_S_CORE,
+    READOUT_FLAG_MONO_4LANE, READOUT_FLAG_RATE_MASK, READOUT_FLAG_RATE_SHIFT,
+    READOUT_PARAMS_VEC4_STRIDE, ReadoutDownsampleUniforms, TILE_FRAMES, readout_param_slots,
 };
 use crate::reduce::wg_barrier;
-use crate::strip_math::{flush_zero, load_vec4, store_f32};
+use crate::strip_math::{flush_zero, load_vec4, store_f32, store_vec4};
 use dnam_kernels::{
     DECIM47_CENTER_TAPS, DECIM47_EVEN_PAIR_COUNT, DECIM47_EVEN_PAIRS_OUTER, DECIM47_HALF_ORDER,
     DECIM47_ODD_PAIR_COUNT, DECIM47_ODD_PAIRS_OUTER, DECIM63_CENTER_TAPS, DECIM63_EVEN_PAIR_COUNT,
@@ -60,6 +61,12 @@ fn decim63_table_from_flags(mode_flags: u32) -> usize {
 }
 
 #[inline(always)]
+pub(crate) fn dot8_fixed_tree(lp: Vec4, bp: Vec4, w_lp: Vec4, w_bp: Vec4) -> f32 {
+    let acc = lp * w_lp + bp * w_bp;
+    (acc.x + acc.y) + (acc.z + acc.w)
+}
+
+#[inline(always)]
 pub(crate) fn dot12_fixed_tree(
     lp: Vec4,
     bp: Vec4,
@@ -68,7 +75,7 @@ pub(crate) fn dot12_fixed_tree(
     w_bp: Vec4,
     w_hp: Vec4,
 ) -> f32 {
-    let acc = lp * w_lp + bp * w_bp + hp * w_hp;
+    let acc = (lp * w_lp + bp * w_bp) + hp * w_hp;
     (acc.x + acc.y) + (acc.z + acc.w)
 }
 
@@ -292,27 +299,24 @@ pub(crate) fn eval_hb_transpose(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn eval_l2_dot12_at(
+fn eval_l2_dot8_at(
     ss_idx: usize,
     m_core: usize,
     lag: usize,
     num_core_frames: usize,
-    taps_stride: usize,
+    ortho_taps_stride: usize,
     ch_off: usize,
     l2_taps: &[Vec4],
     w_lp: Vec4,
     w_bp: Vec4,
-    w_hp: Vec4,
 ) -> f32 {
     if m_core >= lag {
-        let f2 = (ss_idx * num_core_frames + (m_core - lag)) * taps_stride + ch_off;
-        dot12_fixed_tree(
+        let f2 = (ss_idx * num_core_frames + (m_core - lag)) * ortho_taps_stride + ch_off;
+        dot8_fixed_tree(
             load_vec4(l2_taps, f2),
             load_vec4(l2_taps, f2 + 1),
-            load_vec4(l2_taps, f2 + 2),
             w_lp,
             w_bp,
-            w_hp,
         )
     } else {
         0.0
@@ -321,122 +325,113 @@ fn eval_l2_dot12_at(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-pub(crate) fn eval_l2_binomial_dot12_ch(
+pub(crate) fn eval_l2_binomial_dot8_ch(
     ss_idx: usize,
     m_core: usize,
     num_core_frames: usize,
-    taps_stride: usize,
+    ortho_taps_stride: usize,
     ch_off: usize,
     is_master4x: bool,
     l2_taps: &[Vec4],
     w_lp: Vec4,
     w_bp: Vec4,
-    w_hp: Vec4,
 ) -> f32 {
     if is_master4x {
-        let v0 = eval_l2_dot12_at(
+        let v0 = eval_l2_dot8_at(
             ss_idx,
             m_core,
             0,
             num_core_frames,
-            taps_stride,
+            ortho_taps_stride,
             ch_off,
             l2_taps,
             w_lp,
             w_bp,
-            w_hp,
         );
-        let v1 = eval_l2_dot12_at(
+        let v1 = eval_l2_dot8_at(
             ss_idx,
             m_core,
             1,
             num_core_frames,
-            taps_stride,
+            ortho_taps_stride,
             ch_off,
             l2_taps,
             w_lp,
             w_bp,
-            w_hp,
         );
-        let v2 = eval_l2_dot12_at(
+        let v2 = eval_l2_dot8_at(
             ss_idx,
             m_core,
             2,
             num_core_frames,
-            taps_stride,
+            ortho_taps_stride,
             ch_off,
             l2_taps,
             w_lp,
             w_bp,
-            w_hp,
         );
-        let v3 = eval_l2_dot12_at(
+        let v3 = eval_l2_dot8_at(
             ss_idx,
             m_core,
             3,
             num_core_frames,
-            taps_stride,
+            ortho_taps_stride,
             ch_off,
             l2_taps,
             w_lp,
             w_bp,
-            w_hp,
         );
-        let v4 = eval_l2_dot12_at(
+        let v4 = eval_l2_dot8_at(
             ss_idx,
             m_core,
             4,
             num_core_frames,
-            taps_stride,
+            ortho_taps_stride,
             ch_off,
             l2_taps,
             w_lp,
             w_bp,
-            w_hp,
         );
         0.0625 * ((v0 + v4) + 4.0 * (v1 + v3) + 6.0 * v2)
     } else {
-        let v0 = eval_l2_dot12_at(
+        let v0 = eval_l2_dot8_at(
             ss_idx,
             m_core,
             0,
             num_core_frames,
-            taps_stride,
+            ortho_taps_stride,
             ch_off,
             l2_taps,
             w_lp,
             w_bp,
-            w_hp,
         );
-        let v1 = eval_l2_dot12_at(
+        let v1 = eval_l2_dot8_at(
             ss_idx,
             m_core,
             1,
             num_core_frames,
-            taps_stride,
+            ortho_taps_stride,
             ch_off,
             l2_taps,
             w_lp,
             w_bp,
-            w_hp,
         );
-        let v2 = eval_l2_dot12_at(
+        let v2 = eval_l2_dot8_at(
             ss_idx,
             m_core,
             2,
             num_core_frames,
-            taps_stride,
+            ortho_taps_stride,
             ch_off,
             l2_taps,
             w_lp,
             w_bp,
-            w_hp,
         );
         0.25 * ((v0 + v2) + 2.0 * v1)
     }
 }
 
-/// Evaluates pre-contracted stereo `(y_L, y_R)` across all `num_strips` strips at core frame `m`.
+/// Evaluates pre-contracted stereo `(s_core_L, s_core_R)` across all `num_strips` strips at core frame `m`.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn eval_contracted_strips_at_frame(
@@ -448,12 +443,14 @@ fn eval_contracted_strips_at_frame(
     is_master4x: bool,
     l2_taps: &[Vec4],
     l4_taps: &[Vec4],
+    l5_taps: &[Vec4],
     readout_params: &[Vec4],
 ) -> (f32, f32) {
     if m_core >= num_core_frames {
         return (0.0, 0.0);
     }
-    let taps_stride = if is_mono { 3_usize } else { 6_usize };
+    let ortho_taps_stride = if is_mono { 2_usize } else { 4_usize };
+    let l5_taps_stride = if is_mono { 3_usize } else { 6_usize };
     let mut sum_l = 0.0_f32;
     let mut sum_r = 0.0_f32;
 
@@ -461,53 +458,64 @@ fn eval_contracted_strips_at_frame(
     while s < num_strips {
         let ss_idx = stem_idx * num_strips + s;
         let pb = ss_idx * READOUT_PARAMS_VEC4_STRIDE;
-        let g_strip = flush_zero(load_vec4(readout_params, pb + 12).x);
+        let g_strip = flush_zero(load_vec4(readout_params, pb + readout_param_slots::G_STRIP).x);
 
-        let f4_base = (ss_idx * num_core_frames + m_core) * taps_stride;
-        let l4_ro_l = dot12_fixed_tree(
+        let f4_base = (ss_idx * num_core_frames + m_core) * ortho_taps_stride;
+        let f5_base = (ss_idx * num_core_frames + m_core) * l5_taps_stride;
+        let l4_ro_l = dot8_fixed_tree(
             load_vec4(l4_taps, f4_base),
             load_vec4(l4_taps, f4_base + 1),
-            load_vec4(l4_taps, f4_base + 2),
-            load_vec4(readout_params, pb + 3),
-            load_vec4(readout_params, pb + 4),
-            load_vec4(readout_params, pb + 5),
+            load_vec4(readout_params, pb + readout_param_slots::W_L4_L),
+            load_vec4(readout_params, pb + readout_param_slots::W_L4_L + 1),
         );
-        let l2_ro_l = eval_l2_binomial_dot12_ch(
+        let l5_ro_l = dot12_fixed_tree(
+            load_vec4(l5_taps, f5_base),
+            load_vec4(l5_taps, f5_base + 1),
+            load_vec4(l5_taps, f5_base + 2),
+            load_vec4(readout_params, pb + readout_param_slots::W_L5_L),
+            load_vec4(readout_params, pb + readout_param_slots::W_L5_L + 1),
+            load_vec4(readout_params, pb + readout_param_slots::W_L5_L + 2),
+        );
+        let l2_ro_l = eval_l2_binomial_dot8_ch(
             ss_idx,
             m_core,
             num_core_frames,
-            taps_stride,
+            ortho_taps_stride,
             0,
             is_master4x,
             l2_taps,
-            load_vec4(readout_params, pb),
-            load_vec4(readout_params, pb + 1),
-            load_vec4(readout_params, pb + 2),
+            load_vec4(readout_params, pb + readout_param_slots::W_L2_L),
+            load_vec4(readout_params, pb + readout_param_slots::W_L2_L + 1),
         );
-        sum_l += flush_zero(g_strip * (l2_ro_l + l4_ro_l));
+        sum_l += flush_zero(g_strip * ((l2_ro_l + l4_ro_l) + l5_ro_l));
 
         if !is_mono {
-            let l4_ro_r = dot12_fixed_tree(
+            let l4_ro_r = dot8_fixed_tree(
+                load_vec4(l4_taps, f4_base + 2),
                 load_vec4(l4_taps, f4_base + 3),
-                load_vec4(l4_taps, f4_base + 4),
-                load_vec4(l4_taps, f4_base + 5),
-                load_vec4(readout_params, pb + 9),
-                load_vec4(readout_params, pb + 10),
-                load_vec4(readout_params, pb + 11),
+                load_vec4(readout_params, pb + readout_param_slots::W_L4_R),
+                load_vec4(readout_params, pb + readout_param_slots::W_L4_R + 1),
             );
-            let l2_ro_r = eval_l2_binomial_dot12_ch(
+            let l5_ro_r = dot12_fixed_tree(
+                load_vec4(l5_taps, f5_base + 3),
+                load_vec4(l5_taps, f5_base + 4),
+                load_vec4(l5_taps, f5_base + 5),
+                load_vec4(readout_params, pb + readout_param_slots::W_L5_R),
+                load_vec4(readout_params, pb + readout_param_slots::W_L5_R + 1),
+                load_vec4(readout_params, pb + readout_param_slots::W_L5_R + 2),
+            );
+            let l2_ro_r = eval_l2_binomial_dot8_ch(
                 ss_idx,
                 m_core,
                 num_core_frames,
-                taps_stride,
-                3,
+                ortho_taps_stride,
+                2,
                 is_master4x,
                 l2_taps,
-                load_vec4(readout_params, pb + 6),
-                load_vec4(readout_params, pb + 7),
-                load_vec4(readout_params, pb + 8),
+                load_vec4(readout_params, pb + readout_param_slots::W_L2_R),
+                load_vec4(readout_params, pb + readout_param_slots::W_L2_R + 1),
             );
-            sum_r += flush_zero(g_strip * (l2_ro_r + l4_ro_r));
+            sum_r += flush_zero(g_strip * ((l2_ro_r + l4_ro_r) + l5_ro_r));
         }
         s += 1;
     }
@@ -525,10 +533,11 @@ pub fn readout_downsample_256_impl(
     uniforms: &ReadoutDownsampleUniforms,
     l2_taps: &[Vec4],
     l4_taps: &[Vec4],
+    l5_taps: &[Vec4],
     readout_params: &[Vec4],
     dry_or_upstream_adj: &[Vec4],
     primary_out: &mut [f32],
-    l4_adj_out: &mut [Vec4],
+    s_core_or_l5_adj_out: &mut [Vec4],
     weight_grads: &mut [Vec4],
     buf_l: &mut [f32; READOUT_DOWNSAMPLE_BUF_FLOATS],
     buf_r: &mut [f32; READOUT_DOWNSAMPLE_BUF_FLOATS],
@@ -549,6 +558,7 @@ pub fn readout_downsample_256_impl(
             uniforms,
             l2_taps,
             l4_taps,
+            l5_taps,
             dry_or_upstream_adj,
             primary_out,
             buf_l,
@@ -565,10 +575,11 @@ pub fn readout_downsample_256_impl(
             uniforms,
             l2_taps,
             l4_taps,
+            l5_taps,
             readout_params,
             dry_or_upstream_adj,
             primary_out,
-            l4_adj_out,
+            s_core_or_l5_adj_out,
             weight_grads,
             buf_l,
             buf_r,
@@ -581,6 +592,7 @@ pub fn readout_downsample_256_impl(
     }
 
     let is_mono = (uniforms.mode_flags & READOUT_FLAG_MONO_4LANE) != 0;
+    let emit_s_core = (uniforms.mode_flags & READOUT_FLAG_EMIT_S_CORE) != 0;
     let filter = uniforms.filter_mode;
     let mode_flags = uniforms.mode_flags;
     let is_master4x = filter == READOUT_FILTER_HB23_4X_TO_2X;
@@ -592,8 +604,9 @@ pub fn readout_downsample_256_impl(
         return;
     }
 
+    let m_core = tile_frame0 + lid;
     let (sl, sr) = eval_contracted_strips_at_frame(
-        tile_frame0 + lid,
+        m_core,
         num_core,
         num_strips,
         stem_idx,
@@ -601,8 +614,16 @@ pub fn readout_downsample_256_impl(
         is_master4x,
         l2_taps,
         l4_taps,
+        l5_taps,
         readout_params,
     );
+    if emit_s_core && m_core < num_core {
+        store_vec4(
+            s_core_or_l5_adj_out,
+            stem_idx * num_core + m_core,
+            Vec4::new(sl, if is_mono { 0.0 } else { sr }, 0.0, 0.0),
+        );
+    }
     buf_l[READOUT_DOWNSAMPLE_HALO_FRAMES + lid] = sl;
     if !is_mono {
         buf_r[READOUT_DOWNSAMPLE_HALO_FRAMES + lid] = sr;
@@ -618,6 +639,7 @@ pub fn readout_downsample_256_impl(
                 is_master4x,
                 l2_taps,
                 l4_taps,
+                l5_taps,
                 readout_params,
             )
         } else {

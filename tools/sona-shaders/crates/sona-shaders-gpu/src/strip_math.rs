@@ -22,7 +22,7 @@ const EXP2_C4: f32 = 0.009_675_892;
 const EXP2_C5: f32 = 0.001_333_355_8;
 const BIASED_INT_MAGIC_I32: i32 = BIASED_INT_MAGIC_F32.to_bits() as i32;
 
-const _: () = assert!(LM_PARAMS_VEC4_STRIDE == 16);
+const _: () = assert!(LM_PARAMS_VEC4_STRIDE == 20);
 const _: () = assert!(MIN_TPT_G > 0.0 && MAX_LTV_TPT_G == 64.0);
 const _: () = assert!(MAX_LTV_TPT_K_BASE == 8.0 && MAX_LTV_TPT_K_EFF == 64.0);
 const _: () = assert!(MAX_MIX_M_MS_COUPLE == 2.0);
@@ -192,7 +192,7 @@ pub const fn clamp_f32_fallback(x: f32, lo: f32, hi: f32, fallback: f32) -> f32 
     }
 }
 
-/// Unpacked `16 x Vec4` parameters for one `(stem, strip)` `L + M` stage.
+/// Unpacked `20 x Vec4` parameters for one `(stem, strip)` `L + M` stage.
 #[derive(Copy, Clone)]
 pub struct LmParamsUnpacked {
     pub g_base: Vec4,
@@ -207,10 +207,14 @@ pub struct LmParamsUnpacked {
     pub ms_couple: f32,
     pub w_in_mid: Vec4,
     pub w_in_side: Vec4,
+    pub w_hwy_mid: Vec4,
+    pub w_hwy_side: Vec4,
+    pub w_vt_mid: Vec4,
+    pub w_vt_side: Vec4,
 }
 
 impl LmParamsUnpacked {
-    /// Loads all `16` `Vec4` slots starting at `stage_params[base + 0..16]`.
+    /// Loads all `20` `Vec4` slots starting at `stage_params[base + 0..20]`.
     #[inline]
     #[must_use]
     pub fn load(stage_params: &[Vec4], base: usize) -> Self {
@@ -232,6 +236,10 @@ impl LmParamsUnpacked {
             ms_couple: load_vec4(stage_params, base + lm_param_slots::MS_COUPLE).x,
             w_in_mid: load_vec4(stage_params, base + lm_param_slots::W_IN_MID),
             w_in_side: load_vec4(stage_params, base + lm_param_slots::W_IN_SIDE),
+            w_hwy_mid: load_vec4(stage_params, base + lm_param_slots::W_HWY_MID),
+            w_hwy_side: load_vec4(stage_params, base + lm_param_slots::W_HWY_SIDE),
+            w_vt_mid: load_vec4(stage_params, base + lm_param_slots::W_VT_MID),
+            w_vt_side: load_vec4(stage_params, base + lm_param_slots::W_VT_SIDE),
         }
     }
 
@@ -371,29 +379,134 @@ pub fn apply_mix_m_stereo(x_l: Vec4, x_r: Vec4, cols: &[Vec4; 4], ms_couple: f32
     (out_l, out_r)
 }
 
-/// Voltage-normalized Mid/Side `L_0` strip entry projection matching
-/// `dnam_kernels::project_ms_strip_input_stereo8` (`0-ULP` centered mono parity).
+/// Causal 3-source voltage-normalized Mid/Side Strip-Highway `L_0` entry projection
+/// `(u_in, s_core_<t, v_T) -> (x_L, x_R)` matching `dnam_kernels::project_ms_strip_highway_stereo8`
+/// and `project_mono_strip_highway_vec4` (`0-ULP` centered mono parity, `REQ-7.4`).
 #[inline(always)]
 #[must_use]
-pub fn project_ms_entry(
-    u_l: f32,
-    u_r: f32,
-    w_in_mid: Vec4,
-    w_in_side: Vec4,
+pub fn project_highway_ms_entry(
+    in_v0: Vec4,
+    in_v1: Vec4,
+    params: &LmParamsUnpacked,
     is_mono: bool,
 ) -> (Vec4, Vec4) {
-    let ul = flush_zero(u_l);
     if is_mono {
-        let x = flush_vec4(w_in_mid * ul);
+        let u = flush_zero(in_v0.x);
+        let s = flush_zero(in_v0.y);
+        let v = flush_zero(in_v0.z);
+        let x = flush_vec4((params.w_in_mid * u + params.w_hwy_mid * s) + params.w_vt_mid * v);
         return (x, x);
     }
-    let ur = flush_zero(u_r);
+    let ul = flush_zero(in_v0.x);
+    let ur = flush_zero(in_v0.y);
+    let sl = flush_zero(in_v0.z);
+    let sr = flush_zero(in_v0.w);
+    let vl = flush_zero(in_v1.x);
+    let vr = flush_zero(in_v1.y);
+
     let u_mid = 0.5 * (ul + ur);
     let u_side = 0.5 * (ul - ur);
-    let base = w_in_mid * u_mid;
-    let x_l = flush_vec4(base + w_in_side * u_side);
-    let x_r = flush_vec4(base - w_in_side * u_side);
+    let s_mid = 0.5 * (sl + sr);
+    let s_side = 0.5 * (sl - sr);
+    let v_mid = 0.5 * (vl + vr);
+    let v_side = 0.5 * (vl - vr);
+
+    let mid_sum = (params.w_in_mid * u_mid + params.w_hwy_mid * s_mid) + params.w_vt_mid * v_mid;
+    let side_sum =
+        (params.w_in_side * u_side + params.w_hwy_side * s_side) + params.w_vt_side * v_side;
+    let x_l = flush_vec4(mid_sum + side_sum);
+    let x_r = flush_vec4(mid_sum - side_sum);
     (x_l, x_r)
+}
+
+/// Exact reverse-mode sensitivities of [`project_highway_ms_entry`].
+#[derive(Copy, Clone)]
+pub struct HighwayIngressGrads {
+    pub adj_in_v0: Vec4,
+    pub adj_in_v1: Vec4,
+    pub d_w_in_mid: Vec4,
+    pub d_w_in_side: Vec4,
+    pub d_w_hwy_mid: Vec4,
+    pub d_w_hwy_side: Vec4,
+    pub d_w_vt_mid: Vec4,
+    pub d_w_vt_side: Vec4,
+}
+
+/// Pulls `(adj_x_l, adj_x_r)` back through [`project_highway_ms_entry`].
+#[inline(always)]
+#[must_use]
+pub fn backprop_highway_ms_entry(
+    in_v0: Vec4,
+    in_v1: Vec4,
+    params: &LmParamsUnpacked,
+    adj_x_l: Vec4,
+    adj_x_r: Vec4,
+    is_mono: bool,
+) -> HighwayIngressGrads {
+    if is_mono {
+        let u = flush_zero(in_v0.x);
+        let s = flush_zero(in_v0.y);
+        let v = flush_zero(in_v0.z);
+        return HighwayIngressGrads {
+            adj_in_v0: Vec4::new(
+                flush_zero(adj_x_l.dot(params.w_in_mid)),
+                flush_zero(adj_x_l.dot(params.w_hwy_mid)),
+                flush_zero(adj_x_l.dot(params.w_vt_mid)),
+                0.0,
+            ),
+            adj_in_v1: Vec4::ZERO,
+            d_w_in_mid: adj_x_l * u,
+            d_w_in_side: Vec4::ZERO,
+            d_w_hwy_mid: adj_x_l * s,
+            d_w_hwy_side: Vec4::ZERO,
+            d_w_vt_mid: adj_x_l * v,
+            d_w_vt_side: Vec4::ZERO,
+        };
+    }
+
+    let ul = flush_zero(in_v0.x);
+    let ur = flush_zero(in_v0.y);
+    let sl = flush_zero(in_v0.z);
+    let sr = flush_zero(in_v0.w);
+    let vl = flush_zero(in_v1.x);
+    let vr = flush_zero(in_v1.y);
+
+    let u_mid = 0.5 * (ul + ur);
+    let u_side = 0.5 * (ul - ur);
+    let s_mid = 0.5 * (sl + sr);
+    let s_side = 0.5 * (sl - sr);
+    let v_mid = 0.5 * (vl + vr);
+    let v_side = 0.5 * (vl - vr);
+
+    let sum_x = adj_x_l + adj_x_r;
+    let dif_x = adj_x_l - adj_x_r;
+    let adj_um = sum_x.dot(params.w_in_mid);
+    let adj_us = dif_x.dot(params.w_in_side);
+    let adj_sm = sum_x.dot(params.w_hwy_mid);
+    let adj_ss = dif_x.dot(params.w_hwy_side);
+    let adj_vm = sum_x.dot(params.w_vt_mid);
+    let adj_vs = dif_x.dot(params.w_vt_side);
+
+    HighwayIngressGrads {
+        adj_in_v0: Vec4::new(
+            flush_zero(0.5 * (adj_um + adj_us)),
+            flush_zero(0.5 * (adj_um - adj_us)),
+            flush_zero(0.5 * (adj_sm + adj_ss)),
+            flush_zero(0.5 * (adj_sm - adj_ss)),
+        ),
+        adj_in_v1: Vec4::new(
+            flush_zero(0.5 * (adj_vm + adj_vs)),
+            flush_zero(0.5 * (adj_vm - adj_vs)),
+            0.0,
+            0.0,
+        ),
+        d_w_in_mid: sum_x * u_mid,
+        d_w_in_side: dif_x * u_side,
+        d_w_hwy_mid: sum_x * s_mid,
+        d_w_hwy_side: dif_x * s_side,
+        d_w_vt_mid: sum_x * v_mid,
+        d_w_vt_side: dif_x * v_side,
+    }
 }
 
 /// Builds one reverse-time `2x2` `TPT-SVF` adjoint scan element `(A_t^T, g_direct)` matching

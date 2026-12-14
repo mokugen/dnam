@@ -272,26 +272,31 @@ const READOUT_DOWNSAMPLE_BINDINGS: &[BindingSpec] = &[
     },
     BindingSpec {
         binding: 3,
-        name: "readout_params",
+        name: "l5_taps",
         access: BindingAccess::StorageRead,
     },
     BindingSpec {
         binding: 4,
-        name: "dry_or_upstream_adj",
+        name: "readout_params",
         access: BindingAccess::StorageRead,
     },
     BindingSpec {
         binding: 5,
+        name: "dry_or_upstream_adj",
+        access: BindingAccess::StorageRead,
+    },
+    BindingSpec {
+        binding: 6,
         name: "primary_out",
         access: BindingAccess::StorageReadWrite,
     },
     BindingSpec {
-        binding: 6,
-        name: "l4_adj_out",
+        binding: 7,
+        name: "s_core_or_l5_adj_out",
         access: BindingAccess::StorageReadWrite,
     },
     BindingSpec {
-        binding: 7,
+        binding: 8,
         name: "weight_grads",
         access: BindingAccess::StorageReadWrite,
     },

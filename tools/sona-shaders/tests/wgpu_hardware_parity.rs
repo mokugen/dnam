@@ -28,7 +28,7 @@ fn test_wgpu_strip_lm_fwd_and_adj_parity_and_fd() {
         return;
     };
     for variant in ctx.variants() {
-        strip_lm_parity::verify_strip_lm_fwd_parity_mono_and_modal(&ctx, variant);
+        strip_lm_parity::verify_strip_lm_fwd_parity_mono_and_coupled_tail(&ctx, variant);
         strip_lm_parity::verify_strip_lm_adj_3pass_fd(&ctx, variant);
     }
 }

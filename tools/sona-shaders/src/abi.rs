@@ -9,31 +9,27 @@
 use core::mem::{align_of, offset_of, size_of};
 use dnam_kernels::{
     OZAKI_MAX_CHUNK_LEN, SOFT_RECT_EPS, SONA_V5_DRY_COLUMNS, SONA_V5_FEATURES_PER_STRIP,
-    SONA_V5_L_MODAL_BIQUADS, SONA_V5_MAX_STRIPS, SONA_V5_STAT_MAX_COLUMNS, SONA_V5_STRIPS_PER_TIER,
-    SONA_V5_VARPRO_COLUMNS,
+    SONA_V5_MAX_STRIPS, SONA_V5_STAT_MAX_COLUMNS, SONA_V5_STRIPS_PER_TIER, SONA_V5_VARPRO_COLUMNS,
 };
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 /// Pure `2x` geometric strip counts per SONA v5.0 tier `[Lite, Full, Pro, Ultra]` (`[1, 2, 4, 8]`).
 pub const GPU_STRIPS_PER_TIER: [usize; 4] = SONA_V5_STRIPS_PER_TIER;
 
-/// Maximum homogeneous `[L -> M -> D -> S] x 4 + L_4` strips at Ultra (`8`).
+/// Maximum homogeneous `[L -> M -> D -> S] x 4 + [L_4 -> M_4 -> L_5]` strips at Ultra (`8`).
 pub const GPU_MAX_STRIPS: usize = SONA_V5_MAX_STRIPS;
 
-/// Orthogonal `[LP, BP, HP]` readout features per strip (`12` from `L_2` + `12` from `L_4` = `24`).
+/// Orthogonal readout features per strip (`8` `L_2` + `8` `L_4` + `12` `L_5` = `28`).
 pub const GPU_FEATURES_PER_STRIP: usize = SONA_V5_FEATURES_PER_STRIP;
 
 /// Stereo `G_di` direct-dry columns appended to strip readout features (`2`).
 pub const GPU_DRY_COLUMNS: usize = SONA_V5_DRY_COLUMNS;
 
-/// Cumulative convex `VarPro` / `STAT` columns per tier (`[26, 50, 98, 194] <= 256`).
+/// Cumulative convex `VarPro` / `STAT` columns per tier (`[30, 58, 114, 226] <= 256`).
 pub const GPU_VARPRO_COLUMNS: [usize; 4] = SONA_V5_VARPRO_COLUMNS;
 
 /// Maximum `uplo = 'U'` `STAT` / `VarPro` column ceiling (`256`).
 pub const GPU_STAT_MAX_COLUMNS: usize = SONA_V5_STAT_MAX_COLUMNS;
-
-/// All-Pass-Chained `L_modal` biquad counts per tier (`[8, 16, 24, 32]`).
-pub const GPU_L_MODAL_BIQUADS: [usize; 4] = SONA_V5_L_MODAL_BIQUADS;
 
 /// Maximum Ozaki chunk length imported directly from `dnam-kernels` (`1024`).
 pub const GPU_OZAKI_MAX_CHUNK_LEN: usize = OZAKI_MAX_CHUNK_LEN;
@@ -103,19 +99,16 @@ pub const INNER_OPT_SRAM_BYTES: u32 = ((TILE_FRAMES + TILE_FRAMES + 128) * size_
 
 /// Stage selectors for `StripLmUniforms.stage_mode`.
 pub const STRIP_LM_STAGE_L0_MS_ENTRY: u32 = 0;
+pub const STRIP_LM_STAGE_L0_HIGHWAY_ENTRY: u32 = STRIP_LM_STAGE_L0_MS_ENTRY;
 pub const STRIP_LM_STAGE_CELL_LM: u32 = 1;
-pub const STRIP_LM_STAGE_L4_TERMINAL: u32 = 2;
-pub const STRIP_LM_STAGE_L_MODAL_AP: u32 = 3;
+pub const STRIP_LM_STAGE_L5_TERMINAL: u32 = 2;
 
 /// Bitflags for `StripLmUniforms.mode_flags`.
 pub const STRIP_LM_FLAG_MONO_4LANE: u32 = 1 << 0;
 pub const STRIP_LM_FLAG_EMIT_ORTHO_TAPS: u32 = 1 << 1;
 pub const STRIP_LM_FLAG_HAS_MOD_INPUTS: u32 = 1 << 2;
-pub const STRIP_LM_FLAG_MODAL_SINGLE_BIQUAD: u32 = 1 << 3;
-/// Bit shift inside `StripLmUniforms.mode_flags` encoding biquad index `0..4` for single-biquad modal BPTT.
-pub const STRIP_LM_MODAL_BIQUAD_SHIFT: u32 = 8;
 
-/// Canonical `16 x Vec4` (`256 B`) parameter/gradient slot layout for `strip_lm_fwd_256` and `strip_lm_adj_256`.
+/// Canonical `20 x Vec4` (`320 B`) parameter/gradient slot layout for `strip_lm_fwd_256` and `strip_lm_adj_256`.
 pub mod lm_param_slots {
     pub const G_BASE: usize = 0;
     pub const K_BASE: usize = 1;
@@ -132,7 +125,11 @@ pub mod lm_param_slots {
     pub const MS_COUPLE: usize = 12;
     pub const W_IN_MID: usize = 13;
     pub const W_IN_SIDE: usize = 14;
-    pub const RESERVED: usize = 15;
+    pub const W_HWY_MID: usize = 15;
+    pub const W_HWY_SIDE: usize = 16;
+    pub const W_VT_MID: usize = 17;
+    pub const W_VT_SIDE: usize = 18;
+    pub const RESERVED: usize = 19;
     pub const TOTAL_SLOTS: usize = RESERVED + 1;
 }
 
@@ -211,10 +208,28 @@ pub const READOUT_FLAG_INCLUDE_DRY_G_DI: u32 = 1 << 1;
 pub const READOUT_FLAG_RATE_SHIFT: u32 = 2;
 /// Rate-table selector mask in `mode_flags` (`bits 2..=3`).
 pub const READOUT_FLAG_RATE_MASK: u32 = 0x3 << READOUT_FLAG_RATE_SHIFT;
+/// Emits pre-downsampled core-rate `s_core` (`Vec4(s_L, s_R, 0, 0)`) to `@binding(7)` during `CONTRACT_DOWNSAMPLE_FWD`.
+pub const READOUT_FLAG_EMIT_S_CORE: u32 = 1 << 4;
+/// Adds core-rate upstream `adj_s_core` (appended after `adj_y_strips` in `@binding(5)`) during `DOWNSAMPLE_CONTRACT_ADJ`.
+pub const READOUT_FLAG_HAS_S_CORE_ADJ: u32 = 1 << 5;
+
+/// Canonical `16 x Vec4` (`256 B`) parameter/gradient slot layout for `readout_downsample_256`
+/// (`W_ro_L[0..28]` = slots `0..7`, `W_ro_R[0..28]` = slots `7..14`, `g_strip` = slot `14`, reserved = slot `15`).
+pub mod readout_param_slots {
+    pub const W_L2_L: usize = 0;
+    pub const W_L4_L: usize = 2;
+    pub const W_L5_L: usize = 4;
+    pub const W_L2_R: usize = 7;
+    pub const W_L4_R: usize = 9;
+    pub const W_L5_R: usize = 11;
+    pub const G_STRIP: usize = 14;
+    pub const RESERVED: usize = 15;
+    pub const TOTAL_SLOTS: usize = RESERVED + 1;
+}
 
 /// Number of `Vec4` vectors per `(stem, strip)` in `readout_downsample_256` `readout_params` and `weight_grads`
-/// (`w_ro_L[6]`, `w_ro_R[6]`, `meta(g_strip, 0, 0, 0)`, 3 pad = `16 x Vec4 = 256 B`).
-pub const READOUT_PARAMS_VEC4_STRIDE: usize = 16;
+/// (`w_ro_L[7]`, `w_ro_R[7]`, `meta(g_strip, 0, 0, 0)`, 1 pad = `16 x Vec4 = 256 B`).
+pub const READOUT_PARAMS_VEC4_STRIDE: usize = readout_param_slots::TOTAL_SLOTS;
 
 /// Number of `i32` words per `(pair, chunk)` in Ozaki pass 0 (`[d0, d1, d2, d3, d4, pad]`).
 pub const OZAKI_WORDS_PER_PAIR: usize = 6;
@@ -340,12 +355,16 @@ const _: () = assert!(
     INNER_OPT_SRAM_BYTES == 2_560 && INNER_OPT_SRAM_BYTES <= MAX_WORKGROUP_SRAM_BYTES as u32
 );
 
-const _: () = assert!(GPU_MAX_STRIPS == 8 && GPU_FEATURES_PER_STRIP == 24 && GPU_DRY_COLUMNS == 2);
-const _: () = assert!(GPU_VARPRO_COLUMNS[0] == 26 && GPU_VARPRO_COLUMNS[3] == 194);
+const _: () = assert!(GPU_MAX_STRIPS == 8 && GPU_FEATURES_PER_STRIP == 28 && GPU_DRY_COLUMNS == 2);
+const _: () = assert!(
+    GPU_VARPRO_COLUMNS[0] == 30
+        && GPU_VARPRO_COLUMNS[1] == 58
+        && GPU_VARPRO_COLUMNS[2] == 114
+        && GPU_VARPRO_COLUMNS[3] == 226
+);
 const _: () = assert!(GPU_VARPRO_COLUMNS[3] <= GPU_STAT_MAX_COLUMNS && GPU_STAT_MAX_COLUMNS == 256);
-const _: () = assert!(GPU_L_MODAL_BIQUADS[0] == 8 && GPU_L_MODAL_BIQUADS[3] == 32);
 const _: () = assert!(GPU_OZAKI_MAX_CHUNK_LEN == 1024 && GPU_SOFT_RECT_EPS > 0.0);
-const _: () = assert!(LM_PARAMS_VEC4_STRIDE == 16 && LM_CKPT_VEC4_STRIDE == 4);
+const _: () = assert!(LM_PARAMS_VEC4_STRIDE == 20 && LM_CKPT_VEC4_STRIDE == 4);
 const _: () = assert!(LM_EXIT_ADJ_VEC4_STRIDE == 8 && LM_TILE_ADJ_VEC4_STRIDE == 16);
 const _: () = assert!(DS_PARAMS_VEC4_STRIDE == 16 && DS_CKPT_VEC4_STRIDE == 10);
 const _: () = assert!(DS_EXIT_ADJ_VEC4_STRIDE == 12 && DS_TILE_ADJ_VEC4_STRIDE == 10);

@@ -1,9 +1,10 @@
 #![forbid(unsafe_code)]
 
-//! Real `wgpu` Metal/hardware parity for `readout_downsample_256` (`2,560 B` SRAM: `24`-feature
-//! `Phi` assembly, pre-downsample `W_ro * Phi` contraction with `HB31_LIVE` / `HB63` / `HB23`,
-//! and exact FIR-transpose adjoint) and `4,096 B` `ozaki_gram_rhs_i32` (`0-ULP` across SONA v5.0
-//! tier column counts `D in {26, 50, 98, 194} <= 256`, readback `<= 1.2 MiB`; `ADR-0030`,
+//! Real `wgpu` Metal/hardware parity for `readout_downsample_256` (`2,560 B` SRAM: `28`-feature
+//! `Phi` assembly, pre-downsample `W_ro * Phi` contraction emitting core-rate `s_core` + decimated
+//! `HB31_LIVE` / `HB63` / `HB23` `y_strips`, and exact FIR-transpose + `adj_s_core` adjoint) and
+//! `4,096 B` `ozaki_gram_rhs_i32` (`0-ULP` across SONA v5.0 tier column counts
+//! `D in {30, 58, 114, 226} <= 256`, readback `<= 1.2 MiB`; `ADR-0030`,
 //! `ref[train.pipeline.webgpu-scans-and-ozaki]`, `ref[arch.bounce.oversampling]`).
 
 use super::harness::{
@@ -15,12 +16,13 @@ use dnam_kernels::{
     accum_ozaki_chunk_i32, pow2_ceil_fp32, reconstruct_ozaki_dot_f64,
 };
 use sona_shaders::abi::{
-    GPU_VARPRO_COLUMNS, OZAKI_FLAG_ACCUMULATE_SPLIT64, OZAKI_PAIR_TILE_ROWS_DEFAULT,
-    OZAKI_SPLIT64_WORDS_PER_PAIR, OZAKI_WORDS_PER_PAIR, OzakiGramUniforms,
-    READOUT_DIR_ASSEMBLE_PHI, READOUT_DIR_CONTRACT_DOWNSAMPLE_FWD,
+    GPU_FEATURES_PER_STRIP, GPU_VARPRO_COLUMNS, OZAKI_FLAG_ACCUMULATE_SPLIT64,
+    OZAKI_PAIR_TILE_ROWS_DEFAULT, OZAKI_SPLIT64_WORDS_PER_PAIR, OZAKI_WORDS_PER_PAIR,
+    OzakiGramUniforms, READOUT_DIR_ASSEMBLE_PHI, READOUT_DIR_CONTRACT_DOWNSAMPLE_FWD,
     READOUT_DIR_DOWNSAMPLE_CONTRACT_ADJ, READOUT_FILTER_BYPASS_1X, READOUT_FILTER_HB23_4X_TO_2X,
-    READOUT_FILTER_HB31_LIVE_2X, READOUT_FILTER_HB63_2X, READOUT_FLAG_INCLUDE_DRY_G_DI,
-    READOUT_FLAG_MONO_4LANE, READOUT_PARAMS_VEC4_STRIDE, ReadoutDownsampleUniforms,
+    READOUT_FILTER_HB31_LIVE_2X, READOUT_FILTER_HB63_2X, READOUT_FLAG_EMIT_S_CORE,
+    READOUT_FLAG_HAS_S_CORE_ADJ, READOUT_FLAG_INCLUDE_DRY_G_DI, READOUT_FLAG_MONO_4LANE,
+    READOUT_PARAMS_VEC4_STRIDE, ReadoutDownsampleUniforms, readout_param_slots,
 };
 use sona_shaders::manifest::KernelId;
 use zerocopy::IntoBytes;
@@ -48,11 +50,19 @@ fn ozaki_2d_wg(total_pairs: usize, rows: u32) -> (u32, u32) {
     ((total_pairs.min(r)) as u32, total_pairs.div_ceil(r) as u32)
 }
 
+fn dot8_ref(taps: &[[f32; 4]], base: usize, w: &[[f32; 4]], w_base: usize) -> f32 {
+    let mut acc = [0.0_f32; 4];
+    for lane in 0..4 {
+        acc[lane] = taps[base][lane] * w[w_base][lane] + taps[base + 1][lane] * w[w_base + 1][lane];
+    }
+    (acc[0] + acc[1]) + (acc[2] + acc[3])
+}
+
 fn dot12_ref(taps: &[[f32; 4]], base: usize, w: &[[f32; 4]], w_base: usize) -> f32 {
     let mut acc = [0.0_f32; 4];
     for lane in 0..4 {
-        acc[lane] = taps[base][lane] * w[w_base][lane]
-            + taps[base + 1][lane] * w[w_base + 1][lane]
+        acc[lane] = (taps[base][lane] * w[w_base][lane]
+            + taps[base + 1][lane] * w[w_base + 1][lane])
             + taps[base + 2][lane] * w[w_base + 2][lane];
     }
     (acc[0] + acc[1]) + (acc[2] + acc[3])
@@ -63,26 +73,37 @@ pub fn verify_readout_downsample_fwd_phi_and_adj(ctx: &GpuContext, variant: Shad
     let num_core = 512_usize; // 2 core tiles -> tests 64-frame halo across tile 0 -> tile 1!
     let num_strips = 2_usize;
 
-    let mut l2_taps = vec![[0.0_f32; 4]; num_strips * num_core * 6];
-    let mut l4_taps = vec![[0.0_f32; 4]; num_strips * num_core * 6];
+    let mut l2_taps = vec![[0.0_f32; 4]; num_strips * num_core * 4];
+    let mut l4_taps = vec![[0.0_f32; 4]; num_strips * num_core * 4];
+    let mut l5_taps = vec![[0.0_f32; 4]; num_strips * num_core * 6];
     let mut dry_audio = vec![[0.0_f32; 4]; num_core];
     for s in 0..num_strips {
         for m in 0..num_core {
             let ph = (m as f32) * 0.071 + (s as f32) * 0.6;
-            let b = (s * num_core + m) * 6;
-            for g in 0..6 {
+            let b4 = (s * num_core + m) * 4;
+            for g in 0..4 {
                 let gf = (g + 1) as f32;
-                l2_taps[b + g] = [
+                l2_taps[b4 + g] = [
                     0.3 * (ph * gf).sin(),
                     -0.25 * (ph * 0.7 + gf).cos(),
                     0.2 * (ph * 1.3 - gf).sin(),
                     0.18 * (ph * 0.5 + gf).cos(),
                 ];
-                l4_taps[b + g] = [
+                l4_taps[b4 + g] = [
                     0.28 * (ph * 1.1 + gf).cos(),
                     0.22 * (ph * 0.9 - gf).sin(),
                     -0.19 * (ph * 1.4 + gf).cos(),
                     0.24 * (ph * 0.6 - gf).sin(),
+                ];
+            }
+            let b6 = (s * num_core + m) * 6;
+            for g in 0..6 {
+                let gf = (g + 1) as f32;
+                l5_taps[b6 + g] = [
+                    -0.26 * (ph * 0.8 + gf).sin(),
+                    0.21 * (ph * 1.2 - gf).cos(),
+                    0.17 * (ph * 0.65 + gf).sin(),
+                    -0.23 * (ph * 1.05 - gf).cos(),
                 ];
             }
         }
@@ -95,8 +116,8 @@ pub fn verify_readout_downsample_fwd_phi_and_adj(ctx: &GpuContext, variant: Shad
     let mut ro_params = vec![[0.0_f32; 4]; num_strips * READOUT_PARAMS_VEC4_STRIDE];
     for s in 0..num_strips {
         let pb = s * READOUT_PARAMS_VEC4_STRIDE;
-        for slot in 0..12 {
-            let k = (s * 12 + slot + 1) as f32;
+        for slot in 0..readout_param_slots::G_STRIP {
+            let k = (s * 14 + slot + 1) as f32;
             ro_params[pb + slot] = [
                 0.22 * k.sin(),
                 -0.18 * (1.3 * k).cos(),
@@ -104,10 +125,10 @@ pub fn verify_readout_downsample_fwd_phi_and_adj(ctx: &GpuContext, variant: Shad
                 -0.15 * (1.7 * k).cos(),
             ];
         }
-        ro_params[pb + 12] = [0.85 - 0.1 * (s as f32), 0.0, 0.0, 0.0];
+        ro_params[pb + readout_param_slots::G_STRIP] = [0.85 - 0.1 * (s as f32), 0.0, 0.0, 0.0];
     }
 
-    // 1. CONTRACT_DOWNSAMPLE_FWD vs CPU dnam-kernels downsamplers across HB31_LIVE, HB63, HB23, BYPASS_1X.
+    // 1. CONTRACT_DOWNSAMPLE_FWD + READOUT_FLAG_EMIT_S_CORE vs CPU dnam-kernels downsamplers.
     for &filter in &[
         READOUT_FILTER_BYPASS_1X,
         READOUT_FILTER_HB31_LIVE_2X,
@@ -125,10 +146,11 @@ pub fn verify_readout_downsample_fwd_phi_and_adj(ctx: &GpuContext, variant: Shad
             num_stems: 1,
             dir_mode: READOUT_DIR_CONTRACT_DOWNSAMPLE_FWD,
             filter_mode: filter,
-            mode_flags: 0,
-            feature_dim: (num_strips * 24 + 2) as u32,
+            mode_flags: READOUT_FLAG_EMIT_S_CORE,
+            feature_dim: (num_strips * GPU_FEATURES_PER_STRIP + 2) as u32,
         };
         let primary_init = vec![0.0_f32; num_out * 2];
+        let s_core_init = vec![[0.0_f32; 4]; num_core];
         let dummy_v4 = vec![[0.0_f32; 4]; 1];
         let (res_fwd, _) = dispatch_kernel(
             ctx,
@@ -139,30 +161,50 @@ pub fn verify_readout_downsample_fwd_phi_and_adj(ctx: &GpuContext, variant: Shad
             &[
                 (false, as_byte_slice(&l2_taps)),
                 (false, as_byte_slice(&l4_taps)),
+                (false, as_byte_slice(&l5_taps)),
                 (false, as_byte_slice(&ro_params)),
                 (false, as_byte_slice(&dry_audio)),
                 (true, as_byte_slice(&primary_init)),
-                (true, as_byte_slice(&dummy_v4)),
+                (true, as_byte_slice(&s_core_init)),
                 (true, as_byte_slice(&dummy_v4)),
             ],
         );
         let gpu_y = read_f32_vec(&res_fwd[0]);
+        let gpu_s_core = read_vec4_vec(&res_fwd[1]);
 
-        // CPU reference: pre-contract strips at core rate with binomial L_2, then run dnam-kernels downsampler.
         let mut core_sum = vec![[0.0_f32; 2]; num_core];
+        let mut max_s_core_err = 0.0_f32;
         for (m, dst) in core_sum.iter_mut().enumerate() {
             for s in 0..num_strips {
                 let pb = s * READOUT_PARAMS_VEC4_STRIDE;
-                let g = ro_params[pb + 12][0];
-                let f4 = (s * num_core + m) * 6;
-                let l4_l = dot12_ref(&l4_taps, f4, &ro_params, pb + 3);
-                let l4_r = dot12_ref(&l4_taps, f4 + 3, &ro_params, pb + 9);
+                let g = ro_params[pb + readout_param_slots::G_STRIP][0];
+                let f4 = (s * num_core + m) * 4;
+                let f5 = (s * num_core + m) * 6;
+                let l4_l = dot8_ref(&l4_taps, f4, &ro_params, pb + readout_param_slots::W_L4_L);
+                let l4_r = dot8_ref(
+                    &l4_taps,
+                    f4 + 2,
+                    &ro_params,
+                    pb + readout_param_slots::W_L4_R,
+                );
+                let l5_l = dot12_ref(&l5_taps, f5, &ro_params, pb + readout_param_slots::W_L5_L);
+                let l5_r = dot12_ref(
+                    &l5_taps,
+                    f5 + 3,
+                    &ro_params,
+                    pb + readout_param_slots::W_L5_R,
+                );
                 let l2_at = |lag: usize| -> (f32, f32) {
                     if m >= lag {
-                        let f2 = (s * num_core + (m - lag)) * 6;
+                        let f2 = (s * num_core + (m - lag)) * 4;
                         (
-                            dot12_ref(&l2_taps, f2, &ro_params, pb),
-                            dot12_ref(&l2_taps, f2 + 3, &ro_params, pb + 6),
+                            dot8_ref(&l2_taps, f2, &ro_params, pb + readout_param_slots::W_L2_L),
+                            dot8_ref(
+                                &l2_taps,
+                                f2 + 2,
+                                &ro_params,
+                                pb + readout_param_slots::W_L2_R,
+                            ),
                         )
                     } else {
                         (0.0, 0.0)
@@ -184,10 +226,18 @@ pub fn verify_readout_downsample_fwd_phi_and_adj(ctx: &GpuContext, variant: Shad
                     let (a2, b2) = l2_at(2);
                     (0.25 * ((a0 + a2) + 2.0 * a1), 0.25 * ((b0 + b2) + 2.0 * b1))
                 };
-                dst[0] += g * (l2_l + l4_l);
-                dst[1] += g * (l2_r + l4_r);
+                dst[0] += g * ((l2_l + l4_l) + l5_l);
+                dst[1] += g * ((l2_r + l4_r) + l5_r);
             }
+            max_s_core_err = max_s_core_err
+                .max((gpu_s_core[m][0] - dst[0]).abs())
+                .max((gpu_s_core[m][1] - dst[1]).abs());
         }
+        assert!(
+            max_s_core_err <= 1.0e-6,
+            "readout_downsample s_core emission err={max_s_core_err} filter={filter} ({label})"
+        );
+
         let mut dn47 = Decim47Downsampler2Ch::new();
         let mut dn63 = Decim63Downsampler2Ch::new();
         let mut dn23 = HbFir23Downsampler2Ch::new();
@@ -215,19 +265,26 @@ pub fn verify_readout_downsample_fwd_phi_and_adj(ctx: &GpuContext, variant: Shad
             "readout_downsample FWD filter={filter} err={max_abs_err} peak={peak} ({label})"
         );
 
-        // 2. DOWNSAMPLE_CONTRACT_ADJ exact adjoint inner-product check:
-        //    <F(l2, l4), adj_y> == <l2, adj_l2> + <l4, adj_l4> AND d/dg_strip matches <y_strip, adj_y>!
-        let mut up_y = vec![[0.0_f32; 4]; num_out];
-        for (n, dst) in up_y.iter_mut().enumerate() {
+        // 2. DOWNSAMPLE_CONTRACT_ADJ with BOTH decimated adj_y_strips AND core-rate adj_s_core:
+        //    <y_strips, adj_y> + <s_core, adj_sc> == <l2, adj_l2> + <l4, adj_l4> + <l5, adj_l5>
+        //    AND Euler identity + central-FD < 1e-6 on W_ro!
+        let mut up_both = vec![[0.0_f32; 4]; num_out + num_core];
+        for (n, dst) in up_both[..num_out].iter_mut().enumerate() {
             let ph = (n as f32) * 0.13;
             *dst = [0.4 * ph.cos(), -0.35 * (1.1 * ph).sin(), 0.0, 0.0];
         }
-        let adj_l2_init = vec![0.0_f32; num_strips * num_core * 6 * 4];
-        let adj_l4_init = vec![[0.0_f32; 4]; num_strips * num_core * 6];
+        for (m, dst) in up_both[num_out..].iter_mut().enumerate() {
+            let ph = (m as f32) * 0.079;
+            *dst = [0.25 * ph.sin(), -0.22 * (1.3 * ph).cos(), 0.0, 0.0];
+        }
+        let l2_section_floats = num_strips * num_core * 4 * 4;
+        let adj_l2_l4_init = vec![0.0_f32; 2 * l2_section_floats];
+        let adj_l5_init = vec![[0.0_f32; 4]; num_strips * num_core * 6];
         let num_tiles = num_core / 256;
         let wgrad_init = vec![[0.0_f32; 4]; num_strips * num_tiles * READOUT_PARAMS_VEC4_STRIDE];
         let u_adj = ReadoutDownsampleUniforms {
             dir_mode: READOUT_DIR_DOWNSAMPLE_CONTRACT_ADJ,
+            mode_flags: READOUT_FLAG_HAS_S_CORE_ADJ,
             ..u_fwd
         };
         let (res_adj, _) = dispatch_kernel(
@@ -239,30 +296,45 @@ pub fn verify_readout_downsample_fwd_phi_and_adj(ctx: &GpuContext, variant: Shad
             &[
                 (false, as_byte_slice(&l2_taps)),
                 (false, as_byte_slice(&l4_taps)),
+                (false, as_byte_slice(&l5_taps)),
                 (false, as_byte_slice(&ro_params)),
-                (false, as_byte_slice(&up_y)),
-                (true, as_byte_slice(&adj_l2_init)),
-                (true, as_byte_slice(&adj_l4_init)),
+                (false, as_byte_slice(&up_both)),
+                (true, as_byte_slice(&adj_l2_l4_init)),
+                (true, as_byte_slice(&adj_l5_init)),
                 (true, as_byte_slice(&wgrad_init)),
             ],
         );
-        let adj_l2_f32 = read_f32_vec(&res_adj[0]);
-        let adj_l4 = read_vec4_vec(&res_adj[1]);
+        let adj_l2_l4 = read_f32_vec(&res_adj[0]);
+        let adj_l5 = read_vec4_vec(&res_adj[1]);
         let wgrads = read_vec4_vec(&res_adj[2]);
 
-        let lhs: f64 = (0..num_out)
+        let lhs_y: f64 = (0..num_out)
             .map(|n| {
-                f64::from(gpu_y[2 * n]) * f64::from(up_y[n][0])
-                    + f64::from(gpu_y[2 * n + 1]) * f64::from(up_y[n][1])
+                f64::from(gpu_y[2 * n]) * f64::from(up_both[n][0])
+                    + f64::from(gpu_y[2 * n + 1]) * f64::from(up_both[n][1])
             })
             .sum();
+        let lhs_sc: f64 = (0..num_core)
+            .map(|m| {
+                f64::from(gpu_s_core[m][0]) * f64::from(up_both[num_out + m][0])
+                    + f64::from(gpu_s_core[m][1]) * f64::from(up_both[num_out + m][1])
+            })
+            .sum();
+        let lhs = lhs_y + lhs_sc;
+
         let mut rhs_taps = 0.0_f64;
         for (idx, v) in l2_taps.iter().enumerate() {
             for lane in 0..4 {
-                rhs_taps += f64::from(v[lane]) * f64::from(adj_l2_f32[idx * 4 + lane]);
+                rhs_taps += f64::from(v[lane]) * f64::from(adj_l2_l4[idx * 4 + lane]);
             }
         }
-        for (v, av) in l4_taps.iter().zip(adj_l4.iter()) {
+        for (idx, v) in l4_taps.iter().enumerate() {
+            for lane in 0..4 {
+                rhs_taps +=
+                    f64::from(v[lane]) * f64::from(adj_l2_l4[l2_section_floats + idx * 4 + lane]);
+            }
+        }
+        for (v, av) in l5_taps.iter().zip(adj_l5.iter()) {
             for lane in 0..4 {
                 rhs_taps += f64::from(v[lane]) * f64::from(av[lane]);
             }
@@ -270,29 +342,48 @@ pub fn verify_readout_downsample_fwd_phi_and_adj(ctx: &GpuContext, variant: Shad
         let rel_ip = (lhs - rhs_taps).abs() / lhs.abs().max(1.0);
         assert!(
             rel_ip < 1.0e-5,
-            "readout_downsample adjoint inner-product filter={filter} ({label}): lhs={lhs} rhs={rhs_taps} rel={rel_ip}"
+            "readout_downsample 28-tap adjoint inner-product filter={filter} ({label}): lhs={lhs} rhs={rhs_taps} rel={rel_ip}"
         );
 
-        // Also check Euler homogeneous identity: sum_s g_strip_s * dL/dg_strip_s == lhs!
         let mut euler_g = 0.0_f64;
+        let mut euler_w = 0.0_f64;
         for s in 0..num_strips {
-            let g_s = f64::from(ro_params[s * READOUT_PARAMS_VEC4_STRIDE + 12][0]);
+            let pb = s * READOUT_PARAMS_VEC4_STRIDE;
+            let g_s = f64::from(ro_params[pb + readout_param_slots::G_STRIP][0]);
             let dg_s: f64 = (0..num_tiles)
                 .map(|ti| {
-                    f64::from(wgrads[(s * num_tiles + ti) * READOUT_PARAMS_VEC4_STRIDE + 12][0])
+                    f64::from(
+                        wgrads[(s * num_tiles + ti) * READOUT_PARAMS_VEC4_STRIDE
+                            + readout_param_slots::G_STRIP][0],
+                    )
                 })
                 .sum();
             euler_g += g_s * dg_s;
+            for slot in 0..readout_param_slots::G_STRIP {
+                for lane in 0..4 {
+                    let dw: f64 = (0..num_tiles)
+                        .map(|ti| {
+                            f64::from(
+                                wgrads[(s * num_tiles + ti) * READOUT_PARAMS_VEC4_STRIDE + slot]
+                                    [lane],
+                            )
+                        })
+                        .sum();
+                    euler_w += f64::from(ro_params[pb + slot][lane]) * dw;
+                }
+            }
         }
         let rel_g = (lhs - euler_g).abs() / lhs.abs().max(1.0);
+        let rel_w = (lhs - euler_w).abs() / lhs.abs().max(1.0);
         assert!(
-            rel_g < 1.0e-5,
-            "readout_downsample dL/dg_strip Euler identity filter={filter} ({label}): lhs={lhs} euler={euler_g} rel={rel_g}"
+            rel_g < 1.0e-5 && rel_w < 1.0e-5,
+            "readout_downsample 28-tap Euler identities filter={filter} ({label}): rel_g={rel_g} rel_w={rel_w}"
         );
     }
 
-    // 3. ASSEMBLE_PHI (D = 50 for Full 2-strip + 2 G_di dry cols) + Mono 1Ch HB31_LIVE parity.
-    let feat_dim = num_strips * 24 + 2;
+    // 3. ASSEMBLE_PHI (D = 58 for Full 2-strip * 28 + 2 G_di dry cols) + Mono 1Ch D = 30 parity.
+    let feat_dim = num_strips * GPU_FEATURES_PER_STRIP + 2;
+    assert_eq!(feat_dim, 58);
     let num_out = num_core / 2;
     let phi_init = vec![0.0_f32; 2 * feat_dim * num_out];
     let dummy_v4 = vec![[0.0_f32; 4]; 1];
@@ -315,6 +406,7 @@ pub fn verify_readout_downsample_fwd_phi_and_adj(ctx: &GpuContext, variant: Shad
         &[
             (false, as_byte_slice(&l2_taps)),
             (false, as_byte_slice(&l4_taps)),
+            (false, as_byte_slice(&l5_taps)),
             (false, as_byte_slice(&ro_params)),
             (false, as_byte_slice(&dry_audio)),
             (true, as_byte_slice(&phi_init)),
@@ -323,13 +415,12 @@ pub fn verify_readout_downsample_fwd_phi_and_adj(ctx: &GpuContext, variant: Shad
         ],
     );
     let phi = read_f32_vec(&res_phi[0]);
-    // Verify dry column 48 (u_L decimated via DECIM47_LIVE 48k) matches Decim47Downsampler1Ch!
     let mut dn1 = Decim47Downsampler1Ch::new();
     let mut max_dry_err = 0.0_f32;
     let mut max_steady_ulp = 0_u32;
     for n in 0..num_out {
         let exp = dn1.step_with_table(dry_audio[2 * n][0], dry_audio[2 * n + 1][0], 1);
-        let got = phi[48 * num_out + n];
+        let got = phi[56 * num_out + n];
         max_dry_err = max_dry_err.max((got - exp).abs());
         if exp.abs() > 1.0e-2 {
             max_steady_ulp = max_steady_ulp.max(f32_ulp_dist(got, exp));
@@ -337,16 +428,20 @@ pub fn verify_readout_downsample_fwd_phi_and_adj(ctx: &GpuContext, variant: Shad
     }
     assert!(
         max_dry_err <= 1.0e-6 && max_steady_ulp <= 8,
-        "ASSEMBLE_PHI dry col 48 err={max_dry_err} steady_ulp={max_steady_ulp} ({label})"
+        "ASSEMBLE_PHI dry col 56 err={max_dry_err} steady_ulp={max_steady_ulp} ({label})"
     );
 
-    // Mono 1Ch HB31_LIVE readout contraction parity against HbFir31Downsampler1Ch.
-    let mut l2_mo = vec![[0.0_f32; 4]; num_core * 3];
-    let mut l4_mo = vec![[0.0_f32; 4]; num_core * 3];
+    // Mono 1Ch HB31_LIVE 28-tap readout contraction parity against Decim47Downsampler1Ch.
+    let mut l2_mo = vec![[0.0_f32; 4]; num_core * 2];
+    let mut l4_mo = vec![[0.0_f32; 4]; num_core * 2];
+    let mut l5_mo = vec![[0.0_f32; 4]; num_core * 3];
     for m in 0..num_core {
+        for g in 0..2 {
+            l2_mo[m * 2 + g] = l2_taps[m * 4 + g];
+            l4_mo[m * 2 + g] = l4_taps[m * 4 + g];
+        }
         for g in 0..3 {
-            l2_mo[m * 3 + g] = l2_taps[m * 6 + g];
-            l4_mo[m * 3 + g] = l4_taps[m * 6 + g];
+            l5_mo[m * 3 + g] = l5_taps[m * 6 + g];
         }
     }
     let u_mo = ReadoutDownsampleUniforms {
@@ -357,7 +452,7 @@ pub fn verify_readout_downsample_fwd_phi_and_adj(ctx: &GpuContext, variant: Shad
         dir_mode: READOUT_DIR_CONTRACT_DOWNSAMPLE_FWD,
         filter_mode: READOUT_FILTER_HB31_LIVE_2X,
         mode_flags: READOUT_FLAG_MONO_4LANE,
-        feature_dim: 26,
+        feature_dim: 30,
     };
     let mo_init = vec![0.0_f32; num_out];
     let (res_mo, _) = dispatch_kernel(
@@ -369,6 +464,7 @@ pub fn verify_readout_downsample_fwd_phi_and_adj(ctx: &GpuContext, variant: Shad
         &[
             (false, as_byte_slice(&l2_mo)),
             (false, as_byte_slice(&l4_mo)),
+            (false, as_byte_slice(&l5_mo)),
             (
                 false,
                 as_byte_slice(&ro_params[..READOUT_PARAMS_VEC4_STRIDE]),
@@ -381,19 +477,25 @@ pub fn verify_readout_downsample_fwd_phi_and_adj(ctx: &GpuContext, variant: Shad
     );
     let gpu_mo = read_f32_vec(&res_mo[0]);
     let mut dn1_mo = Decim47Downsampler1Ch::new();
-    let g0 = ro_params[12][0];
+    let g0 = ro_params[readout_param_slots::G_STRIP][0];
     let mut core_mo = vec![0.0_f32; num_core];
     for (m, dst) in core_mo.iter_mut().enumerate() {
-        let l4_v = dot12_ref(&l4_mo, m * 3, &ro_params, 3);
+        let l4_v = dot8_ref(&l4_mo, m * 2, &ro_params, readout_param_slots::W_L4_L);
+        let l5_v = dot12_ref(&l5_mo, m * 3, &ro_params, readout_param_slots::W_L5_L);
         let l2_at = |lag: usize| -> f32 {
             if m >= lag {
-                dot12_ref(&l2_mo, (m - lag) * 3, &ro_params, 0)
+                dot8_ref(
+                    &l2_mo,
+                    (m - lag) * 2,
+                    &ro_params,
+                    readout_param_slots::W_L2_L,
+                )
             } else {
                 0.0
             }
         };
         let l2_v = 0.25 * ((l2_at(0) + l2_at(2)) + 2.0 * l2_at(1));
-        *dst = g0 * (l2_v + l4_v);
+        *dst = g0 * ((l2_v + l4_v) + l5_v);
     }
     let mut max_mo_err = 0.0_f32;
     let mut mo_peak = 1.0_f32;
@@ -404,7 +506,7 @@ pub fn verify_readout_downsample_fwd_phi_and_adj(ctx: &GpuContext, variant: Shad
     }
     assert!(
         max_mo_err <= 1.0e-5 * mo_peak,
-        "Mono 1Ch HB31_LIVE readout err={max_mo_err} peak={mo_peak} ({label})"
+        "Mono 1Ch HB31_LIVE 28-tap readout err={max_mo_err} peak={mo_peak} ({label})"
     );
 }
 
@@ -490,8 +592,7 @@ pub fn verify_ozaki_4kib_v5_tiers_0ulp(ctx: &GpuContext, variant: ShaderVariant)
     );
     assert!(reconstruct_ozaki_dot_f64(&ref_c, probe_scales[0][0], probe_scales[1][0]).is_finite());
 
-    // 2. Verify all 4 SONA v5.0 tier column counts D in {26, 50, 98, 194} <= 256 & <= 1.2 MiB readback.
-    //    Run full 0-ULP GPU verification on Lite (D=26, multi-chunk) and Ultra (D=194, single chunk).
+    // 2. Verify all 4 SONA v5.0 tier column counts D in {30, 58, 114, 226} <= 256 & <= 1.2 MiB readback.
     for &dim in &GPU_VARPRO_COLUMNS {
         let pairs = dim * (dim + 1) / 2 + dim * 2;
         let readback_bytes = pairs * OZAKI_SPLIT64_WORDS_PER_PAIR * 4;
@@ -501,7 +602,7 @@ pub fn verify_ozaki_4kib_v5_tiers_0ulp(ctx: &GpuContext, variant: ShaderVariant)
         );
     }
 
-    for &(feature_dim, num_frames, num_chunks) in &[(26_usize, 1400_usize, 2_usize), (194, 256, 1)]
+    for &(feature_dim, num_frames, num_chunks) in &[(30_usize, 1400_usize, 2_usize), (226, 256, 1)]
     {
         let target_channels = 2_usize;
         let chunk_len = 1024_usize;
@@ -572,12 +673,11 @@ pub fn verify_ozaki_4kib_v5_tiers_0ulp(ctx: &GpuContext, variant: ShaderVariant)
         );
         let got_u32 = read_u32_vec(&out1[0]);
 
-        // Spot-check all pairs for D=26 and stratified corners/diagonals/RHS for D=194 at 0-ULP.
         let mut pair = 0_usize;
         for i in 0..feature_dim {
             let isx = pow2_ceil_fp32(scales[i][0]).1;
             for j in i..feature_dim {
-                if feature_dim == 26 || i == j || (i % 48 == 0 && j % 48 == 0) {
+                if feature_dim == 30 || i == j || (i % 56 == 0 && j % 56 == 0) {
                     let isy = pow2_ceil_fp32(scales[j][0]).1;
                     let mut ref_chunks = Vec::with_capacity(num_chunks);
                     for ch in 0..num_chunks {
@@ -603,7 +703,7 @@ pub fn verify_ozaki_4kib_v5_tiers_0ulp(ctx: &GpuContext, variant: ShaderVariant)
         for i in 0..feature_dim {
             let isx = pow2_ceil_fp32(scales[i][0]).1;
             for tc in 0..target_channels {
-                if feature_dim == 26 || i % 32 == 0 || i == feature_dim - 1 {
+                if feature_dim == 30 || i % 32 == 0 || i == feature_dim - 1 {
                     let isy = pow2_ceil_fp32(scales[feature_dim + tc][0]).1;
                     let mut ref_chunks = Vec::with_capacity(num_chunks);
                     for ch in 0..num_chunks {
@@ -627,8 +727,7 @@ pub fn verify_ozaki_4kib_v5_tiers_0ulp(ctx: &GpuContext, variant: ShaderVariant)
             }
         }
 
-        // Verify OZAKI_FLAG_ACCUMULATE_SPLIT64 on D = 26.
-        if feature_dim == 26 {
+        if feature_dim == 30 {
             u._pad = OZAKI_FLAG_ACCUMULATE_SPLIT64;
             let (out_acc, _) = dispatch_kernel(
                 ctx,

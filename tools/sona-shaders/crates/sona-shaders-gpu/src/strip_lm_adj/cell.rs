@@ -1,19 +1,19 @@
 #![forbid(unsafe_code)]
 
-//! LTV/LTI `TPT-SVF` (`L_0`, `L_c + M_c`, `L_4`) forward recomputation and reverse suffix scan
+//! LTV/LTI `TPT-SVF` (`L_0 + M_0`, `L_c + M_c`, `L_5`) forward recomputation and reverse suffix scan
 //! helpers for `strip_lm_adj_256` inside `4,096 B` workgroup SRAM (`ADR-0030`,
 //! `ref[train.pipeline.webgpu-scans-and-ozaki]`, `ref[arch.operators.differentiability]`).
 
 use crate::abi::{
     LM_CKPT_VEC4_STRIDE, LM_PARAMS_VEC4_STRIDE, STRIP_LM_FLAG_EMIT_ORTHO_TAPS,
     STRIP_LM_FLAG_HAS_MOD_INPUTS, STRIP_LM_FLAG_MONO_4LANE, STRIP_LM_SCAN_FLOATS,
-    STRIP_LM_STAGE_L0_MS_ENTRY, STRIP_LM_STAGE_L4_TERMINAL, StripLmUniforms, TILE_FRAMES,
+    STRIP_LM_STAGE_L0_MS_ENTRY, STRIP_LM_STAGE_L5_TERMINAL, StripLmUniforms, TILE_FRAMES,
     lm_param_slots,
 };
 use crate::strip_math::{
-    LmParamsUnpacked, add_lane, backprop_mix_m_stereo, build_tpt_adj_elem,
-    eval_ltv_step_adjoint_from_coeffs, eval_ltv_step_coeffs, flush_vec4, flush_zero, get_lane,
-    load_vec4, project_ms_entry, set_lane, store_vec4,
+    LmParamsUnpacked, add_lane, backprop_highway_ms_entry, backprop_mix_m_stereo,
+    build_tpt_adj_elem, eval_ltv_step_adjoint_from_coeffs, eval_ltv_step_coeffs, flush_vec4,
+    flush_zero, get_lane, load_vec4, project_highway_ms_entry, set_lane, store_vec4,
 };
 use crate::strip_scans::{
     tpt_adjoint_reverse_suffix_256, tpt_const_m_forward_scan_256_lr,
@@ -180,7 +180,7 @@ fn recompute_tile_states(
     (sp1_l, sp2_l, sp1_r, sp2_r, lp_l, bp_l, lp_r, bp_r)
 }
 
-/// Pass 0 / Pass 2 for `L0_MS_ENTRY`, `CELL_LM`, and `L4_TERMINAL`.
+/// Pass 0 / Pass 2 for `L0_MS_ENTRY`, `CELL_LM`, and `L5_TERMINAL`.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub fn run_ltv_lm_adj_tile(
@@ -210,7 +210,8 @@ pub fn run_ltv_lm_adj_tile(
     let pass = uniforms.pass_mode;
 
     let ch_stride = if is_mono { 1_usize } else { 2_usize };
-    let taps_stride = if is_mono { 3_usize } else { 6_usize };
+    let ortho_taps_stride = if is_mono { 2_usize } else { 4_usize };
+    let l5_taps_stride = if is_mono { 3_usize } else { 6_usize };
     let mod_stride = if is_mono { 2_usize } else { 4_usize };
     let tile_frame0 = tile_idx * TILE_FRAMES;
     let frame_idx = tile_frame0 + lid;
@@ -224,14 +225,18 @@ pub fn run_ltv_lm_adj_tile(
     let ss_frame = ss_idx * num_frames + frame_idx;
     let total_frames = total_ss * num_frames;
 
-    let (u_raw_l, u_raw_r, x_l, x_r) = if !is_active {
-        (0.0, 0.0, Vec4::ZERO, Vec4::ZERO)
+    let (hwy_v0, hwy_v1, x_l, x_r) = if !is_active {
+        (Vec4::ZERO, Vec4::ZERO, Vec4::ZERO, Vec4::ZERO)
     } else if stage == STRIP_LM_STAGE_L0_MS_ENTRY {
-        let u_pair = load_vec4(inputs, stem_idx * num_frames + frame_idx);
-        let ul = flush_zero(u_pair.x);
-        let ur = if is_mono { 0.0 } else { flush_zero(u_pair.y) };
-        let (xl, xr) = project_ms_entry(ul, ur, params.w_in_mid, params.w_in_side, is_mono);
-        (ul, ur, xl, xr)
+        let hb = (stem_idx * num_frames + frame_idx) * ch_stride;
+        let v0 = load_vec4(inputs, hb);
+        let v1 = if is_mono {
+            Vec4::ZERO
+        } else {
+            load_vec4(inputs, hb + 1)
+        };
+        let (xl, xr) = project_highway_ms_entry(v0, v1, params, is_mono);
+        (v0, v1, xl, xr)
     } else {
         let ib = ss_frame * ch_stride;
         let xl = flush_vec4(load_vec4(inputs, ib));
@@ -240,7 +245,7 @@ pub fn run_ltv_lm_adj_tile(
         } else {
             flush_vec4(load_vec4(inputs, ib + 1))
         };
-        (0.0, 0.0, xl, xr)
+        (Vec4::ZERO, Vec4::ZERO, xl, xr)
     };
 
     let (e_l, e_r, p_l, p_r) = if is_active && has_mod {
@@ -300,8 +305,8 @@ pub fn run_ltv_lm_adj_tile(
     let mut d_ms_couple = 0.0_f32;
 
     if is_active {
-        if stage == STRIP_LM_STAGE_L4_TERMINAL {
-            let ub = ss_frame * taps_stride;
+        if stage == STRIP_LM_STAGE_L5_TERMINAL {
+            let ub = ss_frame * l5_taps_stride;
             adj_lp_l = load_vec4(upstream_adjs, ub);
             adj_bp_l = load_vec4(upstream_adjs, ub + 1);
             adj_hp_l = load_vec4(upstream_adjs, ub + 2);
@@ -348,14 +353,12 @@ pub fn run_ltv_lm_adj_tile(
                 adj_u_dir_r = adj_yl_r * params.c_u;
             }
             if emit_ortho {
-                let ob = total_frames * ch_stride + ss_frame * taps_stride;
+                let ob = total_frames * ch_stride + ss_frame * ortho_taps_stride;
                 adj_lp_l += load_vec4(upstream_adjs, ob);
                 adj_bp_l += load_vec4(upstream_adjs, ob + 1);
-                adj_hp_l += load_vec4(upstream_adjs, ob + 2);
                 if !is_mono {
-                    adj_lp_r += load_vec4(upstream_adjs, ob + 3);
-                    adj_bp_r += load_vec4(upstream_adjs, ob + 4);
-                    adj_hp_r += load_vec4(upstream_adjs, ob + 5);
+                    adj_lp_r += load_vec4(upstream_adjs, ob + 2);
+                    adj_bp_r += load_vec4(upstream_adjs, ob + 3);
                 }
             }
         }
@@ -511,50 +514,32 @@ pub fn run_ltv_lm_adj_tile(
 
     let mut d_w_in_mid = Vec4::ZERO;
     let mut d_w_in_side = Vec4::ZERO;
-    let in_section_stride = if stage == STRIP_LM_STAGE_L0_MS_ENTRY {
-        1_usize
-    } else {
-        ch_stride
-    };
+    let mut d_w_hwy_mid = Vec4::ZERO;
+    let mut d_w_hwy_side = Vec4::ZERO;
+    let mut d_w_vt_mid = Vec4::ZERO;
+    let mut d_w_vt_side = Vec4::ZERO;
     if is_active {
+        let db = ss_frame * ch_stride;
         if stage == STRIP_LM_STAGE_L0_MS_ENTRY {
-            if is_mono {
-                d_w_in_mid = adj_x_l * u_raw_l;
-                let adj_ul = adj_x_l.dot(params.w_in_mid);
-                store_vec4(
-                    downstream_adjs,
-                    ss_frame,
-                    Vec4::new(flush_zero(adj_ul), 0.0, 0.0, 0.0),
-                );
-            } else {
-                let u_mid = 0.5 * (u_raw_l + u_raw_r);
-                let u_side = 0.5 * (u_raw_l - u_raw_r);
-                let sum_x = adj_x_l + adj_x_r;
-                let dif_x = adj_x_l - adj_x_r;
-                d_w_in_mid = sum_x * u_mid;
-                d_w_in_side = dif_x * u_side;
-                let adj_um = sum_x.dot(params.w_in_mid);
-                let adj_us = dif_x.dot(params.w_in_side);
-                store_vec4(
-                    downstream_adjs,
-                    ss_frame,
-                    Vec4::new(
-                        flush_zero(0.5 * (adj_um + adj_us)),
-                        flush_zero(0.5 * (adj_um - adj_us)),
-                        0.0,
-                        0.0,
-                    ),
-                );
+            let ig = backprop_highway_ms_entry(hwy_v0, hwy_v1, params, adj_x_l, adj_x_r, is_mono);
+            d_w_in_mid = ig.d_w_in_mid;
+            d_w_in_side = ig.d_w_in_side;
+            d_w_hwy_mid = ig.d_w_hwy_mid;
+            d_w_hwy_side = ig.d_w_hwy_side;
+            d_w_vt_mid = ig.d_w_vt_mid;
+            d_w_vt_side = ig.d_w_vt_side;
+            store_vec4(downstream_adjs, db, ig.adj_in_v0);
+            if !is_mono {
+                store_vec4(downstream_adjs, db + 1, ig.adj_in_v1);
             }
         } else {
-            let db = ss_frame * ch_stride;
             store_vec4(downstream_adjs, db, flush_vec4(adj_x_l));
             if !is_mono {
                 store_vec4(downstream_adjs, db + 1, flush_vec4(adj_x_r));
             }
         }
         if has_mod {
-            let mod_adj_base = total_frames * in_section_stride + ss_frame * mod_stride;
+            let mod_adj_base = total_frames * ch_stride + ss_frame * mod_stride;
             if is_mono {
                 store_vec4(downstream_adjs, mod_adj_base, flush_vec4(adj_e_l));
                 store_vec4(downstream_adjs, mod_adj_base + 1, flush_vec4(adj_p_l));
@@ -610,7 +595,7 @@ pub fn run_ltv_lm_adj_tile(
             gb + lm_param_slots::W_K,
         );
     }
-    if stage != STRIP_LM_STAGE_L4_TERMINAL {
+    if stage != STRIP_LM_STAGE_L5_TERMINAL {
         reduce_and_store_vec4(
             scan_scratch,
             lid,
@@ -692,6 +677,38 @@ pub fn run_ltv_lm_adj_tile(
             d_w_in_side,
             param_grads,
             gb + lm_param_slots::W_IN_SIDE,
+        );
+        reduce_and_store_vec4(
+            scan_scratch,
+            lid,
+            sg_lid,
+            d_w_hwy_mid,
+            param_grads,
+            gb + lm_param_slots::W_HWY_MID,
+        );
+        reduce_and_store_vec4(
+            scan_scratch,
+            lid,
+            sg_lid,
+            d_w_hwy_side,
+            param_grads,
+            gb + lm_param_slots::W_HWY_SIDE,
+        );
+        reduce_and_store_vec4(
+            scan_scratch,
+            lid,
+            sg_lid,
+            d_w_vt_mid,
+            param_grads,
+            gb + lm_param_slots::W_VT_MID,
+        );
+        reduce_and_store_vec4(
+            scan_scratch,
+            lid,
+            sg_lid,
+            d_w_vt_side,
+            param_grads,
+            gb + lm_param_slots::W_VT_SIDE,
         );
     }
 }

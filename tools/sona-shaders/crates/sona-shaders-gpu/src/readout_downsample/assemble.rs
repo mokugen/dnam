@@ -1,13 +1,13 @@
 #![forbid(unsafe_code)]
 
-//! `dir_mode == 0` (`READOUT_DIR_ASSEMBLE_PHI`) orthogonal `24`-feature strip basis + `G_di` dry
-//! column assembly for `readout_downsample_256` inside `2,560 B` SRAM (`ADR-0030`,
-//! `ref[train.pipeline.webgpu-scans-and-ozaki]`).
+//! `dir_mode == 0` (`READOUT_DIR_ASSEMBLE_PHI`) orthogonal `28`-feature strip basis (`8` binomial
+//! `L_2` + `8` `L_4` + `12` `L_5`) + `G_di` dry column assembly for `readout_downsample_256`
+//! inside `2,560 B` SRAM (`ADR-0030`, `ref[train.pipeline.webgpu-scans-and-ozaki]`).
 
 use crate::abi::{
-    READOUT_DOWNSAMPLE_BUF_FLOATS, READOUT_DOWNSAMPLE_HALO_FRAMES, READOUT_FILTER_BYPASS_1X,
-    READOUT_FILTER_HB23_4X_TO_2X, READOUT_FLAG_INCLUDE_DRY_G_DI, READOUT_FLAG_MONO_4LANE,
-    ReadoutDownsampleUniforms, TILE_FRAMES,
+    GPU_FEATURES_PER_STRIP, READOUT_DOWNSAMPLE_BUF_FLOATS, READOUT_DOWNSAMPLE_HALO_FRAMES,
+    READOUT_FILTER_BYPASS_1X, READOUT_FILTER_HB23_4X_TO_2X, READOUT_FLAG_INCLUDE_DRY_G_DI,
+    READOUT_FLAG_MONO_4LANE, ReadoutDownsampleUniforms, TILE_FRAMES,
 };
 use crate::reduce::wg_barrier;
 use crate::strip_math::{flush_zero, get_lane, load_vec4, store_f32};
@@ -22,19 +22,19 @@ fn load_l2_feature_at(
     m_core: usize,
     lag: usize,
     num_core_frames: usize,
-    taps_stride: usize,
+    ortho_taps_stride: usize,
     tap_group: usize,
     lane: usize,
     is_mono: bool,
     l2_taps: &[Vec4],
 ) -> (f32, f32) {
     if m_core >= lag {
-        let f_base = (ss_idx * num_core_frames + (m_core - lag)) * taps_stride;
+        let f_base = (ss_idx * num_core_frames + (m_core - lag)) * ortho_taps_stride;
         let vl = get_lane(load_vec4(l2_taps, f_base + tap_group), lane);
         let vr = if is_mono {
             0.0
         } else {
-            get_lane(load_vec4(l2_taps, f_base + 3 + tap_group), lane)
+            get_lane(load_vec4(l2_taps, f_base + 2 + tap_group), lane)
         };
         (flush_zero(vl), flush_zero(vr))
     } else {
@@ -42,7 +42,7 @@ fn load_l2_feature_at(
     }
 }
 
-/// Loads one scalar `(L, R)` orthogonal feature sample `feat_k in 0..24` for `(ss_idx, m_core)`.
+/// Loads one scalar `(L, R)` orthogonal feature sample `feat_k in 0..28` for `(ss_idx, m_core)`.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn load_strip_feature_lr(
@@ -54,23 +54,24 @@ fn load_strip_feature_lr(
     is_mono: bool,
     l2_taps: &[Vec4],
     l4_taps: &[Vec4],
+    l5_taps: &[Vec4],
 ) -> (f32, f32) {
     if m_core >= num_core_frames {
         return (0.0, 0.0);
     }
-    let taps_stride = if is_mono { 3_usize } else { 6_usize };
-    let is_l2 = feat_k < 12;
-    let local_k = if is_l2 { feat_k } else { feat_k - 12 };
-    let tap_group = local_k >> 2;
-    let lane = local_k & 3;
-    if is_l2 {
+    let ortho_taps_stride = if is_mono { 2_usize } else { 4_usize };
+    let l5_taps_stride = if is_mono { 3_usize } else { 6_usize };
+
+    if feat_k < 8 {
+        let tap_group = feat_k >> 2;
+        let lane = feat_k & 3;
         if is_master4x {
             let (l0, r0) = load_l2_feature_at(
                 ss_idx,
                 m_core,
                 0,
                 num_core_frames,
-                taps_stride,
+                ortho_taps_stride,
                 tap_group,
                 lane,
                 is_mono,
@@ -81,7 +82,7 @@ fn load_strip_feature_lr(
                 m_core,
                 1,
                 num_core_frames,
-                taps_stride,
+                ortho_taps_stride,
                 tap_group,
                 lane,
                 is_mono,
@@ -92,7 +93,7 @@ fn load_strip_feature_lr(
                 m_core,
                 2,
                 num_core_frames,
-                taps_stride,
+                ortho_taps_stride,
                 tap_group,
                 lane,
                 is_mono,
@@ -103,7 +104,7 @@ fn load_strip_feature_lr(
                 m_core,
                 3,
                 num_core_frames,
-                taps_stride,
+                ortho_taps_stride,
                 tap_group,
                 lane,
                 is_mono,
@@ -114,7 +115,7 @@ fn load_strip_feature_lr(
                 m_core,
                 4,
                 num_core_frames,
-                taps_stride,
+                ortho_taps_stride,
                 tap_group,
                 lane,
                 is_mono,
@@ -130,7 +131,7 @@ fn load_strip_feature_lr(
                 m_core,
                 0,
                 num_core_frames,
-                taps_stride,
+                ortho_taps_stride,
                 tap_group,
                 lane,
                 is_mono,
@@ -141,7 +142,7 @@ fn load_strip_feature_lr(
                 m_core,
                 1,
                 num_core_frames,
-                taps_stride,
+                ortho_taps_stride,
                 tap_group,
                 lane,
                 is_mono,
@@ -152,7 +153,7 @@ fn load_strip_feature_lr(
                 m_core,
                 2,
                 num_core_frames,
-                taps_stride,
+                ortho_taps_stride,
                 tap_group,
                 lane,
                 is_mono,
@@ -163,19 +164,34 @@ fn load_strip_feature_lr(
                 flush_zero(0.25 * ((r0 + r2) + 2.0 * r1)),
             )
         }
-    } else {
-        let f_base = (ss_idx * num_core_frames + m_core) * taps_stride;
+    } else if feat_k < 16 {
+        let local_k = feat_k - 8;
+        let tap_group = local_k >> 2;
+        let lane = local_k & 3;
+        let f_base = (ss_idx * num_core_frames + m_core) * ortho_taps_stride;
         let vl = get_lane(load_vec4(l4_taps, f_base + tap_group), lane);
         let vr = if is_mono {
             0.0
         } else {
-            get_lane(load_vec4(l4_taps, f_base + 3 + tap_group), lane)
+            get_lane(load_vec4(l4_taps, f_base + 2 + tap_group), lane)
+        };
+        (flush_zero(vl), flush_zero(vr))
+    } else {
+        let local_k = feat_k - 16;
+        let tap_group = local_k >> 2;
+        let lane = local_k & 3;
+        let f_base = (ss_idx * num_core_frames + m_core) * l5_taps_stride;
+        let vl = get_lane(load_vec4(l5_taps, f_base + tap_group), lane);
+        let vr = if is_mono {
+            0.0
+        } else {
+            get_lane(load_vec4(l5_taps, f_base + 3 + tap_group), lane)
         };
         (flush_zero(vl), flush_zero(vr))
     }
 }
 
-/// Assembles column-major `Phi` (`D in {26, 50, 98, 194}`) into `primary_out`.
+/// Assembles column-major `Phi` (`D in {30, 58, 114, 226}`) into `primary_out`.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub(crate) fn run_assemble_phi(
@@ -184,6 +200,7 @@ pub(crate) fn run_assemble_phi(
     uniforms: &ReadoutDownsampleUniforms,
     l2_taps: &[Vec4],
     l4_taps: &[Vec4],
+    l5_taps: &[Vec4],
     dry_audio: &[Vec4],
     primary_out: &mut [f32],
     buf_l: &mut [f32; READOUT_DOWNSAMPLE_BUF_FLOATS],
@@ -218,7 +235,7 @@ pub(crate) fn run_assemble_phi(
     if strip_idx < num_strips {
         let ss_idx = stem_idx * num_strips + strip_idx;
         let mut feat_k = 0_usize;
-        while feat_k < 24 {
+        while feat_k < GPU_FEATURES_PER_STRIP {
             let (vl, vr) = load_strip_feature_lr(
                 ss_idx,
                 tile_frame0 + lid,
@@ -228,6 +245,7 @@ pub(crate) fn run_assemble_phi(
                 is_mono,
                 l2_taps,
                 l4_taps,
+                l5_taps,
             );
             buf_l[READOUT_DOWNSAMPLE_HALO_FRAMES + lid] = vl;
             if !is_mono {
@@ -244,6 +262,7 @@ pub(crate) fn run_assemble_phi(
                         is_mono,
                         l2_taps,
                         l4_taps,
+                        l5_taps,
                     )
                 } else {
                     (0.0, 0.0)
@@ -255,7 +274,7 @@ pub(crate) fn run_assemble_phi(
             }
             wg_barrier();
 
-            let col = strip_idx * 24 + feat_k;
+            let col = strip_idx * GPU_FEATURES_PER_STRIP + feat_k;
             if is_decim {
                 if lid < (TILE_FRAMES >> 1) {
                     let out_f = (tile_frame0 >> 1) + lid;
@@ -294,7 +313,7 @@ pub(crate) fn run_assemble_phi(
             feat_k += 1;
         }
     } else if include_dry && strip_idx == num_strips {
-        let col_base = num_strips * 24;
+        let col_base = num_strips * GPU_FEATURES_PER_STRIP;
         let m_cur = tile_frame0 + lid;
         let dry_cur = if m_cur < num_core {
             load_vec4(dry_audio, stem_idx * num_core + m_cur)

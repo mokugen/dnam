@@ -1,17 +1,15 @@
 #![forbid(unsafe_code)]
 
-//! Fused `SONA v5.0` Atom `L` (unified LTV `TPT-SVF` + AP-chained `L_modal`) and Atom `M`
+//! Fused `SONA v5.0` Atom `L` (unified LTV `TPT-SVF` across `L_0..L_5`) and Atom `M` (`M_0..M_4`)
 //! reverse-mode adjoint BPTT kernel (`strip_lm_adj_256`, exact `4,096 B` workgroup SRAM;
 //! `ADR-0030`, `REQ-4.2`, `ref[train.pipeline.webgpu-scans-and-ozaki]`,
 //! `ref[arch.operators.differentiability]`).
 
 mod cell;
-mod modal;
 
 use crate::abi::{
     LM_EXIT_ADJ_VEC4_STRIDE, LM_PARAMS_VEC4_STRIDE, LM_TILE_ADJ_VEC4_STRIDE,
-    STRIP_LM_FLAG_MODAL_SINGLE_BIQUAD, STRIP_LM_FLAG_MONO_4LANE, STRIP_LM_MODAL_BIQUAD_SHIFT,
-    STRIP_LM_SCAN_FLOATS, STRIP_LM_STAGE_L_MODAL_AP, StripLmUniforms,
+    STRIP_LM_FLAG_MONO_4LANE, STRIP_LM_SCAN_FLOATS, StripLmUniforms,
 };
 use crate::strip_math::{LmParamsUnpacked, flush_zero, get_lane, load_vec4, set_lane, store_vec4};
 use crate::strip_scans::{reduce_sum_f32_4_in_lm_scratch, tpt_adjoint_reverse_suffix_256};
@@ -178,25 +176,16 @@ pub fn strip_lm_adj_256_impl(
     let ss_idx = stem_idx * num_strips + strip_idx;
     let total_ss = num_stems * num_strips;
     let is_mono = (uniforms.mode_flags & STRIP_LM_FLAG_MONO_4LANE) != 0;
-    let stage = uniforms.stage_mode;
 
     if uniforms.pass_mode == 1 {
-        let (l_start, l_end) = if stage == STRIP_LM_STAGE_L_MODAL_AP
-            && (uniforms.mode_flags & STRIP_LM_FLAG_MODAL_SINGLE_BIQUAD) != 0
-        {
-            let bq = ((uniforms.mode_flags >> STRIP_LM_MODAL_BIQUAD_SHIFT) & 3) as usize;
-            (bq, bq + 1)
-        } else {
-            (0_usize, 4_usize)
-        };
         run_lm_adj_pass1(
             lid,
             ss_idx,
             total_ss,
             num_tiles,
             is_mono,
-            l_start,
-            l_end,
+            0_usize,
+            4_usize,
             tile_adj_boundaries,
             scan_scratch,
         );
@@ -209,41 +198,22 @@ pub fn strip_lm_adj_256_impl(
     }
     let params = LmParamsUnpacked::load(stage_params, ss_idx * LM_PARAMS_VEC4_STRIDE);
 
-    if stage == STRIP_LM_STAGE_L_MODAL_AP {
-        modal::run_l_modal_adj_tile(
-            lid,
-            sg_lid,
-            tile_idx,
-            ss_idx,
-            total_ss,
-            uniforms,
-            &params,
-            inputs,
-            tile_checkpoints,
-            upstream_adjs,
-            downstream_adjs,
-            param_grads,
-            tile_adj_boundaries,
-            scan_scratch,
-        );
-    } else {
-        cell::run_ltv_lm_adj_tile(
-            lid,
-            sg_lid,
-            tile_idx,
-            stem_idx,
-            ss_idx,
-            total_ss,
-            uniforms,
-            &params,
-            inputs,
-            mod_inputs,
-            tile_checkpoints,
-            upstream_adjs,
-            downstream_adjs,
-            param_grads,
-            tile_adj_boundaries,
-            scan_scratch,
-        );
-    }
+    cell::run_ltv_lm_adj_tile(
+        lid,
+        sg_lid,
+        tile_idx,
+        stem_idx,
+        ss_idx,
+        total_ss,
+        uniforms,
+        &params,
+        inputs,
+        mod_inputs,
+        tile_checkpoints,
+        upstream_adjs,
+        downstream_adjs,
+        param_grads,
+        tile_adj_boundaries,
+        scan_scratch,
+    );
 }

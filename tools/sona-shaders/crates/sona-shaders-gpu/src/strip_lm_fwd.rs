@@ -1,32 +1,29 @@
 #![forbid(unsafe_code)]
 
-//! Fused `SONA v5.0` Atom `L` (unified LTV `TPT-SVF` + AP-chained `L_modal`) and Atom `M`
-//! (`4x4` stateless channel mixer + voltage-normalized `ms_couple`) forward scan kernel
-//! (`strip_lm_fwd_256`, exact `4,096 B` workgroup SRAM, `0 B` extra scan SRAM for audio-rate LTV
-//! modulation; `ADR-0030`, `REQ-4.2`, `ref[train.pipeline.webgpu-scans-and-ozaki]`).
+//! Fused `SONA v5.0` Atom `L` (unified LTV `TPT-SVF` across `L_0..L_5`) and Atom `M`
+//! (`4x4` stateless channel mixer + voltage-normalized `ms_couple` across `M_0..M_4`) forward scan
+//! kernel (`strip_lm_fwd_256`, exact `4,096 B` workgroup SRAM, causal 3-source M/S Strip-Highway
+//! ingress `(u_in, s_core_<t, v_T)`; `ADR-0030`, `REQ-4.2`,
+//! `ref[train.pipeline.webgpu-scans-and-ozaki]`).
 
 use crate::abi::{
     LM_CKPT_VEC4_STRIDE, LM_PARAMS_VEC4_STRIDE, STRIP_LM_FLAG_EMIT_ORTHO_TAPS,
     STRIP_LM_FLAG_HAS_MOD_INPUTS, STRIP_LM_FLAG_MONO_4LANE, STRIP_LM_SCAN_FLOATS,
-    STRIP_LM_STAGE_L_MODAL_AP, STRIP_LM_STAGE_L0_MS_ENTRY, STRIP_LM_STAGE_L4_TERMINAL,
-    StripLmUniforms, TILE_FRAMES,
+    STRIP_LM_STAGE_L0_MS_ENTRY, STRIP_LM_STAGE_L5_TERMINAL, StripLmUniforms, TILE_FRAMES,
 };
 use crate::reduce::wg_barrier;
 use crate::strip_math::{
-    LmParamsUnpacked, apply_mix_m_stereo, apply_mix_m_vec4, clamp_f32_fallback,
-    eval_ltv_step_coeffs, flush_vec4, flush_zero, get_lane, load_vec4, project_ms_entry, set_lane,
-    store_vec4,
+    LmParamsUnpacked, apply_mix_m_stereo, apply_mix_m_vec4, eval_ltv_step_coeffs, flush_vec4,
+    flush_zero, get_lane, load_vec4, project_highway_ms_entry, set_lane, store_vec4,
 };
 use crate::strip_scans::{
     tpt_const_m_forward_scan_256_lr, tpt_const_m_forward_scan_256_mono, tpt_ltv_forward_scan_256,
 };
-use dnam_kernels::{
-    L_MODAL_MAX_K, L_MODAL_MIN_K, MAX_LTV_TPT_G, MIN_TPT_G, TptScanElem, scalar_rcp_ge1_nr2_f32,
-};
+use dnam_kernels::{TptScanElem, scalar_rcp_ge1_nr2_f32};
 use spirv_std::glam::{UVec3, Vec4};
 
 const _: () = assert!(STRIP_LM_SCAN_FLOATS == 1_024);
-const _: () = assert!(LM_PARAMS_VEC4_STRIDE == 16 && LM_CKPT_VEC4_STRIDE == 4);
+const _: () = assert!(LM_PARAMS_VEC4_STRIDE == 20 && LM_CKPT_VEC4_STRIDE == 4);
 
 /// Loads `(s1_L, s2_L, s1_R, s2_R)` checkpoint for `(ss_idx, tile_idx)` into lane registers.
 #[inline]
@@ -63,119 +60,6 @@ fn store_lm_ckpt(
         store_vec4(tile_checkpoints, base + 2, flush_vec4(states[2]));
         store_vec4(tile_checkpoints, base + 3, flush_vec4(states[3]));
     }
-}
-
-/// Evaluates one AP-chained `L_modal` tile (`4` chained ZDF `TPT-SVF` biquads, unitary
-/// `u_{j+1} = u_j - 2*k_j*v_{BP,j}`) inside `4,096 B` workgroup SRAM.
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn run_l_modal_tile(
-    lid: usize,
-    valid_len: usize,
-    is_active: bool,
-    is_mono: bool,
-    u_l_in: f32,
-    u_r_in: f32,
-    params: &LmParamsUnpacked,
-    s1_l: &mut Vec4,
-    s2_l: &mut Vec4,
-    s1_r: &mut Vec4,
-    s2_r: &mut Vec4,
-    scan_scratch: &mut [f32; STRIP_LM_SCAN_FLOATS],
-) -> (Vec4, Vec4, Vec4, Vec4, f32, f32) {
-    let mut u_l = if is_active { flush_zero(u_l_in) } else { 0.0 };
-    let mut u_r = if is_active && !is_mono {
-        flush_zero(u_r_in)
-    } else {
-        0.0
-    };
-    let mut lp_l = Vec4::ZERO;
-    let mut bp_l = Vec4::ZERO;
-    let mut lp_r = Vec4::ZERO;
-    let mut bp_r = Vec4::ZERO;
-
-    let mut j = 0_usize;
-    while j < 4 {
-        let g = clamp_f32_fallback(
-            get_lane(params.g_base, j),
-            MIN_TPT_G,
-            MAX_LTV_TPT_G,
-            MIN_TPT_G,
-        );
-        let k = clamp_f32_fallback(
-            get_lane(params.k_base, j),
-            L_MODAL_MIN_K,
-            L_MODAL_MAX_K,
-            L_MODAL_MIN_K,
-        );
-        let a1 = scalar_rcp_ge1_nr2_f32(1.0 + g * (g + k));
-        let a2 = g * a1;
-        let a3 = g * a2;
-        let two_k = k + k;
-
-        if is_mono {
-            let init_l = [get_lane(*s1_l, j), get_lane(*s2_l, j)];
-            let (sp_l, end_l) = tpt_const_m_forward_scan_256_mono(
-                scan_scratch,
-                lid,
-                valid_len,
-                a1,
-                a2,
-                a3,
-                u_l,
-                is_active,
-                init_l,
-            );
-            set_lane(s1_l, j, end_l[0]);
-            set_lane(s2_l, j, end_l[1]);
-            if is_active {
-                let v3 = u_l - sp_l[1];
-                let v1 = a1 * sp_l[0] + a2 * v3;
-                let v2 = sp_l[1] + a2 * sp_l[0] + a3 * v3;
-                set_lane(&mut lp_l, j, flush_zero(v2));
-                set_lane(&mut bp_l, j, flush_zero(v1));
-                u_l = flush_zero(u_l - two_k * v1);
-            }
-        } else {
-            let init_l = [get_lane(*s1_l, j), get_lane(*s2_l, j)];
-            let init_r = [get_lane(*s1_r, j), get_lane(*s2_r, j)];
-            let (sp_l, sp_r, end_l, end_r) = tpt_const_m_forward_scan_256_lr(
-                scan_scratch,
-                lid,
-                valid_len,
-                a1,
-                a2,
-                a3,
-                u_l,
-                u_r,
-                is_active,
-                init_l,
-                init_r,
-            );
-            set_lane(s1_l, j, end_l[0]);
-            set_lane(s2_l, j, end_l[1]);
-            set_lane(s1_r, j, end_r[0]);
-            set_lane(s2_r, j, end_r[1]);
-            if is_active {
-                let v3_l = u_l - sp_l[1];
-                let v1_l = a1 * sp_l[0] + a2 * v3_l;
-                let v2_l = sp_l[1] + a2 * sp_l[0] + a3 * v3_l;
-                set_lane(&mut lp_l, j, flush_zero(v2_l));
-                set_lane(&mut bp_l, j, flush_zero(v1_l));
-                u_l = flush_zero(u_l - two_k * v1_l);
-
-                let v3_r = u_r - sp_r[1];
-                let v1_r = a1 * sp_r[0] + a2 * v3_r;
-                let v2_r = sp_r[1] + a2 * sp_r[0] + a3 * v3_r;
-                set_lane(&mut lp_r, j, flush_zero(v2_r));
-                set_lane(&mut bp_r, j, flush_zero(v1_r));
-                u_r = flush_zero(u_r - two_k * v1_r);
-            }
-        }
-        j += 1;
-    }
-
-    (lp_l, bp_l, lp_r, bp_r, u_l, u_r)
 }
 
 /// Evaluates one LTV/LTI `L` (`TPT-SVF`) tile across all 4 lanes (mono or stereo) inside `4,096 B`
@@ -378,7 +262,8 @@ pub fn strip_lm_fwd_256_impl(
     let has_mod = (uniforms.mode_flags & STRIP_LM_FLAG_HAS_MOD_INPUTS) != 0;
     let stage = uniforms.stage_mode;
     let ch_stride = if is_mono { 1_usize } else { 2_usize };
-    let taps_stride = if is_mono { 3_usize } else { 6_usize };
+    let ortho_taps_stride = if is_mono { 2_usize } else { 4_usize };
+    let l5_taps_stride = if is_mono { 3_usize } else { 6_usize };
     let mod_stride = if is_mono { 2_usize } else { 4_usize };
 
     let params = LmParamsUnpacked::load(stage_params, ss_idx * LM_PARAMS_VEC4_STRIDE);
@@ -428,139 +313,103 @@ pub fn strip_lm_fwd_256_impl(
 
         let ss_frame = ss_idx * num_frames + frame_idx;
 
-        if stage == STRIP_LM_STAGE_L_MODAL_AP {
-            let u_pair = if is_active {
-                load_vec4(inputs, ss_frame)
-            } else {
+        let (x_l, x_r) = if !is_active {
+            (Vec4::ZERO, Vec4::ZERO)
+        } else if stage == STRIP_LM_STAGE_L0_MS_ENTRY {
+            let hwy_base = (stem_idx * num_frames + frame_idx) * ch_stride;
+            let in_v0 = load_vec4(inputs, hwy_base);
+            let in_v1 = if is_mono {
                 Vec4::ZERO
+            } else {
+                load_vec4(inputs, hwy_base + 1)
             };
-            let (lp_l, bp_l, lp_r, bp_r, u_out_l, u_out_r) = run_l_modal_tile(
-                lid,
-                valid_len,
-                is_active,
-                is_mono,
-                u_pair.x,
-                u_pair.y,
-                &params,
-                &mut s1_l,
-                &mut s2_l,
-                &mut s1_r,
-                &mut s2_r,
-                scan_scratch,
-            );
-            if is_active {
-                let out_stride = if is_mono { 2_usize } else { 4_usize };
-                let out_base = ss_frame * out_stride;
-                store_vec4(outputs, out_base, lp_l);
-                store_vec4(outputs, out_base + 1, bp_l);
-                if !is_mono {
-                    store_vec4(outputs, out_base + 2, lp_r);
-                    store_vec4(outputs, out_base + 3, bp_r);
-                }
-                store_vec4(aux_outputs, ss_frame, Vec4::new(u_out_l, u_out_r, 0.0, 0.0));
-            }
+            project_highway_ms_entry(in_v0, in_v1, &params, is_mono)
         } else {
-            let (x_l, x_r) = if !is_active {
-                (Vec4::ZERO, Vec4::ZERO)
-            } else if stage == STRIP_LM_STAGE_L0_MS_ENTRY {
-                let u_pair = load_vec4(inputs, stem_idx * num_frames + frame_idx);
-                project_ms_entry(
-                    u_pair.x,
-                    u_pair.y,
-                    params.w_in_mid,
-                    params.w_in_side,
-                    is_mono,
+            let in_base = ss_frame * ch_stride;
+            let xl = flush_vec4(load_vec4(inputs, in_base));
+            let xr = if is_mono {
+                Vec4::ZERO
+            } else {
+                flush_vec4(load_vec4(inputs, in_base + 1))
+            };
+            (xl, xr)
+        };
+
+        let (e_l, e_r, p_l, p_r) = if is_active && has_mod {
+            let mb = ss_frame * mod_stride;
+            if is_mono {
+                (
+                    load_vec4(mod_inputs, mb),
+                    Vec4::ZERO,
+                    load_vec4(mod_inputs, mb + 1),
+                    Vec4::ZERO,
                 )
             } else {
-                let in_base = ss_frame * ch_stride;
-                let xl = flush_vec4(load_vec4(inputs, in_base));
-                let xr = if is_mono {
-                    Vec4::ZERO
-                } else {
-                    flush_vec4(load_vec4(inputs, in_base + 1))
-                };
-                (xl, xr)
-            };
+                (
+                    load_vec4(mod_inputs, mb),
+                    load_vec4(mod_inputs, mb + 1),
+                    load_vec4(mod_inputs, mb + 2),
+                    load_vec4(mod_inputs, mb + 3),
+                )
+            }
+        } else {
+            (Vec4::ZERO, Vec4::ZERO, Vec4::ZERO, Vec4::ZERO)
+        };
 
-            let (e_l, e_r, p_l, p_r) = if is_active && has_mod {
-                let mb = ss_frame * mod_stride;
-                if is_mono {
-                    (
-                        load_vec4(mod_inputs, mb),
-                        Vec4::ZERO,
-                        load_vec4(mod_inputs, mb + 1),
-                        Vec4::ZERO,
-                    )
-                } else {
-                    (
-                        load_vec4(mod_inputs, mb),
-                        load_vec4(mod_inputs, mb + 1),
-                        load_vec4(mod_inputs, mb + 2),
-                        load_vec4(mod_inputs, mb + 3),
-                    )
+        let (lp_l, bp_l, hp_l, lp_r, bp_r, hp_r) = run_ltv_tpt_tile(
+            lid,
+            valid_len,
+            is_active,
+            is_mono,
+            has_mod,
+            x_l,
+            x_r,
+            e_l,
+            e_r,
+            p_l,
+            p_r,
+            &params,
+            &mut s1_l,
+            &mut s2_l,
+            &mut s1_r,
+            &mut s2_r,
+            scan_scratch,
+        );
+
+        if is_active {
+            if stage == STRIP_LM_STAGE_L5_TERMINAL {
+                let ob = ss_frame * l5_taps_stride;
+                store_vec4(outputs, ob, lp_l);
+                store_vec4(outputs, ob + 1, bp_l);
+                store_vec4(outputs, ob + 2, hp_l);
+                if !is_mono {
+                    store_vec4(outputs, ob + 3, lp_r);
+                    store_vec4(outputs, ob + 4, bp_r);
+                    store_vec4(outputs, ob + 5, hp_r);
                 }
             } else {
-                (Vec4::ZERO, Vec4::ZERO, Vec4::ZERO, Vec4::ZERO)
-            };
-
-            let (lp_l, bp_l, hp_l, lp_r, bp_r, hp_r) = run_ltv_tpt_tile(
-                lid,
-                valid_len,
-                is_active,
-                is_mono,
-                has_mod,
-                x_l,
-                x_r,
-                e_l,
-                e_r,
-                p_l,
-                p_r,
-                &params,
-                &mut s1_l,
-                &mut s2_l,
-                &mut s1_r,
-                &mut s2_r,
-                scan_scratch,
-            );
-
-            if is_active {
-                if stage == STRIP_LM_STAGE_L4_TERMINAL {
-                    let ob = ss_frame * taps_stride;
-                    store_vec4(outputs, ob, lp_l);
-                    store_vec4(outputs, ob + 1, bp_l);
-                    store_vec4(outputs, ob + 2, hp_l);
-                    if !is_mono {
-                        store_vec4(outputs, ob + 3, lp_r);
-                        store_vec4(outputs, ob + 4, bp_r);
-                        store_vec4(outputs, ob + 5, hp_r);
-                    }
+                // Folded tone mix y_l = c_u * x + c_lp * lp + c_bp * bp, then stateless M_c.
+                let yl_l = flush_vec4(params.c_u * x_l + params.c_lp * lp_l + params.c_bp * bp_l);
+                let ob = ss_frame * ch_stride;
+                if is_mono {
+                    let ym_l = apply_mix_m_vec4(yl_l, &params.m_cols);
+                    store_vec4(outputs, ob, ym_l);
                 } else {
-                    // Folded tone mix y_l = c_u * x + c_lp * lp + c_bp * bp, then stateless M_c.
-                    let yl_l =
-                        flush_vec4(params.c_u * x_l + params.c_lp * lp_l + params.c_bp * bp_l);
-                    let ob = ss_frame * ch_stride;
-                    if is_mono {
-                        let ym_l = apply_mix_m_vec4(yl_l, &params.m_cols);
-                        store_vec4(outputs, ob, ym_l);
-                    } else {
-                        let yl_r =
-                            flush_vec4(params.c_u * x_r + params.c_lp * lp_r + params.c_bp * bp_r);
-                        let (ym_l, ym_r) =
-                            apply_mix_m_stereo(yl_l, yl_r, &params.m_cols, params.ms_couple);
-                        store_vec4(outputs, ob, ym_l);
-                        store_vec4(outputs, ob + 1, ym_r);
-                    }
+                    let yl_r =
+                        flush_vec4(params.c_u * x_r + params.c_lp * lp_r + params.c_bp * bp_r);
+                    let (ym_l, ym_r) =
+                        apply_mix_m_stereo(yl_l, yl_r, &params.m_cols, params.ms_couple);
+                    store_vec4(outputs, ob, ym_l);
+                    store_vec4(outputs, ob + 1, ym_r);
+                }
 
-                    if emit_ortho {
-                        let ab = ss_frame * taps_stride;
-                        store_vec4(aux_outputs, ab, lp_l);
-                        store_vec4(aux_outputs, ab + 1, bp_l);
-                        store_vec4(aux_outputs, ab + 2, hp_l);
-                        if !is_mono {
-                            store_vec4(aux_outputs, ab + 3, lp_r);
-                            store_vec4(aux_outputs, ab + 4, bp_r);
-                            store_vec4(aux_outputs, ab + 5, hp_r);
-                        }
+                if emit_ortho {
+                    let ab = ss_frame * ortho_taps_stride;
+                    store_vec4(aux_outputs, ab, lp_l);
+                    store_vec4(aux_outputs, ab + 1, bp_l);
+                    if !is_mono {
+                        store_vec4(aux_outputs, ab + 2, lp_r);
+                        store_vec4(aux_outputs, ab + 3, bp_r);
                     }
                 }
             }
