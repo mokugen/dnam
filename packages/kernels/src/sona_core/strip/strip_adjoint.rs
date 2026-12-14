@@ -7,20 +7,21 @@
 //! `FSQRT`, zero `libm`, and zero dynamic allocations.
 
 mod cell;
+mod tail_and_ingress;
 
 use crate::simd::{
     GpuVec4, InterleavedStereo8, KernelVec4, StereoVec8, canonicalize_zero_f32_bits,
 };
-use crate::sona_core::tpt_svf::{
-    TptSvfLtvOutAdjoint, TptSvfLtvStepContext, eval_tpt_svf_ltv_step_adjoint,
-    step_tpt_svf_ltv_folded_stereo8, step_tpt_svf_ltv_stereo8,
-};
+use crate::sona_core::tpt_svf::{step_tpt_svf_ltv_folded_stereo8, step_tpt_svf_ltv_stereo8};
 
 use super::dyn_d::step_dyn_d_stereo8;
 use super::mix_m::step_mix_m_stereo8;
 use super::runner::{StripHotStateStereo8, StripParamsV5, project_ms_strip_input_stereo8};
 use super::shape_s::{ShapeSStateStereo8, step_shape_s_stereo8};
 use cell::{CellTapeStereo8, backprop_cell_stereo8};
+use tail_and_ingress::{
+    TerminalL4TapeStereo8, backprop_ms_input_projection, backprop_terminal_l4_stereo8,
+};
 
 /// Reverse-mode sensitivities of one `1x`/`2x` `[L -> M -> D -> S] x 4 + L_4` stereo strip step.
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -167,7 +168,6 @@ pub fn eval_strip_v5_step_adjoint_stereo8(
         j2 += 1;
     }
 
-    let mut adj_w_ro_l4 = [[0.0_f32; 12]; 2];
     let mut adj_l_g_base = [[0.0_f32; 4]; 5];
     let mut adj_l_k_base = [[0.0_f32; 4]; 5];
     let mut adj_l_w_g = [[0.0_f32; 4]; 5];
@@ -182,77 +182,28 @@ pub fn eval_strip_v5_step_adjoint_stereo8(
     let mut adj_s_lin_mix = [[0.0_f32; 4]; 4];
 
     // 2. Backprop through terminal L_4 into (adj_x_l/r, adj_e_l/r).
-    let mut adj_x_l = [0.0_f32; 4];
-    let mut adj_x_r = [0.0_f32; 4];
-    let mut adj_e_l = [0.0_f32; 4];
-    let mut adj_e_r = [0.0_f32; 4];
-    let l4_g = params.l4.g_base.to_array();
-    let l4_k = params.l4.k_base.to_array();
-    let l4_wg = params.l4.w_g.to_array();
-    let l4_wp = params.l4.w_p.to_array();
-    let l4_wk = params.l4.w_k.to_array();
-    let p_l = p_carrier.left.to_array();
-    let p_r = p_carrier.right.to_array();
-    let mut lane = 0_usize;
-    while lane < 4 {
-        adj_w_ro_l4[0][lane] = adj_ro_l * lp4_l[lane];
-        adj_w_ro_l4[0][4 + lane] = adj_ro_l * bp4_l[lane];
-        adj_w_ro_l4[0][8 + lane] = adj_ro_l * hp4_l[lane];
-        adj_w_ro_l4[1][lane] = adj_ro_r * lp4_r[lane];
-        adj_w_ro_l4[1][4 + lane] = adj_ro_r * bp4_r[lane];
-        adj_w_ro_l4[1][8 + lane] = adj_ro_r * hp4_r[lane];
-
-        let out_l = TptSvfLtvOutAdjoint {
-            adj_lp: adj_ro_l * params.w_ro[0][12 + lane],
-            adj_bp: adj_ro_l * params.w_ro[0][16 + lane],
-            adj_hp: adj_ro_l * params.w_ro[0][20 + lane],
-            adj_s1_next: 0.0,
-            adj_s2_next: 0.0,
-        };
-        let ctx_l = TptSvfLtvStepContext {
-            u: x_in[4].left.to_array()[lane],
-            s1_prev: state_in.l_s1[4].left.to_array()[lane],
-            s2_prev: state_in.l_s2[4].left.to_array()[lane],
-            e_prev: e_in[4].left.to_array()[lane],
-            p_carrier: p_l[lane],
-            g_base: l4_g[lane],
-            k_base: l4_k[lane],
-            w_g: l4_wg[lane],
-            w_p: l4_wp[lane],
-            w_k: l4_wk[lane],
-        };
-        let gl = eval_tpt_svf_ltv_step_adjoint(&ctx_l, &out_l);
-
-        let out_r = TptSvfLtvOutAdjoint {
-            adj_lp: adj_ro_r * params.w_ro[1][12 + lane],
-            adj_bp: adj_ro_r * params.w_ro[1][16 + lane],
-            adj_hp: adj_ro_r * params.w_ro[1][20 + lane],
-            adj_s1_next: 0.0,
-            adj_s2_next: 0.0,
-        };
-        let ctx_r = TptSvfLtvStepContext {
-            u: x_in[4].right.to_array()[lane],
-            s1_prev: state_in.l_s1[4].right.to_array()[lane],
-            s2_prev: state_in.l_s2[4].right.to_array()[lane],
-            e_prev: e_in[4].right.to_array()[lane],
-            p_carrier: p_r[lane],
-            g_base: l4_g[lane],
-            k_base: l4_k[lane],
-            w_g: l4_wg[lane],
-            w_p: l4_wp[lane],
-            w_k: l4_wk[lane],
-        };
-        let gr = eval_tpt_svf_ltv_step_adjoint(&ctx_r, &out_r);
-
-        adj_x_l[lane] = gl.adj_u;
-        adj_x_r[lane] = gr.adj_u;
-        adj_e_l[lane] = gl.adj_e_prev;
-        adj_e_r[lane] = gr.adj_e_prev;
-        adj_l_g_base[4][lane] = gl.adj_g_base + gr.adj_g_base;
-        adj_l_k_base[4][lane] = gl.adj_k_base + gr.adj_k_base;
-        adj_l_w_g[4][lane] = gl.adj_w_g + gr.adj_w_g;
-        lane += 1;
-    }
+    let tail_pb = backprop_terminal_l4_stereo8(
+        &TerminalL4TapeStereo8 {
+            x_in: x_in[4],
+            e_in: e_in[4],
+            l_s1_prev: state_in.l_s1[4],
+            l_s2_prev: state_in.l_s2[4],
+            p_carrier,
+            l4_out,
+        },
+        &params.l4,
+        &params.w_ro,
+        adj_ro_l,
+        adj_ro_r,
+    );
+    let mut adj_x_l = tail_pb.adj_x_l;
+    let mut adj_x_r = tail_pb.adj_x_r;
+    let mut adj_e_l = tail_pb.adj_e_l;
+    let mut adj_e_r = tail_pb.adj_e_r;
+    let adj_w_ro_l4 = tail_pb.adj_w_ro_l4;
+    adj_l_g_base[4] = tail_pb.adj_g_base;
+    adj_l_k_base[4] = tail_pb.adj_k_base;
+    adj_l_w_g[4] = tail_pb.adj_w_g;
 
     // 3. Reverse through cells c = 3, 2, 1, 0: S_c -> D_c -> M_c -> L_c.
     let mut rev_c = 0_usize;
@@ -305,25 +256,8 @@ pub fn eval_strip_v5_step_adjoint_stereo8(
     }
 
     // 4. Backprop through Mid/Side input projection into (u_lr, w_in_mid, w_in_side).
-    let u_l = canonicalize_zero_f32_bits(u_lr[0]);
-    let u_r = canonicalize_zero_f32_bits(u_lr[1]);
-    let u_mid = 0.5 * (u_l + u_r);
-    let u_side = 0.5 * (u_l - u_r);
-    let wm = params.w_in_mid.to_array();
-    let ws = params.w_in_side.to_array();
-    let mut adj_w_in_mid = [0.0_f32; 4];
-    let mut adj_w_in_side = [0.0_f32; 4];
-    let mut adj_umid = 0.0_f32;
-    let mut adj_uside = 0.0_f32;
-    let mut l = 0_usize;
-    while l < 4 {
-        adj_w_in_mid[l] = (adj_x_l[l] + adj_x_r[l]) * u_mid;
-        adj_w_in_side[l] = (adj_x_l[l] - adj_x_r[l]) * u_side;
-        adj_umid += (adj_x_l[l] + adj_x_r[l]) * wm[l];
-        adj_uside += (adj_x_l[l] - adj_x_r[l]) * ws[l];
-        l += 1;
-    }
-    let adj_u_lr = [0.5 * (adj_umid + adj_uside), 0.5 * (adj_umid - adj_uside)];
+    let (adj_u_lr, adj_w_in_mid, adj_w_in_side) =
+        backprop_ms_input_projection(u_lr, params.w_in_mid, params.w_in_side, adj_x_l, adj_x_r);
 
     StripV5StepGrads {
         adj_u_lr,
