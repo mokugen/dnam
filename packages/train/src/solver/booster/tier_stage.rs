@@ -12,7 +12,7 @@ use crate::error::TrainError;
 use crate::perceptual::uatt::{UattEvaluator, UattTierSummary, is_uatt_pair_monotone};
 use crate::runner::parallel::{ParallelRunnerConfig, deterministic_map_ordered};
 use crate::solver::eval::{LowerTierStripCache, SonaV5EvalConfig, eval_v5_model_forward_cached};
-use crate::solver::model::{SonaV5ModelF64, StereoTrainingPairs, StripDStageF64};
+use crate::solver::model::{SonaV5ModelF64, SparseErTapF64, StereoTrainingPairs, StripDStageF64};
 use crate::solver::varpro::{PreweightedVarProContext, VarProConfig, tier_basis_dim};
 
 use super::params::TierParamMask;
@@ -21,7 +21,8 @@ use super::seeding::{
     seed_strip_at_erb_peak, solve_dual_mode_varpro_readout, solve_master4x_varpro_readout,
 };
 use super::wire_snap::{
-    enforce_lower_tier_lock, snap_tier_to_exact_wire, tier_new_strip_range, zero_init_additive_tier,
+    enforce_lower_tier_lock, prepare_unfrozen_additive_t_reflections, snap_tier_to_exact_wire,
+    tier_new_strip_range, zero_init_additive_tier,
 };
 use reduced_opt::{refresh_closed_form_readouts, run_reduced_manifold_candidate_opt};
 
@@ -37,6 +38,7 @@ pub(super) struct TierCandidateCtx<'a> {
     pub target_r: &'a [f64],
     pub eval_cfg: SonaV5EvalConfig,
     pub uatt_master: Option<&'a UattEvaluator>,
+    pub er_pool: &'a [SparseErTapF64],
     pub warmup: usize,
     pub is_stereo: bool,
     pub opt_acoustic: bool,
@@ -293,6 +295,9 @@ pub(super) fn run_incremental_tier_stage(
 
     let results = deterministic_map_ordered(k_cand, parallel_cfg, |c_idx| {
         let mut cand = zero_fallback.clone();
+        if ctx.opt_acoustic {
+            prepare_unfrozen_additive_t_reflections(&mut cand, tier, ctx.er_pool);
+        }
         for (local_i, s) in new_strips.clone().enumerate() {
             let peak_fc = peaks[(c_idx + local_i) % peaks.len()];
             seed_strip_at_erb_peak(

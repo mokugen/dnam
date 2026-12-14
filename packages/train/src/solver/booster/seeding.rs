@@ -29,7 +29,8 @@ use crate::solver::eval::hb31::{CORE_PDC_BYPASS_1X, CORE_PDC_LIVE_2X};
 use crate::solver::eval::{SonaV5EvalConfig, eval_v5_model_forward};
 use crate::solver::model::{SonaV5ModelF64, SonaV5StripF64, StereoTrainingPairs};
 use crate::solver::vector_fit::{
-    ErbSpectrum2048, ErbVectorFitResult, hz_to_erb, project_coupled_modal_into_strip_l45,
+    ErbSpectrum2048, ErbVectorFitResult, WienerHammersteinSplitInput, WienerHammersteinSplitResult,
+    factorize_wiener_hammerstein_spectra, hz_to_erb, project_coupled_modal_into_strip_l45,
 };
 
 use super::wire_snap::{set_strip_unity_passthrough, snap_tier_to_exact_wire};
@@ -521,64 +522,113 @@ pub(super) fn compensate_spec_for_unity_core_response(
     Ok(out)
 }
 
+/// Inputs forwarded to [`seed_pass1_acoustic_spectrum_and_model`].
+pub(super) struct Pass1AcousticSeedInput<'a> {
+    pub precomputed_bla_spec: Option<&'a ErbSpectrum2048>,
+    pub anchor_bla_spectra: &'a [ErbSpectrum2048],
+    pub allow_unexcited_wh_split: bool,
+    pub full: StereoTrainingPairs<'a>,
+    pub aligned: StereoTrainingPairs<'a>,
+    pub vf_lite_cfg: &'a crate::solver::vector_fit::ErbVectorFitConfig,
+}
+
 /// Runs Pass-1 `< 5 ms` ERB Vector Fitting (either from a precomputed `ErbSpectrum2048` or from
-/// PDC-aligned `aligned` audio), compensating `H_BLA` for unity-passthrough `Strip 0`
-/// (`HB31_LIVE`/`DECIM47_LIVE` + `ADAA1` linear bypass + `fp16` `W_ro`) response before projecting
-/// `[L_4 -> M_4 -> L_5]` + `[16, 32, 48, 64]` `1x` `T` reflections.
+/// PDC-aligned `aligned` audio), factorizing pre-clip `H_BLA / H_post` vs. post-clip `H_post`
+/// spectra via [`factorize_wiener_hammerstein_spectra`] and compensating `H_post` for
+/// unity-passthrough `Strip 0` (`HB31_LIVE`/`DECIM47_LIVE` + `ADAA1` linear bypass + `fp16`
+/// `W_ro`) response before projecting `[L_4 -> M_4 -> L_5]` + `[16, 32, 48, 64]` `1x` `T`
+/// reflections (`ADR-0030`, `REQ-1.6`).
 pub(super) fn seed_pass1_acoustic_spectrum_and_model(
     model: &mut SonaV5ModelF64,
-    precomputed_bla_spec: Option<&ErbSpectrum2048>,
-    full: StereoTrainingPairs<'_>,
-    aligned: StereoTrainingPairs<'_>,
-    vf_lite_cfg: &crate::solver::vector_fit::ErbVectorFitConfig,
-) -> Result<(ErbSpectrum2048, ErbVectorFitResult), TrainError> {
+    inp: &Pass1AcousticSeedInput<'_>,
+) -> Result<
+    (
+        ErbSpectrum2048,
+        ErbVectorFitResult,
+        WienerHammersteinSplitResult,
+    ),
+    TrainError,
+> {
     let sr = model.sample_rate_hz;
     let os = model.oversample_factor;
     let flags = model.header_flags;
-    if let Some(pre_spec) = precomputed_bla_spec {
-        let comp_spec = compensate_spec_for_unity_core_response(pre_spec, sr, os, flags)?;
-        let fit = crate::solver::vector_fit::fit_acoustic_erb_vector_fit(&comp_spec, vf_lite_cfg)?;
+    if let Some(pre_spec) = inp.precomputed_bla_spec {
+        let wh = factorize_wiener_hammerstein_spectra(&WienerHammersteinSplitInput {
+            star_bla_spec: pre_spec,
+            aligned_audio: inp.allow_unexcited_wh_split.then_some(inp.aligned),
+            bla_framing: inp.vf_lite_cfg.bla_framing.as_ref(),
+            anchor_bla_spectra: inp.anchor_bla_spectra,
+        })?;
+        let target_post = if wh.split_active {
+            &wh.post_spec
+        } else {
+            pre_spec
+        };
+        let comp_spec = compensate_spec_for_unity_core_response(target_post, sr, os, flags)?;
+        let fit =
+            crate::solver::vector_fit::fit_acoustic_erb_vector_fit(&comp_spec, inp.vf_lite_cfg)?;
         if fit.modal_valid {
             apply_post_modal_fit_to_model(model, &fit);
-            Ok((comp_spec, fit))
+            Ok((comp_spec, fit, wh))
         } else {
-            Ok((pre_spec.clone(), fit))
+            Ok((target_post.clone(), fit, wh))
         }
     } else {
         let raw_spec = crate::solver::vector_fit::estimate_erb_bla_spectrum_with_framing(
-            aligned.in_l,
-            aligned.in_r,
-            aligned.target_l,
-            aligned.target_r,
+            inp.aligned.in_l,
+            inp.aligned.in_r,
+            inp.aligned.target_l,
+            inp.aligned.target_r,
             sr,
             crate::solver::vector_fit::NUM_ERB_VF_BINS,
-            vf_lite_cfg.bla_framing.as_ref(),
+            inp.vf_lite_cfg.bla_framing.as_ref(),
         )?;
+        let wh = factorize_wiener_hammerstein_spectra(&WienerHammersteinSplitInput {
+            star_bla_spec: &raw_spec,
+            aligned_audio: inp.allow_unexcited_wh_split.then_some(inp.aligned),
+            bla_framing: inp.vf_lite_cfg.bla_framing.as_ref(),
+            anchor_bla_spectra: inp.anchor_bla_spectra,
+        })?;
+        if wh.split_active {
+            let comp_spec = compensate_spec_for_unity_core_response(&wh.post_spec, sr, os, flags)?;
+            let fit_comp = crate::solver::vector_fit::fit_acoustic_erb_vector_fit_with_audio(
+                &comp_spec,
+                Some(inp.aligned.in_l),
+                Some(inp.aligned.target_l),
+                inp.vf_lite_cfg,
+            )?;
+            if fit_comp.modal_valid {
+                apply_post_modal_fit_to_model(model, &fit_comp);
+                return Ok((comp_spec, fit_comp, wh));
+            }
+            return Ok((wh.post_spec.clone(), fit_comp, wh));
+        }
+
         let mut fit = crate::solver::vector_fit::seed_v5_acoustic_and_temporal_from_audio(
             model,
-            full.in_l,
-            full.in_r,
-            full.target_l,
-            full.target_r,
-            vf_lite_cfg,
+            inp.full.in_l,
+            inp.full.in_r,
+            inp.full.target_l,
+            inp.full.target_r,
+            inp.vf_lite_cfg,
         )?;
         if fit.modal_valid {
             let comp_spec = compensate_spec_for_unity_core_response(&raw_spec, sr, os, flags)?;
             let mut fit_comp = crate::solver::vector_fit::fit_acoustic_erb_vector_fit_with_audio(
                 &comp_spec,
-                Some(aligned.in_l),
-                Some(aligned.target_l),
-                vf_lite_cfg,
+                Some(inp.aligned.in_l),
+                Some(inp.aligned.target_l),
+                inp.vf_lite_cfg,
             )?;
             if fit_comp.modal_valid {
                 fit_comp.op_t_delay_seeds_48k = fit.op_t_delay_seeds_48k;
                 fit_comp.ssm_lfo_seed = fit.ssm_lfo_seed;
                 apply_post_modal_fit_to_model(model, &fit_comp);
                 fit = fit_comp;
-                return Ok((comp_spec, fit));
+                return Ok((comp_spec, fit, wh));
             }
         }
-        Ok((raw_spec, fit))
+        Ok((raw_spec, fit, wh))
     }
 }
 

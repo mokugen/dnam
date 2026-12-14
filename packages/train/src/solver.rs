@@ -18,11 +18,11 @@ pub use booster::{
     STAGGERED_D_DEFAULT_KNEE, STAGGERED_D_DEFAULT_L_SCALE, STAGGERED_D_DEFAULT_THETA_LIN,
     STAGGERED_D_TAU_INV_HZ, STAGGERED_D_TAU_SECONDS, TierParamMask, decode_contractive_m4,
     encode_contractive_m4, enforce_lower_tier_lock, find_top_erb_residual_peaks, pack_tier_grads,
-    pack_tier_params, pullback_contractive_m4, run_constructive_strip_booster,
-    seed_staggered_dynamic_stage, seed_strip_staggered_m_and_d, set_strip_unity_passthrough,
-    set_strip_unity_passthrough_with_gain, snap_tier_to_exact_wire, spectral_norm_4x4,
-    tier_new_er_range, tier_new_strip_range, tier_new_t_refl_range, unpack_tier_params,
-    zero_init_additive_tier,
+    pack_tier_params, prepare_unfrozen_additive_t_reflections, pullback_contractive_m4,
+    run_constructive_strip_booster, seed_staggered_dynamic_stage, seed_strip_staggered_m_and_d,
+    set_strip_unity_passthrough, set_strip_unity_passthrough_with_gain, snap_tier_to_exact_wire,
+    spectral_norm_4x4, tier_new_er_range, tier_new_strip_range, tier_new_t_refl_range,
+    tier_new_transport_quad_range, unpack_tier_params, zero_init_additive_tier,
 };
 pub use eval::{
     CORE_PDC_BYPASS_1X, CORE_PDC_LIVE_2X, D0FrontGradsF64, D0FrontParamsF64, D0FrontStateF64,
@@ -102,10 +102,11 @@ pub use varpro::{
 pub use vector_fit::{
     BlaStimulusFraming, CoupledModalBiquadF64, ERB_VF_MAX_HZ, ERB_VF_MIN_HZ, ErbSpectrum2048,
     ErbVectorFitConfig, ErbVectorFitResult, NUM_ERB_VF_BINS, RelocatedModalPole,
-    T_REFL_VF_MAX_DELAY_48K, build_erb_frequency_grid, estimate_erb_bla_spectrum,
-    estimate_erb_bla_spectrum_with_framing, eval_coupled_modal_at_freqs,
-    eval_post_modal_and_refl_at_bins, eval_sparse_er_at_freqs, extract_sparse_er_candidates,
+    T_REFL_VF_MAX_DELAY_48K, WienerHammersteinSplitInput, WienerHammersteinSplitResult,
+    build_erb_frequency_grid, estimate_erb_bla_spectrum, estimate_erb_bla_spectrum_with_framing,
+    eval_coupled_modal_at_freqs, eval_post_modal_and_refl_at_bins, eval_sparse_er_at_freqs,
+    extract_sparse_er_candidates, factorize_wiener_hammerstein_spectra,
     fit_acoustic_erb_vector_fit, hz_to_erb, project_coupled_modal_into_strip_l45,
-    real_matrix_eigenvalues, relocate_poles_vector_fitting,
-    seed_v5_acoustic_and_temporal_from_audio,
+    real_matrix_eigenvalues, relocate_poles_vector_fitting, seed_strip_l0_from_pre_spectrum,
+    seed_strip_two_stage_pre_cascade, seed_v5_acoustic_and_temporal_from_audio,
 };

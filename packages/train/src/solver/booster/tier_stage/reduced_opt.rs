@@ -486,6 +486,7 @@ mod tests {
             target_r: &target,
             eval_cfg,
             uatt_master: None,
+            er_pool: &[],
             warmup: 32,
             is_stereo: false,
             opt_acoustic: true,

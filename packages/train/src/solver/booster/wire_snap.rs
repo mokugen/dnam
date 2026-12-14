@@ -46,6 +46,42 @@ pub const fn tier_new_er_range(tier: Tier) -> core::ops::Range<usize> {
     tier_new_t_refl_range(tier)
 }
 
+/// Returns the newly unlocked `Op-T` transport quad range for `tier` (`0..1`, `1..2`, `2..3`, `3..4`).
+#[inline]
+#[must_use]
+pub const fn tier_new_transport_quad_range(tier: Tier) -> core::ops::Range<usize> {
+    match tier {
+        Tier::Lite => 0..1,
+        Tier::Full => 1..2,
+        Tier::Pro => 2..3,
+        Tier::Ultra => 3..4,
+    }
+}
+
+/// Seeds newly unlocked `[16, 32, 48, 64]` `1x` `T` reflection delays and damping poles from
+/// `er_pool` with `gain_l = gain_r = 0.0` so step 0 preserves exact `0-ULP` output parity while
+/// keeping `T_refl` gradients and closed-form ER gain projections live during active tier `t`
+/// optimization (`ADR-0030`).
+pub fn prepare_unfrozen_additive_t_reflections(
+    model: &mut SonaV5ModelF64,
+    tier: Tier,
+    er_pool: &[SparseErTapF64],
+) {
+    for r_idx in tier_new_t_refl_range(tier) {
+        if model.t_reflections[r_idx].delay_samples_48k <= 0.0
+            && let Some(src) = er_pool.get(r_idx)
+            && src.delay_samples_48k > 0.0
+        {
+            model.t_reflections[r_idx] = SparseErTapF64 {
+                delay_samples_48k: src.delay_samples_48k,
+                gain_l: 0.0,
+                gain_r: 0.0,
+                damp_log2_fc_hz: src.damp_log2_fc_hz,
+            };
+        }
+    }
+}
+
 /// Configures `strip` as a pure linear unity pass-through (`y_strip = gain_lr * u_core` through
 /// `L_5`'s exact `y_lp + k * y_bp + y_hp == u` identity across all 4 log-spaced lanes), keeping
 /// non-degenerate SVF center frequencies (`[220, 720, 2100, 5600] Hz`) across `L_0..L_5` so

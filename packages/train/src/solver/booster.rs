@@ -8,6 +8,7 @@ mod cert_gate;
 mod params;
 mod seeding;
 mod tier_stage;
+mod tpq_handoff;
 mod wire_snap;
 
 use dnam_kernels::OS_RATE_THRESH_192K_352K8_HZ;
@@ -21,7 +22,7 @@ use crate::error::TrainError;
 use crate::perceptual::loss::build_dry_guide_signal;
 use crate::perceptual::uatt::{UattEvaluator, UattTierSummary, check_uatt_adjacent_monotone};
 use crate::runner::TrainRunner;
-use crate::runner::parallel::{ParallelRunnerConfig, deterministic_map_ordered};
+use crate::runner::parallel::ParallelRunnerConfig;
 use crate::solver::eval::{
     CORE_PDC_BYPASS_1X, CORE_PDC_LIVE_2X, LowerTierStripCache, SonaV5EvalConfig,
     eval_v5_model_forward, eval_v5_model_forward_cached,
@@ -34,7 +35,9 @@ use crate::solver::stat::{BlockTriangularStatPayload, contract_v5_stat_from_basi
 use crate::solver::varpro::{
     SonaV5BasisMatrix, extract_v5_basis_matrix_1x, filter_basis_by_t_reflections,
 };
-use crate::solver::vector_fit::{BlaStimulusFraming, ErbSpectrum2048, ErbVectorFitConfig};
+use crate::solver::vector_fit::{
+    BlaStimulusFraming, ErbSpectrum2048, ErbVectorFitConfig, WienerHammersteinSplitResult,
+};
 
 use cert_gate::{
     AcousticTierSelectionCtx, FullCoresetCertGate, select_monotone_acoustic_tier_candidate,
@@ -51,17 +54,21 @@ pub use seeding::{
     find_top_erb_residual_peaks, seed_staggered_dynamic_stage, seed_strip_staggered_m_and_d,
 };
 pub use wire_snap::{
-    enforce_lower_tier_lock, set_strip_unity_passthrough, set_strip_unity_passthrough_with_gain,
-    snap_tier_to_exact_wire, tier_new_er_range, tier_new_strip_range, tier_new_t_refl_range,
+    enforce_lower_tier_lock, prepare_unfrozen_additive_t_reflections, set_strip_unity_passthrough,
+    set_strip_unity_passthrough_with_gain, snap_tier_to_exact_wire, tier_new_er_range,
+    tier_new_strip_range, tier_new_t_refl_range, tier_new_transport_quad_range,
     zero_init_additive_tier,
 };
 
 use seeding::{
-    apply_post_modal_fit_to_model, eval_master4x_aligned_uatt, seed_broadband_modulatable_strip,
-    seed_linear_svf_strip_from_spectrum, seed_pass1_acoustic_spectrum_and_model,
-    seed_strip_at_erb_peak,
+    Pass1AcousticSeedInput, apply_post_modal_fit_to_model, eval_master4x_aligned_uatt,
+    seed_pass1_acoustic_spectrum_and_model,
 };
-use tier_stage::{TierCandidateCtx, optimize_single_tier_candidate, run_incremental_tier_stage};
+use tier_stage::{TierCandidateCtx, run_incremental_tier_stage};
+use tpq_handoff::{
+    LiteCandidatePoolInput, apply_and_refine_initial_physics_seed,
+    fit_deconvolved_post_modal_over_active_tpq, run_lite_candidate_pool,
+};
 
 /// Maximum locked `Arena 0` `Phi_0` `f32` feature-cache footprint (`12 MiB` budget per `ADR-0030`).
 pub const MAX_LOCKED_PHI0_CACHE_BYTES: usize = 12 * 1024 * 1024;
@@ -105,6 +112,12 @@ pub struct ConstructiveBoosterConfig {
     /// Optional precomputed Pass-1 [`ErbSpectrum2048`] evaluated over a full settled periodic
     /// regime (e.g. `16,384`-sample `Regime 1`) when `dry`/`target` use a shorter training window.
     pub precomputed_bla_spec: Option<ErbSpectrum2048>,
+    /// Off-center stationary anchor-stem `H_BLA` spectra (`K_anchor` when `P >= 1`) used for
+    /// cross-stem knob-invariant post-clip `[L_4 -> M_4 -> L_5]` extraction.
+    pub anchor_bla_spectra: Vec<ErbSpectrum2048>,
+    /// Optional Stage A `{T, P, Q}` physics seed model (`pooled_p`, `pooled_q`, `temporal_route`,
+    /// `transport_quads`) handed off for coordinate refinement and boosting.
+    pub initial_physics_seed: Option<Box<SonaV5ModelF64>>,
     /// Compiled `ControlClampDescriptorWire` descriptors (`P` parametric controls).
     /// When non-empty (`P > 0`), `StarCenter`-only pure-LTI strip-lock shortcuts are disabled
     /// so `Arena 0..3` preserve active nonlinear/SVF strip basis capacity for `Stage C` `GRA(u)`.
@@ -133,6 +146,8 @@ impl Default for ConstructiveBoosterConfig {
             parallel: ParallelRunnerConfig::default(),
             bla_framing: None,
             precomputed_bla_spec: None,
+            anchor_bla_spectra: Vec::new(),
+            initial_physics_seed: None,
             controls: Vec::new(),
             cert_coreset_audio: None,
         }
@@ -219,16 +234,41 @@ pub fn run_constructive_strip_booster(
         0
     };
 
+    // Pass-0: Apply optional Stage A `{T, P, Q}` physics seed and refine pooled coordinates.
+    let full_pairs = StereoTrainingPairs {
+        in_l: dl,
+        in_r: dr,
+        target_l: tl,
+        target_r: tr,
+    };
+    let tpq_handoff = apply_and_refine_initial_physics_seed(&mut model, full_pairs, cfg)?;
+
     // Pass-1: < 5 ms ERB Vector Fitting acoustic seed into Strip 0 post-S_3 `[L_4 -> M_4 -> L_5]`
     // (`8` coupled modal biquads + algebraic `g0_lr` `HP_5` direct tap) and Arena 0 `1x` `T`
-    // reflections (`0..16`), keeping up to `64` detected reflections in `er_pool` for incremental
-    // `Full` (`16..32`), `Pro` (`32..48`), and `Ultra` (`48..64`) unlocks.
+    // reflections (`0..16`), with Wiener-Hammerstein pre-clip (`L_0..L_1` `H_BLA / H_post`) vs.
+    // post-clip (`H_post`) factorization and up to `64` reflections in `er_pool`.
     let mut acoustic_spec: Option<ErbSpectrum2048> = None;
+    let mut wh_split: Option<WienerHammersteinSplitResult> = None;
     let mut er_pool: Vec<SparseErTapF64> = Vec::new();
     let mut pass1_fit_opt = None;
     let mut pass1_modal_valid = false;
     let mut pass1_is_pure_lti = false;
-    if cfg.run_erb_vector_fit {
+    if cfg.run_erb_vector_fit && tpq_handoff.has_active_tpq {
+        let deconv = fit_deconvolved_post_modal_over_active_tpq(
+            &mut model,
+            &tpq_handoff,
+            full_pairs,
+            cfg,
+            &uatt_eval,
+        )?;
+        acoustic_spec = deconv.acoustic_spec;
+        er_pool = deconv.er_pool;
+        pass1_fit_opt = deconv.fit_opt;
+        pass1_modal_valid = deconv.modal_valid;
+        for t in [Tier::Full, Tier::Pro, Tier::Ultra] {
+            zero_init_additive_tier(&mut model, t);
+        }
+    } else if cfg.run_erb_vector_fit {
         let m_core = if cfg.oversample_factor >= 2
             && (cfg.sample_rate_hz as f32) <= OS_RATE_THRESH_192K_352K8_HZ
         {
@@ -260,22 +300,21 @@ pub fn run_constructive_strip_booster(
             bla_framing: cfg.bla_framing.clone(),
             ..ErbVectorFitConfig::default()
         };
-        let (spec, fit_lite) = seed_pass1_acoustic_spectrum_and_model(
+        let (spec, fit_lite, wh_res) = seed_pass1_acoustic_spectrum_and_model(
             &mut model,
-            cfg.precomputed_bla_spec.as_ref(),
-            StereoTrainingPairs {
-                in_l: dl,
-                in_r: dr,
-                target_l: tl,
-                target_r: tr,
+            &Pass1AcousticSeedInput {
+                precomputed_bla_spec: cfg.precomputed_bla_spec.as_ref(),
+                anchor_bla_spectra: &cfg.anchor_bla_spectra,
+                allow_unexcited_wh_split: !tpq_handoff.suppress_unexcited_wh_split,
+                full: full_pairs,
+                aligned: StereoTrainingPairs {
+                    in_l: dl_ac,
+                    in_r: dr_ac,
+                    target_l: tl_ac,
+                    target_r: tr_ac,
+                },
+                vf_lite_cfg: &vf_lite_cfg,
             },
-            StereoTrainingPairs {
-                in_l: dl_ac,
-                in_r: dr_ac,
-                target_l: tl_ac,
-                target_r: tr_ac,
-            },
-            &vf_lite_cfg,
         )?;
         pass1_modal_valid = fit_lite.modal_valid;
         er_pool = fit_lite.er_pool.clone();
@@ -284,10 +323,10 @@ pub fn run_constructive_strip_booster(
             zero_init_additive_tier(&mut model, t);
         }
 
-        // Verify pure-LTI time-domain purity on fixed zero-control (`P == 0`) targets without
-        // contaminating Arena 0 with higher-tier modes. Parametric (`P > 0`) targets retain
-        // nonlinear Strip 0..7 modulation capacity.
-        if model.controls.is_empty() && pass1_modal_valid {
+        // Verify pure-LTI time-domain purity on fixed zero-control (`P == 0`) targets when WH
+        // split is inactive. Parametric (`P > 0`) and pre/post-factorized nonlinear targets retain
+        // full Strip 0..7 nonlinear and modulation capacity.
+        if model.controls.is_empty() && !wh_res.split_active && pass1_modal_valid {
             let mut seq_probe = model.clone();
             snap_tier_to_exact_wire(&mut seq_probe, Tier::Lite)?;
             let eval_l_cfg = SonaV5EvalConfig {
@@ -301,6 +340,7 @@ pub fn run_constructive_strip_booster(
             pass1_is_pure_lti = sum_l.domains.phase_lock_db <= -30.0;
         }
         acoustic_spec = Some(spec);
+        wh_split = Some(wh_res);
     }
 
     let pass1_lite_acoustic = model.clone();
@@ -343,85 +383,37 @@ pub fn run_constructive_strip_booster(
             target_r: tr,
             eval_cfg: eval_lite_cfg,
             uatt_master: uatt_master.as_ref(),
+            er_pool: &er_pool,
             warmup: cfg.warmup_frames,
             is_stereo: cfg.is_stereo,
-            opt_acoustic: cfg.run_erb_vector_fit && pass1_modal_valid,
+            opt_acoustic: cfg.run_erb_vector_fit
+                && pass1_modal_valid
+                && !tpq_handoff.has_active_op_t,
             lbfgs_steps: cfg.lite_lbfgs_steps,
             ste_polish_steps: cfg.ste_polish_steps,
             ridge_rel: cfg.ridge_rel,
             mean_gamma_phase_sq: cfg.mean_gamma_phase_sq,
         };
-        let k_lite = cfg.candidates_per_tier.clamp(1, 4);
         let zero_direct_tap = cfg.run_erb_vector_fit && !pass1_modal_valid;
-        let add_unseeded_post_cand = !zero_direct_tap && cfg.run_erb_vector_fit;
-        let add_broadband_mod_cand =
-            !model.controls.is_empty() && !zero_direct_tap && cfg.run_erb_vector_fit;
-        let broadband_mod_idx = k_lite + usize::from(add_unseeded_post_cand);
-        let total_lite =
-            k_lite + usize::from(add_unseeded_post_cand) + usize::from(add_broadband_mod_cand);
-        let pass1_l4 = model.strips[0].stages_l[4];
-        let pass1_m4 = model.strips[0].stages_m[4];
-        let pass1_l5 = model.strips[0].stages_l[5];
-        let pass1_b_modal = model.strips[0].post_s3_b_modal;
-        let lite_results = deterministic_map_ordered(total_lite, cfg.parallel, |c_idx| {
-            let mut lite_seed = model.clone();
-            let mut cand_ctx = lite_ctx;
-            if zero_direct_tap
-                && c_idx < 2
-                && let Some(spec) = acoustic_spec.as_ref()
-            {
-                seed_linear_svf_strip_from_spectrum(
-                    &mut lite_seed.strips[0],
-                    spec,
-                    c_idx,
-                    cfg.sample_rate_hz,
-                );
-            } else if add_unseeded_post_cand && c_idx == k_lite {
-                lite_seed.t_reflections.fill(Default::default());
-                cand_ctx.opt_acoustic = false;
-                seed_strip_at_erb_peak(
-                    &mut lite_seed.strips[0],
-                    lite_peaks[1 % lite_peaks.len()],
-                    1,
-                    cfg.sample_rate_hz,
-                    false,
-                );
-            } else if add_broadband_mod_cand && c_idx == broadband_mod_idx {
-                seed_broadband_modulatable_strip(&mut lite_seed.strips[0], cfg.sample_rate_hz);
-                if pass1_modal_valid {
-                    lite_seed.strips[0].stages_l[4] = pass1_l4;
-                    lite_seed.strips[0].stages_m[4] = pass1_m4;
-                    lite_seed.strips[0].stages_l[5] = pass1_l5;
-                    lite_seed.strips[0].post_s3_b_modal = pass1_b_modal;
-                }
-            } else {
-                seed_strip_at_erb_peak(
-                    &mut lite_seed.strips[0],
-                    lite_peaks[c_idx % lite_peaks.len()],
-                    c_idx,
-                    cfg.sample_rate_hz,
-                    false,
-                );
-                if pass1_modal_valid {
-                    lite_seed.strips[0].stages_l[4] = pass1_l4;
-                    lite_seed.strips[0].stages_m[4] = pass1_m4;
-                    lite_seed.strips[0].stages_l[5] = pass1_l5;
-                    lite_seed.strips[0].post_s3_b_modal = pass1_b_modal;
-                }
-            }
-            optimize_single_tier_candidate(lite_seed, &cand_ctx, &uatt_eval, None, None)
+        let (mut best_m, mut best_s) = run_lite_candidate_pool(&LiteCandidatePoolInput {
+            base_model: &model,
+            lite_ctx: &lite_ctx,
+            lite_peaks: &lite_peaks,
+            acoustic_spec: acoustic_spec.as_ref(),
+            wh_split: wh_split.as_ref(),
+            tpq: &tpq_handoff,
+            pass1_modal_valid,
+            zero_direct_tap,
+            cfg,
+            uatt_eval: &uatt_eval,
         })?;
-        let mut lite_iter = lite_results.into_iter();
-        let (mut best_m, mut best_s) = lite_iter.next().expect("k_lite >= 1");
-        for (m, s) in lite_iter {
-            if s.composite_score(cfg.is_stereo, false)
-                < best_s.composite_score(cfg.is_stereo, false)
-            {
-                best_m = m;
-                best_s = s;
-            }
-        }
-        if model.controls.is_empty() && cfg.run_erb_vector_fit && pass1_modal_valid {
+        let wh_is_active = wh_split.as_ref().is_some_and(|w| w.split_active);
+        if model.controls.is_empty()
+            && !tpq_handoff.has_active_tpq
+            && !wh_is_active
+            && cfg.run_erb_vector_fit
+            && pass1_modal_valid
+        {
             let mut ac_lite = pass1_lite_acoustic;
             if let Some(ref fit) = pass1_fit_opt {
                 apply_post_modal_fit_to_model(&mut ac_lite, fit);
@@ -493,9 +485,14 @@ pub fn run_constructive_strip_booster(
             target_r: tr,
             eval_cfg: eval_tier_cfg,
             uatt_master: uatt_master.as_ref(),
+            er_pool: &er_pool,
             warmup: cfg.warmup_frames,
             is_stereo: cfg.is_stereo,
-            opt_acoustic: false,
+            opt_acoustic: !pass1_is_pure_lti
+                && cfg.run_erb_vector_fit
+                && pass1_modal_valid
+                && !tpq_handoff.has_active_op_t
+                && !er_pool.is_empty(),
             lbfgs_steps: cfg.tier_lbfgs_steps,
             ste_polish_steps: cfg.ste_polish_steps,
             ridge_rel: cfg.ridge_rel,

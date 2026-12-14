@@ -9,6 +9,7 @@ pub mod erb_grid;
 pub mod kautz_map;
 mod metrics;
 pub mod sk_solver;
+pub mod wh_split;
 
 use dnam_vm::bin::STRIP_POST_S3_MODAL_BIQUADS;
 
@@ -40,6 +41,11 @@ pub(crate) use kautz_map::{
     solve_sparse_er_gains_erb,
 };
 pub use sk_solver::{RelocatedModalPole, real_matrix_eigenvalues, relocate_poles_vector_fitting};
+pub use wh_split::{
+    WienerHammersteinSplitInput, WienerHammersteinSplitResult,
+    factorize_wiener_hammerstein_spectra, seed_strip_l0_from_pre_spectrum,
+    seed_strip_two_stage_pre_cascade,
+};
 
 /// Configuration for `< 5 ms` `2,048`-bin ERB post-strip modal + `1x` `T` reflection Vector Fitting.
 #[derive(Clone, Debug)]
