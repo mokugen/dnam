@@ -79,10 +79,8 @@ impl<'a, B: EngineBackend> DnamEngine<'a, B> {
             vm_in_raw
         };
         let (vm_l, vm_r) = self.vm.step_frame(vm_in[0], vm_in[1]).unwrap_or((0.0, 0.0));
-        let (vm_core_lr, vm_wet_lr) = self.vm.last_wdw_partition();
-        let [send_l, port1_send_r_or_dry, main_raw_l, main_raw_r] = self
-            .patchbay
-            .route_post_vm_wdw([vm_l, vm_r], vm_core_lr, vm_wet_lr, dry_tap, send_out);
+        let [send_l, port1_send_r_or_dry, main_raw_l, main_raw_r] =
+            self.patchbay.route_post_vm([vm_l, vm_r], dry_tap, send_out);
 
         let vm_wet_pol_inv = self.vm.slab().wet_polarity_inv();
         let host_pol_sign = if !vm_wet_pol_inv && self.json_wet_polarity_inverted() {
@@ -115,19 +113,8 @@ impl<'a, B: EngineBackend> DnamEngine<'a, B> {
         }
 
         let (o3, o4) = if is_wdw {
-            let dry_center =
-                if self.patchbay.wdw_mode == crate::engine::WdwDryTapMode::PreSpatialCore {
-                    let core_mid = host_pol_sign * port1_send_r_or_dry;
-                    if self.bypassed {
-                        dry_tap + core_mid
-                    } else {
-                        core_mid
-                    }
-                } else {
-                    port1_send_r_or_dry
-                };
             (
-                sanitize_output_sample(dry_center, &mut self.saturation_flags),
+                sanitize_output_sample(port1_send_r_or_dry, &mut self.saturation_flags),
                 0.0,
             )
         } else if self.bypassed {
@@ -430,8 +417,9 @@ mod tests {
         a1.transport_full.g_loop = F32::new(0.60);
 
         let mut a2 = Arena2ProDeltaWire::default_v5();
-        a2.l_modal_pro[0].log2_fc_hz[0] = F32::new(9.5);
-        a2.l_modal_pro[0].k_fp16[0] = U16::new(dnam_kernels::f32_to_fp16(0.08));
+        a2.strips_pro[0].stages_l[4].log2_fc_hz[0] = F32::new(9.5);
+        a2.strips_pro[0].stages_l[4].k_fp16[0] = U16::new(dnam_kernels::f32_to_fp16(0.08));
+        a2.strips_pro[0].w_ro_lr_f32[0][8] = F32::new(0.25);
         a2.transport_pro.g_loop = F32::new(0.88);
 
         let mut a3 = Arena3UltraDeltaWire::default_v5();
@@ -496,50 +484,35 @@ mod tests {
 
     /// verify[dsp.router.wdw-contract]
     #[test]
-    fn test_wdw_pre_spatial_core_vs_direct_dry_and_trails_continuity() {
+    fn test_wdw_direct_dry_and_trails_continuity() {
         let mut header = DnamJsonHeader::default_reference();
         let container = build_spatial_test_dnam_container(&mut header, Tier::Lite);
 
         let in_l = [0.6_f32; 32];
         let in_r = [-0.2_f32; 32];
-        let mut core_l = [0.0_f32; 32];
-        let mut core_r = [0.0_f32; 32];
-        let mut core_dry = [0.0_f32; 32];
         let mut dir_l = [0.0_f32; 32];
         let mut dir_r = [0.0_f32; 32];
         let mut dir_dry = [0.0_f32; 32];
 
-        let mut eng_core =
-            DnamEngine::<ScalarBackend>::from_bytes(&container, Tier::Lite, 48_000).unwrap();
         let mut eng_dir =
             DnamEngine::<ScalarBackend>::from_bytes(&container, Tier::Lite, 48_000).unwrap();
         let mut eng_step =
             DnamEngine::<ScalarBackend>::from_bytes(&container, Tier::Lite, 48_000).unwrap();
 
         let alpha = 1.6_f32;
-        eng_core.set_wdw_mode(WdwDryTapMode::PreSpatialCore);
-        eng_core.set_stereo_width(alpha);
         eng_dir.set_wdw_mode(WdwDryTapMode::DirectDry);
         eng_dir.set_stereo_width(alpha);
-        eng_step.set_wdw_mode(WdwDryTapMode::PreSpatialCore);
+        eng_step.set_wdw_mode(WdwDryTapMode::DirectDry);
         eng_step.set_wdw_enabled(true);
         eng_step.set_stereo_width(alpha);
 
-        eng_core.process_block_wdw(&in_l, &in_r, &mut core_l, &mut core_r, &mut core_dry);
         eng_dir.process_block_wdw(&in_l, &in_r, &mut dir_l, &mut dir_r, &mut dir_dry);
 
         for i in 0..32 {
             let [wl, wr, dc, _] = eng_step.step_frame_4port_sona(in_l[i], in_r[i], 0.0, 0.0, false);
-            let (vm_core, vm_wet) = eng_step.vm.last_wdw_partition();
-            let m_c = 0.5 * (vm_core[0] + vm_core[1]);
-            let m_w = 0.5 * (vm_wet[0] + vm_wet[1]);
-            let s_w = 0.5 * (vm_wet[0] - vm_wet[1]);
-            assert!((core_dry[i] - m_c).abs() < 1.0e-6);
-            assert!((core_l[i] - (m_w + alpha * s_w)).abs() < 1.0e-6);
-            assert!((core_r[i] - (m_w - alpha * s_w)).abs() < 1.0e-6);
-            assert!((dc - core_dry[i]).abs() < 1.0e-6);
-            assert!((wl - core_l[i]).abs() < 1.0e-6);
-            assert!((wr - core_r[i]).abs() < 1.0e-6);
+            assert!((dc - dir_dry[i]).abs() < 1.0e-6);
+            assert!((wl - dir_l[i]).abs() < 1.0e-6);
+            assert!((wr - dir_r[i]).abs() < 1.0e-6);
             let expected_dry = if i < 20 {
                 0.0
             } else {
@@ -548,16 +521,10 @@ mod tests {
             assert!((dir_dry[i] - expected_dry).abs() < 1.0e-6);
         }
         assert!(
-            core_l
+            dir_l
                 .iter()
-                .zip(core_r.iter())
+                .zip(dir_r.iter())
                 .any(|(l, r)| (l - r).abs() > 1.0e-4)
-        );
-        assert!(
-            core_dry
-                .iter()
-                .zip(dir_dry.iter())
-                .any(|(a, b)| (a - b).abs() > 1.0e-4)
         );
 
         // Trails bypass in 4-port preserves wet_polarity_inverted and mix_wet_gain trim.
@@ -640,7 +607,8 @@ mod tests {
         let in_r = [-0.3_f32; 32];
         let zeros = [0.0_f32; 32];
 
-        for mode in [WdwDryTapMode::PreSpatialCore, WdwDryTapMode::DirectDry] {
+        let mode = WdwDryTapMode::DirectDry;
+        {
             let mut e_full =
                 DnamEngine::<ScalarBackend>::from_bytes(&c_full, Tier::Lite, 48_000).unwrap();
             let mut e_half =
@@ -655,10 +623,8 @@ mod tests {
             for i in 0..32 {
                 assert!((l2[i] - 0.4 * l1[i]).abs() < 1.0e-5);
                 assert!((r2[i] - 0.4 * r1[i]).abs() < 1.0e-5);
-                if mode == WdwDryTapMode::DirectDry {
-                    let expected_dry = if i < 20 { 0.0 } else { 0.2 };
-                    assert!((d2[i] - expected_dry).abs() < 1.0e-6);
-                }
+                let expected_dry = if i < 20 { 0.0 } else { 0.2 };
+                assert!((d2[i] - expected_dry).abs() < 1.0e-6);
             }
 
             // Trails bypass: non-zero input must not bleed into wet L/R, while DirectDry stays live.
@@ -677,12 +643,7 @@ mod tests {
             for i in 0..32 {
                 assert_eq!(tl_in[i].to_bits(), tl_z[i].to_bits());
                 assert_eq!(tr_in[i].to_bits(), tr_z[i].to_bits());
-                if mode == WdwDryTapMode::DirectDry {
-                    assert!((td_in[i] - 0.2).abs() < 1.0e-6);
-                } else {
-                    let expected_dry = if i < 20 { 0.0 } else { 0.2 };
-                    assert!((td_in[i] - (expected_dry + td_z[i])).abs() < 1.0e-5);
-                }
+                assert!((td_in[i] - 0.2).abs() < 1.0e-6);
             }
 
             // Hard bypass: wet L/R are strictly 0.0 and dry_center carries aligned dry signal
@@ -736,7 +697,8 @@ mod tests {
         let in_l = [0.55_f32; 32];
         let in_r = [-0.15_f32; 32];
 
-        for mode in [WdwDryTapMode::PreSpatialCore, WdwDryTapMode::DirectDry] {
+        let mode = WdwDryTapMode::DirectDry;
+        {
             let mut e_ff = build_case(false, false);
             let mut e_tf = build_case(true, false);
             let mut e_ft = build_case(false, true);
@@ -764,50 +726,9 @@ mod tests {
                 ] {
                     assert!((li[i] + l_ff[i]).abs() < 1.0e-5);
                     assert!((ri[i] + r_ff[i]).abs() < 1.0e-5);
-                    if mode == WdwDryTapMode::PreSpatialCore {
-                        assert!((di[i] + d_ff[i]).abs() < 1.0e-5);
-                    } else {
-                        assert!((di[i] - d_ff[i]).abs() < 1.0e-6);
-                    }
+                    assert!((di[i] - d_ff[i]).abs() < 1.0e-6);
                 }
             }
-        }
-    }
-
-    #[test]
-    fn test_wdw_pre_spatial_core_s_cab_plus_wet_delta_zero_ulp_sum() {
-        let mut header = DnamJsonHeader::default_reference();
-        let container = build_spatial_test_dnam_container(&mut header, Tier::Ultra);
-
-        for tier in [Tier::Lite, Tier::Full, Tier::Pro, Tier::Ultra] {
-            let mut eng =
-                DnamEngine::<ScalarBackend>::from_bytes(&container, tier, 48_000).unwrap();
-            eng.set_wdw_mode(WdwDryTapMode::PreSpatialCore);
-            eng.set_wdw_enabled(true);
-            let mut any_nonzero = false;
-            for n in 0..64 {
-                let il = 0.4 * ((n as f32) * 0.19).sin();
-                let ir = -0.3 * ((n as f32) * 0.11).cos();
-                let (full_l, full_r) = eng.vm.step_frame(il, ir).unwrap();
-                let (core_lr, wet_lr) = eng.vm.last_wdw_partition();
-                assert_eq!(
-                    (core_lr[0] + wet_lr[0]).to_bits(),
-                    full_l.to_bits(),
-                    "WDW s_cab + wet_delta L must sum 0-ULP on {tier:?} frame {n}"
-                );
-                assert_eq!(
-                    (core_lr[1] + wet_lr[1]).to_bits(),
-                    full_r.to_bits(),
-                    "WDW s_cab + wet_delta R must sum 0-ULP on {tier:?} frame {n}"
-                );
-                if core_lr[0].abs() > 1.0e-4 && wet_lr[0].abs() > 1.0e-5 {
-                    any_nonzero = true;
-                }
-            }
-            assert!(
-                any_nonzero,
-                "expected active core and wet delta on {tier:?}"
-            );
         }
     }
 }

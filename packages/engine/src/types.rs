@@ -172,14 +172,14 @@ mod tests {
         assert_eq!(Tier::Ultra.fm_interaction_rank(), 16);
 
         assert_eq!(Tier::Lite.expected_arena_bytes(), 15_552);
-        assert_eq!(Tier::Full.expected_arena_bytes(), 18_496);
-        assert_eq!(Tier::Pro.expected_arena_bytes(), 23_936);
-        assert_eq!(Tier::Ultra.expected_arena_bytes(), 33_728);
+        assert_eq!(Tier::Full.expected_arena_bytes(), 18_624);
+        assert_eq!(Tier::Pro.expected_arena_bytes(), 24_320);
+        assert_eq!(Tier::Ultra.expected_arena_bytes(), 35_264);
 
         assert_eq!(Tier::Lite.expected_cache_lines(), 243);
-        assert_eq!(Tier::Full.expected_cache_lines(), 289);
-        assert_eq!(Tier::Pro.expected_cache_lines(), 374);
-        assert_eq!(Tier::Ultra.expected_cache_lines(), 527);
+        assert_eq!(Tier::Full.expected_cache_lines(), 291);
+        assert_eq!(Tier::Pro.expected_cache_lines(), 380);
+        assert_eq!(Tier::Ultra.expected_cache_lines(), 551);
 
         let guard1 = FtzDazGuard::default();
         let guard2 = FtzDazGuard::new();

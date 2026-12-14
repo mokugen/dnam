@@ -36,8 +36,9 @@ use dnam_engine::{
     DnamAudioIo, DnamEngine, DynamicDnamEngine, FtzDazGuard, Tier, extract_dnam_bin,
 };
 use dnam_kernels::{
-    ApModalBank8, FULL_SPEC, GpuVec4, HilbertH1Kernel, KernelVec4, LITE_SPEC, OpNPreHotState,
-    PRO_SPEC, QuadratureHysteresis2D, T1DcBlockerKernel, T1SubHarmonicKernel, ULTRA_SPEC,
+    FULL_SPEC, GpuVec4, HilbertH1Kernel, KernelVec4, LITE_SPEC, OpNPreHotState, PRO_SPEC,
+    QuadratureHysteresis2D, SONA_V5_FEATURES_PER_STRIP, SONA_V5_STAGES_L, SONA_V5_STAGES_M,
+    SONA_V5_T_REFLECTION_TAPS, StripParamsV5, T1DcBlockerKernel, T1SubHarmonicKernel, ULTRA_SPEC,
     eval_c2_wavefolder_adaa_vec4, f32_to_fp16, fp16_to_f32, prewarp_tan_pi_f_over_fs_f32,
     read_pitch_grain_m2_f32, step_strip_v5_stereo8,
 };
@@ -69,9 +70,9 @@ const CANONICAL_SAMPLE_RATES: [u32; 15] = [
 #[test]
 fn test_exact_tier_equivalence_unstripped_vs_stripped_with_dbin_and_bounce() {
     assert_eq!(ARENA_OFFSET_LITE_END, 15_552);
-    assert_eq!(ARENA_OFFSET_FULL_END, 18_496);
-    assert_eq!(ARENA_OFFSET_PRO_END, 23_936);
-    assert_eq!(ARENA_OFFSET_ULTRA_END, 33_728);
+    assert_eq!(ARENA_OFFSET_FULL_END, 18_624);
+    assert_eq!(ARENA_OFFSET_PRO_END, 24_320);
+    assert_eq!(ARENA_OFFSET_ULTRA_END, 35_264);
     assert_eq!(
         (
             ARENA_LITE_END_CL,
@@ -79,7 +80,7 @@ fn test_exact_tier_equivalence_unstripped_vs_stripped_with_dbin_and_bounce() {
             ARENA_PRO_END_CL,
             ARENA_ULTRA_END_CL
         ),
-        (243, 289, 374, 527)
+        (243, 291, 380, 551)
     );
     const { assert!(SONA_LITE_HOT_BYTES == 4_032) };
     assert!(SonaHotSlab::<'_, DefaultMathBackend>::active_hot_bytes(Tier::Lite) <= 4_096);
@@ -101,23 +102,14 @@ fn test_exact_tier_equivalence_unstripped_vs_stripped_with_dbin_and_bounce() {
         ),
         (1, 2, 4, 8)
     );
+    assert_eq!(SONA_V5_T_REFLECTION_TAPS, [16, 32, 48, 64]);
     assert_eq!(
         (
-            LITE_SPEC.fir_taps,
-            FULL_SPEC.fir_taps,
-            PRO_SPEC.fir_taps,
-            ULTRA_SPEC.fir_taps
+            SONA_V5_STAGES_L,
+            SONA_V5_STAGES_M,
+            SONA_V5_FEATURES_PER_STRIP
         ),
-        (32, 48, 96, 128)
-    );
-    assert_eq!(
-        (
-            LITE_SPEC.kautz_pairs,
-            FULL_SPEC.kautz_pairs,
-            PRO_SPEC.kautz_pairs,
-            ULTRA_SPEC.kautz_pairs
-        ),
-        (8, 12, 24, 32)
+        (6, 5, 28)
     );
 
     let (_hdr, _arena, ultra_container) = build_populated_sona_container();
@@ -481,15 +473,15 @@ fn test_host_shell_multiport_4cm_wdw_align_zoh_bounce_and_trails() {
         assert_eq!(send_a[0].to_bits(), send_b[0].to_bits());
         assert_eq!(send_a[1].to_bits(), send_b[1].to_bits());
     }
-    let wdw_ports =
-        eval_wdw_routing_outputs(WdwDryTapMode::DirectDry, 0.1, [0.4, 0.2], 1.5, [0.6, 0.2]);
+    let wdw_ports = eval_wdw_routing_outputs(WdwDryTapMode::DirectDry, [0.4, 0.2], 1.5, [0.6, 0.2]);
     assert!((wdw_ports[0] - 0.4).abs() < 1e-6);
     assert!((wdw_ports[1] - 0.7).abs() < 1e-6);
     assert!((wdw_ports[2] - 0.1).abs() < 1e-6);
 
     // 2. WDW width invariance on dry_c + 4CM/Sidechain/IO/auto-unity/polarity/trails/bypass
     let (in_l, in_r) = ([0.65_f32; 32], [-0.25_f32; 32]);
-    for tap_mode in [WdwDryTapMode::PreSpatialCore, WdwDryTapMode::DirectDry] {
+    let tap_mode = WdwDryTapMode::DirectDry;
+    {
         let mut eng_w1 =
             DnamEngine::<ScalarBackend>::from_bytes(&container, Tier::Lite, 48_000).unwrap();
         let mut eng_w2 =
@@ -647,7 +639,7 @@ fn test_operators_zerocopy_wires_kernels_guards_and_seven_families() {
     let (wf_o, wf_e) = eval_c2_wavefolder_adaa_vec4(GpuVec4::splat(0.1), GpuVec4::splat(0.5));
     assert!(wf_o.0[0].is_finite() && wf_e.0[0] >= 0.0);
     let _ = step_strip_v5_stereo8::<<DefaultMathBackend as dnam_vm::math::MathBackend>::Stereo8>
-        as fn(_, _, _, _, _, _, _) -> _;
+        as fn(_, _, _, _, _, _) -> _;
 
     // 3. Seven hardware families F1..F7 via dnam_kernels + dnam_vm + DnamEngine
     let mut dc = T1DcBlockerKernel::new();
@@ -677,8 +669,8 @@ fn test_operators_zerocopy_wires_kernels_guards_and_seven_families() {
     let (pl_pre, pr_pre) = pre.step_stereo(0.33, -0.33, 0.5, 8.0);
     assert!(pl_pre.is_finite() && pr_pre.is_finite());
 
-    let modal_bank = ApModalBank8::default();
-    assert!(modal_bank.a1[0].is_finite());
+    let strip_p = StripParamsV5::<GpuVec4>::identity_bypass();
+    assert!(strip_p.l4.g_base.0[0].is_finite() && strip_p.l5.g_base.0[0].is_finite());
 
     // 4. End-to-end runtime NaN / Inf / range-saturation guards & telemetry flags in DnamEngine
     let (_, _, container) = build_populated_sona_container();

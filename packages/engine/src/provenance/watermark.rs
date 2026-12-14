@@ -1,12 +1,18 @@
 //! 3-Layer Buyer Watermarking (`Test 8H`: Layer 1 Live-Carrier Two-Seed Arcsine Tardos,
-//! Layer 2 `0.000000 ULP` Signed-Permutation Strip-Lane & Continuous `SO(4)`/`SO(8)` Buyer Gauge +
-//! `L_modal` Pole-Frequency Phase Coding) & Prefix-Composable `4 × 56-D = 224-D` Structural Hash.
+//! Layer 2 `0.000000 ULP` Signed-Permutation & Intra-Tier Strip-Permutation Buyer Gauge +
+//! Continuous `SO(4)`/`SO(8)` Buyer Gauge + Post-`S_3` `[L_4, L_5]` Modal Pole-Angle Phase Coding)
+//! & Prefix-Composable `4 × 56-D = 224-D` Structural Hash.
+
+use core::mem::{offset_of, size_of};
 
 use crate::schema::DnamError;
-use dnam_kernels::{f32_to_fp16, fp16_to_f32};
+use dnam_kernels::{
+    SONA_V5_FEATURES_PER_STRIP, SONA_V5_L4_READOUT_OFFSET, SONA_V5_L5_READOUT_OFFSET, f32_to_fp16,
+    fp16_to_f32,
+};
 use dnam_vm::bin::{
-    ARENA_TIER_BYTES, Arena0LiteWire, LModalSvfQuadWire, SONA_V5_STRIP_WIRE_BYTES, STRIP_BASES,
-    SonaV5AtomicStripWire,
+    ARENA_TIER_BYTES, Arena0LiteWire, SONA_V5_STRIP_WIRE_BYTES, STRIP_BASES,
+    STRIP_POST_S3_MODAL_BIQUADS, SonaV5AtomicStripWire, StripLStageWire,
 };
 use dnam_vm::control::gra::{
     GRA_MAX_M, GRA_OFF_Z_HEAD, GRA_OFF_Z_STAGE, GRA_Z_HEAD_DIM, GRA_Z_STAGE_DIM,
@@ -23,20 +29,34 @@ pub(crate) mod phase;
 pub(crate) mod sona_gauge;
 pub(crate) mod tardos;
 
-pub use dnam_vm::bin::{
-    CONVOLVER_KAUTZ_BLOCKS_PER_TIER as STAGE3_KAUTZ_BLOCKS_PER_TIER,
-    L_MODAL_BASES as STAGE3_KAUTZ_BASES, T_DENSE_BASES as STAGE3_EARLY_FIR_BASES,
-};
-/// Cumulative `L_modal` biquad channel start index across `Lite / Full / Pro / Ultra` (`8` per tier).
-pub const STAGE3_KAUTZ_TIER_CHANNEL_BASE: [usize; 4] = [0, 8, 16, 24];
+pub use dnam_vm::bin::T_REFL_BASES as STAGE3_EARLY_FIR_BASES;
+
+const STRIP_L4_OFFSET_IN_STRIP: usize =
+    offset_of!(SonaV5AtomicStripWire, stages_l) + 4 * size_of::<StripLStageWire>();
+
+/// Byte offset of the first post-`S_3` `L_4` [`StripLStageWire`] block in each tier (`Lite..Ultra`).
+pub const STAGE3_KAUTZ_BASES: [usize; 4] = [
+    STRIP_BASES[0] + STRIP_L4_OFFSET_IN_STRIP,
+    STRIP_BASES[1] + STRIP_L4_OFFSET_IN_STRIP,
+    STRIP_BASES[2] + STRIP_L4_OFFSET_IN_STRIP,
+    STRIP_BASES[3] + STRIP_L4_OFFSET_IN_STRIP,
+];
+
+/// Added 4-lane post-`S_3` `[L_4, L_5]` modal [`StripLStageWire`] blocks per tier (`[2, 2, 4, 8]`
+/// across `[1, 1, 2, 4]` added strips = `[8, 8, 16, 32]` added / `64` cumulative modal biquads).
+pub const STAGE3_KAUTZ_BLOCKS_PER_TIER: [usize; 4] = [2, 2, 4, 8];
+
+/// Cumulative post-`S_3` `[L_4, L_5]` modal biquad channel start index across `Lite..Ultra`.
+pub const STAGE3_KAUTZ_TIER_CHANNEL_BASE: [usize; 4] = [0, 8, 16, 32];
 
 pub use phase::{
     PHASE_CODING_MAX_RAD, apply_phase_coding_watermark, score_phase_coding_arena,
     score_phase_coding_blackbox,
 };
 pub use sona_gauge::{
-    SONA_SIGN_LANES_PER_TIER, SONA_TOTAL_LANES, apply_sona_sign_gauge_watermark,
-    apply_sona_signed_permutation_gauge, derive_sona_sign_gauge_40, derive_sona_sign_gauge_128,
+    SONA_SIGN_LANES_PER_TIER, SONA_TOTAL_LANES, apply_sona_intra_tier_strip_permutation_gauge,
+    apply_sona_sign_gauge_watermark, apply_sona_signed_permutation_gauge,
+    derive_sona_intra_tier_strip_perm, derive_sona_sign_gauge_40, derive_sona_sign_gauge_128,
     derive_sona_strip_pair_perm_8,
 };
 #[cfg(feature = "crypto")]
@@ -85,16 +105,28 @@ pub(crate) const fn max_tiers_for_arena_len(arena_len: usize) -> usize {
     }
 }
 
-/// Returns the byte offset of the `128 B` `LModalSvfQuadWire` block for `(tier, block_idx)`.
+/// Returns the byte offset of the `40 B` post-`S_3` [`StripLStageWire`] block (`L_4` when
+/// `block_idx & 1 == 0`, `L_5` when `block_idx & 1 == 1`) for `(tier, block_idx)`.
 #[inline]
 pub const fn kautz_soa_byte_offset(tier: usize, block_idx: usize) -> usize {
     let t = if tier < 4 { tier } else { 3 };
-    STAGE3_KAUTZ_BASES[t] + block_idx * 128
+    let strip_in_tier = block_idx >> 1;
+    let stage_in_post_s3 = block_idx & 1;
+    STRIP_BASES[t]
+        + strip_in_tier * SONA_V5_STRIP_WIRE_BYTES
+        + STRIP_L4_OFFSET_IN_STRIP
+        + stage_in_post_s3 * size_of::<StripLStageWire>()
 }
 
 #[inline]
-fn scale_f32_le(slot: &mut F32, factor: f32) {
-    *slot = F32::new(slot.get() * factor);
+pub(crate) const fn post_s3_mode_for_feature(feat: usize) -> Option<usize> {
+    if feat < SONA_V5_L4_READOUT_OFFSET || feat >= SONA_V5_FEATURES_PER_STRIP {
+        None
+    } else if feat < SONA_V5_L5_READOUT_OFFSET {
+        Some((feat - SONA_V5_L4_READOUT_OFFSET) & 3)
+    } else {
+        Some(4 + ((feat - SONA_V5_L5_READOUT_OFFSET) & 3))
+    }
 }
 
 #[inline]
@@ -359,19 +391,23 @@ pub fn apply_z_stage_sign_gauge(
                     flip(&mut strip.z_stage_d_bias_fp16[c][l], s);
                 }
             }
-            // L_4 uses z_stage[12..16] (cell 3) in hydrate.rs
-            for l in 0..4 {
-                let s = signs_16[12 + l];
-                flip(&mut strip.z_stage_l_g_fp16[4][l], s);
-                flip(&mut strip.z_stage_l_k_fp16[4][l], s);
+            // L_4 and L_5 both bind z_stage[12..16] (cell 3) in strip_hot/hydrate.rs.
+            for post_s in 4..6 {
+                for l in 0..4 {
+                    let s = signs_16[12 + l];
+                    flip(&mut strip.z_stage_l_g_fp16[post_s][l], s);
+                    flip(&mut strip.z_stage_l_k_fp16[post_s][l], s);
+                }
             }
         }
     }
     Ok(())
 }
 
-/// Applies **Layer 2 Reciprocal `L_modal` + `SO(4)` `z_head` Buyer Gauge** in-place on `Arena 0..3`:
-/// 1. Scales `L_modal` `b_gamma` by $\kappa_m$ and `(w_lp_l, w_lp_r, w_bp_l, w_bp_r)` by $\kappa_m^{-1}$.
+/// Applies **Layer 2 Reciprocal Post-`S_3` Modal + `SO(4)` `z_head` Buyer Gauge** in-place on
+/// `Arena 0..3`:
+/// 1. Scales each strip's `post_s3_b_modal_f32[0..8]` by $\kappa_m$ and post-`S_3` `[L_4, L_5]`
+///    readout features (`w_ro_lr_f32[*][8..28]` and `w_ro_head_fp16[*][*][8..28]`) by $\kappa_m^{-1}$.
 /// 2. Rotates `ControlBusV5Wire` `z_head[0..4]` and every retained strip's `w_ro_head_fp16[0..4]`
 ///    by `q_buyer_4x4 in SO(4)` (`(Q z)^T (Q W) === z^T W`, `ref[sec.watermark.orthogonal-gauge]`).
 pub fn apply_isometric_gauge_watermark(
@@ -383,8 +419,8 @@ pub fn apply_isometric_gauge_watermark(
     apply_so8_buyer_gauge_watermark(arena, kappa, &q8)
 }
 
-/// Applies **Layer 2 Reciprocal `L_modal` + Continuous `SO(8)` `z_head` Buyer Gauge** in-place on
-/// `Arena 0..3` (`ref[sec.watermark.orthogonal-gauge]`).
+/// Applies **Layer 2 Reciprocal Post-`S_3` Modal + Continuous `SO(8)` `z_head` Buyer Gauge**
+/// in-place on `Arena 0..3` (`ref[sec.watermark.orthogonal-gauge]`, `ref[sec.watermark.reciprocal-gauge]`).
 pub fn apply_so8_buyer_gauge_watermark(
     arena: &mut [u8],
     kappa: &[f32],
@@ -406,23 +442,38 @@ pub fn apply_so8_buyer_gauge_watermark(
         });
     }
 
-    // 1. `L_modal` reciprocal scaling gauge (`b_gamma * kappa`, readouts `/ kappa`)
-    for tier in 0..max_tiers {
-        let blocks = STAGE3_KAUTZ_BLOCKS_PER_TIER[tier];
-        let ch_tier_base = STAGE3_KAUTZ_TIER_CHANNEL_BASE[tier];
-        for blk in 0..blocks {
-            let base = kautz_soa_byte_offset(tier, blk);
-            let Ok((m_blk, _)) = LModalSvfQuadWire::mut_from_prefix(&mut arena[base..]) else {
-                continue;
+    // 1. Post-S_3 `[L_4, L_5]` reciprocal modal gauge (`post_s3_b_modal_f32 * kappa`, readouts `/ kappa`)
+    let num_strips = STRIPS_PER_TIER_CUMULATIVE[max_tiers - 1];
+    for (s_idx, &base) in STRIP_WIRE_OFFSETS_8[..num_strips].iter().enumerate() {
+        let Ok((strip, _)) = SonaV5AtomicStripWire::mut_from_prefix(&mut arena[base..]) else {
+            continue;
+        };
+        let mut inv_k = [1.0_f32; STRIP_POST_S3_MODAL_BIQUADS];
+        for m in 0..STRIP_POST_S3_MODAL_BIQUADS {
+            let k_val = kappa[s_idx * STRIP_POST_S3_MODAL_BIQUADS + m];
+            let prev_b = {
+                let raw = strip.post_s3_b_modal_f32[m].get();
+                if raw == 0.0 { 1.0 } else { raw }
             };
-            for lane in 0..4 {
-                let k_val = kappa[ch_tier_base + blk * 4 + lane];
-                let inv_kappa = 1.0 / k_val;
-                scale_f32_le(&mut m_blk.b_gamma[lane], k_val);
-                scale_f32_le(&mut m_blk.w_lp_l[lane], inv_kappa);
-                scale_f32_le(&mut m_blk.w_lp_r[lane], inv_kappa);
-                scale_f32_le(&mut m_blk.w_bp_l[lane], inv_kappa);
-                scale_f32_le(&mut m_blk.w_bp_r[lane], inv_kappa);
+            strip.post_s3_b_modal_f32[m] = F32::new(prev_b * k_val);
+            inv_k[m] = 1.0 / k_val;
+        }
+        for f in SONA_V5_L4_READOUT_OFFSET..SONA_V5_FEATURES_PER_STRIP {
+            if let Some(m) = post_s3_mode_for_feature(f) {
+                let scale = inv_k[m];
+                for ch in 0..2 {
+                    let v = strip.w_ro_lr_f32[ch][f].get();
+                    if v != 0.0 {
+                        strip.w_ro_lr_f32[ch][f] = F32::new(v * scale);
+                    }
+                    for head in 0..GRA_Z_HEAD_DIM {
+                        let bits = strip.w_ro_head_fp16[head][ch][f].get();
+                        if (bits & 0x7FFF) != 0 {
+                            strip.w_ro_head_fp16[head][ch][f] =
+                                U16::new(f32_to_fp16(fp16_to_f32(bits) * scale));
+                        }
+                    }
+                }
             }
         }
     }
@@ -607,7 +658,7 @@ mod tests {
             [0.0, 0.0, 0.0, 1.0],
         ];
         let mut rotated_b1 = b1.clone();
-        apply_isometric_gauge_watermark(&mut rotated_b1, &[1.0; 32], &q).unwrap();
+        apply_isometric_gauge_watermark(&mut rotated_b1, &[1.0; 64], &q).unwrap();
         let z_unrot =
             score_tardos_watermark_7680_with_buyer_gauge(&master, &rotated_b1, &c1, Some(&q))
                 .unwrap();
@@ -632,7 +683,7 @@ mod tests {
             }
         }
         let mut rotated8 = b1.clone();
-        apply_so8_buyer_gauge_watermark(&mut rotated8, &[1.0; 32], &q8).unwrap();
+        apply_so8_buyer_gauge_watermark(&mut rotated8, &[1.0; 64], &q8).unwrap();
         let z_unrot8 =
             score_tardos_watermark_7680_with_so8_gauge(&master, &rotated8, &c1, &q8).unwrap();
         assert!(

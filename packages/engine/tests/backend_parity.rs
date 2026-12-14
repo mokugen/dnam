@@ -339,7 +339,7 @@ fn exercise_math_backend<B: EngineBackend>() {
     let kv_sum = B::Stereo8::splat_lr(0.25, -0.25).horizontal_sum_lr();
     assert_eq!(kv_sum, (1.0, -1.0));
     let _ = step_strip_v5_stereo8::<<DefaultMathBackend as dnam_vm::math::MathBackend>::Stereo8>
-        as fn(_, _, _, _, _, _, _) -> _;
+        as fn(_, _, _, _, _, _) -> _;
 }
 
 #[test]

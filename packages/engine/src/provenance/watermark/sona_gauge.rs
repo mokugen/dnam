@@ -1,19 +1,24 @@
-//! `0.000000 ULP` Signed-Permutation Strip-Lane Buyer Gauge Watermarking across `[1, 2, 4, 8]`
-//! SONA v5.0 atomic strips (`16 / 32 / 64 / 128` hidden cell lanes, `ref[sec.watermark.reciprocal-gauge]`).
+//! `0.000000 ULP` Signed-Permutation Strip-Lane & Intra-Tier `SO(k)` Strip-Permutation Buyer Gauge
+//! Watermarking across `[1, 2, 4, 8]` `SONA v5.0` atomic strips (`16 / 32 / 64 / 128` hidden cell
+//! lanes, `ref[sec.watermark.reciprocal-gauge]`).
 //!
-//! Each atomic strip `[L -> M -> D -> S] x 4 + L_4` has `4` cells × `4` lanes = `16` independent
-//! hidden sign bits `s[c][l] in {-1, +1}`:
-//! - `w_in_mid[l]`, `w_in_side[l]` scaled by `s[0][l]`
+//! Each atomic strip `[L -> M -> D -> S] x 4 + [L_4 -> M_4 -> L_5]` has `4` cells × `4` lanes = `16`
+//! independent hidden sign bits `s[c][l] in {-1, +1}`:
+//! - `w_in_mid[l]`, `w_in_side[l]`, `w_hwy_mid[l]`, `w_hwy_side[l]`, `w_vt_mid[l]`, `w_vt_side[l]`
+//!   scaled by `s[0][l]`
 //! - `M_0[src][dst]` scaled by `s[0][dst] * s[0][src]`; `M_c[src][dst]` (`c = 1..3`) scaled by
-//!   `s[c][dst] * s[c-1][src]` (preserves `||M_c||_1`, `||M_c||_inf` and `from_cols_contractive` to `0 ULP`)
+//!   `s[c][dst] * s[c-1][src]`; `M_4[src][dst]` scaled by `s[3][dst] * s[3][src]` (preserving
+//!   `||M_c||_1`, `||M_c||_inf`, and `from_cols_contractive` to `0 ULP`)
 //! - `D_c`: `beta_signed[l]`, `b_dyn[l]`, and `z_stage_d_bias_fp16[c][l]` scaled by `s[c][l]`
 //! - `S_c`: `g_even[l]` scaled by `s[c][l]` and `rect_sign_mask` bit `l` toggled when `s[c][l] < 0`
-//! - `W_ro` / `W_ro_head`: `L_2` features `[0..12]` scaled by `s[1][f % 4]`, `L_4` features `[12..24]`
-//!   scaled by `s[3][f % 4]`.
+//! - `W_ro[28]` / `W_ro_head[8][2][28]`: `L_2` features `[0..8]` scaled by `s[1][f & 3]`, post-`S_3`
+//!   `[L_4, L_5]` features `[8..28]` scaled by `s[3][f & 3]`.
 //!
 //! Additionally, strips with inactive external lane-indexed couplings (`p_w_g == 0`, `w_p == 0`,
 //! `z_stage_* == 0`, and either `strip > 0` or `ControlBus` env inactive) support exact `0.000000 ULP`
-//! lane-pair `(0, 1) <-> (2, 3)` permutations (`step_mix_m` and `dot12_fixed_tree` are pair-commutative).
+//! lane-pair `(0, 1) <-> (2, 3)` permutations, while `Pro` (`Strips 2 <-> 3`) and `Ultra`
+//! (`(4 <-> 5)`, `(6 <-> 7)`, `((4, 5) <-> (6, 7))`) support exact `0.000000 ULP` intra-tier
+//! signed-permutation `SO(k)` strip swaps paired with `ControlBusV5Wire` `g_strip` row permutations.
 
 use zerocopy::FromBytes;
 use zerocopy::byteorder::little_endian::{F32, U16};
@@ -21,10 +26,12 @@ use zerocopy::byteorder::little_endian::{F32, U16};
 use super::{STRIP_WIRE_OFFSETS_8, max_tiers_for_arena_len};
 use crate::provenance::sha256::sha256_digest;
 use crate::schema::DnamError;
+use dnam_kernels::{SONA_V5_FEATURES_PER_STRIP, SONA_V5_L4_READOUT_OFFSET};
 use dnam_vm::bin::{
-    ARENA_TIER_BYTES, Arena0LiteWire, CTRL_BUS_V5_FLAG_ACTIVE, NODE1_MIN_TAU_FB_48K,
-    SonaV5AtomicStripWire,
+    ARENA_TIER_BYTES, Arena0LiteWire, Arena2ProDeltaWire, Arena3UltraDeltaWire,
+    CTRL_BUS_V5_FLAG_ACTIVE, GRA_V5_DYN_CHANNELS, SonaV5AtomicStripWire,
 };
+use dnam_vm::control::gra::{GRA_MAX_M, GRA_OFF_G_STRIP};
 
 const ARENA_LITE_BYTES: usize = ARENA_TIER_BYTES[0];
 
@@ -96,6 +103,10 @@ fn strip_eligible_for_pair_swap(strip: &SonaV5AtomicStripWire, is_strip0_env_act
 fn apply_lane_pair_swap_strip(strip: &mut SonaV5AtomicStripWire) {
     swap_lane_pairs_4(&mut strip.w_in_mid_fp16);
     swap_lane_pairs_4(&mut strip.w_in_side_fp16);
+    swap_lane_pairs_4(&mut strip.w_hwy_mid_fp16);
+    swap_lane_pairs_4(&mut strip.w_hwy_side_fp16);
+    swap_lane_pairs_4(&mut strip.w_vt_mid_fp16);
+    swap_lane_pairs_4(&mut strip.w_vt_side_fp16);
     for l in &mut strip.stages_l {
         swap_lane_pairs_4(&mut l.log2_fc_hz);
         swap_lane_pairs_4(&mut l.k_fp16);
@@ -136,15 +147,19 @@ fn apply_lane_pair_swap_strip(strip: &mut SonaV5AtomicStripWire) {
         let hi = (mask >> 2) & 0x0003;
         s.rect_sign_mask = U16::new((lo << 2) | hi);
     }
+    strip.post_s3_b_modal_f32.swap(0, 2);
+    strip.post_s3_b_modal_f32.swap(1, 3);
+    strip.post_s3_b_modal_f32.swap(4, 6);
+    strip.post_s3_b_modal_f32.swap(5, 7);
     for ch in 0..2 {
-        for base in [0_usize, 4, 8, 12, 16, 20] {
+        for base in [0_usize, 4, 8, 12, 16, 20, 24] {
             strip.w_ro_lr_f32[ch].swap(base, base + 2);
             strip.w_ro_lr_f32[ch].swap(base + 1, base + 3);
         }
     }
     for mode in &mut strip.w_ro_head_fp16 {
         for ch_row in mode.iter_mut() {
-            for base in [0_usize, 4, 8, 12, 16, 20] {
+            for base in [0_usize, 4, 8, 12, 16, 20, 24] {
                 ch_row.swap(base, base + 2);
                 ch_row.swap(base + 1, base + 3);
             }
@@ -156,6 +171,10 @@ pub(crate) fn flip_strip_v5_wire(strip: &mut SonaV5AtomicStripWire, s: &[[f32; 4
     for l in 0..4 {
         flip_fp16_wire(&mut strip.w_in_mid_fp16[l], s[0][l]);
         flip_fp16_wire(&mut strip.w_in_side_fp16[l], s[0][l]);
+        flip_fp16_wire(&mut strip.w_hwy_mid_fp16[l], s[0][l]);
+        flip_fp16_wire(&mut strip.w_hwy_side_fp16[l], s[0][l]);
+        flip_fp16_wire(&mut strip.w_vt_mid_fp16[l], s[0][l]);
+        flip_fp16_wire(&mut strip.w_vt_side_fp16[l], s[0][l]);
     }
     for c in 0..4 {
         let s_in = if c == 0 { s[0] } else { s[c - 1] };
@@ -177,17 +196,29 @@ pub(crate) fn flip_strip_v5_wire(strip: &mut SonaV5AtomicStripWire, s: &[[f32; 4
             flip_rect_sign_mask_bit(&mut strip.stages_s[c].rect_sign_mask, l, sign);
         }
     }
+    for src in 0..4 {
+        for dst in 0..4 {
+            flip_fp16_wire(
+                &mut strip.stages_m[4].cols_fp16[src][dst],
+                s[3][dst] * s[3][src],
+            );
+        }
+    }
     for ch in 0..2 {
-        for f in 0..12 {
+        for f in 0..SONA_V5_L4_READOUT_OFFSET {
             flip_f32_wire(&mut strip.w_ro_lr_f32[ch][f], s[1][f & 3]);
-            flip_f32_wire(&mut strip.w_ro_lr_f32[ch][12 + f], s[3][f & 3]);
+        }
+        for f in SONA_V5_L4_READOUT_OFFSET..SONA_V5_FEATURES_PER_STRIP {
+            flip_f32_wire(&mut strip.w_ro_lr_f32[ch][f], s[3][f & 3]);
         }
     }
     for mode in &mut strip.w_ro_head_fp16 {
         for ch_row in mode.iter_mut() {
-            for f in 0..12 {
+            for f in 0..SONA_V5_L4_READOUT_OFFSET {
                 flip_fp16_wire(&mut ch_row[f], s[1][f & 3]);
-                flip_fp16_wire(&mut ch_row[12 + f], s[3][f & 3]);
+            }
+            for f in SONA_V5_L4_READOUT_OFFSET..SONA_V5_FEATURES_PER_STRIP {
+                flip_fp16_wire(&mut ch_row[f], s[3][f & 3]);
             }
         }
     }
@@ -262,18 +293,9 @@ pub fn apply_sona_signed_permutation_gauge(
             actual: signs.len(),
         });
     }
-    let (node1_active, ctrl_active) = Arena0LiteWire::ref_from_prefix(arena)
-        .map(|(a0, _)| {
-            let tr = &a0.meta_and_pooled_pq.temporal_route;
-            let n1 = tr.node1_tau_fb_48k.get() >= NODE1_MIN_TAU_FB_48K
-                && ((tr.node1_send_lr_fp16[0].get() & 0x7FFF) != 0
-                    || (tr.node1_send_lr_fp16[1].get() & 0x7FFF) != 0
-                    || (tr.node1_ret_lr_fp16[0].get() & 0x7FFF) != 0
-                    || (tr.node1_ret_lr_fp16[1].get() & 0x7FFF) != 0);
-            let ca = (a0.control_bus.flags & CTRL_BUS_V5_FLAG_ACTIVE) != 0;
-            (n1, ca)
-        })
-        .unwrap_or((false, false));
+    let ctrl_active = Arena0LiteWire::ref_from_prefix(arena)
+        .map(|(a0, _)| (a0.control_bus.flags & CTRL_BUS_V5_FLAG_ACTIVE) != 0)
+        .unwrap_or(false);
 
     let arena_len = arena.len();
     let num_strips = STRIPS_PER_TIER_CUMULATIVE[max_tiers - 1];
@@ -292,17 +314,113 @@ pub fn apply_sona_signed_permutation_gauge(
                 s[c][l] = if raw < 0.0 { -1.0 } else { 1.0 };
             }
         }
-        // Preserve Node 1 s1_capture / node1_inject sign when mid-strip feedback is active on Strip 0.
-        if strip_idx == 0 && node1_active {
-            s[1] = [1.0; 4];
-        }
         flip_strip_v5_wire(strip, &s);
 
         if let Some(swaps) = pair_swaps
             && swaps[strip_idx]
-            && strip_eligible_for_pair_swap(strip, strip_idx == 0 && (ctrl_active || node1_active))
+            && strip_eligible_for_pair_swap(strip, strip_idx == 0 && ctrl_active)
         {
             apply_lane_pair_swap_strip(strip);
+        }
+    }
+    Ok(())
+}
+
+fn swap_gra_g_strip_rows(arena: &mut [u8], s_a: usize, s_b: usize) {
+    if s_a == s_b || s_a >= 8 || s_b >= 8 {
+        return;
+    }
+    if let Ok((a0, _)) = Arena0LiteWire::mut_from_prefix(arena) {
+        let cb = &mut a0.control_bus;
+        let r_a = GRA_OFF_G_STRIP + s_a;
+        let r_b = GRA_OFF_G_STRIP + s_b;
+        for row in &mut cb.v_proto_fp16 {
+            row.swap(r_a, r_b);
+        }
+        for k in 0..GRA_MAX_M {
+            let tmp = cb.w_rat_direct_fp16[r_a][k];
+            cb.w_rat_direct_fp16[r_a][k] = cb.w_rat_direct_fp16[r_b][k];
+            cb.w_rat_direct_fp16[r_b][k] = tmp;
+        }
+        for c in 0..GRA_V5_DYN_CHANNELS {
+            let tmp = cb.dyn_to_out_fp16[r_a][c];
+            cb.dyn_to_out_fp16[r_a][c] = cb.dyn_to_out_fp16[r_b][c];
+            cb.dyn_to_out_fp16[r_b][c] = tmp;
+        }
+    }
+}
+
+/// Deterministically derives intra-tier `0.000000 ULP` `SO(k)` signed-permutation strip swap bits
+/// `(swap_pro_2_3, [swap_ultra_4_5, swap_ultra_6_7, swap_ultra_pairs_45_67])` from `buyer_seed`.
+#[must_use]
+pub fn derive_sona_intra_tier_strip_perm(buyer_seed: &[u8; 32]) -> (bool, [bool; 3]) {
+    let mut msg = [0u8; 21 + 32 + 1];
+    msg[0..21].copy_from_slice(b"DNAM-WM-STRIP-SO-K-5:");
+    msg[21..53].copy_from_slice(buyer_seed);
+    msg[53] = 2;
+    let dig_pro = sha256_digest(&msg);
+    msg[53] = 3;
+    let dig_ult = sha256_digest(&msg);
+    (
+        (dig_pro[0] & 1) != 0,
+        [
+            (dig_ult[0] & 1) != 0,
+            (dig_ult[0] & 2) != 0,
+            (dig_ult[0] & 4) != 0,
+        ],
+    )
+}
+
+/// Applies the **`0.000000 ULP` Intra-Tier `SO(k)` Strip-Permutation Buyer Gauge** (`REQ-8.5`,
+/// `ref[sec.watermark.reciprocal-gauge]`):
+/// - `Pro` (`max_tiers >= 3`): swaps `strips_pro[0] <-> strips_pro[1]` + `g_strip[2] <-> g_strip[3]`
+/// - `Ultra` (`max_tiers >= 4`): swaps `(4 <-> 5)`, `(6 <-> 7)`, and/or `((4, 5) <-> (6, 7))`
+///   paired with the matching `ControlBusV5Wire` `g_strip[4..8]` row swaps.
+pub fn apply_sona_intra_tier_strip_permutation_gauge(
+    arena: &mut [u8],
+    swap_pro: bool,
+    swap_ultra: [bool; 3],
+) -> Result<(), DnamError> {
+    let max_tiers = max_tiers_for_arena_len(arena.len());
+    if max_tiers == 0 {
+        return Err(DnamError::BufferTooSmall {
+            expected: ARENA_LITE_BYTES,
+            actual: arena.len(),
+        });
+    }
+    if max_tiers >= 3 && swap_pro {
+        if let Ok((a2, _)) = Arena2ProDeltaWire::mut_from_prefix(&mut arena[ARENA_TIER_BYTES[1]..])
+        {
+            a2.strips_pro.swap(0, 1);
+        }
+        swap_gra_g_strip_rows(arena, 2, 3);
+    }
+    if max_tiers >= 4 {
+        if swap_ultra[0] {
+            if let Ok((a3, _)) =
+                Arena3UltraDeltaWire::mut_from_prefix(&mut arena[ARENA_TIER_BYTES[2]..])
+            {
+                a3.strips_ultra.swap(0, 1);
+            }
+            swap_gra_g_strip_rows(arena, 4, 5);
+        }
+        if swap_ultra[1] {
+            if let Ok((a3, _)) =
+                Arena3UltraDeltaWire::mut_from_prefix(&mut arena[ARENA_TIER_BYTES[2]..])
+            {
+                a3.strips_ultra.swap(2, 3);
+            }
+            swap_gra_g_strip_rows(arena, 6, 7);
+        }
+        if swap_ultra[2] {
+            if let Ok((a3, _)) =
+                Arena3UltraDeltaWire::mut_from_prefix(&mut arena[ARENA_TIER_BYTES[2]..])
+            {
+                a3.strips_ultra.swap(0, 2);
+                a3.strips_ultra.swap(1, 3);
+            }
+            swap_gra_g_strip_rows(arena, 4, 6);
+            swap_gra_g_strip_rows(arena, 5, 7);
         }
     }
     Ok(())
@@ -334,6 +452,10 @@ mod tests {
             let sgn = if ((s_idx + l) & 1) == 0 { 1.0 } else { -1.0 };
             strip.w_in_mid_fp16[l] = U16::new(f32_to_fp16((0.35 - 0.02 * (s_idx as f32)) * sgn));
             strip.w_in_side_fp16[l] = U16::new(f32_to_fp16((0.12 - 0.01 * (s_idx as f32)) * sgn));
+            if s_idx > 0 {
+                strip.w_hwy_mid_fp16[l] = U16::new(f32_to_fp16(0.14 * sgn));
+                strip.w_hwy_side_fp16[l] = U16::new(f32_to_fp16(-0.05 * sgn));
+            }
         }
         for c in 0..4 {
             for l in 0..4 {
@@ -371,14 +493,32 @@ mod tests {
             }
             strip.stages_m[c].ms_couple_fp16 = U16::new(f32_to_fp16(0.15));
         }
+        for post_l in 4..6 {
+            for l in 0..4 {
+                strip.stages_l[post_l].log2_fc_hz[l] =
+                    F32::new(8.8 + 0.3 * (l as f32) + 0.1 * ((post_l - 4) as f32));
+                strip.stages_l[post_l].k_fp16[l] = U16::new(f32_to_fp16(0.45));
+                if post_l == 4 {
+                    strip.stages_l[post_l].c_bp_fp16[l] = U16::new(f32_to_fp16(0.30));
+                    strip.stages_l[post_l].c_u_fp16[l] = U16::new(f32_to_fp16(0.70));
+                }
+            }
+        }
+        for src in 0..4 {
+            for dst in 0..4 {
+                let v = if src == dst { 0.68 } else { 0.06 };
+                strip.stages_m[4].cols_fp16[src][dst] = U16::new(f32_to_fp16(v));
+            }
+        }
+        strip.stages_m[4].ms_couple_fp16 = U16::new(f32_to_fp16(0.12));
         for ch in 0..2 {
-            for f in 0..24 {
+            for f in 0..SONA_V5_FEATURES_PER_STRIP {
                 let sgn = if ((s_idx + ch + f) & 1) == 0 {
                     1.0
                 } else {
                     -1.0
                 };
-                strip.w_ro_lr_f32[ch][f] = F32::new(0.06 * sgn * (1.0 + 0.03 * (f as f32)));
+                strip.w_ro_lr_f32[ch][f] = F32::new(0.05 * sgn * (1.0 + 0.025 * (f as f32)));
             }
         }
     }
@@ -456,6 +596,13 @@ mod tests {
         let perms = derive_sona_strip_pair_perm_8(&buyer_seed);
         let mut buyer = master.clone();
         apply_sona_signed_permutation_gauge(&mut buyer, &signs, Some(&perms)).unwrap();
+        let (swap_pro, swap_ultra) = derive_sona_intra_tier_strip_perm(&buyer_seed);
+        apply_sona_intra_tier_strip_permutation_gauge(
+            &mut buyer,
+            swap_pro || true,
+            [true, swap_ultra[1], true],
+        )
+        .unwrap();
         assert_ne!(buyer, master);
 
         let h_m = extract_structural_hash_224d(&master).unwrap();

@@ -1,15 +1,17 @@
-//! Canonical `0..7,680` Disjoint Live-Carrier Coordinate Partition (`64` Role A, `768` Role B `F32`,
-//! and `3,568` Role B `fp16` = `4,400` active + `3,280` zero tail) derived strictly from
-//! `dnam_vm::bin` `#[repr(C)]` SONA v5.0 wire offsets via `core::mem::offset_of!`
+//! Canonical `0..7,680` Disjoint Live-Carrier Coordinate Partition (`64` Role A, `576` Role B
+//! `F32`, and `4,080` Role B `fp16` = `4,720` active + `2,960` zero tail) derived strictly from
+//! `dnam_vm::bin` `#[repr(C)]` `SONA v5.0` wire offsets via `core::mem::offset_of!`
 //! (`ref[sec.watermark.tardos-code]`, `ref[repo.code.constant-eval-and-derivations]`).
 
-use core::mem::{offset_of, size_of};
+use core::mem::offset_of;
 
 use crate::provenance::TARDOS_CASCADE_WEIGHTS;
+use dnam_kernels::SONA_V5_FEATURES_PER_STRIP;
 use dnam_vm::bin::{
     ARENA_TIER_BYTES, Arena0LiteWire, Arena1FullDeltaWire, Arena2ProDeltaWire,
-    Arena3UltraDeltaWire, CONTROL_BUS_V5_WIRE_BYTES, ControlBusV5Wire, LModalSvfQuadWire,
-    SONA_V5_STRIP_WIRE_BYTES, STRIP_BASES, SonaV5AtomicStripWire,
+    Arena3UltraDeltaWire, CONTROL_BUS_V5_WIRE_BYTES, ControlBusV5Wire, SONA_V5_STRIP_WIRE_BYTES,
+    STRIP_BASES, SonaV5AtomicStripWire, T_REFL_BANK_TAPS as TRANSPORT_REFL_TAPS_PER_TIER,
+    TransportReflectionBank16Wire,
 };
 use dnam_vm::control::gra::{
     GRA_MAX_M, GRA_NUM_STRIPS, GRA_OFF_OP_T_Q, GRA_OFF_Z_HEAD, GRA_OUT_DELTA_DIM, GRA_Z_HEAD_DIM,
@@ -20,14 +22,17 @@ const ARENA_FULL_BYTES: usize = ARENA_TIER_BYTES[1];
 const ARENA_PRO_BYTES: usize = ARENA_TIER_BYTES[2];
 const ARENA_ULTRA_BYTES: usize = ARENA_TIER_BYTES[3];
 
+const ROLE_A_PER_TIER: usize = 16;
+const STRIP_W_RO_F32_COORDS: usize = 2 * SONA_V5_FEATURES_PER_STRIP; // 56
+const STRIP_W_RO_HEAD_FP16_COORDS: usize = GRA_Z_HEAD_DIM * 2 * SONA_V5_FEATURES_PER_STRIP; // 448
+const REFL_GAINS_F32_COORDS: usize = 2 * TRANSPORT_REFL_TAPS_PER_TIER; // 32
+
 const STRIP_W_RO_OFF: usize = offset_of!(SonaV5AtomicStripWire, w_ro_lr_f32);
 const STRIP_W_RO_HEAD_OFF: usize = offset_of!(SonaV5AtomicStripWire, w_ro_head_fp16);
-const L_MODAL_READOUT_OFF: usize = offset_of!(LModalSvfQuadWire, w_lp_l);
-const L_MODAL_QUAD_BYTES: usize = size_of::<LModalSvfQuadWire>();
+const REFL_GAIN_L_OFF: usize = offset_of!(TransportReflectionBank16Wire, gain_l_f32);
 
 const A0_STRIP0: usize = offset_of!(Arena0LiteWire, strip_0);
-const A0_TDENSE: usize = offset_of!(Arena0LiteWire, t_dense_lite);
-const A0_LMODAL: usize = offset_of!(Arena0LiteWire, l_modal_lite);
+const A0_REFL: usize = offset_of!(Arena0LiteWire, reflections_lite);
 const A0_CTRL: usize = offset_of!(Arena0LiteWire, control_bus);
 const A0_GRA_V_PROTO: usize = A0_CTRL + offset_of!(ControlBusV5Wire, v_proto_fp16);
 const A0_GRA_W_RAT_DIRECT: usize = A0_CTRL + offset_of!(ControlBusV5Wire, w_rat_direct_fp16);
@@ -37,11 +42,46 @@ const A0_GRA_W_RAT_DIRECT: usize = A0_CTRL + offset_of!(ControlBusV5Wire, w_rat_
 /// and `op_t_q[0..16]`).
 pub const TARDOS_GRA_LINEAR_ROWS: usize = GRA_Z_HEAD_DIM + GRA_NUM_STRIPS;
 
+const GRA_V_PROTO_LINEAR_PROTOS: usize = GRA_MAX_M - 1; // 15
+const GRA_V_PROTO_FP16_COORDS: usize = GRA_V_PROTO_LINEAR_PROTOS * TARDOS_GRA_LINEAR_ROWS; // 240
+const GRA_W_RAT_DIRECT_FP16_COORDS: usize = TARDOS_GRA_LINEAR_ROWS * GRA_MAX_M; // 256
+
 const _: () = assert!(TARDOS_GRA_LINEAR_ROWS == 16);
 const _: () = assert!(GRA_OFF_Z_HEAD + TARDOS_GRA_LINEAR_ROWS == GRA_OFF_OP_T_Q);
+const _: () = assert!(
+    offset_of!(TransportReflectionBank16Wire, gain_r_f32)
+        == REFL_GAIN_L_OFF + TRANSPORT_REFL_TAPS_PER_TIER * 4
+);
+
+const T0_START: usize = 0;
+const T0_F32_START: usize = T0_START + ROLE_A_PER_TIER; // 16
+const T0_REFL_START: usize = T0_F32_START + STRIP_W_RO_F32_COORDS; // 72
+const T0_FP16_START: usize = T0_REFL_START + REFL_GAINS_F32_COORDS; // 104
+pub(crate) const T0_GRA_V_PROTO_START: usize = T0_FP16_START + STRIP_W_RO_HEAD_FP16_COORDS; // 552
+pub(crate) const T0_GRA_V_PROTO_END: usize = T0_GRA_V_PROTO_START + GRA_V_PROTO_FP16_COORDS; // 792
+pub(crate) const T0_GRA_W_RAT_START: usize = T0_GRA_V_PROTO_END; // 792
+pub(crate) const T0_END: usize = T0_GRA_W_RAT_START + GRA_W_RAT_DIRECT_FP16_COORDS; // 1_048
+
+const T1_START: usize = T0_END; // 1_048
+const T1_F32_START: usize = T1_START + ROLE_A_PER_TIER; // 1_064
+const T1_REFL_START: usize = T1_F32_START + STRIP_W_RO_F32_COORDS; // 1_120
+const T1_FP16_START: usize = T1_REFL_START + REFL_GAINS_F32_COORDS; // 1_152
+const T1_END: usize = T1_FP16_START + STRIP_W_RO_HEAD_FP16_COORDS; // 1_600
+
+const T2_START: usize = T1_END; // 1_600
+const T2_F32_START: usize = T2_START + ROLE_A_PER_TIER; // 1_616
+const T2_REFL_START: usize = T2_F32_START + 2 * STRIP_W_RO_F32_COORDS; // 1_728
+const T2_FP16_START: usize = T2_REFL_START + REFL_GAINS_F32_COORDS; // 1_760
+const T2_END: usize = T2_FP16_START + 2 * STRIP_W_RO_HEAD_FP16_COORDS; // 2_656
+
+const T3_START: usize = T2_END; // 2_656
+const T3_F32_START: usize = T3_START + ROLE_A_PER_TIER; // 2_672
+const T3_REFL_START: usize = T3_F32_START + 4 * STRIP_W_RO_F32_COORDS; // 2_896
+const T3_FP16_START: usize = T3_REFL_START + REFL_GAINS_F32_COORDS; // 2_928
+const T3_END: usize = T3_FP16_START + 4 * STRIP_W_RO_HEAD_FP16_COORDS; // 4_720
 
 const fn v_proto_linear_span(proto_idx: usize) -> TardosSpan {
-    let start_idx = 544 + proto_idx * TARDOS_GRA_LINEAR_ROWS;
+    let start_idx = T0_GRA_V_PROTO_START + proto_idx * TARDOS_GRA_LINEAR_ROWS;
     TardosSpan {
         tier: 0,
         start_idx,
@@ -52,16 +92,13 @@ const fn v_proto_linear_span(proto_idx: usize) -> TardosSpan {
 }
 
 const A1_STRIP1: usize = ARENA_LITE_BYTES + offset_of!(Arena1FullDeltaWire, strip_1);
-const A1_TDENSE: usize = ARENA_LITE_BYTES + offset_of!(Arena1FullDeltaWire, t_dense_full);
-const A1_LMODAL: usize = ARENA_LITE_BYTES + offset_of!(Arena1FullDeltaWire, l_modal_full);
+const A1_REFL: usize = ARENA_LITE_BYTES + offset_of!(Arena1FullDeltaWire, reflections_full);
 
 const A2_STRIPS: usize = ARENA_FULL_BYTES + offset_of!(Arena2ProDeltaWire, strips_pro);
-const A2_TDENSE: usize = ARENA_FULL_BYTES + offset_of!(Arena2ProDeltaWire, t_dense_pro);
-const A2_LMODAL: usize = ARENA_FULL_BYTES + offset_of!(Arena2ProDeltaWire, l_modal_pro);
+const A2_REFL: usize = ARENA_FULL_BYTES + offset_of!(Arena2ProDeltaWire, reflections_pro);
 
 const A3_STRIPS: usize = ARENA_PRO_BYTES + offset_of!(Arena3UltraDeltaWire, strips_ultra);
-const A3_TDENSE: usize = ARENA_PRO_BYTES + offset_of!(Arena3UltraDeltaWire, t_dense_ultra);
-const A3_LMODAL: usize = ARENA_PRO_BYTES + offset_of!(Arena3UltraDeltaWire, l_modal_ultra);
+const A3_REFL: usize = ARENA_PRO_BYTES + offset_of!(Arena3UltraDeltaWire, reflections_ultra);
 
 /// Descriptor for one contiguous live-carrier span in the `0..7,680` Tardos partition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,185 +120,134 @@ impl TardosSpan {
 /// Cumulative `[start, end, role_a_protected_base)` tier headers (`Role A` `16` zeroed coords lead each tier).
 /// `role_a_protected_base` points to the tier's first strip's excluded nonlinear header atoms (`64 B`).
 pub const TARDOS_CASCADE_RANGES: [(usize, usize, usize); 4] = [
-    (0, 160, STRIP_BASES[0]),
-    (1_040, 1_168, STRIP_BASES[1]),
-    (1_552, 1_792, STRIP_BASES[2]),
-    (2_560, 2_864, STRIP_BASES[3]),
+    (T0_START, T0_FP16_START, STRIP_BASES[0]),
+    (T1_START, T1_FP16_START, STRIP_BASES[1]),
+    (T2_START, T2_FP16_START, STRIP_BASES[2]),
+    (T3_START, T3_FP16_START, STRIP_BASES[3]),
 ];
 
 /// Contiguous `fp16` (`U16`) Role B span bounds per tier `[start, end, byte_base)`.
 pub const TARDOS_W_READOUT_FP16_RANGES: [(usize, usize, usize); 4] = [
-    (160, 1_040, A0_STRIP0 + STRIP_W_RO_HEAD_OFF),
-    (1_168, 1_552, A1_STRIP1 + STRIP_W_RO_HEAD_OFF),
-    (1_792, 2_560, A2_STRIPS + STRIP_W_RO_HEAD_OFF),
-    (2_864, 4_400, A3_STRIPS + STRIP_W_RO_HEAD_OFF),
+    (T0_FP16_START, T0_END, A0_STRIP0 + STRIP_W_RO_HEAD_OFF),
+    (T1_FP16_START, T1_END, A1_STRIP1 + STRIP_W_RO_HEAD_OFF),
+    (T2_FP16_START, T2_END, A2_STRIPS + STRIP_W_RO_HEAD_OFF),
+    (T3_FP16_START, T3_END, A3_STRIPS + STRIP_W_RO_HEAD_OFF),
 ];
 
-/// Total active Tardos coordinate count across `Arena 0..3` (`64` Role A + `768` F32 + `3,568` fp16).
-pub const TARDOS_ACTIVE_COORDS: usize = 4_400;
+/// Total active Tardos coordinate count across `Arena 0..3` (`64` Role A + `576` F32 + `4,080` fp16).
+pub const TARDOS_ACTIVE_COORDS: usize = T3_END;
 
-/// Exact per-tier coordinate bounds `(tier_start_idx, tier_end_idx)` across `0..4,400`
-/// (`[1_040, 512, 1_008, 1_840]`).
-pub(crate) const TARDOS_TIER_INDEX_BOUNDS: [(usize, usize); 4] =
-    [(0, 1_040), (1_040, 1_552), (1_552, 2_560), (2_560, 4_400)];
+/// Exact per-tier coordinate bounds `(tier_start_idx, tier_end_idx)` across `0..4,720`
+/// (`[1_048, 552, 1_056, 2_064]`).
+pub(crate) const TARDOS_TIER_INDEX_BOUNDS: [(usize, usize); 4] = [
+    (T0_START, T0_END),
+    (T1_START, T1_END),
+    (T2_START, T2_END),
+    (T3_START, T3_END),
+];
 
-/// Complete disjoint Role B live `F32` carrier spans across `Arena 0..3` (`768` binary32 weights).
+/// Complete disjoint Role B live `F32` carrier spans across `Arena 0..3` (`576` binary32 weights:
+/// `8 * 56 = 448` strip `w_ro_lr_f32[2][28]` + `4 * 32 = 128` `1x` `T` reflection `gain_l/r_f32`).
 pub(crate) const TARDOS_F32_SPANS: &[TardosSpan] = &[
-    // Tier 0 (Arena 0): 16..160 (144 live F32)
+    // Tier 0 (Arena 0): 16..104 (88 live F32)
     TardosSpan {
         tier: 0,
-        start_idx: 16,
-        end_idx: 64,
+        start_idx: T0_F32_START,
+        end_idx: T0_REFL_START,
         byte_base: A0_STRIP0 + STRIP_W_RO_OFF,
         is_z_head_coupled: false,
     },
     TardosSpan {
         tier: 0,
-        start_idx: 64,
-        end_idx: 128,
-        byte_base: A0_TDENSE,
+        start_idx: T0_REFL_START,
+        end_idx: T0_FP16_START,
+        byte_base: A0_REFL + REFL_GAIN_L_OFF,
         is_z_head_coupled: false,
     },
-    TardosSpan {
-        tier: 0,
-        start_idx: 128,
-        end_idx: 144,
-        byte_base: A0_LMODAL + L_MODAL_READOUT_OFF,
-        is_z_head_coupled: false,
-    },
-    TardosSpan {
-        tier: 0,
-        start_idx: 144,
-        end_idx: 160,
-        byte_base: A0_LMODAL + L_MODAL_QUAD_BYTES + L_MODAL_READOUT_OFF,
-        is_z_head_coupled: false,
-    },
-    // Tier 1 (Arena 1): 1_056..1_168 (112 live F32)
+    // Tier 1 (Arena 1): 1_064..1_152 (88 live F32)
     TardosSpan {
         tier: 1,
-        start_idx: 1_056,
-        end_idx: 1_104,
+        start_idx: T1_F32_START,
+        end_idx: T1_REFL_START,
         byte_base: A1_STRIP1 + STRIP_W_RO_OFF,
         is_z_head_coupled: false,
     },
     TardosSpan {
         tier: 1,
-        start_idx: 1_104,
-        end_idx: 1_136,
-        byte_base: A1_TDENSE,
+        start_idx: T1_REFL_START,
+        end_idx: T1_FP16_START,
+        byte_base: A1_REFL + REFL_GAIN_L_OFF,
         is_z_head_coupled: false,
     },
-    TardosSpan {
-        tier: 1,
-        start_idx: 1_136,
-        end_idx: 1_152,
-        byte_base: A1_LMODAL + L_MODAL_READOUT_OFF,
-        is_z_head_coupled: false,
-    },
-    TardosSpan {
-        tier: 1,
-        start_idx: 1_152,
-        end_idx: 1_168,
-        byte_base: A1_LMODAL + L_MODAL_QUAD_BYTES + L_MODAL_READOUT_OFF,
-        is_z_head_coupled: false,
-    },
-    // Tier 2 (Arena 2): 1_568..1_792 (224 live F32)
+    // Tier 2 (Arena 2): 1_616..1_760 (144 live F32)
     TardosSpan {
         tier: 2,
-        start_idx: 1_568,
-        end_idx: 1_616,
+        start_idx: T2_F32_START,
+        end_idx: T2_F32_START + STRIP_W_RO_F32_COORDS,
         byte_base: A2_STRIPS + STRIP_W_RO_OFF,
         is_z_head_coupled: false,
     },
     TardosSpan {
         tier: 2,
-        start_idx: 1_616,
-        end_idx: 1_664,
+        start_idx: T2_F32_START + STRIP_W_RO_F32_COORDS,
+        end_idx: T2_REFL_START,
         byte_base: A2_STRIPS + SONA_V5_STRIP_WIRE_BYTES + STRIP_W_RO_OFF,
         is_z_head_coupled: false,
     },
     TardosSpan {
         tier: 2,
-        start_idx: 1_664,
-        end_idx: 1_760,
-        byte_base: A2_TDENSE,
+        start_idx: T2_REFL_START,
+        end_idx: T2_FP16_START,
+        byte_base: A2_REFL + REFL_GAIN_L_OFF,
         is_z_head_coupled: false,
     },
-    TardosSpan {
-        tier: 2,
-        start_idx: 1_760,
-        end_idx: 1_776,
-        byte_base: A2_LMODAL + L_MODAL_READOUT_OFF,
-        is_z_head_coupled: false,
-    },
-    TardosSpan {
-        tier: 2,
-        start_idx: 1_776,
-        end_idx: 1_792,
-        byte_base: A2_LMODAL + L_MODAL_QUAD_BYTES + L_MODAL_READOUT_OFF,
-        is_z_head_coupled: false,
-    },
-    // Tier 3 (Arena 3): 2_576..2_864 (288 live F32)
+    // Tier 3 (Arena 3): 2_672..2_928 (256 live F32)
     TardosSpan {
         tier: 3,
-        start_idx: 2_576,
-        end_idx: 2_624,
+        start_idx: T3_F32_START,
+        end_idx: T3_F32_START + STRIP_W_RO_F32_COORDS,
         byte_base: A3_STRIPS + STRIP_W_RO_OFF,
         is_z_head_coupled: false,
     },
     TardosSpan {
         tier: 3,
-        start_idx: 2_624,
-        end_idx: 2_672,
+        start_idx: T3_F32_START + STRIP_W_RO_F32_COORDS,
+        end_idx: T3_F32_START + 2 * STRIP_W_RO_F32_COORDS,
         byte_base: A3_STRIPS + SONA_V5_STRIP_WIRE_BYTES + STRIP_W_RO_OFF,
         is_z_head_coupled: false,
     },
     TardosSpan {
         tier: 3,
-        start_idx: 2_672,
-        end_idx: 2_720,
+        start_idx: T3_F32_START + 2 * STRIP_W_RO_F32_COORDS,
+        end_idx: T3_F32_START + 3 * STRIP_W_RO_F32_COORDS,
         byte_base: A3_STRIPS + 2 * SONA_V5_STRIP_WIRE_BYTES + STRIP_W_RO_OFF,
         is_z_head_coupled: false,
     },
     TardosSpan {
         tier: 3,
-        start_idx: 2_720,
-        end_idx: 2_768,
+        start_idx: T3_F32_START + 3 * STRIP_W_RO_F32_COORDS,
+        end_idx: T3_REFL_START,
         byte_base: A3_STRIPS + 3 * SONA_V5_STRIP_WIRE_BYTES + STRIP_W_RO_OFF,
         is_z_head_coupled: false,
     },
     TardosSpan {
         tier: 3,
-        start_idx: 2_768,
-        end_idx: 2_832,
-        byte_base: A3_TDENSE,
-        is_z_head_coupled: false,
-    },
-    TardosSpan {
-        tier: 3,
-        start_idx: 2_832,
-        end_idx: 2_848,
-        byte_base: A3_LMODAL + L_MODAL_READOUT_OFF,
-        is_z_head_coupled: false,
-    },
-    TardosSpan {
-        tier: 3,
-        start_idx: 2_848,
-        end_idx: 2_864,
-        byte_base: A3_LMODAL + L_MODAL_QUAD_BYTES + L_MODAL_READOUT_OFF,
+        start_idx: T3_REFL_START,
+        end_idx: T3_FP16_START,
+        byte_base: A3_REFL + REFL_GAIN_L_OFF,
         is_z_head_coupled: false,
     },
 ];
 
 /// Complete disjoint Role B live `fp16` (`U16`) carrier spans across `Arena 0..3`
-/// (`3,568` binary16 weights: `W_ro_head[8][2][24]` across strips `0..8` + Arena 0 `GRA` linear
+/// (`4,080` binary16 weights: `W_ro_head[8][2][28]` across strips `0..8` + Arena 0 `GRA` linear
 /// readout rows `49..65` (`z_head[0..8]` + `g_strip[0..8]`) of `v_proto_fp16` and `w_rat_direct_fp16`).
 pub(crate) const TARDOS_FP16_SPANS: &[TardosSpan] = &[
-    // Tier 0 (Arena 0): 160..1_040 (880 live fp16: 384 W_ro_head + 240 v_proto[49..65] + 256 w_rat_direct[49..65])
+    // Tier 0 (Arena 0): 104..1_048 (944 live fp16: 448 W_ro_head + 240 v_proto[49..65] + 256 w_rat_direct[49..65])
     TardosSpan {
         tier: 0,
-        start_idx: 160,
-        end_idx: 544,
+        start_idx: T0_FP16_START,
+        end_idx: T0_GRA_V_PROTO_START,
         byte_base: A0_STRIP0 + STRIP_W_RO_HEAD_OFF,
         is_z_head_coupled: true,
     },
@@ -282,60 +268,60 @@ pub(crate) const TARDOS_FP16_SPANS: &[TardosSpan] = &[
     v_proto_linear_span(14),
     TardosSpan {
         tier: 0,
-        start_idx: 784,
-        end_idx: 1_040,
+        start_idx: T0_GRA_W_RAT_START,
+        end_idx: T0_END,
         byte_base: A0_GRA_W_RAT_DIRECT + (GRA_OFF_Z_HEAD * GRA_MAX_M) * 2,
         is_z_head_coupled: true,
     },
-    // Tier 1 (Arena 1): 1_168..1_552 (384 live fp16)
+    // Tier 1 (Arena 1): 1_152..1_600 (448 live fp16)
     TardosSpan {
         tier: 1,
-        start_idx: 1_168,
-        end_idx: 1_552,
+        start_idx: T1_FP16_START,
+        end_idx: T1_END,
         byte_base: A1_STRIP1 + STRIP_W_RO_HEAD_OFF,
         is_z_head_coupled: true,
     },
-    // Tier 2 (Arena 2): 1_792..2_560 (768 live fp16)
+    // Tier 2 (Arena 2): 1_760..2_656 (896 live fp16)
     TardosSpan {
         tier: 2,
-        start_idx: 1_792,
-        end_idx: 2_176,
+        start_idx: T2_FP16_START,
+        end_idx: T2_FP16_START + STRIP_W_RO_HEAD_FP16_COORDS,
         byte_base: A2_STRIPS + STRIP_W_RO_HEAD_OFF,
         is_z_head_coupled: true,
     },
     TardosSpan {
         tier: 2,
-        start_idx: 2_176,
-        end_idx: 2_560,
+        start_idx: T2_FP16_START + STRIP_W_RO_HEAD_FP16_COORDS,
+        end_idx: T2_END,
         byte_base: A2_STRIPS + SONA_V5_STRIP_WIRE_BYTES + STRIP_W_RO_HEAD_OFF,
         is_z_head_coupled: true,
     },
-    // Tier 3 (Arena 3): 2_864..4_400 (1_536 live fp16)
+    // Tier 3 (Arena 3): 2_928..4_720 (1_792 live fp16)
     TardosSpan {
         tier: 3,
-        start_idx: 2_864,
-        end_idx: 3_248,
+        start_idx: T3_FP16_START,
+        end_idx: T3_FP16_START + STRIP_W_RO_HEAD_FP16_COORDS,
         byte_base: A3_STRIPS + STRIP_W_RO_HEAD_OFF,
         is_z_head_coupled: true,
     },
     TardosSpan {
         tier: 3,
-        start_idx: 3_248,
-        end_idx: 3_632,
+        start_idx: T3_FP16_START + STRIP_W_RO_HEAD_FP16_COORDS,
+        end_idx: T3_FP16_START + 2 * STRIP_W_RO_HEAD_FP16_COORDS,
         byte_base: A3_STRIPS + SONA_V5_STRIP_WIRE_BYTES + STRIP_W_RO_HEAD_OFF,
         is_z_head_coupled: true,
     },
     TardosSpan {
         tier: 3,
-        start_idx: 3_632,
-        end_idx: 4_016,
+        start_idx: T3_FP16_START + 2 * STRIP_W_RO_HEAD_FP16_COORDS,
+        end_idx: T3_FP16_START + 3 * STRIP_W_RO_HEAD_FP16_COORDS,
         byte_base: A3_STRIPS + 2 * SONA_V5_STRIP_WIRE_BYTES + STRIP_W_RO_HEAD_OFF,
         is_z_head_coupled: true,
     },
     TardosSpan {
         tier: 3,
-        start_idx: 4_016,
-        end_idx: 4_400,
+        start_idx: T3_FP16_START + 3 * STRIP_W_RO_HEAD_FP16_COORDS,
+        end_idx: T3_END,
         byte_base: A3_STRIPS + 3 * SONA_V5_STRIP_WIRE_BYTES + STRIP_W_RO_HEAD_OFF,
         is_z_head_coupled: true,
     },
@@ -423,13 +409,13 @@ const fn verify_all_spans_disjoint_and_in_bounds() -> bool {
 }
 
 const fn verify_excluded_regions_untouched() -> bool {
-    let excluded: [(usize, usize); 16] = [
-        // Arena 0 meta + pooled P/Q/T node routing
+    let excluded: [(usize, usize); 19] = [
+        // Arena 0 meta + pooled P/Q/D_0 front-end sensing & temporal route
         (
             offset_of!(Arena0LiteWire, meta_and_pooled_pq),
             offset_of!(Arena0LiteWire, strip_0),
         ),
-        // Nonlinear strip 0..3 atoms (w_in..stages_s)
+        // Nonlinear strip 0..3 atoms (w_in, w_hwy, w_vt, stages_l[0..6], stages_m[0..5], stages_d, stages_s, post_s3_b_modal)
         (A0_STRIP0, A0_STRIP0 + STRIP_W_RO_OFF),
         (A1_STRIP1, A1_STRIP1 + STRIP_W_RO_OFF),
         (A2_STRIPS, A2_STRIPS + STRIP_W_RO_OFF),
@@ -443,26 +429,29 @@ const fn verify_excluded_regions_untouched() -> bool {
             A0_STRIP0 + offset_of!(SonaV5AtomicStripWire, _pad_64),
             A0_STRIP0 + SONA_V5_STRIP_WIRE_BYTES,
         ),
-        // L_modal poles (log2_fc_hz, k, onset, c_cross, b_gamma) in Arena 0
-        (A0_LMODAL, A0_LMODAL + L_MODAL_READOUT_OFF),
-        // T_sparse_ER & TransportQuadWire across Arena 0..3
+        // Continuous reflection lags & damping poles (bytes 0..128 of TransportReflectionBank16Wire across Arena 0..3)
+        (A0_REFL, A0_REFL + REFL_GAIN_L_OFF),
+        (A1_REFL, A1_REFL + REFL_GAIN_L_OFF),
+        (A2_REFL, A2_REFL + REFL_GAIN_L_OFF),
+        (A3_REFL, A3_REFL + REFL_GAIN_L_OFF),
+        // TransportQuadWire blocks across Arena 0..3
         (
-            offset_of!(Arena0LiteWire, t_sparse_er_lite),
+            offset_of!(Arena0LiteWire, transport_lite),
             offset_of!(Arena0LiteWire, control_bus),
         ),
         (
-            ARENA_LITE_BYTES + offset_of!(Arena1FullDeltaWire, t_sparse_er_full),
+            ARENA_LITE_BYTES + offset_of!(Arena1FullDeltaWire, transport_full),
             ARENA_FULL_BYTES,
         ),
         (
-            ARENA_FULL_BYTES + offset_of!(Arena2ProDeltaWire, t_sparse_er_pro),
+            ARENA_FULL_BYTES + offset_of!(Arena2ProDeltaWire, transport_pro),
             ARENA_PRO_BYTES,
         ),
         (
-            ARENA_PRO_BYTES + offset_of!(Arena3UltraDeltaWire, t_sparse_er_ultra),
+            ARENA_PRO_BYTES + offset_of!(Arena3UltraDeltaWire, transport_ultra),
             ARENA_ULTRA_BYTES,
         ),
-        // ControlBusV5Wire header + SwiGLU/Padé + Stage 4 LFO/env dynamic weights + _pad_64
+        // ControlBusV5Wire header + SwiGLU/Padé + dynamic LFO/env weights + _pad_64
         (
             A0_CTRL,
             A0_CTRL + offset_of!(ControlBusV5Wire, v_proto_fp16),
@@ -482,7 +471,7 @@ const fn verify_excluded_regions_untouched() -> bool {
         ),
     ];
 
-    // Also verify every prototype row k in 0..15 excludes v_proto_fp16[k][0..49] and [65..81].
+    // Verify every prototype row k in 0..15 excludes v_proto_fp16[k][0..49] and [65..81].
     let mut k = 0;
     while k < 15 {
         let base = A0_GRA_V_PROTO + k * GRA_OUT_DELTA_DIM * 2;
@@ -521,12 +510,13 @@ const fn verify_excluded_regions_untouched() -> bool {
     true
 }
 
-const _: () = assert!(sum_span_counts(TARDOS_F32_SPANS) == 768);
-const _: () = assert!(sum_span_counts(TARDOS_FP16_SPANS) == 3_568);
+const _: () = assert!(sum_span_counts(TARDOS_F32_SPANS) == 576);
+const _: () = assert!(sum_span_counts(TARDOS_FP16_SPANS) == 4_080);
 const _: () = assert!(
     64 + sum_span_counts(TARDOS_F32_SPANS) + sum_span_counts(TARDOS_FP16_SPANS)
         == TARDOS_ACTIVE_COORDS
 );
+const _: () = assert!(TARDOS_ACTIVE_COORDS == 4_720);
 const _: () = assert!(TARDOS_ACTIVE_COORDS <= TARDOS_CASCADE_WEIGHTS);
 const _: () = assert!(verify_all_spans_disjoint_and_in_bounds());
 const _: () = assert!(verify_excluded_regions_untouched());
@@ -538,8 +528,9 @@ mod tests {
     /// verify[sec.watermark.tardos-code]
     #[test]
     fn test_tardos_live_carrier_layout_disjoint_and_excludes_all_nonlinear_and_pole_regions() {
-        assert_eq!(sum_span_counts(TARDOS_F32_SPANS), 768);
-        assert_eq!(sum_span_counts(TARDOS_FP16_SPANS), 3_568);
+        assert_eq!(sum_span_counts(TARDOS_F32_SPANS), 576);
+        assert_eq!(sum_span_counts(TARDOS_FP16_SPANS), 4_080);
+        assert_eq!(TARDOS_ACTIVE_COORDS, 4_720);
         assert!(verify_all_spans_disjoint_and_in_bounds());
         assert!(verify_excluded_regions_untouched());
 

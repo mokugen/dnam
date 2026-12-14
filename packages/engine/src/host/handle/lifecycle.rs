@@ -111,8 +111,8 @@ impl DnamHostHandle {
         self.telemetry_record().snapshot
     }
 
-    /// Reads the Top-16 quantized `(r_u8, f_u8)` `L_modal` biquad poles wait-free for `DNPR`
-    /// words `56..64` telemetry (`0` allocations, `0` mutex locks).
+    /// Reads the Top-16 quantized `(r_u8, f_u8)` active strip `L`-stage biquad poles wait-free for
+    /// `DNPR` words `56..64` telemetry (`0` allocations, `0` mutex locks).
     #[inline]
     pub fn modal_poles_q8(&self) -> [(u8, u8); 16] {
         self.audio_telemetry_reader.read_modal_poles_q8()

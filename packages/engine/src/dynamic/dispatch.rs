@@ -47,7 +47,7 @@ impl<'a> DynamicDnamEngine<'a> {
         dispatch_engine!(self, e => e.verification_status())
     }
 
-    /// Returns the Top-16 quantized `(r_u8, f_u8)` `L_modal` biquad poles for `DNPR` telemetry.
+    /// Returns the Top-16 quantized `(r_u8, f_u8)` active strip `L`-stage biquad poles for `DNPR` telemetry.
     #[inline]
     #[must_use]
     pub fn modal_poles_q8(&self) -> [(u8, u8); 16] {
@@ -633,7 +633,7 @@ mod tests {
             assert!(!dyn_eng.set_sample_rate_rt(12_000));
             assert!(dyn_eng.set_sample_rate_rt(48_000));
             dyn_eng.set_routing_mode(IoRoutingMode::Stereo);
-            dyn_eng.set_wdw_mode(WdwDryTapMode::PreSpatialCore);
+            dyn_eng.set_wdw_mode(WdwDryTapMode::DirectDry);
             dyn_eng.set_wdw_enabled(false);
             dyn_eng.configure_return_alignment(0.0, 0.0);
             dyn_eng.configure_parallel_alignment(

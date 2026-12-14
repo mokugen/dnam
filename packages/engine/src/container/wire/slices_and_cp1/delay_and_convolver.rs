@@ -1,34 +1,38 @@
-//! Model-declared delay histories and `ModalConvolver` `64 B`-aligned tier slice validation
-//! (`ref[container.dnam.delay-histories]`, `ref[container.dnam.cabinet-slices]`).
+//! Model-declared delay histories and `64 B`-aligned Strip-Highway + `1x` `T` reflection slice
+//! validation (`ref[container.dnam.delay-histories]`, `ref[container.dnam.cabinet-slices]`).
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use dnam_kernels::fp16_to_f32;
-use dnam_vm::bin::{CONVOLVER_KAUTZ_BLOCKS_PER_TIER, LModalSvfQuadWire};
+use dnam_vm::bin::{
+    SONA_V5_STRIP_WIRE_BYTES, STRIPS_PER_TIER_DELTA as ADDED_STRIPS_PER_TIER,
+    SonaV5AtomicStripWire,
+    TRANSPORT_REFLECTION_BANK16_WIRE_BYTES as TRANSPORT_REFL_BANK16_WIRE_BYTES,
+    TransportReflectionBank16Wire,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zerocopy::FromBytes;
-use zerocopy::byteorder::little_endian::F32;
 
 use crate::schema::{DnamError, SchemaOptionExt, reject_if};
 
-/// Per-tier `ModalConvolver` early FIR slice bytes (`[256, 128, 384, 256] B` = `32 / +16 / +48 / +32` taps/ch × 2ch × 4B).
-pub(super) const CONVOLVER_FIR_SLICE_BYTES_BY_TIER: [usize; 4] = [256, 128, 384, 256];
+/// Per-tier `1x` `T` continuous-lag reflection bank slice bytes (`256 B` = `16` taps × `16 B` per tier).
+pub(super) const REFL_SLICE_BYTES_BY_TIER: [usize; 4] = [TRANSPORT_REFL_BANK16_WIRE_BYTES; 4];
 
 const _: () = assert!(
-    CONVOLVER_FIR_SLICE_BYTES_BY_TIER[0]
-        + CONVOLVER_FIR_SLICE_BYTES_BY_TIER[1]
-        + CONVOLVER_FIR_SLICE_BYTES_BY_TIER[2]
-        + CONVOLVER_FIR_SLICE_BYTES_BY_TIER[3]
+    REFL_SLICE_BYTES_BY_TIER[0]
+        + REFL_SLICE_BYTES_BY_TIER[1]
+        + REFL_SLICE_BYTES_BY_TIER[2]
+        + REFL_SLICE_BYTES_BY_TIER[3]
         == 1_024
 );
 const _: () = assert!(
-    CONVOLVER_KAUTZ_BLOCKS_PER_TIER[0] == 2
-        && CONVOLVER_KAUTZ_BLOCKS_PER_TIER[1] == 2
-        && CONVOLVER_KAUTZ_BLOCKS_PER_TIER[2] == 2
-        && CONVOLVER_KAUTZ_BLOCKS_PER_TIER[3] == 2
+    ADDED_STRIPS_PER_TIER[0] == 1
+        && ADDED_STRIPS_PER_TIER[1] == 1
+        && ADDED_STRIPS_PER_TIER[2] == 2
+        && ADDED_STRIPS_PER_TIER[3] == 4
 );
 
 const TIER_NAMES: [&str; 4] = ["lite", "full", "pro", "ultra"];
@@ -163,10 +167,7 @@ where
         fields.id.is_empty() || !seen_ids.insert(fields.id.to_string()),
         "duplicate or empty delay history id",
     )?;
-    reject_if(
-        !matches!(fields.owner, "transport" | "node0" | "node1" | "crossbar"),
-        "invalid delay history owner",
-    )?;
+    reject_if(fields.owner != "transport", "invalid delay history owner")?;
     reject_if(
         !matches!(fields.kind, "fractional" | "allpass"),
         "invalid delay history kind",
@@ -267,69 +268,83 @@ pub fn validate_delay_histories(
     Ok(out)
 }
 
-/// Validates that a `ModalConvolver` early FIR slice (`[256, 128, 384, 256] B` across `Lite..Ultra`)
-/// and `L_modal` SVF quad slice (`[2, 2, 2, 2]` `128 B` blocks = `256 B` per tier in `v5.0`) are
-/// `64 B`-aligned, non-overlapping, within their tier bounds, and contain only finite `f32`/`fp16`
-/// values (`ref[container.dnam.cabinet-slices]`, `ref[container.dnam.load-validation]`).
+/// Validates that a tier's `1x` `T` reflection slice (`256 B` [`TransportReflectionBank16Wire`])
+/// and Strip-Highway slice (`[1, 1, 2, 4] * 2,624 B` [`SonaV5AtomicStripWire`], including post-`S_3`
+/// `[L_4 -> M_4 -> L_5]` modal stages) are `64 B`-aligned, non-overlapping, within tier bounds,
+/// and contain only finite `f32`/`fp16` values (`ref[container.dnam.cabinet-slices]`,
+/// `ref[container.dnam.load-validation]`).
 pub fn validate_convolver_tier_slices(
     tier_index: u8,
     tier_bytes: &[u8],
-    early_fir_offset_in_tier: usize,
-    early_fir_len: usize,
-    kautz_offset_in_tier: usize,
-    kautz_len: usize,
+    refl_offset_in_tier: usize,
+    refl_len: usize,
+    strip_offset_in_tier: usize,
+    strip_len: usize,
 ) -> Result<(), DnamError> {
     let idx = tier_index as usize;
-    if idx >= CONVOLVER_FIR_SLICE_BYTES_BY_TIER.len() {
+    if idx >= REFL_SLICE_BYTES_BY_TIER.len() {
         return Err(DnamError::SchemaValidationError(
             "invalid tier_index".to_string(),
         ));
     }
-    let expected_fir_len = CONVOLVER_FIR_SLICE_BYTES_BY_TIER[idx];
-    let expected_kautz_len =
-        CONVOLVER_KAUTZ_BLOCKS_PER_TIER[idx] * core::mem::size_of::<LModalSvfQuadWire>();
+    let expected_refl_len = REFL_SLICE_BYTES_BY_TIER[idx];
+    let expected_strip_len = ADDED_STRIPS_PER_TIER[idx] * SONA_V5_STRIP_WIRE_BYTES;
     reject_if(
-        early_fir_len != expected_fir_len || kautz_len != expected_kautz_len,
-        "invalid ModalConvolver slice byte length",
+        refl_len != expected_refl_len || strip_len != expected_strip_len,
+        "invalid acoustic slice byte length",
     )?;
     reject_if(
-        !early_fir_offset_in_tier.is_multiple_of(64) || !kautz_offset_in_tier.is_multiple_of(64),
-        "misaligned ModalConvolver slice offset",
+        !refl_offset_in_tier.is_multiple_of(64) || !strip_offset_in_tier.is_multiple_of(64),
+        "misaligned acoustic slice offset",
     )?;
-    let fir_end = early_fir_offset_in_tier + early_fir_len;
-    let kautz_end = kautz_offset_in_tier + kautz_len;
+    let refl_end = refl_offset_in_tier + refl_len;
+    let strip_end = strip_offset_in_tier + strip_len;
     reject_if(
-        fir_end > tier_bytes.len() || kautz_end > tier_bytes.len(),
-        "ModalConvolver slice outside tier",
+        refl_end > tier_bytes.len() || strip_end > tier_bytes.len(),
+        "acoustic slice outside tier",
     )?;
     reject_if(
-        early_fir_offset_in_tier < kautz_end && kautz_offset_in_tier < fir_end,
-        "overlapping ModalConvolver slices",
+        refl_offset_in_tier < strip_end && strip_offset_in_tier < refl_end,
+        "overlapping acoustic slices",
     )?;
-    let fir_words = <[F32]>::ref_from_bytes(&tier_bytes[early_fir_offset_in_tier..fir_end])
-        .ok()
-        .or_schema_err("invalid f32 slice")?;
-    for w in fir_words {
-        reject_if(!w.get().is_finite(), "nonfinite coefficient")?;
-    }
-    let modal_quads =
-        <[LModalSvfQuadWire]>::ref_from_bytes(&tier_bytes[kautz_offset_in_tier..kautz_end])
+    let (refl_bank, _) =
+        TransportReflectionBank16Wire::ref_from_prefix(&tier_bytes[refl_offset_in_tier..refl_end])
             .ok()
-            .or_schema_err("invalid LModalSvfQuadWire slice")?;
-    for quad in modal_quads {
-        for v in quad.k_fp16.iter().chain(quad.c_cross_fp16.iter()) {
-            reject_if(!fp16_to_f32(v.get()).is_finite(), "nonfinite modal pole")?;
+            .or_schema_err("invalid TransportReflectionBank16Wire slice")?;
+    for w in refl_bank
+        .delay_samples_48k
+        .iter()
+        .chain(refl_bank.damp_log2_fc_hz.iter())
+        .chain(refl_bank.gain_l_f32.iter())
+        .chain(refl_bank.gain_r_f32.iter())
+    {
+        reject_if(!w.get().is_finite(), "nonfinite reflection coefficient")?;
+    }
+    let strips =
+        <[SonaV5AtomicStripWire]>::ref_from_bytes(&tier_bytes[strip_offset_in_tier..strip_end])
+            .ok()
+            .or_schema_err("invalid SonaV5AtomicStripWire slice")?;
+    for strip in strips {
+        for stage_l in &strip.stages_l {
+            for k in &stage_l.k_fp16 {
+                reject_if(
+                    !fp16_to_f32(k.get()).is_finite(),
+                    "nonfinite strip L damping",
+                )?;
+            }
+            for fc in &stage_l.log2_fc_hz {
+                reject_if(!fc.get().is_finite(), "nonfinite strip L cutoff")?;
+            }
         }
-        for v in quad
-            .log2_fc_hz
+        for v in strip
+            .post_s3_b_modal_f32
             .iter()
-            .chain(quad.b_gamma.iter())
-            .chain(quad.w_lp_l.iter())
-            .chain(quad.w_lp_r.iter())
-            .chain(quad.w_bp_l.iter())
-            .chain(quad.w_bp_r.iter())
+            .chain(strip.w_ro_lr_f32.iter().flatten())
         {
-            reject_if(!v.get().is_finite(), "nonfinite modal readout")?;
+            reject_if(
+                !v.get().is_finite(),
+                "nonfinite strip modal or readout weight",
+            )?;
         }
     }
     Ok(())
@@ -372,14 +387,29 @@ mod tests {
         assert!(validate_delay_history_entries(&[legacy], 0).is_ok());
 
         let lite_tier = [0u8; crate::container::ARENA_OFFSET_LITE_END as usize];
-        let fir_off = dnam_vm::bin::T_DENSE_BASES[0];
-        let modal_off = dnam_vm::bin::L_MODAL_BASES[0];
+        let refl_off = dnam_vm::bin::T_REFL_BASES[0];
+        let strip_off = dnam_vm::bin::STRIP_BASES[0];
         assert!(
-            validate_convolver_tier_slices(0, &lite_tier, fir_off, 256, modal_off, 256).is_ok()
+            validate_convolver_tier_slices(
+                0,
+                &lite_tier,
+                refl_off,
+                TRANSPORT_REFL_BANK16_WIRE_BYTES,
+                strip_off,
+                SONA_V5_STRIP_WIRE_BYTES,
+            )
+            .is_ok()
         );
         assert!(
-            validate_convolver_tier_slices(0, &lite_tier, fir_off, 256, fir_off + 128, 256)
-                .is_err()
+            validate_convolver_tier_slices(
+                0,
+                &lite_tier,
+                strip_off + 128,
+                TRANSPORT_REFL_BANK16_WIRE_BYTES,
+                strip_off,
+                SONA_V5_STRIP_WIRE_BYTES,
+            )
+            .is_err()
         );
     }
 }

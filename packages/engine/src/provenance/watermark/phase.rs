@@ -1,5 +1,5 @@
-//! Layer 2 `L_modal` Pole-Frequency Phase Coding buyer watermarking & black-box scoring
-//! (`ref[sec.watermark.seed-derivation]`, `Test 8H`).
+//! Layer 2 Post-`S_3` `[L_4, L_5]` Modal Pole-Angle Phase Coding buyer watermarking & black-box
+//! scoring (`ref[sec.watermark.seed-derivation]`, `ref[sec.watermark.orthogonal-gauge]`).
 
 use zerocopy::FromBytes;
 use zerocopy::byteorder::little_endian::F32;
@@ -10,7 +10,7 @@ use crate::container::ARENA_OFFSET_LITE_END;
 use crate::container::ARENA_OFFSET_ULTRA_END;
 use crate::provenance::sha256::sha256_digest;
 use crate::schema::{DnamError, cold_sqrt_f64};
-use dnam_vm::bin::LModalSvfQuadWire;
+use dnam_vm::bin::StripLStageWire;
 
 /// Maximum Layer 2 modal pole log-frequency / phase perturbation (`8.726646e-4`, `0.00 dB` damping change).
 pub const PHASE_CODING_MAX_RAD: f32 = 8.726_646e-4;
@@ -60,10 +60,11 @@ fn phase_chip_from_digest(digest: &[u8; 32], chip_idx: usize) -> f32 {
     if bit == 1 { 1.0_f32 } else { -1.0_f32 }
 }
 
-/// Applies **Layer 2 (`L_modal` Pole-Frequency Phase Coding)** in-place on `Arena 0..3`
-/// using domain tag `"DNAM-WM-PHASE-V1"` (`delta_rad <= PHASE_CODING_MAX_RAD = 8.726646e-4`):
-/// - Perturbs each tier's `L_modal` biquad `log2_fc_hz` (`L_MODAL_BASES`, `[8, 8, 8, 8]` biquads
-///   across `Lite..Ultra`) by $\pm\Delta$ (`0.00 dB` damping `k_fp16` change).
+/// Applies **Layer 2 (Post-`S_3` `[L_4, L_5]` Modal Pole-Angle Phase Coding)** in-place on
+/// `Arena 0..3` using domain tag `"DNAM-WM-PHASE-V1"` (`delta_rad <= PHASE_CODING_MAX_RAD = 8.726646e-4`):
+/// - Perturbs each tier's post-`S_3` `[L_4, L_5]` biquad `log2_fc_hz` (`[8, 8, 16, 32]` added /
+///   `[8, 16, 32, 64]` cumulative biquads across `Lite..Ultra`) by $\pm\Delta$ (`0.00 dB` damping
+///   `k_fp16` change).
 pub fn apply_phase_coding_watermark(
     arena: &mut [u8],
     buyer_seed: &[u8; 32],
@@ -83,7 +84,7 @@ pub fn apply_phase_coding_watermark(
         let blocks = STAGE3_KAUTZ_BLOCKS_PER_TIER[tier];
         for blk in 0..blocks {
             let base = kautz_soa_byte_offset(tier, blk);
-            let Ok((block_wire, _)) = LModalSvfQuadWire::mut_from_prefix(&mut arena[base..]) else {
+            let Ok((block_wire, _)) = StripLStageWire::mut_from_prefix(&mut arena[base..]) else {
                 continue;
             };
             for lane in 0..4 {
@@ -126,10 +127,10 @@ pub fn score_phase_coding_arena(
         let blocks = STAGE3_KAUTZ_BLOCKS_PER_TIER[tier];
         for blk in 0..blocks {
             let base = kautz_soa_byte_offset(tier, blk);
-            let Ok((m_blk, _)) = LModalSvfQuadWire::ref_from_prefix(&master_arena[base..]) else {
+            let Ok((m_blk, _)) = StripLStageWire::ref_from_prefix(&master_arena[base..]) else {
                 continue;
             };
-            let Ok((s_blk, _)) = LModalSvfQuadWire::ref_from_prefix(&suspect_arena[base..]) else {
+            let Ok((s_blk, _)) = StripLStageWire::ref_from_prefix(&suspect_arena[base..]) else {
                 continue;
             };
             for lane in 0..4 {
@@ -176,7 +177,7 @@ pub fn score_phase_coding_blackbox(
             actual: n,
         });
     }
-    let tier_counts = [8_usize, 8, 8, 8];
+    let tier_counts = [8_usize, 8, 16, 32];
     let mut corr = 0.0_f64;
     let mut active = 0.0_f64;
     let mut global_idx = 0_usize;
@@ -224,12 +225,12 @@ mod tests {
         assert!(score_phase_coding_blackbox(&[0.1; 2], &[0.1; 2], &[0x11; 32]).is_err());
 
         let mut master = alloc::vec![0u8; ARENA_OFFSET_ULTRA_END as usize];
-        let mut master_angles = alloc::vec::Vec::with_capacity(32);
+        let mut master_angles = alloc::vec::Vec::with_capacity(64);
         for tier in 0..4 {
             for blk in 0..STAGE3_KAUTZ_BLOCKS_PER_TIER[tier] {
                 let base = kautz_soa_byte_offset(tier, blk);
                 let (block_wire, _) =
-                    LModalSvfQuadWire::mut_from_prefix(&mut master[base..]).unwrap();
+                    StripLStageWire::mut_from_prefix(&mut master[base..]).unwrap();
                 for lane in 0..4 {
                     let fc = 6.255 + 0.35 * (lane as f32) + 0.12 * (tier as f32);
                     block_wire.log2_fc_hz[lane] = F32::new(fc);
@@ -249,11 +250,11 @@ mod tests {
         let z_pos = score_phase_coding_arena(&master, &wm, &seed).unwrap();
         assert!(z_pos > 3.9);
 
-        let mut suspect_angles = alloc::vec::Vec::with_capacity(32);
+        let mut suspect_angles = alloc::vec::Vec::with_capacity(64);
         for tier in 0..4 {
             for blk in 0..STAGE3_KAUTZ_BLOCKS_PER_TIER[tier] {
                 let base = kautz_soa_byte_offset(tier, blk);
-                let (block_wire, _) = LModalSvfQuadWire::ref_from_prefix(&wm[base..]).unwrap();
+                let (block_wire, _) = StripLStageWire::ref_from_prefix(&wm[base..]).unwrap();
                 for lane in 0..4 {
                     suspect_angles.push(block_wire.log2_fc_hz[lane].get());
                 }
@@ -266,14 +267,14 @@ mod tests {
         let mut guard_arena = alloc::vec![0u8; ARENA_OFFSET_LITE_END as usize];
         {
             let base = kautz_soa_byte_offset(0, 0);
-            let (blk, _) = LModalSvfQuadWire::mut_from_prefix(&mut guard_arena[base..]).unwrap();
+            let (blk, _) = StripLStageWire::mut_from_prefix(&mut guard_arena[base..]).unwrap();
             blk.log2_fc_hz[0] = F32::new(8.250_001);
             blk.log2_fc_hz[1] = F32::new(8.259_999);
         }
         apply_phase_coding_watermark(&mut guard_arena, &seed, PHASE_CODING_MAX_RAD).unwrap();
         {
             let base = kautz_soa_byte_offset(0, 0);
-            let (blk, _) = LModalSvfQuadWire::ref_from_prefix(&guard_arena[base..]).unwrap();
+            let (blk, _) = StripLStageWire::ref_from_prefix(&guard_arena[base..]).unwrap();
             for lane in 0..2 {
                 let fc = blk.log2_fc_hz[lane].get();
                 let frac = (fc / 0.01) - ((fc / 0.01) as i32 as f32);

@@ -90,14 +90,14 @@ fn bench_provenance_and_watermark(c: &mut Criterion) {
         b.iter(|| black_box(extract_structural_hash_224d(black_box(arena)).unwrap()));
     });
 
-    let fir_256b = [0u8; 256];
-    let kautz_256b = [0u8; 256];
+    let refl_256b = [0u8; 256];
+    let strip_2624b = [0u8; dnam_vm::bin::SONA_V5_STRIP_WIRE_BYTES];
     group.bench_function("extract_cabinet_tier_fingerprint", |b| {
         b.iter(|| {
             black_box(
                 extract_cabinet_tier_fingerprint_component(
-                    black_box(&fir_256b),
-                    black_box(&kautz_256b),
+                    black_box(&refl_256b),
+                    black_box(&strip_2624b),
                     black_box(8),
                 )
                 .unwrap(),

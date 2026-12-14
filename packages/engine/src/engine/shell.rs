@@ -41,7 +41,7 @@ impl<'a, B: EngineBackend> DnamEngine<'a, B> {
         self.patchbay.set_routing_mode(mode);
     }
 
-    /// Configures WDW dry center tap selection (`PreSpatialCore` vs `DirectDry`).
+    /// Configures outer WDW dry center tap selection (`DirectDry`).
     #[inline]
     pub fn set_wdw_mode(&mut self, mode: WdwDryTapMode) {
         self.patchbay.set_wdw_mode(mode);
@@ -114,8 +114,8 @@ impl<'a, B: EngineBackend> DnamEngine<'a, B> {
             .unwrap_or(cold.zoh)
     }
 
-    /// Returns the Top-16 quantized `(r_u8, f_u8)` `L_modal` biquad poles for `DNPR` words
-    /// `56..64` telemetry (`0` heap allocations, `0 FDIV`).
+    /// Returns the Top-16 quantized `(r_u8, f_u8)` active strip `L`-stage biquad poles for `DNPR`
+    /// words `56..64` telemetry (`0` heap allocations, `0 FDIV`).
     #[inline]
     #[must_use]
     pub fn modal_poles_q8(&self) -> [(u8, u8); 16] {
@@ -170,7 +170,8 @@ impl<'a, B: EngineBackend> DnamEngine<'a, B> {
 
         let mut max_pole_radius = 0.0_f32;
         const INV_255_HALF: f32 = 0.5 / 255.0;
-        for &(r_u8, f_u8) in &cold.modal_poles_q8 {
+        let poles_q8 = self.vm.modal_poles_q8();
+        for &(r_u8, f_u8) in &poles_q8 {
             if r_u8 != 0 || f_u8 != 0 {
                 let r = 0.5_f32 + (r_u8 as f32) * INV_255_HALF;
                 if r > max_pole_radius {

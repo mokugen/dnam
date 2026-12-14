@@ -7,17 +7,20 @@ use dnam_vm::control::gra::{GRA_MAX_M, GRA_Z_HEAD_DIM};
 
 use crate::provenance::TARDOS_CASCADE_WEIGHTS;
 
-use super::layout_7680::{TARDOS_FP16_SPANS, TARDOS_GRA_LINEAR_ROWS};
+use super::layout_7680::{
+    T0_END, T0_GRA_V_PROTO_END, T0_GRA_V_PROTO_START, T0_GRA_W_RAT_START, TARDOS_FP16_SPANS,
+    TARDOS_GRA_LINEAR_ROWS,
+};
 use super::{TardosCodebook7680, for_each_tardos_fp16_offset_up_to, read_u16_le};
 
 /// First Role B Tardos coordinate of Arena 0 `ControlBusV5Wire::v_proto_fp16[*][49..65]` (`15 x 16 = 240`).
-pub const TARDOS_GRA_V_PROTO_START: usize = 544;
+pub const TARDOS_GRA_V_PROTO_START: usize = T0_GRA_V_PROTO_START;
 /// Exclusive end coordinate of `ControlBusV5Wire::v_proto_fp16[*][49..65]`.
-pub const TARDOS_GRA_V_PROTO_END: usize = 784;
+pub const TARDOS_GRA_V_PROTO_END: usize = T0_GRA_V_PROTO_END;
 /// First Role B Tardos coordinate of Arena 0 `ControlBusV5Wire::w_rat_direct_fp16[49..65][*]` (`16 x 16 = 256`).
-pub const TARDOS_GRA_W_RAT_DIRECT_START: usize = 784;
+pub const TARDOS_GRA_W_RAT_DIRECT_START: usize = T0_GRA_W_RAT_START;
 /// Exclusive end coordinate of `ControlBusV5Wire::w_rat_direct_fp16[49..65][*]`.
-pub const TARDOS_GRA_W_RAT_DIRECT_END: usize = 1_040;
+pub const TARDOS_GRA_W_RAT_DIRECT_END: usize = T0_END;
 /// Minimum active strip-gain weight magnitude triggering Role B Tardos masking (`>= 1e-4`).
 pub const TARDOS_ACTIVE_LATENT_MASK_THRESH: f32 = 1.0e-4;
 
@@ -43,7 +46,7 @@ const fn is_gra_stage_target_coord(idx: usize) -> bool {
 /// strip-gain weights (`|w_i| >= 1e-4` in `v_proto_fp16[*][57..65]` and
 /// `w_rat_direct_fp16[57..65][*]`) post codebook generation (`chips`, `accusation_weights`, and
 /// optional `envelopes`), preserving all linear readout (`w_ro_lr_f32`, `w_ro_head_fp16`),
-/// `T_dense`, `L_modal`, and `z_head[0..8]` carriers.
+/// `1x` `T` reflection tap gains, and `z_head[0..8]` carriers.
 pub fn mask_tardos_stage_latent_active_coords(
     master_arena: &[u8],
     codebook: &mut TardosCodebook7680,

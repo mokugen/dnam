@@ -19,11 +19,11 @@ use dnam_vm::bin::{
     Arena3UltraDeltaWire, CONTROL_BUS_V5_MAGIC, CTRL_BUS_V5_FLAG_ACTIVE,
     CTRL_BUS_V5_FLAG_RAT_DIRECT, DNBN_FLAG_AUTO_UNITY, DNBN_FLAG_SINGLE_INPUT,
     DNBN_FLAG_STEREO_OUT, DNBN_FLAG_WET_POLARITY_INV, DnamBinBuildInput, DnamBinHeaderWire,
-    LModalSvfQuadWire, PIPE_CANONICAL_V5_SONA, SONA_CELL_MAGIC, SONA_V5_CELL_VERSION_MAJOR,
-    SonaV5AtomicStripWire, TempoSyncEntryWire, TransportQuadWire, encode_dnam_bin,
+    PIPE_CANONICAL_V5_SONA, SONA_CELL_MAGIC, SONA_V5_CELL_VERSION_MAJOR, SonaV5AtomicStripWire,
+    TempoSyncEntryWire, TransportQuadWire, TransportReflectionBank16Wire, encode_dnam_bin,
 };
 use zerocopy::byteorder::little_endian::{F32, U16, U32};
-use zerocopy::{FromBytes, IntoBytes};
+use zerocopy::{FromBytes, FromZeros, IntoBytes};
 
 pub fn put_f32(buf: &mut [u8], off: usize, val: f32) {
     let bytes = val.to_le_bytes();
@@ -177,6 +177,14 @@ fn fill_strip(strip: &mut SonaV5AtomicStripWire, s_idx: usize, linear_s2: bool) 
         };
         strip.w_in_mid_fp16[l] = U16::new(f32_to_fp16(in_w));
         strip.w_in_side_fp16[l] = U16::new(f32_to_fp16(0.5 * in_w));
+        if s_idx > 0 {
+            let hwy_w = 0.06 * if ((s_idx + l) & 1) == 0 { 1.0 } else { -1.0 };
+            strip.w_hwy_mid_fp16[l] = U16::new(f32_to_fp16(hwy_w));
+            strip.w_hwy_side_fp16[l] = U16::new(f32_to_fp16(0.5 * hwy_w));
+        }
+        let vt_w = 0.04 * if (l & 1) == 0 { 1.0 } else { -1.0 };
+        strip.w_vt_mid_fp16[l] = U16::new(f32_to_fp16(vt_w));
+        strip.w_vt_side_fp16[l] = U16::new(f32_to_fp16(0.5 * vt_w));
     }
     for c in 0..4 {
         for l in 0..4 {
@@ -213,34 +221,58 @@ fn fill_strip(strip: &mut SonaV5AtomicStripWire, s_idx: usize, linear_s2: bool) 
         }
         strip.stages_m[c].ms_couple_fp16 = U16::new(f32_to_fp16(0.10));
     }
+    for tail_idx in 0..2 {
+        let c = 4 + tail_idx;
+        for l in 0..4 {
+            let ch = (s_idx * 2 + tail_idx) * 4 + l;
+            strip.stages_l[c].log2_fc_hz[l] = F32::new(6.25 + 0.20 * ((ch % 16) as f32));
+            strip.stages_l[c].k_fp16[l] = U16::new(f32_to_fp16(0.42 + 0.04 * (l as f32)));
+            strip.stages_l[c].c_lp_fp16[l] = U16::new(f32_to_fp16(0.28));
+            strip.stages_l[c].c_bp_fp16[l] = U16::new(f32_to_fp16(0.18));
+            strip.stages_l[c].c_u_fp16[l] = U16::new(f32_to_fp16(0.54));
+            strip.post_s3_b_modal_f32[tail_idx * 4 + l] =
+                F32::new(0.45 + 0.005 * ((ch % 16) as f32));
+        }
+    }
+    for src in 0..4 {
+        for dst in 0..4 {
+            let v = if src == dst { 0.78 } else { 0.05 };
+            strip.stages_m[4].cols_fp16[src][dst] = U16::new(f32_to_fp16(v));
+        }
+    }
+    strip.stages_m[4].ms_couple_fp16 = U16::new(f32_to_fp16(0.08));
     for ch in 0..2 {
-        for f in 0..24 {
+        for f in 0..28 {
             let w = 0.04 * (1.0 + 0.05 * (s_idx as f32)) * (((f + ch + s_idx) % 5) as f32 - 1.5);
             strip.w_ro_lr_f32[ch][f] = F32::new(w);
         }
     }
     for m in 0..8 {
         for ch in 0..2 {
-            for f in 0..4 {
-                let v = 0.015 * (((m + ch + f + s_idx) % 5) as f32 - 2.0);
+            for f in 0..28 {
+                let scale = if f < 8 { 0.015 } else { 0.006 };
+                let v = scale * (((m + ch + f + s_idx) % 5) as f32 - 2.0);
                 strip.w_ro_head_fp16[m][ch][f] = U16::new(f32_to_fp16(v));
             }
         }
     }
 }
 
-fn fill_l_modal_block(blk: &mut LModalSvfQuadWire, blk_global: usize) {
-    *blk = LModalSvfQuadWire::neutral();
-    for lane in 0..4 {
-        let ch = blk_global * 4 + lane;
-        blk.log2_fc_hz[lane] = F32::new(6.25 + 0.22 * ((ch % 16) as f32));
-        blk.k_fp16[lane] = U16::new(f32_to_fp16(0.45 + 0.04 * (lane as f32)));
-        blk.onset_delay_samp_48k[lane] = U16::new(2);
-        blk.b_gamma[lane] = F32::new(0.35 + 0.005 * (ch as f32));
-        blk.w_lp_l[lane] = F32::new(0.15);
-        blk.w_lp_r[lane] = F32::new(0.12);
-        blk.w_bp_l[lane] = F32::new(-0.08);
-        blk.w_bp_r[lane] = F32::new(-0.06);
+fn fill_reflection_bank(
+    bank: &mut TransportReflectionBank16Wire,
+    tier_idx: usize,
+    mute_s4_taps: bool,
+) {
+    *bank = TransportReflectionBank16Wire::new_zeroed();
+    if mute_s4_taps {
+        return;
+    }
+    for t in 0..16 {
+        let delay_samp = (2 + tier_idx * 16 + t) as f32 + 0.25 * ((t % 4) as f32);
+        bank.delay_samples_48k[t] = F32::new(delay_samp);
+        bank.damp_log2_fc_hz[t] = F32::new(11.0 + 0.25 * ((t % 8) as f32));
+        bank.gain_l_f32[t] = F32::new(0.035 * (((t + tier_idx) % 5) as f32 - 1.75));
+        bank.gain_r_f32[t] = F32::new(0.030 * (((t + tier_idx + 2) % 5) as f32 - 1.75));
     }
 }
 
@@ -291,6 +323,8 @@ pub fn build_sona_wires(
     a0.meta_and_pooled_pq.phasor_init_phase_q32 = [0x1000_0000, 0x2000_0000, 0, 0].map(U32::new);
     a0.meta_and_pooled_pq.crossbar_op_gains_fp16 =
         [f32_to_fp16(0.15), f32_to_fp16(0.10)].map(U16::new);
+    a0.meta_and_pooled_pq.temporal_route.quad_uin_send_fp16 =
+        U16::new(f32_to_fp16(if mute_s4_taps { 0.0 } else { 0.35 }));
     for t in 0..16 {
         let tap = if mute_s4_taps { 0.0 } else { 0.05 };
         a0.meta_and_pooled_pq.temporal_route.opt_to_lr_fp16[t] = [
@@ -300,15 +334,7 @@ pub fn build_sona_wires(
     }
 
     fill_strip(&mut a0.strip_0, 0, linear_s2);
-    for t in 0..32 {
-        a0.t_dense_lite.fir_l[t] = F32::new(0.03 * ((t % 5) as f32 - 2.0));
-        a0.t_dense_lite.fir_r[t] = F32::new(0.025 * (((t + 1) % 5) as f32 - 2.0));
-    }
-    let mut blk_global = 0usize;
-    for blk in &mut a0.l_modal_lite {
-        fill_l_modal_block(blk, blk_global);
-        blk_global += 1;
-    }
+    fill_reflection_bank(&mut a0.reflections_lite, 0, mute_s4_taps);
     fill_transport_quad(&mut a0.transport_lite, 0, mute_s4_taps);
 
     if populate_ctrl_bus && !controls.is_empty() {
@@ -317,7 +343,6 @@ pub fn build_sona_wires(
         cb.flags = CTRL_BUS_V5_FLAG_ACTIVE | CTRL_BUS_V5_FLAG_RAT_DIRECT;
         cb.xi_dim = (controls.len() * 2).clamp(1, 16) as u8;
         cb.active_protos = 4;
-        cb.tank_dry_mix_fp16 = U16::new(f32_to_fp16(0.90));
         cb.trust_radius_fp16 = U16::new(f32_to_fp16(2.5));
         for d in 0..4 {
             cb.w_in_fp16[d][d % (cb.xi_dim as usize)] = U16::new(f32_to_fp16(0.5));
@@ -333,41 +358,20 @@ pub fn build_sona_wires(
 
     let mut a1 = Arena1FullDeltaWire::default_v5();
     fill_strip(&mut a1.strip_1, 1, linear_s2);
-    for t in 0..16 {
-        a1.t_dense_full.fir_l[t] = F32::new(0.02 * (((t + 1) % 5) as f32 - 2.0));
-        a1.t_dense_full.fir_r[t] = F32::new(0.02 * (((t + 2) % 5) as f32 - 2.0));
-    }
-    for blk in &mut a1.l_modal_full {
-        fill_l_modal_block(blk, blk_global);
-        blk_global += 1;
-    }
+    fill_reflection_bank(&mut a1.reflections_full, 1, mute_s4_taps);
     fill_transport_quad(&mut a1.transport_full, 1, mute_s4_taps);
 
     let mut a2 = Arena2ProDeltaWire::default_v5();
     fill_strip(&mut a2.strips_pro[0], 2, linear_s2);
     fill_strip(&mut a2.strips_pro[1], 3, linear_s2);
-    for t in 0..48 {
-        a2.t_dense_pro.fir_l[t] = F32::new(0.015 * (((t + 2) % 5) as f32 - 2.0));
-        a2.t_dense_pro.fir_r[t] = F32::new(0.015 * (((t + 3) % 5) as f32 - 2.0));
-    }
-    for blk in &mut a2.l_modal_pro {
-        fill_l_modal_block(blk, blk_global);
-        blk_global += 1;
-    }
+    fill_reflection_bank(&mut a2.reflections_pro, 2, mute_s4_taps);
     fill_transport_quad(&mut a2.transport_pro, 2, mute_s4_taps);
 
     let mut a3 = Arena3UltraDeltaWire::default_v5();
     for i in 0..4 {
         fill_strip(&mut a3.strips_ultra[i], 4 + i, linear_s2);
     }
-    for t in 0..32 {
-        a3.t_dense_ultra.fir_l[t] = F32::new(0.012 * (((t + 3) % 5) as f32 - 2.0));
-        a3.t_dense_ultra.fir_r[t] = F32::new(0.012 * (((t + 4) % 5) as f32 - 2.0));
-    }
-    for blk in &mut a3.l_modal_ultra {
-        fill_l_modal_block(blk, blk_global);
-        blk_global += 1;
-    }
+    fill_reflection_bank(&mut a3.reflections_ultra, 3, mute_s4_taps);
     fill_transport_quad(&mut a3.transport_ultra, 3, mute_s4_taps);
 
     (a0, a1, a2, a3)

@@ -28,16 +28,13 @@ const DRY_PDC_RING_MASK: usize = DRY_PDC_RING_CAPACITY - 1;
 
 const _: () = assert!(DRY_PDC_RING_CAPACITY.is_power_of_two() && 38 < DRY_PDC_RING_CAPACITY);
 
-/// Wet-Dry-Wet (`WDW`) center dry tap mode (`ref[dsp.router.wdw-contract]`).
+/// Wet-Dry-Wet (`WDW`) outer center dry tap mode (`ref[dsp.router.wdw-contract]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum WdwDryTapMode {
-    /// Center dry on `Port Out 1` carries the Mid contribution `m_c` of the pre-spatial core
-    /// (`Crossbar + CoreQuad + ModalConvolver`); `Ports Out 2/3` carry Spatial `Transport`
-    /// output `m_w ± alpha * s_w`.
+    /// Center dry on `Port Out 1` carries `PDC`-aligned voltage-normalized Mid
+    /// `0.5 * (x_L + x_R)` of the direct input outside the pure `2x2` VM; `Ports Out 2/3` carry
+    /// the stereo wet VM output scaled by host-shell M/S width `alpha`.
     #[default]
-    PreSpatialCore,
-    /// Center dry on `Port Out 1` carries voltage-normalized Mid `0.5 * (x_L + x_R)` of the
-    /// direct input; `Ports Out 2/3` carry the wet effect response.
     DirectDry,
 }
 
@@ -57,13 +54,13 @@ pub enum IoRoutingMode {
     WetDryWet,
 }
 
-/// Evaluates explicit WDW output ports `[port_out1_dry, port_out2_wet_l, port_out3_wet_r]`
-/// from `[wet_mid, wet_side]` (`ref[dsp.router.wdw-contract]`).
+/// Evaluates explicit outer `DirectDry` WDW output ports
+/// `[port_out1_dry, port_out2_wet_l, port_out3_wet_r]` from `[wet_mid, wet_side]`
+/// (`ref[dsp.router.wdw-contract]`).
 #[inline(always)]
 #[must_use]
 pub const fn eval_wdw_routing_outputs(
     mode: WdwDryTapMode,
-    core_mid: f32,
     wet_ms: [f32; 2],
     width_alpha: f32,
     direct_lr: [f32; 2],
@@ -72,7 +69,6 @@ pub const fn eval_wdw_routing_outputs(
     let wet_l = wet_ms[0] + alpha * wet_ms[1];
     let wet_r = wet_ms[0] - alpha * wet_ms[1];
     let dry = match mode {
-        WdwDryTapMode::PreSpatialCore => core_mid,
         WdwDryTapMode::DirectDry => 0.5 * (direct_lr[0] + direct_lr[1]),
     };
     [dry, wet_l, wet_r]
@@ -117,7 +113,7 @@ pub struct HostShellPatchbay {
     pub parallel_align_l: ParallelAlignLine,
     /// Right parallel-path sub-sample alignment line (`FullBand64Tap` / `16Tap` / `4Tap`).
     pub parallel_align_r: ParallelAlignLine,
-    /// WDW center dry selector (`PreSpatialCore` vs `DirectDry`).
+    /// Outer WDW center dry tap selector (`DirectDry`).
     pub wdw_mode: WdwDryTapMode,
     /// Enables WDW routing onto `Port Out 1` (`dry_tap`) and `Ports Out 2/3` (`wet_l/r`).
     pub wdw_enabled: bool,
@@ -157,7 +153,7 @@ impl HostShellPatchbay {
             return_align_r: ReturnAligner::new(),
             parallel_align_l: ParallelAlignLine::new(ParallelAlignmentMode::FullBand64Tap),
             parallel_align_r: ParallelAlignLine::new(ParallelAlignmentMode::FullBand64Tap),
-            wdw_mode: WdwDryTapMode::PreSpatialCore,
+            wdw_mode: WdwDryTapMode::DirectDry,
             wdw_enabled: false,
             ms_width: 1.0,
             routing_mode: IoRoutingMode::Stereo,
@@ -272,7 +268,7 @@ impl HostShellPatchbay {
         }
     }
 
-    /// Sets the WDW center dry tap selector (`PreSpatialCore` vs `DirectDry`).
+    /// Sets the outer WDW center dry tap selector (`DirectDry`).
     #[inline(never)]
     pub fn set_wdw_mode(&mut self, mode: WdwDryTapMode) {
         self.wdw_mode = mode;
@@ -453,44 +449,6 @@ impl HostShellPatchbay {
         };
         [send_out[0], port_out1, main_l, main_r]
     }
-
-    /// Maps `(vm_out, vm_core_lr, vm_wet_lr, direct_dry_tap, send_out)` into canonical physical
-    /// output ports `[Port Out 0 (Send L), Port Out 1 (Send R / WDW Dry), Port Out 2 (Main L), Port Out 3 (Main R)]`,
-    /// splitting pre-spatial core Mid `m_c` onto `Port Out 1` and `m_w ± alpha * s_w` onto
-    /// `Ports Out 2/3` when [`WdwDryTapMode::PreSpatialCore`] is active (`ref[dsp.router.wdw-contract]`).
-    #[inline(always)]
-    #[must_use]
-    pub fn route_post_vm_wdw(
-        &self,
-        vm_out: [f32; 2],
-        vm_core_lr: [f32; 2],
-        vm_wet_lr: [f32; 2],
-        direct_dry_tap: f32,
-        send_out: [f32; 2],
-    ) -> [f32; 4] {
-        if (self.wdw_enabled || self.routing_mode == IoRoutingMode::WetDryWet)
-            && self.wdw_mode == WdwDryTapMode::PreSpatialCore
-        {
-            let core_mid = 0.5
-                * (scrub_and_flush_f32_bits(vm_core_lr[0])
-                    + scrub_and_flush_f32_bits(vm_core_lr[1]));
-            let wet_l_clean = scrub_and_flush_f32_bits(vm_wet_lr[0]);
-            let wet_r_clean = scrub_and_flush_f32_bits(vm_wet_lr[1]);
-            let wet_ms = [
-                0.5 * (wet_l_clean + wet_r_clean),
-                0.5 * (wet_l_clean - wet_r_clean),
-            ];
-            let [dry_center, wet_l, wet_r] = eval_wdw_routing_outputs(
-                WdwDryTapMode::PreSpatialCore,
-                core_mid,
-                wet_ms,
-                self.ms_width,
-                [0.0; 2],
-            );
-            return [send_out[0], dry_center, wet_l, wet_r];
-        }
-        self.route_post_vm(vm_out, direct_dry_tap, send_out)
-    }
 }
 
 #[cfg(test)]
@@ -571,22 +529,13 @@ mod tests {
     /// verify[dsp.router.parallel-alignment]
     #[test]
     fn test_patchbay_wdw_contract_and_parallel_alignment_zoh() {
-        let [dry_core, wet_l, wet_r] = eval_wdw_routing_outputs(
-            WdwDryTapMode::PreSpatialCore,
-            0.4,
-            [0.2, 0.1],
-            1.5,
-            [0.8, 0.2],
-        );
-        assert!((dry_core - 0.4).abs() < 1.0e-6);
+        let [dry_dir, wet_l, wet_r] =
+            eval_wdw_routing_outputs(WdwDryTapMode::DirectDry, [0.2, 0.1], 1.5, [0.8, 0.2]);
+        assert!((dry_dir - 0.5).abs() < 1.0e-6);
         assert!((wet_l - 0.35).abs() < 1.0e-6);
         assert!((wet_r - 0.05).abs() < 1.0e-6);
 
-        let [dry_dir, _, _] =
-            eval_wdw_routing_outputs(WdwDryTapMode::DirectDry, 0.4, [0.2, 0.1], 1.5, [0.8, 0.2]);
-        assert!((dry_dir - 0.5).abs() < 1.0e-6);
-
-        // Full WDW Port Out [Send L, Dry Center, Wet L, Wet R] contract + width independence on dry tap.
+        // Full outer DirectDry WDW Port Out [Send L, Dry Center, Wet L, Wet R] contract + width independence on dry tap.
         let mut patchbay = HostShellPatchbay::new();
         patchbay.set_routing_mode(IoRoutingMode::WetDryWet);
         patchbay.set_wdw_mode(WdwDryTapMode::DirectDry);
@@ -603,23 +552,8 @@ mod tests {
         assert!((ports[2] - 0.55).abs() < 1.0e-6);
         assert!((ports[3] - (-0.15)).abs() < 1.0e-6);
 
-        // PreSpatialCore WDW contract via route_post_vm_wdw:
-        // y_dry == m_c, y_wet_L == m_w + alpha * s_w, y_wet_R == m_w - alpha * s_w.
-        patchbay.set_wdw_mode(WdwDryTapMode::PreSpatialCore);
-        let vm_core_lr = [0.6, 0.2]; // m_c = 0.4, s_c = 0.2
-        let vm_wet_lr = [0.3, 0.1]; // m_w = 0.2, s_w = 0.1
-        let vm_total = [vm_core_lr[0] + vm_wet_lr[0], vm_core_lr[1] + vm_wet_lr[1]];
-        let core_ports =
-            patchbay.route_post_vm_wdw(vm_total, vm_core_lr, vm_wet_lr, dry_tap, send_out);
-        assert_eq!(core_ports[0], 0.8);
-        assert!((core_ports[1] - 0.4).abs() < 1.0e-6);
-        assert!((core_ports[2] - (0.2 + 1.75 * 0.1)).abs() < 1.0e-6);
-        assert!((core_ports[3] - (0.2 - 1.75 * 0.1)).abs() < 1.0e-6);
-
-        // Switching to DirectDry falls back cleanly to direct_dry_tap + total vm_out.
-        patchbay.set_wdw_mode(WdwDryTapMode::DirectDry);
-        let dir_ports =
-            patchbay.route_post_vm_wdw(vm_total, vm_core_lr, vm_wet_lr, dry_tap, send_out);
+        let vm_total = [0.9_f32, 0.3_f32];
+        let dir_ports = patchbay.route_post_vm(vm_total, dry_tap, send_out);
         assert!((dir_ports[1] - 0.5).abs() < 1.0e-6);
         let (exp_l, exp_r) = HostShellPatchbay::apply_ms_width(vm_total[0], vm_total[1], 1.75);
         assert!((dir_ports[2] - exp_l).abs() < 1.0e-6);
@@ -691,15 +625,15 @@ mod tests {
                 .all(|(i, &v)| (i == 69) || v == 0.0)
         );
 
-        // Verify v5.0 Live (16/16/2) and Master (38/32/2) host PDC across 44.1..384 kHz.
+        // Verify v5.0 Live (20/20/3) and Master (38/32/3) host PDC across 44.1..384 kHz.
         for &(sr_hz, live_pdc, master_pdc) in &[
-            (44_100.0_f64, 16_usize, 38_usize),
-            (48_000.0, 16, 38),
-            (96_000.0, 16, 38),
-            (176_400.0, 16, 32),
-            (192_000.0, 16, 32),
-            (352_800.0, 2, 2),
-            (384_000.0, 2, 2),
+            (44_100.0_f64, 20_usize, 38_usize),
+            (48_000.0, 20, 38),
+            (96_000.0, 20, 38),
+            (176_400.0, 20, 32),
+            (192_000.0, 20, 32),
+            (352_800.0, 3, 3),
+            (384_000.0, 3, 3),
         ] {
             pb.set_parallel_alignment_enabled(false);
             pb.reconfigure_sample_rate(sr_hz, live_pdc);

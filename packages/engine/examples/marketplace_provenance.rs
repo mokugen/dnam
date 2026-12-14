@@ -8,7 +8,8 @@
 //!    that preserve the 224-D structural hash (`cosine_similarity == 1.000000`).
 //! 3. Embedding and scoring the 7,680-coordinate `TardosCodebook7680` live-carrier watermark
 //!    with `Q_buyer` unrotation (`score_tardos_watermark_7680_with_buyer_gauge`).
-//! 4. License-scoped HMAC-SHA256 seed derivation and `L_modal` tier-local structural fingerprinting.
+//! 4. License-scoped HMAC-SHA256 seed derivation and tier-local `1x` `T` reflection / post-`S_3`
+//!    modal structural fingerprinting.
 //! 5. Anti-clone revocation gate evaluation and `.dnam-prev` storefront preview containment.
 //!
 //! Run with:
@@ -22,7 +23,7 @@ use dnam_engine::provenance::security::{
     extract_cabinet_tier_fingerprint_component,
 };
 use dnam_engine::provenance::{
-    KAUTZ_TOTAL_CHANNELS, OpenArenaCryptoProvider, STAGE3_KAUTZ_BASES,
+    KAUTZ_TOTAL_CHANNELS, OpenArenaCryptoProvider, STAGE3_EARLY_FIR_BASES,
     apply_isometric_gauge_watermark, apply_sona_signed_permutation_gauge,
     apply_tardos_watermark_7680, derive_sona_sign_gauge_128, derive_sona_strip_pair_perm_8,
     extract_structural_hash_224d, generate_tardos_code_7680,
@@ -32,28 +33,27 @@ use dnam_engine::schema::{DnamError, DnamJsonHeader};
 use dnam_kernels::f32_to_fp16;
 use dnam_vm::bin::{
     Arena0LiteWire, Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire,
-    DNBN_FLAG_AUTO_UNITY, DNBN_FLAG_STEREO_OUT, DnamBinBuildInput, LModalSvfQuadWire,
-    SonaV5AtomicStripWire, encode_dnam_bin,
+    DNBN_FLAG_AUTO_UNITY, DNBN_FLAG_STEREO_OUT, DnamBinBuildInput, SONA_V5_STRIP_WIRE_BYTES,
+    STRIP_BASES, SonaV5AtomicStripWire, encode_dnam_bin,
 };
 use dnam_vm::math::TANK_DC_BLOCKER_48K_F32;
 use zerocopy::IntoBytes;
 use zerocopy::byteorder::little_endian::{F32, U16};
 
-fn populate_modal_bank(blk: &mut LModalSvfQuadWire, base_log2_fc: f32) {
-    for lane in 0..4 {
-        blk.log2_fc_hz[lane] = F32::new(base_log2_fc + 0.25 * (lane as f32));
-        blk.k_fp16[lane] = U16::new(f32_to_fp16(0.22));
-        blk.b_gamma[lane] = F32::new(0.35);
-        blk.w_lp_l[lane] = F32::new(0.20);
-        blk.w_bp_l[lane] = F32::new(-0.10);
-        blk.w_lp_r[lane] = F32::new(0.16);
-        blk.w_bp_r[lane] = F32::new(-0.08);
+fn populate_strip(strip: &mut SonaV5AtomicStripWire, base_log2_fc: f32) {
+    for tail_idx in 0..2 {
+        let stage = &mut strip.stages_l[4 + tail_idx];
+        for lane in 0..4 {
+            stage.log2_fc_hz[lane] =
+                F32::new(base_log2_fc + 0.35 * (tail_idx as f32) + 0.15 * (lane as f32));
+            stage.k_fp16[lane] = U16::new(f32_to_fp16(0.22));
+            stage.c_lp_fp16[lane] = U16::new(f32_to_fp16(0.25));
+            stage.c_bp_fp16[lane] = U16::new(f32_to_fp16(0.15));
+            strip.post_s3_b_modal_f32[tail_idx * 4 + lane] = F32::new(0.40);
+        }
     }
-}
-
-fn populate_strip(strip: &mut SonaV5AtomicStripWire) {
     for ch in 0..2 {
-        for tap in 0..24 {
+        for tap in 0..28 {
             strip.w_ro_lr_f32[ch][tap] = F32::new(0.05 * (((tap + ch) % 5) as f32 + 1.0));
         }
     }
@@ -68,38 +68,26 @@ fn build_populated_tiers() -> (
     let mut a0 = DnamBinBuildInput::default_arena0_lite();
     a0.meta_and_pooled_pq.cell_desc.tier_flags = U16::new(0x000F);
     a0.meta_and_pooled_pq.g_di_lr = [F32::new(1.0), F32::new(1.0)];
-    populate_strip(&mut a0.strip_0);
-    for (idx, blk) in a0.l_modal_lite.iter_mut().enumerate() {
-        populate_modal_bank(blk, 7.0 + 0.5 * (idx as f32));
-    }
+    populate_strip(&mut a0.strip_0, 7.0);
 
     let mut a1 = Arena1FullDeltaWire::default_v5();
-    populate_strip(&mut a1.strip_1);
-    for (idx, blk) in a1.l_modal_full.iter_mut().enumerate() {
-        populate_modal_bank(blk, 8.0 + 0.5 * (idx as f32));
-    }
+    populate_strip(&mut a1.strip_1, 8.0);
 
     let mut a2 = Arena2ProDeltaWire::default_v5();
-    for s in &mut a2.strips_pro {
-        populate_strip(s);
-    }
-    for (idx, blk) in a2.l_modal_pro.iter_mut().enumerate() {
-        populate_modal_bank(blk, 9.0 + 0.5 * (idx as f32));
+    for (idx, s) in a2.strips_pro.iter_mut().enumerate() {
+        populate_strip(s, 9.0 + 0.5 * (idx as f32));
     }
 
     let mut a3 = Arena3UltraDeltaWire::default_v5();
-    for s in &mut a3.strips_ultra {
-        populate_strip(s);
-    }
-    for (idx, blk) in a3.l_modal_ultra.iter_mut().enumerate() {
-        populate_modal_bank(blk, 10.0 + 0.5 * (idx as f32));
+    for (idx, s) in a3.strips_ultra.iter_mut().enumerate() {
+        populate_strip(s, 10.0 + 0.4 * (idx as f32));
     }
 
     (a0, a1, a2, a3)
 }
 
 fn main() {
-    // 1. Construct a 33,728-byte `SONA v5.0` `Arena 0..3` buffer from wire structs
+    // 1. Construct a 35,264-byte `SONA v5.0` `Arena 0..3` buffer from wire structs
     let (a0, a1, a2, a3) = build_populated_tiers();
     let mut master_arena = Vec::with_capacity(ARENA_OFFSET_ULTRA_END as usize);
     master_arena.extend_from_slice(a0.as_bytes());
@@ -167,7 +155,7 @@ fn main() {
         );
     }
 
-    // 6. License-scoped HMAC-SHA256 watermark seed derivation & L_modal tier-local fingerprint (`Lite`: 2 banks = 256 B)
+    // 6. License-scoped HMAC-SHA256 watermark seed derivation & tier-local structural fingerprint (`Lite`: 256 B reflection bank + 2,624 B strip)
     let wm_key = [0x5A_u8; 32];
     let scope = WatermarkSeedScope {
         sig_suite_id: dnam_engine::provenance::SUITE_SIG_MLDSA87_ECDSA_P384_SHA384,
@@ -181,12 +169,16 @@ fn main() {
     let buyer_seed =
         derive_watermark_seed_hmac_sha256(&wm_key, &scope, Some((&[0xAA; 16], &[0xBB; 16])))
             .expect("valid buyer seed");
-    let modal0 = STAGE3_KAUTZ_BASES[0];
-    let cabinet_fp =
-        extract_cabinet_tier_fingerprint_component(&[], &master_arena[modal0..modal0 + 256], 8)
-            .expect("valid L_modal tier-local fingerprint");
+    let refl0 = STAGE3_EARLY_FIR_BASES[0];
+    let strip0 = STRIP_BASES[0];
+    let cabinet_fp = extract_cabinet_tier_fingerprint_component(
+        &master_arena[refl0..refl0 + 256],
+        &master_arena[strip0..strip0 + SONA_V5_STRIP_WIRE_BYTES],
+        8,
+    )
+    .expect("valid tier-local structural fingerprint");
     println!(
-        "Derived Buyer HMAC-SHA256 Seed[0..4]: {:02x?} | L_modal Fingerprint Dims: {}",
+        "Derived Buyer HMAC-SHA256 Seed[0..4]: {:02x?} | Tier-Local Fingerprint Dims: {}",
         &buyer_seed[..4],
         cabinet_fp.len(),
     );

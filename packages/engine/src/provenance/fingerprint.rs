@@ -1,18 +1,19 @@
 //! 224-D gauge-invariant structural fingerprinting and cosine similarity.
 //!
-//! Canonical Reference: `docs/specs/security/watermarking_and_marketplace.md`.
+//! Canonical Reference: `docs/specs/security/watermarking_and_marketplace.md` (`ref[sec.anticlone.cabinet-fingerprint]`).
 
-use dnam_kernels::fp16_to_f32;
+use dnam_kernels::{
+    SONA_V5_FEATURES_PER_STRIP, SONA_V5_L4_READOUT_OFFSET, SONA_V5_L5_READOUT_OFFSET, fp16_to_f32,
+};
 use zerocopy::FromBytes;
 
 use crate::schema::DnamError;
 use dnam_vm::bin::{
-    ARENA_TIER_BYTES, CONVOLVER_KAUTZ_BLOCKS_PER_TIER, LModalSvfQuadWire, SonaV5AtomicStripWire,
-    TRANSPORT_DELAY_BASES, TransportQuadWire,
+    ARENA_TIER_BYTES, SonaV5AtomicStripWire, TRANSPORT_DELAY_BASES, TransportQuadWire,
 };
 use dnam_vm::math::floor_f64;
 
-use super::watermark::{STRIP_WIRE_OFFSETS_8, kautz_soa_byte_offset, max_tiers_for_arena_len};
+use super::watermark::{STRIP_WIRE_OFFSETS_8, max_tiers_for_arena_len, post_s3_mode_for_feature};
 use super::{STRUCTURAL_HASH_DIM, STRUCTURAL_HASH_TIER_DIM};
 
 #[inline]
@@ -24,16 +25,31 @@ pub(crate) fn quantize_pole_angle_1e2(theta: f64) -> f64 {
 /// Strip indices belonging to each tier (`Lite: 0..1`, `Full: 1..2`, `Pro: 2..4`, `Ultra: 4..8`).
 const STRIP_RANGE_BY_TIER: [(usize, usize); 4] = [(0, 1), (1, 2), (2, 4), (4, 8)];
 
+#[derive(Clone, Copy)]
+struct ModalSlotInvariant {
+    k_damp: f64,
+    pole_sig: f64,
+    lp_prod: f64,
+    bp_prod: f64,
+}
+
+impl ModalSlotInvariant {
+    const ZERO: Self = Self {
+        k_damp: f64::INFINITY,
+        pole_sig: 0.0,
+        lp_prod: 0.0,
+        bp_prod: 0.0,
+    };
+}
+
 /// Extracts the 224-dimensional prefix-composable gauge-invariant structural hash vector $\mathbf{f}_{\text{struct}} \in \mathbb{R}^{224}$.
 ///
 /// Ordered strictly by tier $t \in \{0, 1, 2, 3\}$ (`[56*t .. 56*(t+1)]`):
-/// - `[0..16]`: `L_modal` invariant composite pole signatures $k_{b,c} + 0.1\,\lfloor\log_2 f_{c,b,c}\rceil_{10^{-2}}$,
-/// - `[16..32]`: gauge-invariant lowpass products $I_{\text{lp},b,c} = b_{\gamma,b,c} \cdot (w_{\text{lp},L,b,c} + w_{\text{lp},R,b,c})$,
-/// - `[32..48]`: gauge-invariant bandpass products $I_{\text{bp},b,c} = b_{\gamma,b,c} \cdot (w_{\text{bp},L,b,c} + w_{\text{bp},R,b,c})$,
-/// - `[48..52]`: 4 `TransportQuadWire::delay_samples` invariants for tier $t$ (IEEE-754 `f32le` widened to `f64`, `0.0` when non-finite),
-/// - `[52..56]`: 4 strip `w_ro_lr_f32` readout energy invariants for tier $t$ (invariant under `sona_gauge` signed-permutation & `SO(4)`/`SO(8)` buyer gauge).
-///
-/// Any stripped higher tier remains zero-filled, enabling exact prefix cosine similarity across tier-stripped containers.
+/// - `[0..16]`: top-16 Q-ranked post-`S_3` `[L_4, L_5]` composite pole signatures $k_{t,m} + 0.1\,\lfloor\log_2 f_{c,t,m}\rfloor_{10^{-2}}$ (zero-padded to 16 on `Lite` and `Full`),
+/// - `[16..32]`: gauge-invariant lowpass magnitudes $|b_{\text{modal},t,m} \cdot (w_{\text{lp},L,t,m} + w_{\text{lp},R,t,m})|$,
+/// - `[32..48]`: gauge-invariant bandpass magnitudes $|b_{\text{modal},t,m} \cdot (w_{\text{bp},L,t,m} + w_{\text{bp},R,t,m})|$,
+/// - `[48..52]`: 4 `TransportQuadWire::delay_samples` invariants for tier $t$ (`f32le` widened to `f64`, `0.0` when non-finite),
+/// - `[52..56]`: 4 reciprocal-compensated strip readout squared-norm invariants (`[0..8, 8..16, 16..24, 24..28]` summed across `L+R` and all added strips in tier $t$, invariant under 128-lane sign flips, `(0,1)<->(2,3)` lane-pair swaps, intra-tier `SO(k)` strip swaps, `post_s3_b_modal` reciprocal scaling, `SO(4)`/`SO(8)` `z_head` rotations, and Layer 2 phase coding).
 pub fn extract_structural_hash_224d(arena: &[u8]) -> Result<[f64; STRUCTURAL_HASH_DIM], DnamError> {
     let max_tiers = max_tiers_for_arena_len(arena.len());
     if max_tiers == 0 {
@@ -46,29 +62,104 @@ pub fn extract_structural_hash_224d(arena: &[u8]) -> Result<[f64; STRUCTURAL_HAS
 
     for tier in 0..max_tiers {
         let t_base = tier * STRUCTURAL_HASH_TIER_DIM;
-        let blocks = CONVOLVER_KAUTZ_BLOCKS_PER_TIER[tier];
-        for blk in 0..blocks {
-            let base = kautz_soa_byte_offset(tier, blk);
-            let Ok((m_blk, _)) = LModalSvfQuadWire::ref_from_prefix(&arena[base..]) else {
+        let (s_start, s_end) = STRIP_RANGE_BY_TIER[tier];
+        let mut slots = [ModalSlotInvariant::ZERO; 32];
+        let mut slot_cnt = 0_usize;
+        let mut energy = [0.0_f64; 4];
+
+        for &strip_base in &STRIP_WIRE_OFFSETS_8[s_start..s_end] {
+            let Some(strip_tail) = arena.get(strip_base..) else {
                 continue;
             };
-            for lane in 0..4 {
-                let ch_in_tier = blk * 4 + lane;
-                let k_val = f64::from(fp16_to_f32(m_blk.k_fp16[lane].get()));
-                let log2_fc = quantize_pole_angle_1e2(f64::from(m_blk.log2_fc_hz[lane].get()));
-                let b_gamma = f64::from(m_blk.b_gamma[lane].get());
-                let w_lp_l = f64::from(m_blk.w_lp_l[lane].get());
-                let w_lp_r = f64::from(m_blk.w_lp_r[lane].get());
-                let w_bp_l = f64::from(m_blk.w_bp_l[lane].get());
-                let w_bp_r = f64::from(m_blk.w_bp_r[lane].get());
+            let Ok((strip, _)) = SonaV5AtomicStripWire::ref_from_prefix(strip_tail) else {
+                continue;
+            };
 
-                let pole_sig = k_val + 0.1 * log2_fc;
-                let lp_prod = b_gamma * (w_lp_l + w_lp_r);
-                let bp_prod = b_gamma * (w_bp_l + w_bp_r);
-                vec224[t_base + ch_in_tier] = if pole_sig.is_finite() { pole_sig } else { 0.0 };
-                vec224[t_base + 16 + ch_in_tier] = if lp_prod.is_finite() { lp_prod } else { 0.0 };
-                vec224[t_base + 32 + ch_in_tier] = if bp_prod.is_finite() { bp_prod } else { 0.0 };
+            let mut b_modal = [1.0_f64; 8];
+            for (m, dst) in b_modal.iter_mut().enumerate() {
+                let raw = f64::from(strip.post_s3_b_modal_f32[m].get());
+                *dst = if !raw.is_finite() || raw == 0.0 {
+                    1.0
+                } else {
+                    raw
+                };
             }
+
+            // Collect all 8 post-S_3 modal biquads (`L_4` lanes 0..4, `L_5` lanes 0..4) on this strip.
+            for post_stage in 0..2 {
+                let stage_l = &strip.stages_l[4 + post_stage];
+                let ro_lp_base = if post_stage == 0 {
+                    SONA_V5_L4_READOUT_OFFSET
+                } else {
+                    SONA_V5_L5_READOUT_OFFSET
+                };
+                for lane in 0..4 {
+                    let m_idx = post_stage * 4 + lane;
+                    let k_raw = f64::from(fp16_to_f32(stage_l.k_fp16[lane].get()));
+                    let fc_raw = f64::from(stage_l.log2_fc_hz[lane].get());
+                    if !k_raw.is_finite() || !fc_raw.is_finite() || (k_raw == 0.0 && fc_raw == 0.0)
+                    {
+                        continue;
+                    }
+                    let log2_fc = quantize_pole_angle_1e2(fc_raw);
+                    let pole_sig = k_raw + 0.1 * log2_fc;
+                    let bm = b_modal[m_idx];
+                    let w_lp_l = f64::from(strip.w_ro_lr_f32[0][ro_lp_base + lane].get());
+                    let w_lp_r = f64::from(strip.w_ro_lr_f32[1][ro_lp_base + lane].get());
+                    let w_bp_l = f64::from(strip.w_ro_lr_f32[0][ro_lp_base + 4 + lane].get());
+                    let w_bp_r = f64::from(strip.w_ro_lr_f32[1][ro_lp_base + 4 + lane].get());
+                    let lp_prod = (bm * (w_lp_l + w_lp_r)).abs();
+                    let bp_prod = (bm * (w_bp_l + w_bp_r)).abs();
+                    if slot_cnt < slots.len() {
+                        slots[slot_cnt] = ModalSlotInvariant {
+                            k_damp: k_raw.abs(),
+                            pole_sig: if pole_sig.is_finite() { pole_sig } else { 0.0 },
+                            lp_prod: if lp_prod.is_finite() { lp_prod } else { 0.0 },
+                            bp_prod: if bp_prod.is_finite() { bp_prod } else { 0.0 },
+                        };
+                        slot_cnt += 1;
+                    }
+                }
+            }
+
+            // 4 gauge-invariant readout squared-norm segments `[0..8, 8..16, 16..24, 24..28]`.
+            for ch in 0..2 {
+                for f_idx in 0..SONA_V5_FEATURES_PER_STRIP {
+                    let v = f64::from(strip.w_ro_lr_f32[ch][f_idx].get());
+                    if !v.is_finite() {
+                        continue;
+                    }
+                    let scale = post_s3_mode_for_feature(f_idx).map_or(1.0, |m| b_modal[m]);
+                    let prod = scale * v;
+                    let seg = if f_idx < 8 {
+                        0
+                    } else if f_idx < 16 {
+                        1
+                    } else if f_idx < 24 {
+                        2
+                    } else {
+                        3
+                    };
+                    if prod.is_finite() {
+                        energy[seg] += prod * prod;
+                    }
+                }
+            }
+        }
+
+        // Canonical Q-ranked ordering (lowest `k_damp` = highest `Q`, deterministic tie-break on `pole_sig` & `lp_prod`)
+        // so intra-tier strip permutations and lane-pair swaps produce bit-identical top-16 vectors.
+        slots[..slot_cnt].sort_by(|a, b| {
+            a.k_damp
+                .total_cmp(&b.k_damp)
+                .then_with(|| b.pole_sig.total_cmp(&a.pole_sig))
+                .then_with(|| b.lp_prod.total_cmp(&a.lp_prod))
+                .then_with(|| b.bp_prod.total_cmp(&a.bp_prod))
+        });
+        for (i, slot) in slots.iter().take(slot_cnt.min(16)).enumerate() {
+            vec224[t_base + i] = slot.pole_sig;
+            vec224[t_base + 16 + i] = slot.lp_prod;
+            vec224[t_base + 32 + i] = slot.bp_prod;
         }
 
         // 4 transport delay invariants for this tier (`f32le` widened to `f64`, `0.0` if non-finite)
@@ -86,28 +177,6 @@ pub fn extract_structural_hash_224d(arena: &[u8]) -> Result<[f64; STRUCTURAL_HAS
             }
         }
 
-        // 4 `w_ro_lr_f32` readout energy invariants across the tier's atomic strips
-        // (`[L_2 Left, L_4 Left, L_2 Right, L_4 Right]`, strictly invariant under signed-permutation gauge)
-        let (s_start, s_end) = STRIP_RANGE_BY_TIER[tier];
-        let mut energy = [0.0_f64; 4];
-        for &strip_base in &STRIP_WIRE_OFFSETS_8[s_start..s_end] {
-            if let Some(strip_tail) = arena.get(strip_base..)
-                && let Ok((strip, _)) = SonaV5AtomicStripWire::ref_from_prefix(strip_tail)
-            {
-                for ch in 0..2 {
-                    for f_idx in 0..12 {
-                        let v0 = f64::from(strip.w_ro_lr_f32[ch][f_idx].get());
-                        if v0.is_finite() {
-                            energy[ch * 2] += v0 * v0;
-                        }
-                        let v1 = f64::from(strip.w_ro_lr_f32[ch][12 + f_idx].get());
-                        if v1.is_finite() {
-                            energy[ch * 2 + 1] += v1 * v1;
-                        }
-                    }
-                }
-            }
-        }
         for (seg, &e) in energy.iter().enumerate() {
             vec224[t_base + 52 + seg] = e;
         }

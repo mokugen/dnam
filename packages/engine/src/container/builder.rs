@@ -191,9 +191,9 @@ fn build_dnam_container_inner(
         _ => {
             const _: () = assert!(
                 ARENA_OFFSET_LITE_END == 15_552
-                    && ARENA_OFFSET_FULL_END == 18_496
-                    && ARENA_OFFSET_PRO_END == 23_936
-                    && ARENA_OFFSET_ULTRA_END == 33_728
+                    && ARENA_OFFSET_FULL_END == 18_624
+                    && ARENA_OFFSET_PRO_END == 24_320
+                    && ARENA_OFFSET_ULTRA_END == 35_264
             );
             return Err(DnamError::SchemaValidationError(alloc::format!(
                 "runtime .dnam arena must equal canonical Lite ({lite_end} B), Full ({full_end} B), Pro ({pro_end} B), or Ultra ({ultra_end} B)"

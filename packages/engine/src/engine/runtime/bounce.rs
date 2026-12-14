@@ -350,8 +350,10 @@ mod tests {
         a0.strip_0.stages_s[0].lin_mix_fp16 = [U16::new(f32_to_fp16(0.3)); 4];
         a0.strip_0.w_ro_lr_f32[0][0] = F32::new(0.4);
         a0.strip_0.w_ro_lr_f32[0][1] = F32::new(0.3);
-        a0.t_dense_lite.fir_l[0] = F32::new(0.75);
-        a0.t_dense_lite.fir_r[0] = F32::new(0.65);
+        a0.reflections_lite.delay_samples_48k[0] = F32::new(2.0);
+        a0.reflections_lite.damp_log2_fc_hz[0] = F32::new(12.5);
+        a0.reflections_lite.gain_l_f32[0] = F32::new(0.25);
+        a0.reflections_lite.gain_r_f32[0] = F32::new(0.20);
         a0.transport_lite.delay_samples = [42.5, 48.0, 56.0, 64.0].map(F32::new);
         a0.transport_lite.g_loop = F32::new(0.55);
         a0.transport_lite.input_gains_fp16 =
@@ -360,7 +362,6 @@ mod tests {
             [0.4, -0.25, 0.3, 0.15].map(|v| U16::new(f32_to_fp16(v)));
         a0.transport_lite.wet_tap_r_fp16 =
             [-0.25, 0.45, 0.15, 0.3].map(|v| U16::new(f32_to_fp16(v)));
-        a0.control_bus.tank_dry_mix_fp16 = U16::new(f32_to_fp16(0.75));
 
         let mut a1 = Arena1FullDeltaWire::default_v5();
         a1.strip_1.stages_l[0].log2_fc_hz = [F32::new(9.2); 4];

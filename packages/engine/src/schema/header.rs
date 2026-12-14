@@ -611,7 +611,7 @@ mod tests {
         assert_eq!(h.metadata.input_reference_dbfs, -20.5);
         assert_eq!(h.io_config.inputs, 2);
         assert_eq!(h.slimmable_tiers.lite.head_svd_rank, 8);
-        assert_eq!(h.slimmable_tiers.pro.arena_end_byte_offset, 23_936);
+        assert_eq!(h.slimmable_tiers.pro.arena_end_byte_offset, 24_320);
         assert_eq!(h.control_bus.envelopes, 4);
         assert_eq!(h.modal_convolver.fir_taps, 32);
         assert_eq!(h.linear_readout.ro_pole_48k, 0.0);

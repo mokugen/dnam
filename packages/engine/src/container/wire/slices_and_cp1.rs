@@ -1,4 +1,4 @@
-//! Model-Declared Delay Histories, `T_dense` + `L_modal` Separate `64 B`-Aligned Slices, and
+//! Model-Declared Delay Histories, `64 B`-Aligned Strip-Highway & `1x` `T` Reflection Slices, and
 //! Unified Arena 0 `ControlBus` v5 Profile Validation (`ref[container.dnam.delay-histories]`,
 //! `ref[container.dnam.load-validation]`, `ref[container.dnam.cabinet-slices]`,
 //! `ref[container.dnam.cp1-profile]`).
@@ -44,7 +44,8 @@ mod tests {
     use alloc::vec;
     use dnam_vm::bin::{
         CONTROL_BUS_V5_BASE, CONTROL_BUS_V5_MAGIC, CONTROL_BUS_V5_WIRE_BYTES,
-        CTRL_BUS_V5_FLAG_ACTIVE, L_MODAL_BASES, T_DENSE_BASES,
+        CTRL_BUS_V5_FLAG_ACTIVE, SONA_V5_STRIP_WIRE_BYTES, STRIP_BASES, T_REFL_BASES,
+        TRANSPORT_REFLECTION_BANK16_WIRE_BYTES as TRANSPORT_REFL_BANK16_WIRE_BYTES,
     };
     use dnam_vm::control::gra::{GRA_MAX_XI, GraTierProfile};
     use serde_json::json;
@@ -63,16 +64,8 @@ mod tests {
                 "reference_samples": { "lite": "432000", "full": "432000" }
             }),
             json!({
-                "id": "node1.feedback.line0",
-                "owner": "node1",
-                "kind": "fractional",
-                "introduced_tier": "lite",
-                "sample_format": "fp16",
-                "reference_samples": { "lite": "64", "full": "64" }
-            }),
-            json!({
-                "id": "node0.pre.allpass0",
-                "owner": "node0",
+                "id": "transport.quad1.allpass0",
+                "owner": "transport",
                 "kind": "allpass",
                 "introduced_tier": "full",
                 "sample_format": "f32",
@@ -80,10 +73,20 @@ mod tests {
             }),
         ];
         let parsed = validate_delay_histories(&valid, 1).unwrap();
-        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].reference_samples_by_tier[0], 432_000);
-        assert_eq!(parsed[1].owner, "node1");
-        assert_eq!(parsed[2].owner, "node0");
+        assert_eq!(parsed[0].owner, "transport");
+        assert_eq!(parsed[1].owner, "transport");
+
+        let retired_node = vec![json!({
+            "id": "legacy.line0",
+            "owner": "legacy_node",
+            "kind": "fractional",
+            "introduced_tier": "lite",
+            "sample_format": "fp16",
+            "reference_samples": { "lite": "64" }
+        })];
+        assert!(validate_delay_histories(&retired_node, 0).is_err());
 
         assert!(parse_canonical_reference_samples("0").is_err());
         assert!(parse_canonical_reference_samples("012").is_err());
@@ -132,15 +135,15 @@ mod tests {
         active_ok.active_protos = 4;
         assert!(validate_control_bus_v5_wire(&active_ok).is_ok());
 
-        // Validate Arena 0 T_dense (256 B) and L_modal (256 B) slices at their exact v5.0 offsets.
+        // Validate Arena 0 1x T reflection (256 B) and Strip 0 (2,624 B) slices at their v5.0 offsets.
         assert!(
             validate_convolver_tier_slices(
                 0,
                 a0.as_bytes(),
-                T_DENSE_BASES[0],
-                256,
-                L_MODAL_BASES[0],
-                256,
+                T_REFL_BASES[0],
+                TRANSPORT_REFL_BANK16_WIRE_BYTES,
+                STRIP_BASES[0],
+                SONA_V5_STRIP_WIRE_BYTES,
             )
             .is_ok()
         );

@@ -60,38 +60,38 @@ pub const CONTAINER_VERSION_MINOR: u16 = 0;
 /// Fixed byte length of `Arena 0 (Lite)` (`243 × 64 B = 15,552 B`).
 pub const ARENA_OFFSET_LITE_END: u32 = dnam_vm::bin::ARENA_TIER_BYTES[0] as u32;
 
-/// Fixed cumulative byte end of `Arena 0..1 (Full)` (`289 × 64 B = 18,496 B`).
+/// Fixed cumulative byte end of `Arena 0..1 (Full)` (`291 × 64 B = 18,624 B`).
 pub const ARENA_OFFSET_FULL_END: u32 = dnam_vm::bin::ARENA_TIER_BYTES[1] as u32;
 
-/// Fixed cumulative byte end of `Arena 0..2 (Pro)` (`374 × 64 B = 23,936 B`).
+/// Fixed cumulative byte end of `Arena 0..2 (Pro)` (`380 × 64 B = 24,320 B`).
 pub const ARENA_OFFSET_PRO_END: u32 = dnam_vm::bin::ARENA_TIER_BYTES[2] as u32;
 
-/// Fixed cumulative byte end of `Arena 0..3 (Ultra)` (`527 × 64 B = 33,728 B`).
+/// Fixed cumulative byte end of `Arena 0..3 (Ultra)` (`551 × 64 B = 35,264 B`).
 pub const ARENA_OFFSET_ULTRA_END: u32 = dnam_vm::bin::ARENA_TIER_BYTES[3] as u32;
 
 /// End of `Arena 0 (Lite)` in 64-byte cache lines (`243`).
 pub const ARENA_LITE_END_CL: u16 = (ARENA_OFFSET_LITE_END / 64) as u16;
 
-/// End of `Arena 0..1 (Full)` in 64-byte cache lines (`289`).
+/// End of `Arena 0..1 (Full)` in 64-byte cache lines (`291`).
 pub const ARENA_FULL_END_CL: u16 = (ARENA_OFFSET_FULL_END / 64) as u16;
 
-/// End of `Arena 0..2 (Pro)` in 64-byte cache lines (`374`).
+/// End of `Arena 0..2 (Pro)` in 64-byte cache lines (`380`).
 pub const ARENA_PRO_END_CL: u16 = (ARENA_OFFSET_PRO_END / 64) as u16;
 
-/// End of `Arena 0..3 (Ultra)` in 64-byte cache lines (`527`).
+/// End of `Arena 0..3 (Ultra)` in 64-byte cache lines (`551`).
 pub const ARENA_ULTRA_END_CL: u16 = (ARENA_OFFSET_ULTRA_END / 64) as u16;
 
 const _: () = assert!(ARENA_LITE_END_CL == 243);
-const _: () = assert!(ARENA_FULL_END_CL == 289);
-const _: () = assert!(ARENA_PRO_END_CL == 374);
-const _: () = assert!(ARENA_ULTRA_END_CL == 527);
+const _: () = assert!(ARENA_FULL_END_CL == 291);
+const _: () = assert!(ARENA_PRO_END_CL == 380);
+const _: () = assert!(ARENA_ULTRA_END_CL == 551);
 const _: () = assert!(ARENA_OFFSET_LITE_END == 15_552);
-const _: () = assert!(ARENA_OFFSET_FULL_END == 18_496);
-const _: () = assert!(ARENA_OFFSET_PRO_END == 23_936);
-const _: () = assert!(ARENA_OFFSET_ULTRA_END == 33_728);
-const _: () = assert!(ARENA_FULL_END_CL == ARENA_LITE_END_CL + 46);
-const _: () = assert!(ARENA_PRO_END_CL == ARENA_FULL_END_CL + 85);
-const _: () = assert!(ARENA_ULTRA_END_CL == ARENA_PRO_END_CL + 153);
+const _: () = assert!(ARENA_OFFSET_FULL_END == 18_624);
+const _: () = assert!(ARENA_OFFSET_PRO_END == 24_320);
+const _: () = assert!(ARENA_OFFSET_ULTRA_END == 35_264);
+const _: () = assert!(ARENA_FULL_END_CL == ARENA_LITE_END_CL + 48);
+const _: () = assert!(ARENA_PRO_END_CL == ARENA_FULL_END_CL + 89);
+const _: () = assert!(ARENA_ULTRA_END_CL == ARENA_PRO_END_CL + 171);
 
 // ============================================================================
 // Preamble Flag Bits (`flags: u16`)

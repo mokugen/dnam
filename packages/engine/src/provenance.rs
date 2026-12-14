@@ -12,8 +12,8 @@
 //!    `SLH-DSA-SHAKE-192s`), Rockchip RK3582 `OP-TEE`, Apple Secure Enclave (`SEP`), and `TPM 2.0`.
 //! 3. **RFC 8439 `ChaCha20` 64-Byte Cache-Line Arena Stream Encryption** (`0` bytes padding overhead).
 //! 4. **Dual-Mechanism Buyer Watermarking (`Test 8H`):**
-//!    - **Mechanism A:** 32-channel modal/Kautz reciprocal scaling ($\kappa_{b,c}$) + $SO(4)$ control subspace rotation ($\mathbf{Q}_{\text{buyer}}$) + `0-ULP` 40-lane `SONA` (`TPT-SVF`/`ParaLRU`/`PolyADAA1`) sign-flip gauge.
-//!    - **Mechanism B:** Coupled Spread-Spectrum Tardos code surviving 4-buyer collusion + `fp16` truncation (`7,680`-coordinate `TardosCodebook7680` view across non-backbone `f32` & linear `fp16` `W_readout`).
+//!    - **Mechanism A:** 64-channel post-`S_3` `[L_4, L_5]` modal reciprocal scaling ($\kappa_{b,c}$) + $SO(4)$/$SO(8)$ control subspace rotation ($\mathbf{Q}_{\text{buyer}}$) + `0-ULP` 128-lane `SONA` signed-permutation & intra-tier strip-permutation gauges.
+//!    - **Mechanism B:** Coupled Spread-Spectrum Tardos code surviving 4-buyer collusion + `fp16` truncation (`7,680`-coordinate `TardosCodebook7680` view across live `f32` `W_ro`/`1x` `T` reflections & linear `fp16` `W_ro_head`/`GRA`).
 //! 5. **224-Dimensional Gauge-Invariant Structural Hash** ($\mathbf{f}_{\text{struct}} \in \mathbb{R}^{224}$).
 
 #[forbid(unsafe_code)]
@@ -115,12 +115,13 @@ pub use watermark::{
     TARDOS_GRA_V_PROTO_END, TARDOS_GRA_V_PROTO_START, TARDOS_GRA_W_RAT_DIRECT_END,
     TARDOS_GRA_W_RAT_DIRECT_START, TARDOS_W_READOUT_FP16_RANGES, TardosCodebook7680,
     apply_cascade_head_gauge, apply_isometric_gauge_watermark, apply_phase_coding_watermark,
-    apply_so8_buyer_gauge_watermark, apply_sona_sign_gauge_watermark,
-    apply_sona_signed_permutation_gauge, apply_tardos_w_readout_fp16, apply_tardos_watermark_7680,
+    apply_so8_buyer_gauge_watermark, apply_sona_intra_tier_strip_permutation_gauge,
+    apply_sona_sign_gauge_watermark, apply_sona_signed_permutation_gauge,
+    apply_tardos_w_readout_fp16, apply_tardos_watermark_7680,
     apply_tardos_watermark_7680_envelopes, apply_z_stage_sign_gauge,
-    compute_emr_masked_tardos_envelopes, derive_so8_buyer_gauge, derive_sona_sign_gauge_40,
-    derive_sona_sign_gauge_128, derive_sona_strip_pair_perm_8, derive_z_stage_sign_gauge_16,
-    extract_structural_hash_224d, for_each_tardos_f32_offset_up_to,
+    compute_emr_masked_tardos_envelopes, derive_so8_buyer_gauge, derive_sona_intra_tier_strip_perm,
+    derive_sona_sign_gauge_40, derive_sona_sign_gauge_128, derive_sona_strip_pair_perm_8,
+    derive_z_stage_sign_gauge_16, extract_structural_hash_224d, for_each_tardos_f32_offset_up_to,
     for_each_tardos_fp16_offset_up_to, fp16_ulp, generate_tardos_code_7680,
     generate_tardos_codebook_7680, is_role_a_cascade_index, kautz_soa_byte_offset,
     mask_tardos_stage_latent_active_coords, reframe_buyer_container_with_dbin,
@@ -132,8 +133,8 @@ pub use watermark::{
 
 /// Number of coordinates in the `TardosCodebook7680` watermark view across `Arena 0..3`.
 pub const TARDOS_CASCADE_WEIGHTS: usize = 7_680;
-/// Number of cabinet modal/Kautz complex resonator channels across `Arena 0..3` (`8 + 4 + 12 + 8 = 32`).
-pub const KAUTZ_TOTAL_CHANNELS: usize = 32;
+/// Number of post-`S_3` `[L_4, L_5]` coupled modal biquad channels across `Arena 0..3` (`8 + 8 + 16 + 32 = 64`).
+pub const KAUTZ_TOTAL_CHANNELS: usize = 64;
 /// Per-tier dimension of the prefix-composable gauge-invariant structural hash (`56-D` per tier).
 pub const STRUCTURAL_HASH_TIER_DIM: usize = 56;
 /// Dimension of the 4-tier prefix-composable gauge-invariant structural hash vector $\mathbf{f}_{\text{struct}} \in \mathbb{R}^{224}$ (`4 × 56-D`).

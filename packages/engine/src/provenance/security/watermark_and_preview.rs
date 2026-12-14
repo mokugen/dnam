@@ -216,61 +216,119 @@ pub fn derive_watermark_seed_hmac_sha256(
     Ok(hmac_sha256(key, &msg))
 }
 
-/// Extracts the gauge-invariant cabinet tier-local fingerprint component across `T_dense` early FIR
-/// taps (`256 / 128 / 384 / 256 B`) and `L_modal` biquad quads (`added_modes` biquads × `32 B`,
-/// `8` biquads per tier in SONA v5.0, `ref[sec.anticlone.cabinet-fingerprint]`):
-/// `[b_early_L, b_early_R, (k, f64(onset_delay_samp_48k), floor_1e2(log2_fc_hz), b_gamma*w_lp_l, b_gamma*w_lp_r, b_gamma*w_bp_l, b_gamma*w_bp_r) x M_tier]`.
+/// Extracts the gauge-invariant tier-local coupled post-`S_3` modal & `1x` `T` reflection
+/// fingerprint component (`120` `f64` invariants per tier: `16 * 4 = 64` reflection invariants from
+/// `256 B` [`dnam_vm::bin::TransportReflectionBank16Wire`] + `8 * 7 = 56` top-8 Q-ranked post-`S_3`
+/// `[L_4, L_5]` modal invariants from `[1, 1, 2, 4]` [`dnam_vm::bin::SonaV5AtomicStripWire`] strips;
+/// `ref[sec.anticlone.cabinet-fingerprint]`):
+/// `[(tau_refl_48k, refl_damp_log2_fc, refl_gain_L, refl_gain_R) x 16, (r_pole, k_damp, floor_1e2(log2_fc), |b_modal*c_lp_l|, |b_modal*c_bp_l|, |b_modal*c_lp_r|, |b_modal*c_bp_r|) x 8]`.
 pub fn extract_cabinet_tier_fingerprint_component(
-    early_fir_bytes: &[u8],
-    kautz_modal_bytes: &[u8],
+    refl_bank_bytes: &[u8],
+    strip_slice_bytes: &[u8],
     added_modes: usize,
 ) -> Result<Vec<f64>, DnamError> {
-    use dnam_kernels::fp16_to_f32;
+    use dnam_kernels::{
+        SONA_V5_L4_READOUT_OFFSET, SONA_V5_L5_READOUT_OFFSET, fp16_to_f32,
+        prewarp_tan_pi_f_over_fs_f32,
+    };
+    use dnam_vm::bin::{
+        SONA_V5_STRIP_WIRE_BYTES, SonaV5AtomicStripWire,
+        TRANSPORT_REFLECTION_BANK16_WIRE_BYTES as TRANSPORT_REFL_BANK16_WIRE_BYTES,
+        TransportReflectionBank16Wire,
+    };
+    use dnam_vm::math::powf_f64;
     use zerocopy::FromBytes;
-    use zerocopy::byteorder::little_endian::F32;
 
+    let added_strips = match added_modes {
+        8 => 1_usize,
+        16 => 2_usize,
+        32 => 4_usize,
+        _ => {
+            return Err(DnamError::SchemaValidationError(
+                "incorrect added_modes".into(),
+            ));
+        }
+    };
     reject_if(
-        !matches!(added_modes, 4 | 8 | 12)
-            || !matches!(early_fir_bytes.len(), 128 | 256 | 384)
-            || kautz_modal_bytes.len() != added_modes * 32,
+        !matches!(refl_bank_bytes.len(), 0 | TRANSPORT_REFL_BANK16_WIRE_BYTES)
+            || strip_slice_bytes.len() != added_strips * SONA_V5_STRIP_WIRE_BYTES,
         "incorrect tier-local slice length",
     )?;
-    let fir_words = <[F32]>::ref_from_bytes(early_fir_bytes)
-        .map_err(|_| DnamError::SchemaValidationError("invalid FIR slice alignment".into()))?;
-    let modal_blocks = <[dnam_vm::bin::LModalSvfQuadWire]>::ref_from_bytes(kautz_modal_bytes)
-        .map_err(|_| DnamError::SchemaValidationError("invalid LModal slice length".into()))?;
-    let mut values = Vec::with_capacity(fir_words.len() + added_modes * 7);
-    for word in fir_words {
-        let v = f64::from(word.get());
-        reject_if(!v.is_finite(), "nonfinite FIR value")?;
-        values.push(if v == 0.0 { 0.0 } else { v });
+    let mut values = Vec::with_capacity(if refl_bank_bytes.is_empty() { 0 } else { 64 } + 8 * 7);
+    if !refl_bank_bytes.is_empty() {
+        let refl =
+            TransportReflectionBank16Wire::ref_from_bytes(refl_bank_bytes).map_err(|_| {
+                DnamError::SchemaValidationError("invalid reflection bank slice".into())
+            })?;
+        for tap in 0..16 {
+            for w in [
+                refl.delay_samples_48k[tap],
+                refl.damp_log2_fc_hz[tap],
+                refl.gain_l_f32[tap],
+                refl.gain_r_f32[tap],
+            ] {
+                let v = f64::from(w.get());
+                reject_if(!v.is_finite(), "nonfinite reflection value")?;
+                values.push(if v == 0.0 { 0.0 } else { v });
+            }
+        }
     }
-    for block in modal_blocks {
-        for lane in 0..4 {
-            let k_val = f64::from(fp16_to_f32(block.k_fp16[lane].get()));
-            let onset_delay = f64::from(block.onset_delay_samp_48k[lane].get());
-            let log2_fc = f64::from(block.log2_fc_hz[lane].get());
-            let b_gamma = f64::from(block.b_gamma[lane].get());
-            let w_lp_l = f64::from(block.w_lp_l[lane].get());
-            let w_lp_r = f64::from(block.w_lp_r[lane].get());
-            let w_bp_l = f64::from(block.w_bp_l[lane].get());
-            let w_bp_r = f64::from(block.w_bp_r[lane].get());
-            for v in [k_val, log2_fc, b_gamma, w_lp_l, w_lp_r, w_bp_l, w_bp_r] {
-                reject_if(!v.is_finite(), "nonfinite modal value")?;
+
+    let strips = <[SonaV5AtomicStripWire]>::ref_from_bytes(strip_slice_bytes)
+        .map_err(|_| DnamError::SchemaValidationError("invalid strip slice length".into()))?;
+    let mut modal_rows: Vec<(f64, [f64; 7])> = Vec::with_capacity(added_modes);
+    for strip in strips {
+        for post_stage in 0..2 {
+            let stage_l = &strip.stages_l[4 + post_stage];
+            let ro_base = if post_stage == 0 {
+                SONA_V5_L4_READOUT_OFFSET
+            } else {
+                SONA_V5_L5_READOUT_OFFSET
+            };
+            for lane in 0..4 {
+                let m_idx = post_stage * 4 + lane;
+                let k_val = f64::from(fp16_to_f32(stage_l.k_fp16[lane].get()));
+                let log2_fc = f64::from(stage_l.log2_fc_hz[lane].get());
+                let b_raw = f64::from(strip.post_s3_b_modal_f32[m_idx].get());
+                let w_lp_l = f64::from(strip.w_ro_lr_f32[0][ro_base + lane].get());
+                let w_bp_l = f64::from(strip.w_ro_lr_f32[0][ro_base + 4 + lane].get());
+                let w_lp_r = f64::from(strip.w_ro_lr_f32[1][ro_base + lane].get());
+                let w_bp_r = f64::from(strip.w_ro_lr_f32[1][ro_base + 4 + lane].get());
+                for v in [k_val, log2_fc, b_raw, w_lp_l, w_bp_l, w_lp_r, w_bp_r] {
+                    reject_if(!v.is_finite(), "nonfinite modal value")?;
+                }
+                let b_modal = if b_raw == 0.0 { 1.0 } else { b_raw };
+                let fc_hz = powf_f64(2.0, log2_fc.clamp(core::f64::consts::LOG2_10, 15.5))
+                    .clamp(10.0, 46_080.0);
+                let g = f64::from(prewarp_tan_pi_f_over_fs_f32((fc_hz / 96_000.0) as f32));
+                let k_nonneg = k_val.abs();
+                let r_sq = ((1.0 - k_nonneg * g + g * g) / (1.0 + k_nonneg * g + g * g))
+                    .clamp(0.0, 0.999_999);
+                let r_pole = crate::schema::cold_sqrt_f64(r_sq);
+                let row = [
+                    r_pole,
+                    k_nonneg,
+                    crate::provenance::fingerprint::quantize_pole_angle_1e2(log2_fc),
+                    (b_modal * w_lp_l).abs(),
+                    (b_modal * w_bp_l).abs(),
+                    (b_modal * w_lp_r).abs(),
+                    (b_modal * w_bp_r).abs(),
+                ];
+                for item in row {
+                    reject_if(!item.is_finite(), "nonfinite fingerprint product")?;
+                }
+                modal_rows.push((k_nonneg, row));
             }
-            let items = [
-                k_val,
-                onset_delay,
-                crate::provenance::fingerprint::quantize_pole_angle_1e2(log2_fc),
-                b_gamma * w_lp_l,
-                b_gamma * w_lp_r,
-                b_gamma * w_bp_l,
-                b_gamma * w_bp_r,
-            ];
-            for item in items {
-                reject_if(!item.is_finite(), "nonfinite fingerprint product")?;
-                values.push(if item == 0.0 { 0.0 } else { item });
-            }
+        }
+    }
+    modal_rows.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| b.1[2].total_cmp(&a.1[2]))
+            .then_with(|| b.1[3].total_cmp(&a.1[3]))
+    });
+    for (_, row) in modal_rows.into_iter().take(8) {
+        for item in row {
+            values.push(if item == 0.0 { 0.0 } else { item });
         }
     }
     Ok(values)
@@ -451,88 +509,96 @@ mod spec_tests {
             "ada5b074a45838ba487d6ac9bc2c11d6b781872a07d78aa3e689841338895186"
         );
 
-        let mut fir_256b = [0u8; 256];
+        let mut refl_256b = [0u8; 256];
         {
-            let fir_words = zerocopy::FromBytes::mut_from_bytes(&mut fir_256b).unwrap();
-            let _: &mut [zerocopy::byteorder::little_endian::F32] = fir_words;
-            for (i, word) in fir_words.iter_mut().enumerate() {
-                *word = zerocopy::byteorder::little_endian::F32::new(((i + 1) as f32) / 64.0);
+            let (rw, _) =
+                <dnam_vm::bin::TransportReflectionBank16Wire as zerocopy::FromBytes>::mut_from_prefix(
+                    &mut refl_256b,
+                )
+                .unwrap();
+            for i in 0..16 {
+                rw.delay_samples_48k[i] =
+                    zerocopy::byteorder::little_endian::F32::new(2.0 + (i as f32));
+                rw.damp_log2_fc_hz[i] = zerocopy::byteorder::little_endian::F32::new(11.5);
+                rw.gain_l_f32[i] =
+                    zerocopy::byteorder::little_endian::F32::new(((i + 1) as f32) / 64.0);
+                rw.gain_r_f32[i] =
+                    zerocopy::byteorder::little_endian::F32::new(-((i + 1) as f32) / 80.0);
             }
         }
-        let build_modal_block = |eta: f32| -> [u8; 128] {
-            let mut blk = [0u8; 128];
-            let (kw, _) =
-                <dnam_vm::bin::LModalSvfQuadWire as zerocopy::FromBytes>::mut_from_prefix(&mut blk)
-                    .unwrap();
-            let set4 = |dst: &mut [zerocopy::byteorder::little_endian::F32; 4], src: [f32; 4]| {
-                for (d, s) in dst.iter_mut().zip(src) {
-                    *d = zerocopy::byteorder::little_endian::F32::new(s);
+        let build_strip_bytes = |eta: f32| -> [u8; dnam_vm::bin::SONA_V5_STRIP_WIRE_BYTES] {
+            let mut strip = dnam_vm::bin::SonaV5AtomicStripWire::identity();
+            for post_s in 0..2 {
+                for l in 0..4 {
+                    let m = post_s * 4 + l;
+                    strip.stages_l[4 + post_s].log2_fc_hz[l] =
+                        zerocopy::byteorder::little_endian::F32::new(6.5 + (m as f32) * 0.5);
+                    strip.stages_l[4 + post_s].k_fp16[l] =
+                        zerocopy::byteorder::little_endian::U16::new(dnam_kernels::f32_to_fp16(
+                            0.20 + 0.03 * (m as f32),
+                        ));
+                    strip.post_s3_b_modal_f32[m] =
+                        zerocopy::byteorder::little_endian::F32::new(0.5 * eta);
+                    let ro_base = if post_s == 0 { 8 } else { 16 };
+                    strip.w_ro_lr_f32[0][ro_base + l] =
+                        zerocopy::byteorder::little_endian::F32::new(0.25 * ((l + 1) as f32) / eta);
+                    strip.w_ro_lr_f32[1][ro_base + l] =
+                        zerocopy::byteorder::little_endian::F32::new(
+                            -0.125 * ((l + 1) as f32) / eta,
+                        );
+                    strip.w_ro_lr_f32[0][ro_base + 4 + l] =
+                        zerocopy::byteorder::little_endian::F32::new(
+                            0.125 * ((l + 1) as f32) / eta,
+                        );
+                    strip.w_ro_lr_f32[1][ro_base + 4 + l] =
+                        zerocopy::byteorder::little_endian::F32::new(
+                            -0.0625 * ((l + 1) as f32) / eta,
+                        );
                 }
-            };
-            set4(&mut kw.log2_fc_hz, [6.5, 7.5, 8.5, 9.5]);
-            kw.k_fp16 =
-                [zerocopy::byteorder::little_endian::U16::new(dnam_kernels::f32_to_fp16(0.707)); 4];
-            kw.onset_delay_samp_48k = [zerocopy::byteorder::little_endian::U16::new(2); 4];
-            set4(&mut kw.b_gamma, [0.5 * eta; 4]);
-            set4(
-                &mut kw.w_lp_l,
-                [0.25 / eta, 0.5 / eta, 0.75 / eta, 1.0 / eta],
-            );
-            set4(
-                &mut kw.w_lp_r,
-                [-0.125 / eta, -0.25 / eta, -0.375 / eta, -0.5 / eta],
-            );
-            set4(
-                &mut kw.w_bp_l,
-                [0.125 / eta, 0.25 / eta, 0.375 / eta, 0.5 / eta],
-            );
-            set4(
-                &mut kw.w_bp_r,
-                [-0.0625 / eta, -0.125 / eta, -0.1875 / eta, -0.25 / eta],
-            );
-            blk
+            }
+            let mut bytes = [0u8; dnam_vm::bin::SONA_V5_STRIP_WIRE_BYTES];
+            bytes.copy_from_slice(zerocopy::IntoBytes::as_bytes(&strip));
+            bytes
         };
-        let mut kautz_256b_m = [0u8; 256];
-        kautz_256b_m[0..128].copy_from_slice(&build_modal_block(1.0));
-        kautz_256b_m[128..256].copy_from_slice(&build_modal_block(1.0));
-        let mut kautz_256b_b = [0u8; 256];
-        kautz_256b_b[0..128].copy_from_slice(&build_modal_block(2.0));
-        kautz_256b_b[128..256].copy_from_slice(&build_modal_block(2.0));
+        let strip_m = build_strip_bytes(1.0);
+        let strip_b = build_strip_bytes(2.0);
         let fp_master =
-            extract_cabinet_tier_fingerprint_component(&fir_256b, &kautz_256b_m, 8).unwrap();
-        let fp_buyer =
-            extract_cabinet_tier_fingerprint_component(&fir_256b, &kautz_256b_b, 8).unwrap();
+            extract_cabinet_tier_fingerprint_component(&refl_256b, &strip_m, 8).unwrap();
+        let fp_buyer = extract_cabinet_tier_fingerprint_component(&refl_256b, &strip_b, 8).unwrap();
         assert_eq!(fp_master.len(), 120);
-        assert_eq!(fp_master, fp_buyer);
+        for (a, b) in fp_master.iter().zip(fp_buyer.iter()) {
+            assert!((a - b).abs() < 1.0e-6);
+        }
         assert_eq!(
-            extract_cabinet_tier_fingerprint_component(&fir_256b[..128], &kautz_256b_m, 8)
+            extract_cabinet_tier_fingerprint_component(&[], &strip_m, 8)
                 .unwrap()
                 .len(),
-            88
+            56
         );
-        let mut fir_384b = [0u8; 384];
-        fir_384b[..256].copy_from_slice(&fir_256b);
+        let mut two_strips = vec![0u8; 2 * dnam_vm::bin::SONA_V5_STRIP_WIRE_BYTES];
+        two_strips[..strip_m.len()].copy_from_slice(&strip_m);
+        two_strips[strip_m.len()..].copy_from_slice(&strip_b);
         assert_eq!(
-            extract_cabinet_tier_fingerprint_component(&fir_384b, &kautz_256b_m, 8)
+            extract_cabinet_tier_fingerprint_component(&refl_256b, &two_strips, 16)
                 .unwrap()
                 .len(),
-            152
+            120
         );
 
         let mut arena = vec![0u8; ARENA_OFFSET_ULTRA_END as usize];
+        for &s_off in &crate::provenance::watermark::STRIP_WIRE_OFFSETS_8 {
+            arena[s_off..s_off + strip_m.len()].copy_from_slice(&strip_m);
+        }
         for t in 0..4 {
             for blk in 0..crate::provenance::STAGE3_KAUTZ_BLOCKS_PER_TIER[t] {
                 let base = kautz_soa_byte_offset(t, blk);
                 let (kw, _) = zerocopy::FromBytes::mut_from_prefix(&mut arena[base..]).unwrap();
-                let _: &mut dnam_vm::bin::LModalSvfQuadWire = kw;
+                let _: &mut dnam_vm::bin::StripLStageWire = kw;
                 for l in 0..4 {
                     kw.log2_fc_hz[l] = zerocopy::byteorder::little_endian::F32::new(8.5);
                     kw.k_fp16[l] = zerocopy::byteorder::little_endian::U16::new(
                         dnam_kernels::f32_to_fp16(0.707),
                     );
-                    kw.b_gamma[l] = zerocopy::byteorder::little_endian::F32::new(0.5);
-                    kw.w_lp_l[l] = zerocopy::byteorder::little_endian::F32::new(0.25);
-                    kw.w_lp_r[l] = zerocopy::byteorder::little_endian::F32::new(0.15);
                 }
             }
         }

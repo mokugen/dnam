@@ -356,16 +356,19 @@ pub(crate) fn build_spatial_test_dnam_container_with_dnbn_polarity(
     a0.strip_0.w_ro_lr_f32[0][1] = F32::new(0.3);
     a0.strip_0.w_ro_lr_f32[1][0] = F32::new(0.5);
     a0.strip_0.w_ro_lr_f32[1][1] = F32::new(0.45);
-    a0.t_dense_lite.fir_l[0] = F32::new(0.75);
-    a0.t_dense_lite.fir_r[0] = F32::new(0.65);
-    a0.t_dense_lite.fir_l[1] = F32::new(0.15);
-    a0.t_dense_lite.fir_r[1] = F32::new(-0.1);
-    a0.transport_lite.delay_samples = [4.0, 7.0, 11.0, 15.0].map(F32::new);
+    a0.reflections_lite.delay_samples_48k[0] = F32::new(2.0);
+    a0.reflections_lite.delay_samples_48k[1] = F32::new(5.5);
+    a0.reflections_lite.damp_log2_fc_hz[0] = F32::new(12.5);
+    a0.reflections_lite.damp_log2_fc_hz[1] = F32::new(11.5);
+    a0.reflections_lite.gain_l_f32[0] = F32::new(0.30);
+    a0.reflections_lite.gain_r_f32[0] = F32::new(0.22);
+    a0.reflections_lite.gain_l_f32[1] = F32::new(0.15);
+    a0.reflections_lite.gain_r_f32[1] = F32::new(-0.10);
+    a0.transport_lite.delay_samples = [5.0, 7.0, 11.0, 15.0].map(F32::new);
     a0.transport_lite.g_loop = F32::new(0.55);
     a0.transport_lite.input_gains_fp16 = [0.5, 0.35, -0.25, 0.3].map(|v| U16::new(f32_to_fp16(v)));
     a0.transport_lite.wet_tap_l_fp16 = [0.4, -0.25, 0.3, 0.15].map(|v| U16::new(f32_to_fp16(v)));
     a0.transport_lite.wet_tap_r_fp16 = [-0.25, 0.45, 0.15, 0.3].map(|v| U16::new(f32_to_fp16(v)));
-    a0.control_bus.tank_dry_mix_fp16 = U16::new(f32_to_fp16(0.75));
     build_test_dnam_container_with_arena0_and_dnbn_pol(header, max_tier, a0, dnbn_wet_pol_inv)
 }
 

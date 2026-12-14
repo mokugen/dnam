@@ -198,12 +198,12 @@ pub fn default_pro_tier_profile() -> TierProfile {
 pub struct SlimmableTiersConfig {
     /// `Lite` (`15,552 B`) tier profile.
     pub lite: TierProfile,
-    /// `Full` (`18,496 B`) tier profile.
+    /// `Full` (`18,624 B`) tier profile.
     pub full: TierProfile,
-    /// `Pro` (`23,936 B`) tier profile.
+    /// `Pro` (`24,320 B`) tier profile.
     #[serde(default = "default_pro_tier_profile")]
     pub pro: TierProfile,
-    /// `Ultra` (`33,728 B`) tier profile.
+    /// `Ultra` (`35,264 B`) tier profile.
     pub ultra: TierProfile,
 }
 

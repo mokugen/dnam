@@ -2,8 +2,8 @@
 //! (`examples/container_slimming.rs`).
 //!
 //! Demonstrates:
-//! 1. Stripping an `Ultra` (`33,728 B` arena) hybrid `.dnam` container down to `Pro` (`23,936 B`),
-//!    `Full` (`18,496 B`), and `Lite` (`15,552 B`) via [`strip_container_to_tier`] without
+//! 1. Stripping an `Ultra` (`35,264 B` arena) hybrid `.dnam` container down to `Pro` (`24,320 B`),
+//!    `Full` (`18,624 B`), and `Lite` (`15,552 B`) via [`strip_container_to_tier`] without
 //!    modifying the immutable JSON header or embedded `dbin_prefix`, while preserving zero-copy
 //!    [`extract_dnam_bin`] extraction at every stripped tier (`REQ-5.6`).
 //! 2. Editing mutable `presets` and `user_metadata` in place within the `DMU1` mutable suffix
@@ -65,7 +65,7 @@ fn build_ultra_hybrid_container(header: &mut DnamJsonHeader) -> Vec<u8> {
 fn main() {
     let mut header = DnamJsonHeader::default_reference();
 
-    // 1. Build an Ultra (33,728 B arena) hybrid .dnam container and strip to Pro, Full, and Lite
+    // 1. Build an Ultra (35,264 B arena) hybrid .dnam container and strip to Pro, Full, and Lite
     let ultra_container = build_ultra_hybrid_container(&mut header);
     let crypto = DefaultCryptoProvider::default();
 
