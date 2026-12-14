@@ -7,18 +7,19 @@
 #![forbid(unsafe_code)]
 
 use dnam_kernels::{
-    MAX_DYN_D_B_DYN, MAX_DYN_D_BETA, MAX_DYN_D_W_P, MAX_LTV_OCT_WEIGHT, MAX_LTV_TPT_G,
+    KernelVec4, MAX_DYN_D_B_DYN, MAX_DYN_D_BETA, MAX_DYN_D_W_P, MAX_LTV_OCT_WEIGHT, MAX_LTV_TPT_G,
     MAX_LTV_TPT_K_BASE, MAX_LTV_TPT_W_K, MAX_MIX_M_MS_COUPLE, MAX_PARALRU_R_F32, MAX_SHAPE_S_DRIVE,
     MAX_SHAPE_S_G_EVEN, MIN_TPT_G, MixMParams, SONA_V5_CELLS_PER_STRIP, SONA_V5_FEATURES_PER_STRIP,
     SONA_V5_L4_READOUT_OFFSET, SONA_V5_L5_READOUT_OFFSET, SONA_V5_STAGES_L, SONA_V5_STAGES_M,
-    prewarp_tan_pi_f_over_fs_f32,
+    StripParamsV5, prewarp_tan_pi_f_over_fs_f32,
 };
 
 use crate::bin::{STRIP_POST_S3_MODAL_BIQUADS, SonaV5AtomicStripWire};
 use crate::control::bus::laws::{eval_highway_intertier_gain_mod, eval_highway_vt_return_mod};
 use crate::control::gra::{GRA_Z_HEAD_DIM, GRA_Z_STAGE_DIM};
 use crate::math::{
-    clamp_finite_f32, exp_f64, exp2_signed_oct_f32, f32_to_fp16, fp16_to_f32, powf_f64, rcp_nr6_f64,
+    MathBackend, clamp_finite_f32, exp_f64, exp2_signed_oct_f32, f32_to_fp16, fp16_to_f32,
+    powf_f64, rcp_nr6_f64,
 };
 
 use super::AtomicStripParamsHot;
@@ -425,6 +426,169 @@ pub fn retime_strip_core_rate(
         for l in 0..4 {
             hot.d_alpha[c][l] = hydrate_d_pole_zoh(cold.base_d_tau_inv_hz[c][l], inv_fs);
         }
+    }
+}
+
+/// Sub-group dirty mask for selective `4`-frame / `3 kHz` strip control latching (`0-ULP` parity
+/// with full [`apply_strip_ctrl_latch`] + [`AtomicStripParamsHot::decode_to_kernel_params`]).
+#[derive(Copy, Clone, Debug)]
+pub struct StripLatchDirtyMask {
+    pub l_g_dirty: bool,
+    pub l_k_dirty: bool,
+    pub sd_dirty: bool,
+    pub ro_dirty: bool,
+    pub hwy_vt_dirty: bool,
+    pub gs_dirty: bool,
+}
+
+impl StripLatchDirtyMask {
+    /// Marks every strip control sub-group dirty (initial latch or full update).
+    pub const ALL: Self = Self {
+        l_g_dirty: true,
+        l_k_dirty: true,
+        sd_dirty: true,
+        ro_dirty: true,
+        hwy_vt_dirty: true,
+        gs_dirty: true,
+    };
+}
+
+/// Selectively updates changed fields on `hot` and pre-decoded `decoded` in place without copying
+/// `StripColdMeta` or re-unpacking unchanged `fp16` vectors (`0-ULP` bit-identical to full latch +
+/// `decode_to_kernel_params`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn apply_strip_ctrl_latch_cached<B: MathBackend>(
+    hot: &mut AtomicStripParamsHot,
+    decoded: &mut StripParamsV5<B::Vec4>,
+    cold: &StripColdMeta,
+    stage_t: &[f32; 32],
+    z_stage: &[f32; GRA_Z_STAGE_DIM],
+    z_head: &[f32; GRA_Z_HEAD_DIM],
+    g_strip: f32,
+    f_s_core_hz: f64,
+    mask: StripLatchDirtyMask,
+) {
+    if mask.gs_dirty {
+        let gs = clamp_finite_f32(g_strip, 0.0, 4.0, 1.0);
+        hot.g_strip = gs;
+        decoded.g_strip = gs;
+    }
+    if mask.hwy_vt_dirty {
+        hot.g_hwy_scale = eval_highway_intertier_gain_mod(stage_t[10]);
+        hot.g_vt_scale = eval_highway_vt_return_mod(stage_t[11]);
+        let hwy_s = <B::Vec4 as KernelVec4>::splat(hot.g_hwy_scale);
+        let vt_s = <B::Vec4 as KernelVec4>::splat(hot.g_vt_scale);
+        decoded.w_hwy_mid = B::fp16x4_to_vec4(&hot.w_hwy_mid_fp16).mul(hwy_s);
+        decoded.w_hwy_side = B::fp16x4_to_vec4(&hot.w_hwy_side_fp16).mul(hwy_s);
+        decoded.w_vt_mid = B::fp16x4_to_vec4(&hot.w_vt_mid_fp16).mul(vt_s);
+        decoded.w_vt_side = B::fp16x4_to_vec4(&hot.w_vt_side_fp16).mul(vt_s);
+    }
+
+    if mask.l_g_dirty || mask.l_k_dirty {
+        let inv_fs = rcp_nr6_f64(f_s_core_hz.max(44_100.0));
+        let t_svf_g = stage_t[0];
+        let t_svf_k = stage_t[1];
+        for s in 0..SONA_V5_STAGES_L {
+            let cell_base = if s < 4 { s * 4 } else { 12 };
+            if mask.l_g_dirty {
+                for l in 0..4 {
+                    let z_val = z_stage[cell_base + l];
+                    let g_oct = clamp_finite_f32(
+                        t_svf_g + fp16_to_f32(cold.z_stage_l_g_fp16[s][l]) * z_val,
+                        -4.0,
+                        4.0,
+                        0.0,
+                    );
+                    let fc_eff = if g_oct == 0.0 {
+                        cold.base_l_fc_hz[s][l]
+                    } else {
+                        cold.base_l_fc_hz[s][l] * exp2_signed_oct_f32(g_oct)
+                    };
+                    hot.l_g_host[s][l] = prewarp_fc_at_core_rate(fc_eff, f_s_core_hz, inv_fs);
+                }
+                let gv = <B::Vec4 as KernelVec4>::load(&hot.l_g_host[s]);
+                match s {
+                    0..=3 => decoded.cells[s].l.g_base = gv,
+                    4 => decoded.l4.g_base = gv,
+                    _ => decoded.l5.g_base = gv,
+                }
+            }
+            if mask.l_k_dirty {
+                for l in 0..4 {
+                    let z_val = z_stage[cell_base + l];
+                    let k_delta = clamp_finite_f32(
+                        t_svf_k + fp16_to_f32(cold.z_stage_l_k_fp16[s][l]) * z_val,
+                        -0.8,
+                        2.0,
+                        0.0,
+                    );
+                    let k_eff = (cold.base_l_k[s][l] + k_delta).clamp(0.01, MAX_LTV_TPT_K_BASE);
+                    hot.l_k_fp16[s][l] = f32_to_fp16(k_eff);
+                }
+                let kv = B::fp16x4_to_vec4(&hot.l_k_fp16[s]);
+                match s {
+                    0..=3 => decoded.cells[s].l.k_base = kv,
+                    4 => decoded.l4.k_base = kv,
+                    _ => decoded.l5.k_base = kv,
+                }
+            }
+        }
+    }
+
+    if mask.sd_dirty {
+        for c in 0..SONA_V5_CELLS_PER_STRIP {
+            let t_drv = stage_t[2 + c];
+            let t_bias = stage_t[6 + c];
+            for l in 0..4 {
+                let z_val = z_stage[c * 4 + l];
+                let drv_oct = clamp_finite_f32(
+                    t_drv + fp16_to_f32(cold.z_stage_s_drive_fp16[c][l]) * z_val,
+                    -4.0,
+                    4.0,
+                    0.0,
+                );
+                let drv_eff = if drv_oct == 0.0 {
+                    cold.base_s_drive[c][l]
+                } else {
+                    (cold.base_s_drive[c][l] * exp2_signed_oct_f32(drv_oct))
+                        .clamp(0.0, MAX_SHAPE_S_DRIVE)
+                };
+                hot.s_drive_fp16[c][l] = f32_to_fp16(drv_eff);
+
+                let bias_eff = (cold.base_d_b_dyn[c][l]
+                    + t_bias
+                    + fp16_to_f32(cold.z_stage_d_bias_fp16[c][l]) * z_val)
+                    .clamp(-MAX_DYN_D_B_DYN, MAX_DYN_D_B_DYN);
+                hot.d_b_dyn_fp16[c][l] = f32_to_fp16(bias_eff);
+            }
+            decoded.cells[c].s.drive = B::fp16x4_to_vec4(&hot.s_drive_fp16[c]);
+            decoded.cells[c].d.b_dyn = B::fp16x4_to_vec4(&hot.d_b_dyn_fp16[c]);
+        }
+    }
+
+    if mask.ro_dirty {
+        let z_head_nonzero = z_head.iter().any(|&v| v != 0.0);
+        if !z_head_nonzero {
+            hot.w_ro_eff = cold.base_w_ro_lr;
+        } else {
+            for ch in 0..2 {
+                for f in 0..SONA_V5_FEATURES_PER_STRIP {
+                    let mut acc = cold.base_w_ro_lr[ch][f];
+                    for k in 0..GRA_Z_HEAD_DIM {
+                        let zk = z_head[k];
+                        if zk != 0.0 {
+                            acc += zk * fp16_to_f32(cold.w_ro_head_fp16[k][ch][f]);
+                        }
+                    }
+                    hot.w_ro_eff[ch][f] = clamp_finite_f32(acc, -64.0, 64.0, 0.0);
+                }
+            }
+        }
+        apply_post_s3_b_modal_to_w_ro(&mut hot.w_ro_eff, &cold.post_s3_b_modal);
+        hot.mono_eligible =
+            u8::from(cold.m_mono_eligible && is_w_ro_stereo_identical(&hot.w_ro_eff));
+        decoded.w_ro = hot.w_ro_eff;
     }
 }
 

@@ -12,7 +12,7 @@ use dnam_kernels::{
     MAX_LTV_TPT_K_BASE, PhasorQ32Bank4, SONA_V5_HOT_L1D_BYTES, SONA_V5_HOT_L1D_CEILINGS,
     SONA_V5_L2_READOUT_OFFSET, SONA_V5_L4_READOUT_OFFSET, SONA_V5_L5_READOUT_OFFSET,
     SONA_V5_LANES_PER_CHANNEL, SONA_V5_MAX_STRIPS, SONA_V5_STAGES_L, Sharpener3Stereo,
-    prewarp_tan_pi_f_over_fs_f32,
+    prewarp_tan_pi_f_over_fs_f32, scalar_rcp_ge1_nr3_f32, scalar_rsqrt_pos_nr3_f32,
 };
 
 use crate::graph::d0_front::D0FrontHot;
@@ -21,10 +21,7 @@ use crate::graph::pooled_bus::{PooledBusPHot, PooledBusQHot};
 use crate::graph::t_reflections::TransportReflBank16Hot;
 use crate::graph::transport::TransportQuadHotCompact;
 use crate::graph::transport::ring::TRANSPORT_INLINE_QUAD0_CAP;
-use crate::math::{
-    clamp_finite_f32, f32_to_fp16, fp16_to_f32, powf_f64, rcp_nr6_f64, round_half_away_f64,
-    sqrt_f64,
-};
+use crate::math::{clamp_finite_f32, exp2_signed_oct_f32, f32_to_fp16, fp16_to_f32, rcp_nr6_f64};
 use crate::types::Tier;
 
 use super::strip_hot::{AtomicStripParamsHot, AtomicStripStateHot, StripColdMeta};
@@ -46,9 +43,9 @@ pub const SONA_V5_PRO_HOT_DELTA_BYTES: usize = SONA_V5_HOT_L1D_BYTES[2] - SONA_V
 pub const SONA_V5_ULTRA_HOT_DELTA_BYTES: usize =
     SONA_V5_HOT_L1D_BYTES[3] - SONA_V5_HOT_L1D_BYTES[2];
 
-const LOG2_20_HZ: f64 = 1.0 + core::f64::consts::LOG2_10;
-const LOG2_20000_HZ: f64 = 1.0 + 4.0 * core::f64::consts::LOG2_10;
-const INV_LOG2_1000: f64 = 1.0 / (LOG2_20000_HZ - LOG2_20_HZ);
+const LOG2_20_HZ_F32: f32 = 1.0 + core::f32::consts::LOG2_10;
+const LOG2_20000_HZ_F32: f32 = 1.0 + 4.0 * core::f32::consts::LOG2_10;
+const INV_LOG2_1000_F32: f32 = 1.0 / (LOG2_20000_HZ_F32 - LOG2_20_HZ_F32);
 
 const _: () = assert!(SONA_V5_LITE_HOT_BYTES == 4_032);
 const _: () = assert!(SONA_V5_FULL_HOT_DELTA_BYTES == 2_496);
@@ -367,10 +364,13 @@ pub fn compute_strip_modal_poles_q8(
                 );
                 let log2_fc = (cold.base_l_log2_fc_hz[stg][lane] + g_oct)
                     .clamp(core::f32::consts::LOG2_10, 18.0);
-                let fc = (powf_f64(2.0, f64::from(log2_fc)) as f32).clamp(10.0, max_fc.max(10.0));
-                let g = f64::from(prewarp_tan_pi_f_over_fs_f32(
-                    (f64::from(fc) * inv_fs) as f32,
-                ));
+                let fc_raw = if g_oct == 0.0 {
+                    cold.base_l_fc_hz[stg][lane]
+                } else {
+                    cold.base_l_fc_hz[stg][lane] * exp2_signed_oct_f32(g_oct)
+                };
+                let fc = fc_raw.clamp(10.0, max_fc.max(10.0));
+                let g = prewarp_tan_pi_f_over_fs_f32((f64::from(fc) * inv_fs) as f32);
 
                 let k_delta = clamp_finite_f32(
                     t_svf_k + fp16_to_f32(cold.z_stage_l_k_fp16[stg][lane]) * z_val,
@@ -378,26 +378,30 @@ pub fn compute_strip_modal_poles_q8(
                     2.0,
                     0.0,
                 );
-                let k_eff = (cold.base_l_k[stg][lane] + k_delta).clamp(0.01, MAX_LTV_TPT_K_BASE);
-                let k = f64::from(k_eff);
+                let k = (cold.base_l_k[stg][lane] + k_delta).clamp(0.01, MAX_LTV_TPT_K_BASE);
 
                 let g2 = g * g;
                 let kg = k * g;
                 let num = (1.0 - kg + g2).max(0.0);
-                let den = 1.0 + kg + g2;
-                let r = sqrt_f64((num * rcp_nr6_f64(den)).clamp(0.0, 1.0));
+                let den = (1.0 + kg + g2).max(1.0);
+                let ratio = (num * scalar_rcp_ge1_nr3_f32(den)).clamp(0.0, 1.0);
+                let r = if ratio <= 0.0 {
+                    0.0
+                } else {
+                    (ratio * scalar_rsqrt_pos_nr3_f32(ratio)).clamp(0.0, 1.0)
+                };
                 let r_norm = ((r - 0.5) * 2.0).clamp(0.0, 1.0);
-                let r_u8 = round_half_away_f64(r_norm * 255.0).clamp(0.0, 255.0) as u8;
+                let r_u8 = (r_norm * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
 
-                let log2_clamped = f64::from(log2_fc).clamp(LOG2_20_HZ, LOG2_20000_HZ);
-                let f_norm = ((log2_clamped - LOG2_20_HZ) * INV_LOG2_1000).clamp(0.0, 1.0);
-                let f_u8 = round_half_away_f64(f_norm * 255.0).clamp(0.0, 255.0) as u8;
+                let log2_clamped = log2_fc.clamp(LOG2_20_HZ_F32, LOG2_20000_HZ_F32);
+                let f_norm = ((log2_clamped - LOG2_20_HZ_F32) * INV_LOG2_1000_F32).clamp(0.0, 1.0);
+                let f_u8 = (f_norm * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
 
                 let act = g_strip_abs
                     * stage_lane_activity_weight(&hot.w_ro_eff, &hot.l_tone_fp16, stg, lane);
                 let is_active = u8::from(ingress_nonzero && act > 0.0);
                 // Q = 1 / k_eff; store negative `-k_eff` as monotonic `Q` ordering score (`0 FDIV`).
-                let q_score = -k_eff;
+                let q_score = -k;
 
                 candidates[count] = (is_active, q_score, act, r_u8, f_u8);
                 count += 1;

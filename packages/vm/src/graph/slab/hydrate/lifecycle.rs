@@ -130,6 +130,7 @@ pub fn switch_tier<B: GraphBackend>(
         cold.active_strips = new_strips;
         cold.active_refl_banks = new_banks;
         cold.active_transport_quads = new_banks;
+        cold.hoisted_initialized = false;
         if let Some(bus) = cold.ctrl_bus.as_mut() {
             bus.mark_dirty_for_tier_switch(to_tier);
         }

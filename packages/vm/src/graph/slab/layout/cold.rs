@@ -9,7 +9,7 @@ use core::mem::offset_of;
 
 use dnam_kernels::{
     HilbertH1RemapHistory, OpNPreV4Hoisted, SONA_V5_MAX_STRIPS, SONA_V5_TIER_COUNT, Sharpener3Mono,
-    Sharpener3Stereo, T1PlusParams,
+    Sharpener3Stereo, StripParamsV5, T1PlusParams,
 };
 use zerocopy::FromZeros;
 
@@ -27,6 +27,7 @@ use crate::graph::oversample::{
 use crate::graph::pooled_bus::PooledBusQHot;
 use crate::graph::t_reflections::{
     T_REFL_INLINE_RING_CAP, TransportReflBank16Hot, TransportReflDampState,
+    TransportReflDecodedCold,
 };
 use crate::graph::transport::ring::{PartitionedSchroederBank, TransportExtRing};
 use crate::graph::transport::{
@@ -69,7 +70,9 @@ const _: () = assert!(CUM_COLD_OFFSET == 20_480);
 pub struct SonaColdTail<'a, B: GraphBackend> {
     pub ctrl_bus: Option<ControlBus<'a, B>>,
     pub strip_meta: [StripColdMeta; SONA_V5_MAX_STRIPS],
+    pub decoded_strip_params: [StripParamsV5<B::Vec4>; SONA_V5_MAX_STRIPS],
     pub refl_damp: [TransportReflDampState; MAX_T_REFL_BANKS],
+    pub refl_decoded: [TransportReflDecodedCold; MAX_T_REFL_BANKS],
     pub refl_ext_ring: ColdBuf<'a, f32>,
     pub transport_quad_meta: [QuadColdMeta; TRANSPORT_MAX_QUADS],
     pub transport_quad_eff: [QuadEffectiveTargets; TRANSPORT_MAX_QUADS],
@@ -135,6 +138,7 @@ pub struct SonaColdTail<'a, B: GraphBackend> {
     pub last_d0_q_env: [f32; 4],
     pub rem_hist: HilbertH1RemapHistory,
     pub modal_poles_q8: [(u8, u8); 16],
+    pub modal_poles_dirty: bool,
     pub xfade_rem: u16,
     pub xfade_prev_out: [f32; 2],
     pub saturation_flags: u32,
@@ -154,7 +158,9 @@ impl<B: GraphBackend> SonaColdTail<'_, B> {
         Self {
             ctrl_bus: None,
             strip_meta: [StripColdMeta::identity_silent(); SONA_V5_MAX_STRIPS],
+            decoded_strip_params: [StripParamsV5::<B::Vec4>::identity_bypass(); SONA_V5_MAX_STRIPS],
             refl_damp: [TransportReflDampState::zero(); MAX_T_REFL_BANKS],
+            refl_decoded: [TransportReflDecodedCold::zero(); MAX_T_REFL_BANKS],
             refl_ext_ring: ColdBuf::Borrowed(&mut []),
             transport_quad_meta: [QuadColdMeta::default(); TRANSPORT_MAX_QUADS],
             transport_quad_eff: [QuadEffectiveTargets::default(); TRANSPORT_MAX_QUADS],
@@ -221,6 +227,7 @@ impl<B: GraphBackend> SonaColdTail<'_, B> {
             last_d0_q_env: [0.0; 4],
             rem_hist: HilbertH1RemapHistory::default(),
             modal_poles_q8: [(0, 0); 16],
+            modal_poles_dirty: true,
             xfade_rem: 0,
             xfade_prev_out: [0.0; 2],
             saturation_flags: 0,
@@ -364,32 +371,72 @@ impl<'a, B: GraphBackend> SonaHotSlab<'a, B> {
         self.has_flag(FLAG_WET_POLARITY_INV)
     }
 
-    /// Recomputes `DNPR` `modal_poles_q8[16]` across active strips `0..active_strips`.
+    /// Returns `DNPR` `modal_poles_q8[16]` across active strips `0..active_strips`, computing
+    /// lazily without copying `strip_meta` whenever `modal_poles_dirty` is set.
+    #[must_use]
+    pub fn modal_poles_q8(&self) -> [(u8, u8); 16] {
+        let cold = self.cold();
+        if !cold.modal_poles_dirty {
+            return cold.modal_poles_q8;
+        }
+        let hots = [
+            &self.lite.strip0_params,
+            &self.full_delta.strip1_params,
+            &self.pro_delta.strips_pro_params[0],
+            &self.pro_delta.strips_pro_params[1],
+            &self.ultra_delta.strips_ultra_params[0],
+            &self.ultra_delta.strips_ultra_params[1],
+            &self.ultra_delta.strips_ultra_params[2],
+            &self.ultra_delta.strips_ultra_params[3],
+        ];
+        compute_strip_modal_poles_q8(
+            &cold.strip_meta,
+            &hots,
+            cold.active_strips,
+            &cold.latched_stage_params,
+            &cold.latched_z_stage,
+            cold.zoh.f_s_core,
+        )
+    }
+
+    /// Recomputes and caches `DNPR` `modal_poles_q8[16]` and synchronizes pre-decoded cold strip
+    /// and reflection caches across active strips `0..active_strips`.
     pub fn refresh_modal_poles_q8(&mut self) {
-        let (metas, active_strips, stage_t, z_stage, f_s_core) = {
-            let cold = self.cold();
-            (
-                cold.strip_meta,
-                cold.active_strips,
-                cold.latched_stage_params,
-                cold.latched_z_stage,
-                cold.zoh.f_s_core,
-            )
-        };
-        let poles = {
-            let hots = [
-                &self.lite.strip0_params,
-                &self.full_delta.strip1_params,
-                &self.pro_delta.strips_pro_params[0],
-                &self.pro_delta.strips_pro_params[1],
-                &self.ultra_delta.strips_ultra_params[0],
-                &self.ultra_delta.strips_ultra_params[1],
-                &self.ultra_delta.strips_ultra_params[2],
-                &self.ultra_delta.strips_ultra_params[3],
-            ];
-            compute_strip_modal_poles_q8(&metas, &hots, active_strips, &stage_t, &z_stage, f_s_core)
-        };
-        self.cold_mut().modal_poles_q8 = poles;
+        self.sync_decoded_strip_and_refl_caches();
+        self.cold_mut().modal_poles_dirty = true;
+        let poles = self.modal_poles_q8();
+        let cold = self.cold_mut();
+        cold.modal_poles_q8 = poles;
+        cold.modal_poles_dirty = false;
+    }
+
+    /// Synchronizes cold pre-decoded `StripParamsV5<B::Vec4>` and `TransportReflDecodedCold`
+    /// caches from hot strip and reflection descriptors (`0` allocations).
+    pub fn sync_decoded_strip_and_refl_caches(&mut self) {
+        let hots_strip = [
+            &self.lite.strip0_params,
+            &self.full_delta.strip1_params,
+            &self.pro_delta.strips_pro_params[0],
+            &self.pro_delta.strips_pro_params[1],
+            &self.ultra_delta.strips_ultra_params[0],
+            &self.ultra_delta.strips_ultra_params[1],
+            &self.ultra_delta.strips_ultra_params[2],
+            &self.ultra_delta.strips_ultra_params[3],
+        ];
+        let hots_refl = [
+            &self.lite.t_refl_lite,
+            &self.full_delta.t_refl_full,
+            &self.pro_delta.t_refl_pro,
+            &self.ultra_delta.t_refl_ultra,
+        ];
+        let cold = &mut self.cold.as_mut_slice()[0];
+        for s in 0..SONA_V5_MAX_STRIPS {
+            cold.decoded_strip_params[s] =
+                hots_strip[s].decode_to_kernel_params::<B>(&cold.strip_meta[s]);
+        }
+        for b in 0..MAX_T_REFL_BANKS {
+            cold.refl_decoded[b] = TransportReflDecodedCold::from_hot::<B>(hots_refl[b]);
+        }
     }
 
     /// Returns an immutable reference to hot strip state `s in 0..8`.

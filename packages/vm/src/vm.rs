@@ -189,7 +189,7 @@ impl<'a, B: GraphBackend> SonaVm<'a, B> {
     #[inline]
     #[must_use]
     pub fn modal_poles_q8(&self) -> [(u8, u8); 16] {
-        self.slab.cold().modal_poles_q8
+        self.slab.modal_poles_q8()
     }
 
     /// Reloads a new validated `.dnam-bin` model in-place with zero heap allocations and zero

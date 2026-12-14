@@ -21,7 +21,7 @@ use crate::graph::transport::{
 use crate::math::{clamp_finite_f32, f32_to_fp16, fp16_to_f32, rcp_nr6_f64};
 
 use super::layout::SonaHotSlab;
-use super::strip_hot::apply_strip_ctrl_latch;
+use super::strip_hot::{StripLatchDirtyMask, apply_strip_ctrl_latch_cached};
 
 const PSI_SLEW_MAX_RAD: f32 = 0.25;
 
@@ -93,16 +93,16 @@ pub(crate) fn hoist_core_quads_and_readouts_inline<B: GraphBackend>(slab: &mut S
     let otq_bits = op_t_q.map(f32::to_bits);
     let s31_bits = slot31_lr.map(f32::to_bits);
 
-    let strips_dirty = force_all
-        || t_bits[0..=11] != prev_t[0..=11]
-        || zs_bits != prev_zs
-        || zh_bits != prev_zh
-        || gs_bits != prev_gs;
-    let poles_dirty = force_all
-        || t_bits[0..=1] != prev_t[0..=1]
-        || zs_bits != prev_zs
-        || zh_bits != prev_zh
-        || gs_bits != prev_gs;
+    let zs_changed = zs_bits != prev_zs;
+    let l_g_dirty = force_all || t_bits[0] != prev_t[0] || zs_changed;
+    let l_k_dirty = force_all || t_bits[1] != prev_t[1] || zs_changed;
+    let sd_dirty = force_all || t_bits[2..=9] != prev_t[2..=9] || zs_changed;
+    let hwy_vt_dirty = force_all || t_bits[10..=11] != prev_t[10..=11];
+    let ro_dirty = force_all || zh_bits != prev_zh;
+    let gs_any_dirty = force_all || gs_bits != prev_gs;
+    let strips_dirty =
+        l_g_dirty || l_k_dirty || sd_dirty || hwy_vt_dirty || ro_dirty || gs_any_dirty;
+    let poles_dirty = l_g_dirty || l_k_dirty || ro_dirty || gs_any_dirty;
     let q_dirty = force_all || t_bits[26..=28] != prev_t[26..=28];
     let refl_gain_dirty = force_all || t_bits[22] != prev_t[22];
     let d0_front_dirty = force_all || t_bits[30] != prev_t[30];
@@ -111,15 +111,44 @@ pub(crate) fn hoist_core_quads_and_readouts_inline<B: GraphBackend>(slab: &mut S
     let transport_dirty = force_all || t_bits[12..=25] != prev_t[12..=25] || otq_bits != prev_otq;
 
     if strips_dirty {
-        let active_strips = slab.cold().active_strips;
-        let f_s_core = slab.cold().zoh.f_s_core;
+        let [p0, p1] = &mut slab.pro_delta.strips_pro_params;
+        let [u0, u1, u2, u3] = &mut slab.ultra_delta.strips_ultra_params;
+        let hots = [
+            &mut slab.lite.strip0_params,
+            &mut slab.full_delta.strip1_params,
+            p0,
+            p1,
+            u0,
+            u1,
+            u2,
+            u3,
+        ];
+        let cold = &mut slab.cold.as_mut_slice()[0];
+        let active_strips = cold.active_strips;
+        let f_s_core = cold.zoh.f_s_core;
         for s in 0..active_strips {
-            let meta = slab.cold().strip_meta[s];
-            let hot = slab.strip_params_mut(s);
-            apply_strip_ctrl_latch(hot, &meta, &t, &z_stage, &z_head, g_strip[s], f_s_core);
+            let mask = StripLatchDirtyMask {
+                l_g_dirty,
+                l_k_dirty,
+                sd_dirty,
+                ro_dirty,
+                hwy_vt_dirty,
+                gs_dirty: force_all || gs_bits[s] != prev_gs[s],
+            };
+            apply_strip_ctrl_latch_cached::<B>(
+                &mut *hots[s],
+                &mut cold.decoded_strip_params[s],
+                &cold.strip_meta[s],
+                &t,
+                &z_stage,
+                &z_head,
+                g_strip[s],
+                f_s_core,
+                mask,
+            );
         }
         if poles_dirty {
-            slab.refresh_modal_poles_q8();
+            cold.modal_poles_dirty = true;
         }
     }
 

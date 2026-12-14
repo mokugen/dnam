@@ -92,26 +92,27 @@ fn run_one_strip_stereo<B: GraphBackend, const M: usize>(
     mode: StripCoreMode,
     is_master4x: bool,
 ) -> [[f32; 2]; M] {
-    let meta = slab.cold().strip_meta[s];
-    let params = slab.strip_params(s).decode_to_kernel_params::<B>(&meta);
     let mut st = slab.strip_state(s).load_stereo8::<B>();
-    let mut b2_opt = if is_master4x {
-        Some(load_box2_stereo8::<B>(
-            &slab.cold().master_os.box2_stereo[s],
-        ))
-    } else {
-        None
+    let (out_s, b2_after) = {
+        let cold = &slab.cold.as_slice()[0];
+        let params = &cold.decoded_strip_params[s];
+        let mut b2_opt = if is_master4x {
+            Some(load_box2_stereo8::<B>(&cold.master_os.box2_stereo[s]))
+        } else {
+            None
+        };
+        let (out_s, _) = run_strip_v5_chunk_stereo8::<B::Stereo8, M>(
+            highway,
+            p_car,
+            mode,
+            &mut st,
+            b2_opt.as_mut(),
+            params,
+        );
+        (out_s, b2_opt)
     };
-    let (out_s, _) = run_strip_v5_chunk_stereo8::<B::Stereo8, M>(
-        highway,
-        p_car,
-        mode,
-        &mut st,
-        b2_opt.as_mut(),
-        &params,
-    );
     slab.strip_state_mut(s).store_stereo8::<B>(&st);
-    if let Some(b2) = b2_opt {
+    if let Some(b2) = b2_after {
         store_box2_stereo8::<B>(&mut slab.cold_mut().master_os.box2_stereo[s], &b2);
     }
     out_s
@@ -126,24 +127,27 @@ fn run_one_strip_mono<B: GraphBackend, const M: usize>(
     mode: StripCoreMode,
     is_master4x: bool,
 ) -> [f32; M] {
-    let meta = slab.cold().strip_meta[s];
-    let params = slab.strip_params(s).decode_to_kernel_params::<B>(&meta);
     let mut st = slab.strip_state(s).load_mono4::<B>();
-    let mut b2_opt = if is_master4x {
-        Some(load_box2_mono4::<B>(&slab.cold().master_os.box2_mono[s]))
-    } else {
-        None
+    let (out_s, b2_after) = {
+        let cold = &slab.cold.as_slice()[0];
+        let params = &cold.decoded_strip_params[s];
+        let mut b2_opt = if is_master4x {
+            Some(load_box2_mono4::<B>(&cold.master_os.box2_mono[s]))
+        } else {
+            None
+        };
+        let (out_s, _) = run_strip_v5_chunk_mono4::<B::Vec4, M>(
+            highway,
+            p_car,
+            mode,
+            &mut st,
+            b2_opt.as_mut(),
+            params,
+        );
+        (out_s, b2_opt)
     };
-    let (out_s, _) = run_strip_v5_chunk_mono4::<B::Vec4, M>(
-        highway,
-        p_car,
-        mode,
-        &mut st,
-        b2_opt.as_mut(),
-        &params,
-    );
     slab.strip_state_mut(s).store_mono4::<B>(&st);
-    if let Some(b2) = b2_opt {
+    if let Some(b2) = b2_after {
         store_box2_mono4::<B>(&mut slab.cold_mut().master_os.box2_mono[s], &b2);
     }
     out_s
@@ -169,32 +173,33 @@ pub(super) fn run_strips_stereo_m<B: GraphBackend, const M: usize>(
 
     // Tier 0 (`Strip 0`): `s_core_<0 == 0`, accumulates `D_0` stereo-symmetric CIC envelope.
     {
-        let meta0 = slab.cold().strip_meta[0];
-        let params0 = slab.lite.strip0_params.decode_to_kernel_params::<B>(&meta0);
         let mut st0 = slab.lite.strip0_state.load_stereo8::<B>();
-        let mut b2_opt = if is_master4x {
-            Some(load_box2_stereo8::<B>(
-                &slab.cold().master_os.box2_stereo[0],
-            ))
-        } else {
-            None
-        };
         let hwy0 = StripHighwayChunkStereo {
             u_in: u_core,
             s_core_lt: &zero_m,
             v_t: &v_t_core[0],
         };
-        let (out0, d0_sum) = run_strip_v5_chunk_stereo8_d0_sum::<B::Stereo8, M>(
-            hwy0,
-            p_car,
-            mode,
-            &mut st0,
-            b2_opt.as_mut(),
-            &params0,
-        );
+        let (out0, d0_sum, b2_after) = {
+            let cold = &slab.cold.as_slice()[0];
+            let params0 = &cold.decoded_strip_params[0];
+            let mut b2_opt = if is_master4x {
+                Some(load_box2_stereo8::<B>(&cold.master_os.box2_stereo[0]))
+            } else {
+                None
+            };
+            let (out0, d0_sum) = run_strip_v5_chunk_stereo8_d0_sum::<B::Stereo8, M>(
+                hwy0,
+                p_car,
+                mode,
+                &mut st0,
+                b2_opt.as_mut(),
+                params0,
+            );
+            (out0, d0_sum, b2_opt)
+        };
         cum_core = out0;
         slab.lite.strip0_state.store_stereo8::<B>(&st0);
-        if let Some(b2) = b2_opt {
+        if let Some(b2) = b2_after {
             store_box2_stereo8::<B>(&mut slab.cold_mut().master_os.box2_stereo[0], &b2);
         }
         let d0_arr = d0_sum.to_array();
@@ -287,30 +292,33 @@ pub(super) fn run_strips_mono_m<B: GraphBackend, const M: usize>(
     let mut cum_core;
 
     {
-        let meta0 = slab.cold().strip_meta[0];
-        let params0 = slab.lite.strip0_params.decode_to_kernel_params::<B>(&meta0);
         let mut st0 = slab.lite.strip0_state.load_mono4::<B>();
-        let mut b2_opt = if is_master4x {
-            Some(load_box2_mono4::<B>(&slab.cold().master_os.box2_mono[0]))
-        } else {
-            None
-        };
         let hwy0 = StripHighwayChunkMono {
             u_in: u_core,
             s_core_lt: &zero_m,
             v_t: &zero_m,
         };
-        let (out0, d0_sum) = run_strip_v5_chunk_mono4_d0_sum::<B::Vec4, M>(
-            hwy0,
-            p_car,
-            mode,
-            &mut st0,
-            b2_opt.as_mut(),
-            &params0,
-        );
+        let (out0, d0_sum, b2_after) = {
+            let cold = &slab.cold.as_slice()[0];
+            let params0 = &cold.decoded_strip_params[0];
+            let mut b2_opt = if is_master4x {
+                Some(load_box2_mono4::<B>(&cold.master_os.box2_mono[0]))
+            } else {
+                None
+            };
+            let (out0, d0_sum) = run_strip_v5_chunk_mono4_d0_sum::<B::Vec4, M>(
+                hwy0,
+                p_car,
+                mode,
+                &mut st0,
+                b2_opt.as_mut(),
+                params0,
+            );
+            (out0, d0_sum, b2_opt)
+        };
         cum_core = out0;
         slab.lite.strip0_state.store_mono4::<B>(&st0);
-        if let Some(b2) = b2_opt {
+        if let Some(b2) = b2_after {
             store_box2_mono4::<B>(&mut slab.cold_mut().master_os.box2_mono[0], &b2);
         }
         let d0_arr = d0_sum.to_array();

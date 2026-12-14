@@ -119,7 +119,17 @@ pub(super) fn step_unified_1x_t_and_sum<B: GraphBackend>(
     let use_refl_ext = slab.refl_ext_ring_active();
     let active_refl_banks = slab.cold().active_refl_banks;
     let quad_vt_causal_mask = slab.lite.quad_vt_causal_mask;
-    let uin_send = fp16_to_f32(slab.lite.quad_uin_send_fp16);
+    let [uin_send, g_refl, q_post_mix, g_stereo_l] = B::fp16x4_to_f32x4(&[
+        slab.lite.quad_uin_send_fp16,
+        slab.lite.t_refl_gain_eff_fp16,
+        slab.lite.q_post_mix_fp16,
+        slab.lite.slot31_lr_gain_fp16[0],
+    ]);
+    let g_stereo_r = if slab.lite.slot31_lr_gain_fp16[1] == slab.lite.slot31_lr_gain_fp16[0] {
+        g_stereo_l
+    } else {
+        fp16_to_f32(slab.lite.slot31_lr_gain_fp16[1])
+    };
     let y_strips = core_out.y_strips;
 
     // 1. Write `u_1x_raw[n]` and read PDC-aligned `u_pdc = u_1x_raw[n - PDC]`.
@@ -138,12 +148,6 @@ pub(super) fn step_unified_1x_t_and_sum<B: GraphBackend>(
     // 2. Write `y_strips[n]` to shared `1x` reflection ring and evaluate `[16, 32, 48, 64]` reflections (`tau >= 1.0`).
     let mut refl_acc = [0.0_f32; 2];
     {
-        let banks = [
-            slab.lite.t_refl_lite,
-            slab.full_delta.t_refl_full,
-            slab.pro_delta.t_refl_pro,
-            slab.ultra_delta.t_refl_ultra,
-        ];
         let cold = slab.cold_mut();
         if use_refl_ext {
             let pos = cold.y_strips_ring_pos & T_REFL_EXT_RING_MASK;
@@ -155,9 +159,10 @@ pub(super) fn step_unified_1x_t_and_sum<B: GraphBackend>(
             ring_r[pos] = if mono_fast { y_strips[0] } else { y_strips[1] };
             cold.y_strips_ring_pos = (pos + 1) & T_REFL_EXT_RING_MASK;
             for b in 0..active_refl_banks {
-                if !banks[b].is_idle() {
-                    if mono_fast && banks[b].is_mono_symmetric() {
-                        let y = banks[b].step_mono_backend::<B>(
+                let dec = &cold.refl_decoded[b];
+                if dec.active_count != 0 {
+                    if mono_fast && dec.mono_symmetric {
+                        let y = dec.step_mono(
                             &mut cold.refl_damp[b],
                             ring_l,
                             pos,
@@ -166,7 +171,7 @@ pub(super) fn step_unified_1x_t_and_sum<B: GraphBackend>(
                         refl_acc[0] += y;
                         refl_acc[1] += y;
                     } else {
-                        let y = banks[b].step_stereo_backend::<B>(
+                        let y = dec.step_stereo(
                             &mut cold.refl_damp[b],
                             ring_l,
                             ring_r,
@@ -184,9 +189,10 @@ pub(super) fn step_unified_1x_t_and_sum<B: GraphBackend>(
             cold.y_strips_ring_r[pos] = if mono_fast { y_strips[0] } else { y_strips[1] };
             cold.y_strips_ring_pos = (pos + 1) & T_REFL_INLINE_RING_MASK;
             for b in 0..active_refl_banks {
-                if !banks[b].is_idle() {
-                    if mono_fast && banks[b].is_mono_symmetric() {
-                        let y = banks[b].step_mono_backend::<B>(
+                let dec = &cold.refl_decoded[b];
+                if dec.active_count != 0 {
+                    if mono_fast && dec.mono_symmetric {
+                        let y = dec.step_mono(
                             &mut cold.refl_damp[b],
                             &cold.y_strips_ring_l,
                             pos,
@@ -195,7 +201,7 @@ pub(super) fn step_unified_1x_t_and_sum<B: GraphBackend>(
                         refl_acc[0] += y;
                         refl_acc[1] += y;
                     } else {
-                        let y = banks[b].step_stereo_backend::<B>(
+                        let y = dec.step_stereo(
                             &mut cold.refl_damp[b],
                             &cold.y_strips_ring_l,
                             &cold.y_strips_ring_r,
@@ -288,7 +294,6 @@ pub(super) fn step_unified_1x_t_and_sum<B: GraphBackend>(
         tel.sat_flags |= saturation_flags::FP16_SATURATED;
     }
 
-    let g_refl = fp16_to_f32(slab.lite.t_refl_gain_eff_fp16);
     let y_t_l = g_refl * refl_acc[0] + wet_scale * sum_l;
     let y_t_r = g_refl * refl_acc[1] + wet_scale * sum_r;
 
@@ -300,7 +305,6 @@ pub(super) fn step_unified_1x_t_and_sum<B: GraphBackend>(
     };
 
     // 4. Optional post-sum `PooledBusQ` (`0-ULP` bypassed when `q_post_mix == 0`).
-    let q_post_mix = fp16_to_f32(slab.lite.q_post_mix_fp16);
     let [post_l, post_r] = if q_post_mix > 0.0 {
         let hoisted = slab.cold().op_n_pre_hoisted;
         slab.cold_mut().pooled_q_post.step_blended_stereo(
@@ -313,8 +317,6 @@ pub(super) fn step_unified_1x_t_and_sum<B: GraphBackend>(
         [sum_pre_q_l, sum_pre_q_r]
     };
 
-    let g_stereo_l = fp16_to_f32(slab.lite.slot31_lr_gain_fp16[0]);
-    let g_stereo_r = fp16_to_f32(slab.lite.slot31_lr_gain_fp16[1]);
     Ok((
         canonicalize_zero_f32_bits(g_stereo_l * post_l),
         canonicalize_zero_f32_bits(g_stereo_r * post_r),

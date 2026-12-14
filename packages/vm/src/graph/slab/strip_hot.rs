@@ -11,7 +11,8 @@
 pub mod hydrate;
 
 pub use hydrate::{
-    StripColdMeta, apply_strip_ctrl_latch, hydrate_strip_from_wire, retime_strip_core_rate,
+    StripColdMeta, StripLatchDirtyMask, apply_strip_ctrl_latch, apply_strip_ctrl_latch_cached,
+    hydrate_strip_from_wire, retime_strip_core_rate,
 };
 
 use core::mem::{align_of, size_of};
@@ -524,6 +525,23 @@ mod tests {
         assert_eq!(kparams.g_strip, 1.5);
         assert!((kparams.w_hwy_mid.to_array()[0] - 0.5).abs() < 1.0e-5);
         assert!((kparams.w_vt_mid.to_array()[0] - 0.0625).abs() < 1.0e-5);
+
+        let (mut hot_cached, _) = hydrate_strip_from_wire(&wire, 96_000.0);
+        retime_strip_core_rate(&mut hot_cached, &cold, 384_000.0);
+        let mut kparams_cached = hot_cached.decode_to_kernel_params::<ScalarBackend>(&cold);
+        apply_strip_ctrl_latch_cached::<ScalarBackend>(
+            &mut hot_cached,
+            &mut kparams_cached,
+            &cold,
+            &stage_t,
+            &z_st,
+            &z_hd,
+            1.5,
+            96_000.0,
+            StripLatchDirtyMask::ALL,
+        );
+        assert_eq!(hot_cached, hot_96k);
+        assert_eq!(kparams_cached, kparams);
 
         let mut st = AtomicStripStateHot::zero();
         st.l_s1[5][0] = [0.1, -0.2, 0.3, -0.4];
