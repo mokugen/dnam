@@ -4,6 +4,8 @@
 //! breaking bilinear gauge saddles with quadratic convergence (`ADR-0030`,
 //! `ref[dsp.op-m.kautz.pole-extraction]`, `ref[dsp.op-t.ring.declaration]`).
 
+mod varpro_backtrack;
+
 use core::f64::consts::{PI, TAU};
 
 use dnam_kernels::MIN_TPT_G;
@@ -152,6 +154,7 @@ fn solve_joint_modal_and_er_inner(
         }
     }
 
+    let stereo_asym = varpro_backtrack::has_stereo_channel_asymmetry(h_bla_l, h_bla_r, n);
     let mut sols = [vec![0.0_f64; dim], vec![0.0_f64; dim]];
     let mut col_re = vec![0.0_f64; dim * n_rows];
     let mut col_im = vec![0.0_f64; dim * n_rows];
@@ -248,7 +251,34 @@ fn solve_joint_modal_and_er_inner(
             dmax = dmax.max(gram[uplo_u_index(c, c)]);
         }
         let ridge = (dmax * ridge_rel).max(1.0e-12);
-        sols[ch] = solve_uplo_u_cholesky(&gram, &rhs, ridge)?;
+        let gn_sol = solve_uplo_u_cholesky(&gram, &rhs, ridge)?;
+        sols[ch] = if stereo_asym && d_er > 0 {
+            let er_cur_gains: Vec<f64> = er_taps
+                .iter()
+                .map(|t| if ch == 0 { t.gain_l } else { t.gain_r })
+                .collect();
+            varpro_backtrack::resolve_stereo_channel_step_varpro(
+                gn_sol,
+                &varpro_backtrack::VarProBacktrackCtx {
+                    m,
+                    n,
+                    n_rows,
+                    use_dual_m4,
+                    cab_dim,
+                    d_er,
+                    ridge_rel,
+                    basis: &basis,
+                    basis_m4_opt: basis_m4_opt.as_ref(),
+                    sw_vec: &sw_vec,
+                    h_bla: &h_bla[..n],
+                    er_cur_gains: &er_cur_gains,
+                    tau_re: &tau_re,
+                    tau_im: &tau_im,
+                },
+            )
+        } else {
+            gn_sol
+        };
     }
 
     let biquads = poles[..m]
@@ -273,4 +303,57 @@ fn solve_joint_modal_and_er_inner(
         tap.gain_r = (tap.gain_r + sols[1][cab_dim + r]).clamp(-4.0, 4.0);
     }
     Ok(JointModalSolution { g0_lr, biquads })
+}
+
+#[cfg(test)]
+mod tests {
+    use core::f64::consts::TAU;
+
+    use crate::solver::vector_fit::{
+        ErbSpectrum2048, ErbVectorFitConfig, build_erb_frequency_grid, fit_acoustic_erb_vector_fit,
+    };
+
+    #[test]
+    fn test_simo_stereo_vector_fit_and_varpro_joint_er_fit_delayed_right_channel_below_neg45db() {
+        let sr = 48_000.0;
+        let n_bins = 512_usize;
+        let freqs = build_erb_frequency_grid(sr, n_bins);
+        let mut h_l = Vec::with_capacity(n_bins);
+        let mut h_r = Vec::with_capacity(n_bins);
+        for &f in &freqs {
+            let w = TAU * f / sr;
+            let (s1, c1) = w.sin_cos();
+            let (s2, c2) = (2.0 * w).sin_cos();
+            let (s3, c3) = (3.0 * w).sin_cos();
+            // Left: 0.72 + 0.14 * z^{-2}; Right: 0.68 * z^{-1} - 0.11 * z^{-3} (zero lag-0 tap).
+            h_l.push([0.72 + 0.14 * c2, -0.14 * s2]);
+            h_r.push([0.68 * c1 - 0.11 * c3, -0.68 * s1 + 0.11 * s3]);
+        }
+        let mut ir_l = vec![0.0_f64; 64];
+        let mut ir_r = vec![0.0_f64; 64];
+        ir_l[0] = 0.72;
+        ir_l[2] = 0.14;
+        ir_r[1] = 0.68;
+        ir_r[3] = -0.11;
+        let spec = ErbSpectrum2048 {
+            sample_rate_hz: sr,
+            freqs_hz: freqs,
+            h_l,
+            h_r,
+            weights: vec![1.0_f64; n_bins],
+            ir_l,
+            ir_r,
+        };
+        let cfg = ErbVectorFitConfig {
+            core_oversample_factor: 2,
+            ..ErbVectorFitConfig::default()
+        };
+        let res = fit_acoustic_erb_vector_fit(&spec, &cfg).expect("SIMO stereo VF succeeds");
+        assert!(res.modal_valid);
+        assert!(
+            res.complex_fit_err_db <= -45.0,
+            "expected SIMO delayed-right stereo fit <= -45 dB, got {:.2} dB",
+            res.complex_fit_err_db
+        );
+    }
 }

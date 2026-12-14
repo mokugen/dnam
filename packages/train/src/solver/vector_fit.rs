@@ -238,17 +238,19 @@ pub(crate) fn fit_acoustic_erb_vector_fit_with_audio(
                 });
             }
         }
-        let use_r0 = dec0.w_r.iter().sum::<f64>() > dec0.w_l.iter().sum::<f64>() * 1.5;
-        let (h_p0, w_p0) = if use_r0 {
-            (&dec0.h_r, &dec0.w_r)
-        } else {
-            (&dec0.h_l, &dec0.w_l)
-        };
+        let w_p0: Vec<f64> = dec0
+            .w_l
+            .iter()
+            .zip(&dec0.w_r)
+            .map(|(&wl, &wr)| 0.5 * (wl + wr))
+            .collect();
         let poles0 = if n_modal > 0 {
-            sk_solver::relocate_poles_vector_fitting(
+            sk_solver::relocate_poles_vector_fitting_stereo(
                 freqs,
-                h_p0,
-                w_p0,
+                &dec0.h_l,
+                &dec0.h_r,
+                &dec0.w_l,
+                &dec0.w_r,
                 core_sr,
                 n_modal,
                 cfg.vf_iters,
@@ -256,8 +258,15 @@ pub(crate) fn fit_acoustic_erb_vector_fit_with_audio(
         } else {
             Vec::new()
         };
-        let mut cur_cab =
-            fit_post_modal_and_g0(&poles0, freqs, h_p0, h_p0, w_p0, core_sr, cfg.ridge_rel)?;
+        let mut cur_cab = fit_post_modal_and_g0(
+            &poles0,
+            freqs,
+            &dec0.h_l,
+            &dec0.h_r,
+            &w_p0,
+            core_sr,
+            cfg.ridge_rel,
+        )?;
         let (hc_0_l, hc_0_r) =
             eval_post_modal_only(cur_cab.g0_lr, &cur_cab.biquads, freqs, core_sr);
         let init_stereo = kautz_map::solve_joint_modal_and_er_gains_dual_erb(
@@ -297,17 +306,19 @@ pub(crate) fn fit_acoustic_erb_vector_fit_with_audio(
         prune_and_sort_er_taps(&mut cur_er);
 
         let dec1 = deconvolve_er_per_channel(h_l, h_r, &cur_er, freqs, weights, sr);
-        let use_r1 = dec1.w_r.iter().sum::<f64>() > dec1.w_l.iter().sum::<f64>() * 1.5;
-        let (h_p1, w_p1) = if use_r1 {
-            (&dec1.h_r, &dec1.w_r)
-        } else {
-            (&dec1.h_l, &dec1.w_l)
-        };
+        let w_p1: Vec<f64> = dec1
+            .w_l
+            .iter()
+            .zip(&dec1.w_r)
+            .map(|(&wl, &wr)| 0.5 * (wl + wr))
+            .collect();
         let mut poles_cur = if n_modal > 0 {
-            sk_solver::relocate_poles_vector_fitting(
+            sk_solver::relocate_poles_vector_fitting_stereo(
                 freqs,
-                h_p1,
-                w_p1,
+                &dec1.h_l,
+                &dec1.h_r,
+                &dec1.w_l,
+                &dec1.w_r,
                 core_sr,
                 n_modal,
                 cfg.vf_iters,
@@ -315,8 +326,15 @@ pub(crate) fn fit_acoustic_erb_vector_fit_with_audio(
         } else {
             Vec::new()
         };
-        cur_cab =
-            fit_post_modal_and_g0(&poles_cur, freqs, h_p1, h_p1, w_p1, core_sr, cfg.ridge_rel)?;
+        cur_cab = fit_post_modal_and_g0(
+            &poles_cur,
+            freqs,
+            &dec1.h_l,
+            &dec1.h_r,
+            &w_p1,
+            core_sr,
+            cfg.ridge_rel,
+        )?;
         poles_cur = cur_cab
             .biquads
             .iter()
@@ -495,13 +513,17 @@ pub(crate) fn fit_acoustic_erb_vector_fit_with_audio(
     er_taps = er_pool[..er_pool.len().min(max_er)].to_vec();
     if n_modal > 0 && (used_aux_er || er_taps.len() > base_er_len) {
         let dec_f = deconvolve_er_per_channel(h_l, h_r, &er_taps, freqs, weights, sr);
-        let use_rf = dec_f.w_r.iter().sum::<f64>() > dec_f.w_l.iter().sum::<f64>() * 1.5;
-        let w_f = if use_rf { &dec_f.w_r } else { &dec_f.w_l };
+        let w_f: Vec<f64> = dec_f
+            .w_l
+            .iter()
+            .zip(&dec_f.w_r)
+            .map(|(&wl, &wr)| 0.5 * (wl + wr))
+            .collect();
         cab_fit = fit_refined_post_modal(
             freqs,
             &dec_f.h_l,
             &dec_f.h_r,
-            w_f,
+            &w_f,
             core_sr,
             n_modal,
             cfg.vf_iters.max(4),

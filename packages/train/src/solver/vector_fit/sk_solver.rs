@@ -107,6 +107,192 @@ fn eval_vf_pair_basis(omega: f64, pair: SPlanePair) -> ([f64; 2], [f64; 2]) {
     (p1, p2)
 }
 
+/// Runs SIMO 2-channel Gustavsen–Semlyen Vector Fitting over stereo ERB spectra `(h_l, h_r)` with
+/// per-channel weights `(w_l, w_r)`, sharing a common denominator $\sigma(s)$ across both channels
+/// while fitting independent numerators `(N_L(s), N_R(s))` so channel-asymmetric resonances and
+/// inter-aural allpass delays relocate poles without `(H_L + H_R) / 2` phase cancellation.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn relocate_poles_vector_fitting_stereo(
+    freqs_hz: &[f64],
+    h_l: &[[f64; 2]],
+    h_r: &[[f64; 2]],
+    w_l: &[f64],
+    w_r: &[f64],
+    sample_rate_hz: f64,
+    num_biquads: usize,
+    num_iters: usize,
+) -> Vec<RelocatedModalPole> {
+    let n_all = freqs_hz
+        .len()
+        .min(h_l.len())
+        .min(h_r.len())
+        .min(w_l.len())
+        .min(w_r.len());
+    let max_mag_sq = (0..n_all)
+        .map(|i| {
+            (h_l[i][0] * h_l[i][0] + h_l[i][1] * h_l[i][1])
+                .max(h_r[i][0] * h_r[i][0] + h_r[i][1] * h_r[i][1])
+        })
+        .fold(0.0_f64, f64::max);
+    let max_w = (0..n_all)
+        .map(|i| w_l[i].abs().max(w_r[i].abs()))
+        .fold(0.0_f64, f64::max);
+    let h_tol_sq = (1.0e-12 * max_mag_sq).max(1.0e-20);
+    let w_tol = (1.0e-6 * max_w).max(1.0e-12);
+    let mono_same = (0..n_all).all(|i| {
+        let dr = h_l[i][0] - h_r[i][0];
+        let di = h_l[i][1] - h_r[i][1];
+        dr * dr + di * di <= h_tol_sq && (w_l[i] - w_r[i]).abs() <= w_tol
+    });
+    if mono_same {
+        return relocate_poles_vector_fitting(
+            freqs_hz,
+            h_l,
+            w_l,
+            sample_rate_hz,
+            num_biquads,
+            num_iters,
+        );
+    }
+
+    let m = num_biquads.clamp(1, 16);
+    if n_all < 4 {
+        return init_starting_poles(freqs_hz, m, sample_rate_hz)
+            .into_iter()
+            .map(|p| p.to_modal_pole(sample_rate_hz))
+            .collect();
+    }
+    let active_indices: Vec<usize> = (0..n_all)
+        .filter(|&i| w_l[i] > 1.0e-9 || w_r[i] > 1.0e-9)
+        .collect();
+    if active_indices.len() < 4 {
+        return init_starting_poles(freqs_hz, m, sample_rate_hz)
+            .into_iter()
+            .map(|p| p.to_modal_pole(sample_rate_hz))
+            .collect();
+    }
+    let f_lo = freqs_hz[active_indices[0]];
+    let f_hi = (freqs_hz[*active_indices.last().expect("len >= 4")] * 1.65)
+        .min(0.45 * sample_rate_hz)
+        .max(f_lo * 2.0);
+    let active_f_bounds = [f_lo, f_hi];
+    let n_act = active_indices.len();
+    let stride = (n_act / 256).max(1);
+    let cap = n_act.div_ceil(stride);
+    let mut omegas = Vec::with_capacity(cap);
+    let mut hl_sub = Vec::with_capacity(cap);
+    let mut hr_sub = Vec::with_capacity(cap);
+    let mut wl_sub = Vec::with_capacity(cap);
+    let mut wr_sub = Vec::with_capacity(cap);
+    let mut a_pos = 0_usize;
+    while a_pos < n_act {
+        let idx = active_indices[a_pos];
+        let f = freqs_hz[idx].clamp(10.0, 0.48 * sample_rate_hz);
+        omegas.push((PI * f / sample_rate_hz).tan());
+        hl_sub.push(h_l[idx]);
+        hr_sub.push(h_r[idx]);
+        wl_sub.push(w_l[idx].max(0.0).sqrt());
+        wr_sub.push(w_r[idx].max(0.0).sqrt());
+        a_pos += stride;
+    }
+
+    let n_sub = omegas.len();
+    let n_poles = 2 * m;
+    let num_block = n_poles + 1;
+    let sigma_off = 2 * num_block;
+    let dim = sigma_off + n_poles;
+    let mut gram = vec![0.0_f64; uplo_u_packed_len(dim)];
+    let mut rhs = vec![0.0_f64; dim];
+    let mut row_re = vec![0.0_f64; dim];
+    let mut row_im = vec![0.0_f64; dim];
+    let mut pairs = init_starting_poles(&active_f_bounds, m, sample_rate_hz);
+    let iters = num_iters.clamp(1, 6);
+
+    for _ in 0..iters {
+        gram.fill(0.0);
+        rhs.fill(0.0);
+        for k in 0..n_sub {
+            let om = omegas[k];
+            for ch in 0..2 {
+                let wk = if ch == 0 { wl_sub[k] } else { wr_sub[k] };
+                if wk <= 1.0e-12 {
+                    continue;
+                }
+                let [hr, hi] = if ch == 0 { hl_sub[k] } else { hr_sub[k] };
+                let num_off = ch * num_block;
+                row_re.fill(0.0);
+                row_im.fill(0.0);
+                for j in 0..m {
+                    let (p1, p2) = eval_vf_pair_basis(om, pairs[j]);
+                    let c0 = num_off + 2 * j;
+                    row_re[c0] = p1[0] * wk;
+                    row_im[c0] = p1[1] * wk;
+                    row_re[c0 + 1] = p2[0] * wk;
+                    row_im[c0 + 1] = p2[1] * wk;
+
+                    let s0 = sigma_off + 2 * j;
+                    row_re[s0] = -(hr * p1[0] - hi * p1[1]) * wk;
+                    row_im[s0] = -(hr * p1[1] + hi * p1[0]) * wk;
+                    row_re[s0 + 1] = -(hr * p2[0] - hi * p2[1]) * wk;
+                    row_im[s0 + 1] = -(hr * p2[1] + hi * p2[0]) * wk;
+                }
+                row_re[num_off + n_poles] = wk;
+
+                let hr_w = hr * wk;
+                let hi_w = hi * wk;
+                for col in 0..dim {
+                    let rr = row_re[col];
+                    let ri = row_im[col];
+                    if rr == 0.0 && ri == 0.0 {
+                        continue;
+                    }
+                    rhs[col] += rr * hr_w + ri * hi_w;
+                    let col_off = uplo_u_index(0, col);
+                    let g_col = &mut gram[col_off..col_off + col + 1];
+                    for ((dst, &r_re), &r_im) in
+                        g_col.iter_mut().zip(&row_re[..=col]).zip(&row_im[..=col])
+                    {
+                        *dst += r_re * rr + r_im * ri;
+                    }
+                }
+            }
+        }
+        let mut diag_max = 0.0_f64;
+        for c in 0..dim {
+            diag_max = diag_max.max(gram[uplo_u_index(c, c)]);
+        }
+        let ridge = (diag_max * 1.0e-10).max(1.0e-14);
+        let Ok(sol) = solve_uplo_u_cholesky(&gram, &rhs, ridge) else {
+            break;
+        };
+        let c_tilde = &sol[sigma_off..];
+        let mut h_mat = vec![0.0_f64; n_poles * n_poles];
+        for j in 0..m {
+            let r0 = 2 * j;
+            let r1 = r0 + 1;
+            h_mat[r0 * n_poles + r0] = -pairs[j].alpha;
+            h_mat[r0 * n_poles + r1] = pairs[j].beta;
+            h_mat[r1 * n_poles + r0] = -pairs[j].beta;
+            h_mat[r1 * n_poles + r1] = -pairs[j].alpha;
+            for col in 0..n_poles {
+                h_mat[r0 * n_poles + col] -= 2.0 * c_tilde[col];
+            }
+        }
+        let eigs = real_matrix_eigenvalues(&h_mat, n_poles);
+        if let Some(next_pairs) = extract_stable_pairs_from_eigs(&eigs, m, sample_rate_hz) {
+            pairs = next_pairs;
+        }
+    }
+
+    let mut out: Vec<RelocatedModalPole> = pairs
+        .into_iter()
+        .map(|p| p.to_modal_pole(sample_rate_hz))
+        .collect();
+    out.sort_by(|a, b| a.log2_fc_hz.total_cmp(&b.log2_fc_hz));
+    out
+}
+
 /// Runs `num_iters` real-valued Gustavsen–Semlyen / Sanathanan–Koerner Vector Fitting pole
 /// relocation iterations over ERB-spaced complex spectrum `(freqs_hz, h_target, weights)`,
 /// returning `num_biquads` strictly passive relocated poles in ascending frequency order.
@@ -608,5 +794,35 @@ mod tests {
             fcs.iter().any(|&fc| (fc - 2_400.0).abs() < 80.0),
             "missed 2400 Hz mode: {fcs:?}"
         );
+
+        // SIMO stereo pole relocation: mono delegation + short/zero-weight edge guards + asymmetric modes.
+        let mono_poles =
+            relocate_poles_vector_fitting_stereo(&freqs, &h, &h, &weights, &weights, sr, 4, 4);
+        assert_eq!(mono_poles, poles);
+
+        let short_poles = relocate_poles_vector_fitting_stereo(
+            &[100.0, 1_000.0],
+            &[[1.0, 0.0], [0.5, 0.1]],
+            &[[0.8, -0.2], [0.3, -0.4]],
+            &[1.0, 1.0],
+            &[1.0, 1.0],
+            sr,
+            2,
+            2,
+        );
+        assert_eq!(short_poles.len(), 2);
+
+        let zero_w = vec![0.0_f64; freqs.len()];
+        let inactive_poles = relocate_poles_vector_fitting_stereo(
+            &freqs,
+            &h,
+            &vec![[0.5_f64, -0.2]; freqs.len()],
+            &zero_w,
+            &zero_w,
+            sr,
+            3,
+            2,
+        );
+        assert_eq!(inactive_poles.len(), 3);
     }
 }

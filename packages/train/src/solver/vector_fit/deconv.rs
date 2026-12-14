@@ -20,7 +20,7 @@ use super::kautz_map::{
     CoupledModalBiquadF64, ModalPoleGnCtx, SparseErErbCtx, eval_coupled_modal_at_freqs,
     refine_coupled_modal_poles_gn, solve_coupled_modal_and_g0_erb, solve_sparse_er_gains_erb,
 };
-use super::sk_solver::{RelocatedModalPole, relocate_poles_vector_fitting};
+use super::sk_solver::{RelocatedModalPole, relocate_poles_vector_fitting_stereo};
 
 mod aux_er;
 pub(super) use aux_er::identify_unbiased_er_with_aux_cabinet;
@@ -235,18 +235,17 @@ pub(super) fn fit_refined_post_modal(
     vf_iters: usize,
     ridge_rel: f64,
 ) -> Result<PostModalFit, TrainError> {
-    let n = freqs_hz.len();
-    let h_mono: Vec<[f64; 2]> = (0..n)
-        .map(|i| [0.5 * (h_l[i][0] + h_r[i][0]), 0.5 * (h_l[i][1] + h_r[i][1])])
-        .collect();
     let poles = if n_modal > 0 {
-        relocate_poles_vector_fitting(freqs_hz, &h_mono, weights, core_sr_hz, n_modal, vf_iters)
+        relocate_poles_vector_fitting_stereo(
+            freqs_hz, h_l, h_r, weights, weights, core_sr_hz, n_modal, vf_iters,
+        )
     } else {
         Vec::new()
     };
     let mut fit =
         fit_post_modal_and_g0(&poles, freqs_hz, h_l, h_r, weights, core_sr_hz, ridge_rel)?;
     if !fit.biquads.is_empty() {
+        let n = freqs_hz.len();
         let zero_er = vec![[0.0_f64; 2]; n];
         refine_coupled_modal_poles_gn(
             &mut fit.biquads,
