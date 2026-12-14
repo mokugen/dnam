@@ -4,7 +4,7 @@
 //! front-end `D_0`, pre/post `Pooled Q`, `Pooled P`, causal 3-source `(u_in, s_core_<t, v_T)`
 //! Strip-Highway with transitive `quad_vt_causal_mask`, `[16..64]` `1x` `T` reflections,
 //! `[1..4]` `TransportQuad`s, `UattLossEvaluator` `-80 dB` `band_floor`, and deterministic `0-ULP`
-//! multi-core stem sharding; `ADR-0030`, `ref[train.isomorphism.zero-ulp-parity]`).
+//! multi-core stem sharding; `ADR-0030`, `ref[train.pipeline.isomorphism-parity]`).
 
 pub mod chunked;
 pub mod d0_front_bptt;

@@ -1,6 +1,6 @@
 //! Single host-frame forward & exact two-stage reverse-mode BPTT steps for
 //! [`super::ResolvedEvalPlan`] (`SONA v5.0` Strip-Highway isomorphism; `ADR-0030`,
-//! `ref[train.isomorphism.zero-ulp-parity]`).
+//! `ref[train.pipeline.isomorphism-parity]`).
 
 use crate::solver::model::SonaV5ModelF64;
 use crate::solver::pooled::op_n_pre::{OpNPreFrameSample, OpNPreGrads};

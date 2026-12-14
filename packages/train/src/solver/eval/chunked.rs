@@ -2,7 +2,7 @@
 //! direct `HB31_LIVE` `2x` / `SHARP3` `1x` `UattLossEvaluator` trajectory evaluation (`-80 dB`
 //! `band_floor`), transitive `quad_vt_causal_mask` hydration, and deterministic `0-ULP` multi-core
 //! stem sharding (`ADR-0030`, `ref[train.pipeline.webgpu-scans-and-ozaki]`,
-//! `ref[train.pipeline.backbone-trajectory-opt]`, `ref[train.isomorphism.zero-ulp-parity]`).
+//! `ref[train.pipeline.backbone-trajectory-opt]`, `ref[train.pipeline.isomorphism-parity]`).
 
 mod frame_step;
 

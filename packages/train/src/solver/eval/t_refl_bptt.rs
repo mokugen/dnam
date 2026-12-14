@@ -1,7 +1,7 @@
 //! Double-precision (`f64`) unified `1x` `T` continuous-lag Catmull-Rom + 1-pole damped
 //! reflection bank (`[16, 32, 48, 64]` taps on post-strip `y_strips`, plus `u_pdc` dry-bypass
 //! delay ring) forward evaluator and exact reverse-mode BPTT adjoint (`ADR-0030`,
-//! `ref[dsp.op-t.ring.declaration]`, `ref[train.isomorphism.zero-ulp-parity]`).
+//! `ref[dsp.op-t.ring.declaration]`, `ref[train.pipeline.isomorphism-parity]`).
 
 use core::f64::consts::{LN_2, TAU};
 

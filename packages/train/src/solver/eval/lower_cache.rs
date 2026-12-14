@@ -4,7 +4,7 @@
 //! `quad_vt_causal_mask` so cached replay matches full uncached `VM_t` to **`0-ULP`** while
 //! cumulative `y_strips_<=t = y_strips_<t^cached + Delta y_strips,t` drives post-strip `[16..64]`
 //! `1x` `T` reflections and zero-reader post-strip `TransportQuad`s (`ADR-0030`,
-//! `ref[train.isomorphism.zero-ulp-parity]`, `ref[train.pipeline.nested-varpro-schur]`).
+//! `ref[train.pipeline.isomorphism-parity]`, `ref[train.pipeline.nested-varpro-schur]`).
 
 mod basis_cached;
 mod replay_bptt;
@@ -31,7 +31,7 @@ use super::strip_bptt::{
 use super::t_refl_bptt::U1X_RING_CAP;
 
 /// Frozen lower-tier (`< t`) Strip-Highway trajectory and `1x` basis column cache for incremental
-/// tier `t in {Full, Pro, Ultra}` (`ADR-0030`, `ref[train.isomorphism.zero-ulp-parity]`).
+/// tier `t in {Full, Pro, Ultra}` (`ADR-0030`, `ref[train.pipeline.isomorphism-parity]`).
 #[derive(Clone, Debug)]
 pub struct LowerTierStripCache {
     /// Target incremental tier `t` (`Full`, `Pro`, or `Ultra`).

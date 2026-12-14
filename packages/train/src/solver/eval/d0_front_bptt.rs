@@ -1,7 +1,7 @@
 //! Double-precision (`f64`) front-end `D_0` dynamic sensing & shared stereo Log-Knee VCA
 //! (`D0FrontHot` isomorphism) forward evaluator and exact reverse-mode BPTT adjoint (`ADR-0030`,
 //! `ref[dsp.router.ballistic-envelope-bank]`, `ref[dsp.router.stereo-link-detector]`,
-//! `ref[train.isomorphism.zero-ulp-parity]`).
+//! `ref[train.pipeline.isomorphism-parity]`).
 
 use dnam_kernels::{LOG_VCA_MAX_OCT, LOG_VCA_MIN_OCT, MAX_PARALRU_R_F32};
 

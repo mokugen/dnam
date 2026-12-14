@@ -1,5 +1,5 @@
 //! Cached `1x` Strip-Highway `28`-feature basis extraction for incremental tiers (`ADR-0030`,
-//! `ref[train.isomorphism.zero-ulp-parity]`, `ref[train.pipeline.nested-varpro-schur]`).
+//! `ref[train.pipeline.isomorphism-parity]`, `ref[train.pipeline.nested-varpro-schur]`).
 
 use dnam_kernels::SONA_V5_FEATURES_PER_STRIP;
 

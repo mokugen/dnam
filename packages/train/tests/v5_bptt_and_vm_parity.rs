@@ -5,7 +5,7 @@
 //! reflections, `[1..4]` `TransportQuad`s, and `{P, Q}` pooled operators, `16,384`-frame streamed
 //! chunked-BPTT vs monolithic parity (`< 1e-12`), `1`-thread vs `N`-thread `0-ULP` multi-core
 //! stem sharding, and direct `HB31_LIVE` `2x` `UattLossEvaluator` (`-80 dB` `band_floor`)
-//! trajectory backpropagation (`ADR-0030`, `ref[train.isomorphism.zero-ulp-parity]`).
+//! trajectory backpropagation (`ADR-0030`, `ref[train.pipeline.isomorphism-parity]`).
 
 use dnam_train::{
     ACTIVE_FLOOR_REL_SQ, ParallelRunnerConfig, PooledQuantizerF64, SONA_V5_CHUNK_BPTT_FRAMES,

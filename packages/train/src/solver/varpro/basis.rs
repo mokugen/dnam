@@ -4,7 +4,7 @@
 //! (`Psi = trim * polarity * (1 + g_refl * T_refl) * Phi_strips`, `Psi_{G_di} = trim * polarity * u_pdc`)
 //! sharing the canonical `[30, 58, 114, 226 <= 256]` nested block layout across `VarPro`,
 //! Block-Triangular `STAT`, and Constructive Strip Boosting (`ADR-0030`,
-//! `ref[train.pipeline.nested-varpro-schur]`, `ref[train.isomorphism.zero-ulp-parity]`).
+//! `ref[train.pipeline.nested-varpro-schur]`, `ref[train.pipeline.isomorphism-parity]`).
 
 use dnam_kernels::SONA_V5_FEATURES_PER_STRIP;
 use dnam_vm::Tier;

@@ -1,5 +1,5 @@
 //! Cached lower-tier `(y_strips_<t, s_core_<t)` forward and `16,384`-frame (`1,024`-frame on
-//! `wasm32`) chunked-BPTT replay (`ADR-0030`, `ref[train.isomorphism.zero-ulp-parity]`).
+//! `wasm32`) chunked-BPTT replay (`ADR-0030`, `ref[train.pipeline.isomorphism-parity]`).
 
 use crate::error::TrainError;
 use crate::solver::model::SonaV5ModelF64;
