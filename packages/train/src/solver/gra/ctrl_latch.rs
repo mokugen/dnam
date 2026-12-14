@@ -618,3 +618,222 @@ pub(crate) fn pullback_3khz_microchunk_schedule_81(
     }
     adj_ticks
 }
+
+#[cfg(test)]
+mod tests {
+    use dnam_vm::Tier;
+
+    use super::*;
+
+    fn dot_eff_objective(m: &SonaV5ModelF64, c: &SonaV5EvalConfig, w: &SonaV5EvalGrads) -> f64 {
+        let q = &m.transport_quads[0];
+        let qg = &w.transport_quads[0];
+        let s = &m.strips[0];
+        let sg = &w.strips[0];
+        let mut acc = c.g_strip[0] * sg.g_strip
+            + c.t_refl_gain * w.d_t_refl_gain
+            + c.wet_scale * w.d_wet_scale
+            + c.slot31_lr[0] * w.d_slot31_lr[0]
+            + c.slot31_lr[1] * w.d_slot31_lr[1]
+            + m.temporal_route.sense_vca_params[4] * w.d0_front.d_sense_vca_params[4]
+            + m.pooled_q.gamma_bc * w.d_pooled_q.d_gamma_bc
+            + m.pooled_q.zoh_rate_hz * w.d_q_zoh_rate_hz
+            + m.pooled_q.beta_q * w.d_pooled_q.d_beta_q
+            + q.g_loop * qg.d_g_loop
+            + q.fb_psi * qg.d_fb_psi
+            + q.freeze_mix * qg.d_freeze_mix
+            + q.ramp_rate_hz * qg.d_ramp_rate_hz
+            + q.lfo_rate_hz * qg.d_lfo_rate_hz
+            + q.damp_pole * qg.d_damp_pole
+            + q.window_depth * qg.d_window_depth;
+        for l in 0..4 {
+            acc += s.w_hwy_mid[l] * sg.w_hwy_mid[l]
+                + s.w_hwy_side[l] * sg.w_hwy_side[l]
+                + s.w_vt_mid[l] * sg.w_vt_mid[l]
+                + s.w_vt_side[l] * sg.w_vt_side[l]
+                + s.stages_l[0].log2_fc_hz[l] * sg.stages_l[0].log2_fc_hz[l]
+                + s.stages_l[0].k[l] * sg.stages_l[0].k[l]
+                + s.stages_s[0].drive[l] * sg.stages_s[0].drive[l]
+                + s.stages_d[0].b_dyn[l] * sg.stages_d[0].b_dyn[l]
+                + q.delay_samples[l] * qg.d_delay_samples[l]
+                + q.lfo_depths[l] * qg.d_lfo_depths[l]
+                + q.input_gains[l] * qg.d_input_gains[l]
+                + q.allpass_g[l] * qg.d_allpass_g[l];
+        }
+        acc += s.w_ro_lr[0][0] * sg.w_ro_lr[0][0] + s.w_ro_lr[1][8] * sg.w_ro_lr[1][8];
+        acc
+    }
+
+    #[test]
+    fn test_ctrl_latch_81_active_transport_quad_central_fd_rails_and_schedule_adjoint() {
+        let mut base = SonaV5ModelF64::new(48_000.0);
+        base.strips[0].w_hwy_mid = [0.4, -0.3, 0.2, -0.1];
+        base.strips[0].w_hwy_side = [0.15, -0.1, 0.08, -0.05];
+        base.strips[0].w_vt_mid = [0.35, -0.25, 0.18, 0.12];
+        base.strips[0].w_vt_side = [-0.12, 0.14, -0.09, 0.07];
+        base.strips[0].z_stage_l_g[0] = [0.4, -0.3, 0.2, -0.1];
+        base.strips[0].z_stage_l_k[0] = [0.2, -0.15, 0.1, 0.05];
+        base.strips[0].z_stage_s_drive[0] = [0.3, -0.2, 0.15, -0.1];
+        base.strips[0].z_stage_d_bias[0] = [0.25, -0.2, 0.15, -0.1];
+        base.strips[0].stages_s[0].drive = [1.4, 1.2, 1.1, 1.3];
+        base.strips[0].w_ro_lr[0][0] = 0.5;
+        base.strips[0].w_ro_lr[1][8] = -0.4;
+        base.strips[0].w_ro_head[0][0][0] = 0.6;
+        base.strips[0].w_ro_head[1][1][8] = -0.5;
+        base.pooled_p.phasor_freq_hz = [1.5, 2.5, 3.5, 4.5];
+        base.pooled_q.gamma_bc = 0.45;
+        base.pooled_q.zoh_rate_hz = 16_000.0;
+        base.pooled_q.beta_q = 4.0;
+        base.temporal_route.sense_vca_params[4] = 0.2;
+        base.temporal_route.opt_to_lr[0] = [0.4, -0.3];
+        base.strips[0].w_vt_mid[0] = 0.35;
+        base.transport_quads[0].delay_samples = [48.0, 64.0, 82.0, 105.0];
+        base.transport_quads[0].lfo_depths = [3.0, 4.0, 2.5, 3.5];
+        base.transport_quads[0].input_gains = [0.5, -0.4, 0.35, -0.3];
+        base.transport_quads[0].allpass_g = [0.2, -0.2, 0.15, -0.15];
+        base.transport_quads[0].wet_tap_l = [0.3; 4];
+        base.transport_quads[0].wet_tap_r = [0.3; 4];
+        base.transport_quads[0].g_loop = 0.35;
+        base.transport_quads[0].fb_psi = 0.4;
+        base.transport_quads[0].freeze_mix = 0.3;
+        base.transport_quads[0].ramp_rate_hz = 1.2;
+        base.transport_quads[0].lfo_rate_hz = 2.4;
+        base.transport_quads[0].damp_pole = 0.45;
+        base.transport_quads[0].window_depth = 0.5;
+
+        let cfg = SonaV5EvalConfig {
+            tier: Tier::Lite,
+            ..SonaV5EvalConfig::default()
+        };
+        let mut gra = [0.0_f64; GRA_OUT_DELTA_DIM];
+        for (i, slot) in gra.iter_mut().enumerate() {
+            *slot = 0.07 * (((i as f64) * 0.37).sin());
+        }
+
+        let mut eff_grads = SonaV5EvalGrads::zero();
+        eff_grads.strips[0].g_strip = 0.7;
+        eff_grads.strips[0].w_hwy_mid = [0.5, -0.4, 0.3, -0.2];
+        eff_grads.strips[0].w_hwy_side = [0.2, 0.1, -0.3, 0.25];
+        eff_grads.strips[0].w_vt_mid = [-0.35, 0.45, -0.25, 0.15];
+        eff_grads.strips[0].w_vt_side = [0.15, -0.2, 0.3, -0.1];
+        eff_grads.strips[0].stages_l[0].log2_fc_hz = [0.4, -0.3, 0.2, 0.1];
+        eff_grads.strips[0].stages_l[0].k = [0.3, -0.2, 0.25, -0.15];
+        eff_grads.strips[0].stages_s[0].drive = [0.5, -0.3, 0.4, -0.2];
+        eff_grads.strips[0].stages_d[0].b_dyn = [0.3, 0.2, -0.4, 0.1];
+        eff_grads.strips[0].w_ro_lr[0][0] = 0.8;
+        eff_grads.strips[0].w_ro_lr[1][8] = -0.6;
+        eff_grads.d0_front.d_sense_vca_params[4] = 0.5;
+        eff_grads.d_t_refl_gain = -0.4;
+        eff_grads.d_wet_scale = 0.6;
+        eff_grads.d_slot31_lr = [0.45, -0.35];
+        eff_grads.d_pooled_q.d_gamma_bc = 0.3;
+        eff_grads.d_q_zoh_rate_hz = -1.0e-4;
+        eff_grads.d_pooled_q.d_beta_q = 0.25;
+        eff_grads.transport_quads[0].d_delay_samples = [0.2, -0.15, 0.1, 0.25];
+        eff_grads.transport_quads[0].d_lfo_depths = [0.3, -0.2, 0.15, -0.1];
+        eff_grads.transport_quads[0].d_input_gains = [0.4, -0.3, 0.2, -0.25];
+        eff_grads.transport_quads[0].d_allpass_g = [0.35, -0.25, 0.15, -0.2];
+        eff_grads.transport_quads[0].d_g_loop = 0.55;
+        eff_grads.transport_quads[0].d_fb_psi = -0.45;
+        eff_grads.transport_quads[0].d_freeze_mix = 0.35;
+        eff_grads.transport_quads[0].d_ramp_rate_hz = -0.25;
+        eff_grads.transport_quads[0].d_lfo_rate_hz = 0.4;
+        eff_grads.transport_quads[0].d_damp_pole = -0.5;
+        eff_grads.transport_quads[0].d_window_depth = 0.3;
+
+        let mut base_grads = SonaV5EvalGrads::zero();
+        let mut strip_ctrl = [StripCtrlGradsF64::zero(); SONA_V5_STRIPS_ULTRA];
+        let mut adj_gra = [0.0_f64; GRA_OUT_DELTA_DIM];
+        pullback_gra_81_ctrl_latch(
+            &base,
+            &cfg,
+            &gra,
+            &eff_grads,
+            &mut base_grads,
+            &mut strip_ctrl,
+            &mut adj_gra,
+        );
+
+        let eps = 1.0e-6;
+        let mut eff_p = base.clone();
+        let mut eff_m = base.clone();
+        let mut cfg_p = cfg;
+        let mut cfg_m = cfg;
+        for idx in 0..GRA_OUT_DELTA_DIM {
+            if idx == 29 {
+                continue;
+            }
+            let mut gp = gra;
+            let mut gm = gra;
+            gp[idx] += eps;
+            gm[idx] -= eps;
+            apply_gra_81_ctrl_latch_into(&base, &cfg, &gp, &mut eff_p, &mut cfg_p);
+            apply_gra_81_ctrl_latch_into(&base, &cfg, &gm, &mut eff_m, &mut cfg_m);
+            let fd = (dot_eff_objective(&eff_p, &cfg_p, &eff_grads)
+                - dot_eff_objective(&eff_m, &cfg_m, &eff_grads))
+                / (2.0 * eps);
+            let denom = fd.abs().max(adj_gra[idx].abs()).max(1.0e-8);
+            assert!(
+                (adj_gra[idx] - fd).abs() / denom < 1.0e-6,
+                "ctrl_latch slot {idx} FD mismatch: adj={} vs fd={fd}",
+                adj_gra[idx]
+            );
+        }
+
+        // Saturated clamp rails zero out clamped base/GRA derivatives cleanly.
+        let mut rail_gra = [80.0_f64; GRA_OUT_DELTA_DIM];
+        rail_gra[1] = -20.0;
+        rail_gra[27] = 20.0;
+        base.strips[0].w_ro_lr[0][0] = 63.5;
+        base.strips[0].w_ro_head[0][0][0] = 10.0;
+        let mut bg_rail = SonaV5EvalGrads::zero();
+        let mut sc_rail = [StripCtrlGradsF64::zero(); SONA_V5_STRIPS_ULTRA];
+        let mut ag_rail = [0.0_f64; GRA_OUT_DELTA_DIM];
+        apply_gra_81_ctrl_latch_into(&base, &cfg, &rail_gra, &mut eff_p, &mut cfg_p);
+        pullback_gra_81_ctrl_latch(
+            &base,
+            &cfg,
+            &rail_gra,
+            &eff_grads,
+            &mut bg_rail,
+            &mut sc_rail,
+            &mut ag_rail,
+        );
+        assert_eq!(ag_rail[26], 0.0);
+        assert_eq!(ag_rail[27], 0.0);
+        assert_eq!(ag_rail[28], 0.0);
+        assert_eq!(ag_rail[13], 0.0);
+        assert_eq!(ag_rail[14], 0.0);
+        assert_eq!(ag_rail[16], 0.0);
+        assert_eq!(ag_rail[18], 0.0);
+        assert_eq!(ag_rail[19], 0.0);
+        assert_eq!(ag_rail[21], 0.0);
+        assert_eq!(ag_rail[24], 0.0);
+        assert_eq!(ag_rail[25], 0.0);
+        assert_eq!(ag_rail[30], 0.0);
+
+        // 3 kHz micro-ramp schedule & exact linear adjoint dot-product identity.
+        assert!(build_3khz_microchunk_schedule_81(&[], 16, 48_000.0, false).len() == 4);
+        assert!(pullback_3khz_microchunk_schedule_81(&[], 0, 48_000.0, false).is_empty());
+        let ticks = [gra, rail_gra.map(|v| 0.01 * v), gra.map(|v| -0.5 * v)];
+        for snap in [false, true] {
+            let sched = build_3khz_microchunk_schedule_81(&ticks, 40, 48_000.0, snap);
+            let adj_micro: Vec<[f64; GRA_OUT_DELTA_DIM]> = (0..sched.len())
+                .map(|m| core::array::from_fn(|r| (((m * 7 + r) as f64) * 0.19).cos() * 0.3))
+                .collect();
+            let adj_ticks =
+                pullback_3khz_microchunk_schedule_81(&adj_micro, ticks.len(), 48_000.0, snap);
+            let lhs: f64 = sched
+                .iter()
+                .zip(&adj_micro)
+                .flat_map(|(a, b)| a.iter().zip(b).map(|(x, y)| x * y))
+                .sum();
+            let rhs: f64 = ticks
+                .iter()
+                .zip(&adj_ticks)
+                .flat_map(|(a, b)| a.iter().zip(b).map(|(x, y)| x * y))
+                .sum();
+            assert!((lhs - rhs).abs() < 1.0e-12);
+        }
+    }
+}

@@ -714,3 +714,132 @@ fn step_cached_reverse_core(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use dnam_vm::Tier;
+    use dnam_vm::bin::DNBN_FLAG_SINGLE_INPUT;
+
+    use super::*;
+
+    #[test]
+    fn test_cached_replay_post_q_mono_4lane_fallbacks_and_error_guards() {
+        let sr = 48_000.0;
+        let n = 96;
+        let in_l: Vec<f64> = (0..n).map(|i| 0.35 * ((i as f64) * 0.21).sin()).collect();
+        let adj: Vec<f64> = (0..n).map(|i| 0.40 * ((i as f64) * 0.17).cos()).collect();
+
+        let mut model = SonaV5ModelF64::new(sr);
+        model.header_flags = DNBN_FLAG_SINGLE_INPUT;
+        model.strips[0].w_in_mid = [0.45, -0.25, 0.2, 0.15];
+        model.strips[0].w_ro_lr[0][0] = 0.3;
+        model.strips[0].w_ro_lr[1][0] = 0.3;
+        model.strips[1].w_in_mid = [0.35, -0.2, 0.15, 0.1];
+        model.strips[1].w_hwy_mid = [0.25, -0.15, 0.1, -0.05];
+        model.strips[1].w_ro_lr[0][0] = 0.22;
+        model.strips[1].w_ro_lr[1][0] = 0.22;
+        model.g_di_lr = [0.15, 0.15];
+
+        let cfg_mono4 = SonaV5EvalConfig {
+            tier: Tier::Full,
+            sample_rate_hz: sr,
+            oversample_factor: 1,
+            chunk_frames: 48,
+            allow_mono_4lane: true,
+            ..SonaV5EvalConfig::default()
+        };
+
+        // Dimension mismatch errors and empty/None/incompatible fallbacks.
+        assert!(
+            eval_v5_model_forward_cached(&model, &in_l, &in_l[..10], &cfg_mono4, None).is_err()
+        );
+        assert!(
+            eval_v5_model_chunked_bptt_cached(
+                &model,
+                &in_l,
+                &in_l[..10],
+                &adj,
+                &adj,
+                &cfg_mono4,
+                None,
+            )
+            .is_err()
+        );
+        let cache_m4 = LowerTierStripCache::build(&model, &in_l, &in_l, &cfg_mono4)
+            .unwrap()
+            .unwrap();
+        let empty = eval_v5_model_chunked_bptt_cached(
+            &model,
+            &[],
+            &[],
+            &[],
+            &[],
+            &cfg_mono4,
+            Some(&cache_m4),
+        )
+        .unwrap();
+        assert_eq!(empty.num_chunks, 0);
+
+        let fwd_none =
+            eval_v5_model_forward_cached(&model, &in_l, &in_l, &cfg_mono4, None).unwrap();
+        let bptt_m4 = eval_v5_model_chunked_bptt_cached(
+            &model,
+            &in_l,
+            &in_l,
+            &adj,
+            &adj,
+            &cfg_mono4,
+            Some(&cache_m4),
+        )
+        .unwrap();
+        assert!(bptt_m4.used_mono_4lane);
+        assert_eq!(bptt_m4.out_l, fwd_none.out_l);
+
+        let mut cfg_incompat = cfg_mono4;
+        cfg_incompat.g_strip[0] = 0.75;
+        let fwd_inc =
+            eval_v5_model_forward_cached(&model, &in_l, &in_l, &cfg_incompat, Some(&cache_m4))
+                .unwrap();
+        let bptt_inc = eval_v5_model_chunked_bptt_cached(
+            &model,
+            &in_l,
+            &in_l,
+            &adj,
+            &adj,
+            &cfg_incompat,
+            Some(&cache_m4),
+        )
+        .unwrap();
+        assert_eq!(fwd_inc.out_l, bptt_inc.out_l);
+
+        // Post-sum PooledBusQ (`q_post_mix > 0`, `q_zoh_rate_open`) + mono_out parity vs uncached.
+        model.pooled_q.post_mix = 0.40;
+        model.pooled_q.gamma_bc = 0.65;
+        model.pooled_q.zoh_rate_hz = 8_000.0;
+        model.pooled_q.beta_q = 5.0;
+        let cache_pq = LowerTierStripCache::build(&model, &in_l, &in_l, &cfg_mono4)
+            .unwrap()
+            .unwrap();
+        let bptt_pq_cached = eval_v5_model_chunked_bptt_cached(
+            &model,
+            &in_l,
+            &in_l,
+            &adj,
+            &adj,
+            &cfg_mono4,
+            Some(&cache_pq),
+        )
+        .unwrap();
+        let bptt_pq_full =
+            eval_v5_model_chunked_bptt(&model, &in_l, &in_l, &adj, &adj, &cfg_mono4).unwrap();
+        assert_eq!(bptt_pq_cached.out_l, bptt_pq_full.out_l);
+        assert_eq!(
+            bptt_pq_cached.grads.d_q_post_mix.to_bits(),
+            bptt_pq_full.grads.d_q_post_mix.to_bits()
+        );
+        assert_eq!(
+            bptt_pq_cached.grads.d_q_zoh_rate_hz.to_bits(),
+            bptt_pq_full.grads.d_q_zoh_rate_hz.to_bits()
+        );
+    }
+}

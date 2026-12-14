@@ -642,3 +642,75 @@ impl StripCtrlGradsF64 {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_gra_defaults_anchor_sanitization_and_grad_accumulation() {
+        let dyn_def = GraDynGateParamsF64::default();
+        assert_eq!(dyn_def, GraDynGateParamsF64::zeros());
+        let storage_def = GraParamsStorageF64::default();
+        assert_eq!(storage_def, GraParamsStorageF64::zeros());
+        let mut params = GraParamsF64::default();
+        assert!(!params.active);
+        assert_eq!(params.xi_dim, 0);
+
+        params.xi_dim = GRA_MAX_XI + 12;
+        params.trust_radius = f64::NAN;
+        params.anchor_margin = f64::INFINITY;
+        params.mat.v_proto[0][0] = 3.5;
+        params.mat.dyn_gate.env_pade_den = [f64::NAN, -2.0, 99.0, 1.5];
+        params.enforce_anchor_invariant();
+        assert_eq!(params.xi_dim, GRA_MAX_XI);
+        assert_eq!(params.trust_radius, 2.0);
+        assert_eq!(params.anchor_margin, 1.0);
+        assert_eq!(params.mat.v_proto[0][0], 0.0);
+        assert_eq!(params.mat.dyn_gate.env_pade_den, [0.0, 0.0, 64.0, 1.5]);
+
+        let mut g_acc = GraGradsF64::default();
+        let mut g_rhs = GraGradsF64::zero();
+        g_rhs.trust_radius = 0.25;
+        g_rhs.anchor_margin = -0.5;
+        g_rhs.mat.w_in[0][0] = 1.25;
+        g_rhs.mat.w_o[1][2] = -0.75;
+        g_rhs.mat.dyn_gate.lfo_rate_knob[3] = 0.4;
+        g_rhs.mat.dyn_gate.lfo_rate_knobs_ext[2][1] = -0.3;
+        g_rhs.mat.w_g[2][3] = 0.5;
+        g_rhs.mat.w_v[2][3] = -0.6;
+        g_rhs.mat.w_den[1][4] = 0.2;
+        g_rhs.mat.w_num[5][6] = 0.9;
+        g_rhs.mat.v_proto[3][7] = -1.1;
+        g_rhs.mat.w_rat_direct[8][2] = 0.7;
+        g_rhs.mat.dyn_gate.w_lfo_base[0] = 0.15;
+        g_rhs.mat.dyn_gate.w_lfo_base_ext[1] = -0.25;
+        g_rhs.mat.dyn_gate.w_env_base[2] = 0.35;
+        g_rhs.mat.dyn_gate.env_pade_den[3] = 0.45;
+        g_rhs.mat.dyn_gate.w_knob_lfo[0][1] = 0.11;
+        g_rhs.mat.dyn_gate.w_knob_lfo_ext[1][2] = -0.22;
+        g_rhs.mat.dyn_gate.w_knob_env[2][3] = 0.33;
+        g_rhs.mat.dyn_gate.dyn_to_out[10][4] = 0.55;
+        g_rhs.mat.dyn_gate.dyn_to_out_lfo_ext[11][2] = -0.65;
+        g_acc.add_assign(&g_rhs);
+        g_acc.add_assign(&g_rhs);
+        assert_eq!(g_acc.trust_radius, 0.5);
+        assert_eq!(g_acc.mat.w_in[0][0], 2.5);
+        assert_eq!(g_acc.mat.dyn_gate.dyn_to_out_lfo_ext[11][2], -1.3);
+
+        let mut sc_acc = StripCtrlGradsF64::default();
+        let mut sc_rhs = StripCtrlGradsF64::zero();
+        sc_rhs.z_stage_l_g[4][1] = 0.5;
+        sc_rhs.z_stage_l_k[5][2] = -0.25;
+        sc_rhs.z_stage_s_drive[2][3] = 0.75;
+        sc_rhs.z_stage_d_bias[1][0] = -0.4;
+        sc_rhs.w_ro_head[3][1][27] = 1.25;
+        sc_acc.add_assign(&sc_rhs);
+        sc_acc.add_assign(&sc_rhs);
+        assert_eq!(sc_acc.z_stage_l_g[4][1], 1.0);
+        assert_eq!(sc_acc.z_stage_l_k[5][2], -0.5);
+        assert_eq!(sc_acc.z_stage_s_drive[2][3], 1.5);
+        assert_eq!(sc_acc.z_stage_d_bias[1][0], -0.8);
+        assert_eq!(sc_acc.w_ro_head[3][1][27], 2.5);
+    }
+}
