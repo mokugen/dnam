@@ -8,7 +8,7 @@ mod stagger_d;
 
 use core::f64::consts::{PI, TAU};
 
-pub(super) use dual_mode::{
+pub(crate) use dual_mode::{
     dual_mode_score, eval_master4x_aligned_uatt, solve_dual_mode_varpro_readout,
     solve_master4x_varpro_readout,
 };
@@ -115,7 +115,7 @@ pub fn find_top_erb_residual_peaks(
 /// ladders (`S_1..S_3` linear) so Stage 0 captures the primary nonlinearity cleanly; when `true`
 /// (`Full..Ultra`), candidates `1..3` enable 2- and 3-stage `S_0 -> S_1 (-> S_2)` cascades to
 /// refine higher-order nonlinear knees on top of the locked lower-tier signal.
-pub(super) fn seed_strip_at_erb_peak(
+pub(crate) fn seed_strip_at_erb_peak(
     strip: &mut SonaV5StripF64,
     fc_hz: f64,
     seed_idx: usize,
@@ -259,7 +259,7 @@ pub(super) fn seed_strip_at_erb_peak(
 /// spectral fidelity while keeping `Atom S` (`z_stage_s_drive`), `Atom D` (`z_stage_d_bias`), and
 /// `L_2`/`L_4`/`L_5` `(LP, BP, HP)` SVF basis taps active for `Stage C` `GRA(u)` modulation
 /// (`ADR-0030`, `REQ-1.6`).
-pub(super) fn seed_broadband_modulatable_strip(strip: &mut SonaV5StripF64, sample_rate_hz: f64) {
+pub(crate) fn seed_broadband_modulatable_strip(strip: &mut SonaV5StripF64, sample_rate_hz: f64) {
     *strip = SonaV5StripF64::identity();
     seed_strip_staggered_m_and_d(strip);
     strip.w_in_mid = [1.0, 1.0, 1.0, 1.0];
@@ -405,7 +405,7 @@ pub(super) fn seed_linear_svf_strip_from_spectrum(
 /// Applies a valid Pass-1 [`ErbVectorFitResult`] onto `model`: configures `Strip 0` pre-clip
 /// `L_0..S_3` as unity pass-through, projects `(g0_lr, modal_biquads)` algebraically onto `Strip 0`
 /// `[L_4 -> M_4 -> L_5]` + `w_ro_lr[8..28]`, and populates `model.t_reflections`.
-pub(super) fn apply_post_modal_fit_to_model(model: &mut SonaV5ModelF64, fit: &ErbVectorFitResult) {
+pub(crate) fn apply_post_modal_fit_to_model(model: &mut SonaV5ModelF64, fit: &ErbVectorFitResult) {
     if !fit.modal_valid {
         return;
     }
@@ -524,7 +524,7 @@ pub(super) fn compensate_spec_for_unity_core_response(
 }
 
 /// Inputs forwarded to [`seed_pass1_acoustic_spectrum_and_model`].
-pub(super) struct Pass1AcousticSeedInput<'a> {
+pub(crate) struct Pass1AcousticSeedInput<'a> {
     pub precomputed_bla_spec: Option<&'a ErbSpectrum2048>,
     pub anchor_bla_spectra: &'a [ErbSpectrum2048],
     pub allow_unexcited_wh_split: bool,
@@ -539,7 +539,7 @@ pub(super) struct Pass1AcousticSeedInput<'a> {
 /// unity-passthrough `Strip 0` (`HB31_LIVE`/`DECIM47_LIVE` + `ADAA1` linear bypass + `fp16`
 /// `W_ro`) response before projecting `[L_4 -> M_4 -> L_5]` + `[16, 32, 48, 64]` `1x` `T`
 /// reflections (`ADR-0030`, `REQ-1.6`).
-pub(super) fn seed_pass1_acoustic_spectrum_and_model(
+pub(crate) fn seed_pass1_acoustic_spectrum_and_model(
     model: &mut SonaV5ModelF64,
     inp: &Pass1AcousticSeedInput<'_>,
 ) -> Result<

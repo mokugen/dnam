@@ -40,7 +40,7 @@ const _: () = assert!((DUAL_MODE_LIVE_VARPRO_WEIGHT + DUAL_MODE_MASTER_VARPRO_WE
 /// (`offline_bounce = true`, `REQ-5.5`), aligned to the unpadded physical target window
 /// (`[pdc_master..n]` vs `target[CORE_PDC_LIVE_2X..CORE_PDC_LIVE_2X + (n - pdc_master)]`) when
 /// `uatt_master` is provided, avoiding both pre-PDC ringing and trailing zero-padding edge bias.
-pub(in crate::solver::booster) fn eval_master4x_aligned_uatt(
+pub(crate) fn eval_master4x_aligned_uatt(
     model: &SonaV5ModelF64,
     tier: Tier,
     dry_l: &[f64],
@@ -85,7 +85,7 @@ pub(in crate::solver::booster) fn eval_master4x_aligned_uatt(
 /// `Master 4x` (`DECIM63_MASTER + z^-1@2x + HB23 + Box2`, `PDC = 38`) basis via `VarPro`,
 /// time-aligned to `Live 2x`-PDC training targets (`delta_pdc = 38 - 20 = 18`), then enforces
 /// lower-tier lock and exact wire-snapping (`REQ-5.5`, `REQ-5.6`).
-pub(in crate::solver::booster) fn solve_master4x_varpro_readout(
+pub(crate) fn solve_master4x_varpro_readout(
     src: &SonaV5ModelF64,
     locked_base: &SonaV5ModelF64,
     audio: StereoTrainingPairs<'_>,
@@ -134,7 +134,7 @@ pub(in crate::solver::booster) fn solve_master4x_varpro_readout(
 /// stacked `Live 2x` (`PDC = 20`) and `Master 4x` (`PDC = 38`) pre-weighted Zone+ERB bases via a
 /// single `f64` `uplo='U'` Cholesky solve (`0.5 * G_live + 0.5 * G_m4`), preventing collinear
 /// `L_2 - L_4` cancellation vectors from diverging across oversampling modes (`REQ-5.5`, `REQ-5.6`).
-pub(in crate::solver::booster) fn solve_dual_mode_varpro_readout(
+pub(crate) fn solve_dual_mode_varpro_readout(
     src: &SonaV5ModelF64,
     locked_base: &SonaV5ModelF64,
     audio: StereoTrainingPairs<'_>,
@@ -272,7 +272,7 @@ pub(in crate::solver::booster) fn solve_dual_mode_varpro_readout(
 /// Combined dual-mode (`Live 2x` + `Master 4x`, `REQ-5.5`) UATT composite score preventing
 /// upper tiers from overfitting `Live 2x` half-band/ADAA1 droop at the expense of `Master 4x`.
 #[inline]
-pub(in crate::solver::booster) fn dual_mode_score(
+pub(crate) fn dual_mode_score(
     live: &UattTierSummary,
     master: Option<&UattTierSummary>,
     is_stereo: bool,

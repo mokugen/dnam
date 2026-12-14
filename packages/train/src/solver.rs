@@ -4,6 +4,7 @@
 pub mod booster;
 pub mod eval;
 pub mod gra;
+pub mod matryoshka;
 pub mod model;
 pub mod pooled;
 pub mod progress;
@@ -45,15 +46,24 @@ pub use gra::{
     Gra3kTrajectoryOutput, GraControlStem, GraDynGateParamsF64, GraDynamicTapeF64, GraGradsF64,
     GraParamsF64, GraParamsStorageF64, GraRowPartitionMask, GraStaticTapeF64, GraStationaryOutput,
     GraTrainConfig, GraTrainResult, GrasResolveConfig, GrasResolveResult, GrasVaultSummaryWire,
-    STEM_DIV_WEIGHT_BASE, STEM_DIV_WEIGHT_KAPPA, StripCtrlGradsF64, apply_gra_81_ctrl_latch_into,
-    build_3khz_microchunk_schedule_81, build_panama_rows_from_gra_81,
-    capture_gras_vault_summary_for_stem, compute_audio_only_stem_uatt_weights,
-    decode_sweep_knots_to_3khz_ticks, eval_gra_dynamic_forward_f64, eval_gra_dynamic_reverse_f64,
-    eval_gra_static_forward_f64, eval_gra_static_reverse_f64, eval_v5_gra_3khz_trajectory_forward,
-    eval_v5_gra_3khz_trajectory_uatt_and_grads, eval_v5_gra_stationary_uatt_and_grads,
-    fill_xi_from_controls_f64, preserve_full_rank_strip0_latent_basis, pullback_gra_81_ctrl_latch,
+    LowerTierTrajectoryCache, STEM_DIV_WEIGHT_BASE, STEM_DIV_WEIGHT_KAPPA, StripCtrlGradsF64,
+    apply_gra_81_ctrl_latch_into, build_3khz_microchunk_schedule_81, build_panama_rows_from_gra_81,
+    build_stationary_lower_tier_strip_cache, capture_gras_vault_summary_for_stem,
+    compute_audio_only_stem_uatt_weights, decode_sweep_knots_to_3khz_ticks,
+    eval_gra_dynamic_forward_f64, eval_gra_dynamic_reverse_f64, eval_gra_static_forward_f64,
+    eval_gra_static_reverse_f64, eval_v5_gra_3khz_trajectory_forward,
+    eval_v5_gra_3khz_trajectory_forward_cached, eval_v5_gra_3khz_trajectory_uatt_and_grads,
+    eval_v5_gra_3khz_trajectory_uatt_and_grads_cached, eval_v5_gra_stationary_uatt_and_grads,
+    eval_v5_gra_stationary_uatt_and_grads_cached, fill_xi_from_controls_f64,
+    preserve_full_rank_strip0_latent_basis, pullback_gra_81_ctrl_latch,
     resolve_gra_from_vault_gras_zero_wav, run_anchor_co_training, seed_strip_ctrl_modulation_basis,
     select_max_divergence_anchor_stems, train_gra_hypernetwork_end_to_end,
+};
+pub use matryoshka::{
+    DEFAULT_MAX_MACRO_WINDOW_FRAMES, DEFAULT_MIN_MACRO_WINDOW_FRAMES, DEFAULT_MINIBATCH_STEMS,
+    DEFAULT_TRANSIENT_TILE_FRAMES, MatryoshkaSolverConfig, MatryoshkaSolverResult,
+    MultiScaleWindowConfig, run_matryoshka_strip_highway_solver,
+    select_crest_stratified_transient_range,
 };
 pub use model::{
     DEFAULT_LOG2_FC_1KHZ, MAX_LOG2_FC_HZ, MIN_LOG2_FC_HZ, NUM_SPARSE_ER_TAPS_ULTRA,

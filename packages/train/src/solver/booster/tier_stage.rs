@@ -28,7 +28,7 @@ use reduced_opt::{refresh_closed_form_readouts, run_reduced_manifold_candidate_o
 
 /// Context passed into single-candidate Empirical-Fisher `L-BFGS` + STE wire polish.
 #[derive(Clone, Copy)]
-pub(super) struct TierCandidateCtx<'a> {
+pub(crate) struct TierCandidateCtx<'a> {
     pub locked_base: &'a SonaV5ModelF64,
     pub lower_cache: Option<&'a LowerTierStripCache>,
     pub dry_guide: &'a [f64],
@@ -255,7 +255,7 @@ pub(super) fn optimize_single_tier_candidate(
 /// `N`-thread parity via [`deterministic_map_ordered`], returning the best JND-monotone wire-snapped
 /// model and summary (or exact zero-delta fallback if no candidate improves monotonically).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn run_incremental_tier_stage(
+pub(crate) fn run_incremental_tier_stage(
     prev_summary: &UattTierSummary,
     prev_master_summary: Option<&UattTierSummary>,
     res_l: &[f64],

@@ -6,9 +6,9 @@
 
 mod cert_gate;
 mod params;
-mod seeding;
-mod tier_stage;
-mod tpq_handoff;
+pub(crate) mod seeding;
+pub(crate) mod tier_stage;
+pub(crate) mod tpq_handoff;
 mod wire_snap;
 
 use dnam_kernels::OS_RATE_THRESH_192K_352K8_HZ;

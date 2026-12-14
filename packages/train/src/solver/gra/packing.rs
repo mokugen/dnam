@@ -9,7 +9,7 @@ use crate::solver::model::SonaV5StripF64;
 
 use super::{GraGradsF64, GraParamsF64, StripCtrlGradsF64};
 
-pub(super) fn pack_gra_static_params(gra: &GraParamsF64, out: &mut Vec<f64>) {
+pub(crate) fn pack_gra_static_params(gra: &GraParamsF64, out: &mut Vec<f64>) {
     let xd = gra.xi_dim;
     for r in 0..16 {
         out.extend_from_slice(&gra.mat.w_in[r][..xd]);
@@ -33,7 +33,7 @@ pub(super) fn pack_gra_static_params(gra: &GraParamsF64, out: &mut Vec<f64>) {
     }
 }
 
-pub(super) fn unpack_gra_static_params(gra: &mut GraParamsF64, src: &[f64], cursor: &mut usize) {
+pub(crate) fn unpack_gra_static_params(gra: &mut GraParamsF64, src: &[f64], cursor: &mut usize) {
     let xd = gra.xi_dim;
     let mut take = |dst: &mut [f64]| {
         let len = dst.len();
@@ -63,7 +63,7 @@ pub(super) fn unpack_gra_static_params(gra: &mut GraParamsF64, src: &[f64], curs
     gra.enforce_anchor_invariant();
 }
 
-pub(super) fn pack_gra_static_grads(
+pub(crate) fn pack_gra_static_grads(
     grads: &GraGradsF64,
     xi_dim: usize,
     has_rat_direct: bool,
@@ -91,7 +91,7 @@ pub(super) fn pack_gra_static_grads(
     }
 }
 
-pub(super) fn pack_strip_ctrl_params(strip: &SonaV5StripF64, out: &mut Vec<f64>) {
+pub(crate) fn pack_strip_ctrl_params(strip: &SonaV5StripF64, out: &mut Vec<f64>) {
     for st in 0..SONA_V5_STAGES_L {
         out.extend_from_slice(&strip.z_stage_l_g[st]);
         out.extend_from_slice(&strip.z_stage_l_k[st]);
@@ -106,7 +106,7 @@ pub(super) fn pack_strip_ctrl_params(strip: &SonaV5StripF64, out: &mut Vec<f64>)
     }
 }
 
-pub(super) fn unpack_strip_ctrl_params(
+pub(crate) fn unpack_strip_ctrl_params(
     strip: &mut SonaV5StripF64,
     src: &[f64],
     cursor: &mut usize,
@@ -130,7 +130,7 @@ pub(super) fn unpack_strip_ctrl_params(
     }
 }
 
-pub(super) fn pack_strip_ctrl_grads(grads: &StripCtrlGradsF64, out: &mut Vec<f64>) {
+pub(crate) fn pack_strip_ctrl_grads(grads: &StripCtrlGradsF64, out: &mut Vec<f64>) {
     for st in 0..SONA_V5_STAGES_L {
         out.extend_from_slice(&grads.z_stage_l_g[st]);
         out.extend_from_slice(&grads.z_stage_l_k[st]);
@@ -211,7 +211,7 @@ pub(super) fn pack_strip0_core_grads(g0: &SonaV5StripGradsF64, out: &mut Vec<f64
     out.extend_from_slice(&g0.w_ro_lr[1]);
 }
 
-pub(super) fn scale_add_gra_grads(dst: &mut GraGradsF64, src: &GraGradsF64, w: f64) {
+pub(crate) fn scale_add_gra_grads(dst: &mut GraGradsF64, src: &GraGradsF64, w: f64) {
     dst.trust_radius += w * src.trust_radius;
     dst.anchor_margin += w * src.anchor_margin;
     for r in 0..16 {
@@ -242,7 +242,7 @@ pub(super) fn scale_add_gra_grads(dst: &mut GraGradsF64, src: &GraGradsF64, w: f
     }
 }
 
-pub(super) fn scale_add_strip_ctrl_grads(
+pub(crate) fn scale_add_strip_ctrl_grads(
     dst: &mut StripCtrlGradsF64,
     src: &StripCtrlGradsF64,
     w: f64,

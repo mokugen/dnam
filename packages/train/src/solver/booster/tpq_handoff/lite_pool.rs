@@ -23,7 +23,7 @@ use super::super::wire_snap::prepare_unfrozen_additive_t_reflections;
 use super::TpqHandoffState;
 
 /// Inputs bundled for [`run_lite_candidate_pool`].
-pub(in crate::solver::booster) struct LiteCandidatePoolInput<'a> {
+pub(crate) struct LiteCandidatePoolInput<'a> {
     pub base_model: &'a SonaV5ModelF64,
     pub lite_ctx: &'a TierCandidateCtx<'a>,
     pub lite_peaks: &'a [f64; 4],
@@ -45,7 +45,7 @@ fn restore_pass1_post_clip_modal(dst: &mut SonaV5StripF64, pass1_strip0: &SonaV5
 }
 
 /// Evaluates `Lite` (`Stage t = 0`) candidate seeds in deterministic `0-ULP` parallel order.
-pub(in crate::solver::booster) fn run_lite_candidate_pool(
+pub(crate) fn run_lite_candidate_pool(
     inp: &LiteCandidatePoolInput<'_>,
 ) -> Result<(SonaV5ModelF64, UattTierSummary), TrainError> {
     let base_model = inp.base_model;

@@ -9,7 +9,7 @@ use dnam_kernels::OS_RATE_THRESH_192K_352K8_HZ;
 use dnam_vm::Tier;
 use dnam_vm::bin::STRIP_POST_S3_MODAL_BIQUADS;
 
-pub(super) use lite_pool::{LiteCandidatePoolInput, run_lite_candidate_pool};
+pub(crate) use lite_pool::{LiteCandidatePoolInput, run_lite_candidate_pool};
 
 use crate::error::TrainError;
 use crate::perceptual::uatt::UattEvaluator;
@@ -35,7 +35,7 @@ use super::wire_snap::{set_strip_unity_passthrough, snap_tier_to_exact_wire};
 
 /// Active `{T, P, Q}` handoff metadata produced by [`apply_and_refine_initial_physics_seed`].
 #[derive(Clone, Debug, Default)]
-pub(super) struct TpqHandoffState {
+pub(crate) struct TpqHandoffState {
     pub has_active_tpq: bool,
     pub suppress_unexcited_wh_split: bool,
     pub has_active_op_t: bool,
@@ -43,7 +43,7 @@ pub(super) struct TpqHandoffState {
 }
 
 /// Result of [`fit_deconvolved_post_modal_over_active_tpq`].
-pub(super) struct DeconvolvedPostModalFit {
+pub(crate) struct DeconvolvedPostModalFit {
     pub acoustic_spec: Option<ErbSpectrum2048>,
     pub er_pool: Vec<SparseErTapF64>,
     pub fit_opt: Option<ErbVectorFitResult>,
@@ -53,7 +53,7 @@ pub(super) struct DeconvolvedPostModalFit {
 /// Copies `{T, P, Q}` fields (`pooled_p`, `pooled_q`, `temporal_route`, `transport_quads`)
 /// from `cfg.initial_physics_seed` onto `model` and runs continuous `{T, P, Q}` coordinate
 /// refinement (`refine_pooled_tpq_coordinates`) when any pooled coordinate is unlocked.
-pub(super) fn apply_and_refine_initial_physics_seed(
+pub(crate) fn apply_and_refine_initial_physics_seed(
     model: &mut SonaV5ModelF64,
     pairs: StereoTrainingPairs<'_>,
     cfg: &ConstructiveBoosterConfig,
@@ -151,7 +151,7 @@ pub(super) fn apply_and_refine_initial_physics_seed(
 /// on `(tpq_core_out -> target)` when `{T, P, Q}` is active, accepting the acoustic seed strictly
 /// when it improves `UATT` composite fidelity over identity post-`S_3` modal stages (avoiding ZOH
 /// delay or `Op-T` echo double-counting).
-pub(super) fn fit_deconvolved_post_modal_over_active_tpq(
+pub(crate) fn fit_deconvolved_post_modal_over_active_tpq(
     model: &mut SonaV5ModelF64,
     tpq: &TpqHandoffState,
     pairs: StereoTrainingPairs<'_>,
