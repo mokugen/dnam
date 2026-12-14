@@ -7,7 +7,9 @@
 //! with sequential residual `VarPro`.
 
 use crate::error::TrainError;
-use crate::linalg::cholesky::solve_uplo_u_cholesky;
+use crate::linalg::cholesky::{
+    factorize_uplo_u_cholesky, solve_factorized_uplo_u, solve_uplo_u_cholesky,
+};
 use crate::solver::varpro::{SONA_V5_TIER_BLOCK_DIMS, SONA_V5_TIER_CUMULATIVE_DIMS};
 use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
 
@@ -81,17 +83,37 @@ impl BlockTriangularStatPayload {
     /// Residual `STAT` (`G_tt w_t* = c_t - sum_{j < t} G_tj w_j*`, `0` `PrefixOverride`).
     pub fn solve_stereo(&self, ridge_rel: f64) -> Result<(Vec<f64>, Vec<f64>), TrainError> {
         self.validate()?;
+        if self.mono_shared_gram {
+            if self.rhs_l == self.rhs_r {
+                let w_l = solve_block_triangular_stat_1ch(
+                    &self.gram_l,
+                    &self.rhs_l,
+                    &self.block_dims,
+                    ridge_rel,
+                )?;
+                let w_r = w_l.clone();
+                return Ok((w_l, w_r));
+            }
+            return solve_block_triangular_stat_shared_gram_2ch(
+                &self.gram_l,
+                &self.rhs_l,
+                &self.rhs_r,
+                &self.block_dims,
+                ridge_rel,
+            );
+        }
         let w_l = solve_block_triangular_stat_1ch(
             &self.gram_l,
             &self.rhs_l,
             &self.block_dims,
             ridge_rel,
         )?;
-        let w_r = if self.mono_shared_gram && self.rhs_l == self.rhs_r {
-            w_l.clone()
-        } else {
-            solve_block_triangular_stat_1ch(&self.gram_r, &self.rhs_r, &self.block_dims, ridge_rel)?
-        };
+        let w_r = solve_block_triangular_stat_1ch(
+            &self.gram_r,
+            &self.rhs_r,
+            &self.block_dims,
+            ridge_rel,
+        )?;
         Ok((w_l, w_r))
     }
 }
@@ -171,6 +193,97 @@ pub fn solve_block_triangular_stat_1ch(
     }
 
     Ok(w)
+}
+
+/// Solves a shared-Gram stereo (`rhs_l != rhs_r`) `uplo='U'` Block-Triangular Residual `STAT`
+/// system by factoring each diagonal block $G_{tt}$ once and back-substituting both stereo
+/// channels with `0-ULP` parity against [`solve_block_triangular_stat_1ch`].
+fn solve_block_triangular_stat_shared_gram_2ch(
+    gram_uplo: &[f64],
+    rhs_l: &[f64],
+    rhs_r: &[f64],
+    block_dims: &[usize],
+    ridge_rel: f64,
+) -> Result<(Vec<f64>, Vec<f64>), TrainError> {
+    let dim: usize = block_dims.iter().sum();
+    let expected_packed = uplo_u_packed_len(dim);
+    if gram_uplo.len() != expected_packed || rhs_l.len() != dim || rhs_r.len() != dim {
+        return Err(TrainError::InvalidDimensions {
+            context: "solve_block_triangular_stat_shared_gram_2ch",
+            expected: expected_packed,
+            actual: gram_uplo.len(),
+        });
+    }
+
+    let mut w_l = vec![0.0_f64; dim];
+    let mut w_r = vec![0.0_f64; dim];
+    let mut offset = 0_usize;
+    let mut g_tt = Vec::new();
+    let mut b_l = Vec::new();
+    let mut b_r = Vec::new();
+
+    for &d_t in block_dims {
+        if d_t == 0 {
+            continue;
+        }
+        let packed_t = uplo_u_packed_len(d_t);
+        g_tt.resize(packed_t, 0.0);
+        b_l.resize(d_t, 0.0);
+        b_r.resize(d_t, 0.0);
+
+        let mut dmax = 0.0_f64;
+        for lc in 0..d_t {
+            let gc = offset + lc;
+            let col_off_full = uplo_u_index(0, gc);
+            let mut acc_l = rhs_l[gc];
+            let mut acc_r = rhs_r[gc];
+            if offset > 0 {
+                let cross_col = &gram_uplo[col_off_full..col_off_full + offset];
+                let wl_prev = &w_l[..offset];
+                let wr_prev = &w_r[..offset];
+                let (mut sl0, mut sl1) = (0.0_f64, 0.0_f64);
+                let (mut sr0, mut sr1) = (0.0_f64, 0.0_f64);
+                let mut k = 0_usize;
+                while k + 2 <= offset {
+                    let g0 = cross_col[k];
+                    let g1 = cross_col[k + 1];
+                    sl0 += g0 * wl_prev[k];
+                    sl1 += g1 * wl_prev[k + 1];
+                    sr0 += g0 * wr_prev[k];
+                    sr1 += g1 * wr_prev[k + 1];
+                    k += 2;
+                }
+                if k < offset {
+                    let g0 = cross_col[k];
+                    sl0 += g0 * wl_prev[k];
+                    sr0 += g0 * wr_prev[k];
+                }
+                acc_l -= sl0 + sl1;
+                acc_r -= sr0 + sr1;
+            }
+            b_l[lc] = acc_l;
+            b_r[lc] = acc_r;
+
+            let dst_off = uplo_u_index(0, lc);
+            g_tt[dst_off..dst_off + lc + 1]
+                .copy_from_slice(&gram_uplo[col_off_full + offset..col_off_full + offset + lc + 1]);
+            dmax = dmax.max(g_tt[dst_off + lc]);
+        }
+
+        let ridge = if dmax > 0.0 {
+            (dmax * ridge_rel.max(0.0)).max(1.0e-12)
+        } else {
+            1.0
+        };
+        let r_upper = factorize_uplo_u_cholesky(d_t, &g_tt, ridge)?;
+        let wt_l = solve_factorized_uplo_u(d_t, &r_upper, &b_l)?;
+        let wt_r = solve_factorized_uplo_u(d_t, &r_upper, &b_r)?;
+        w_l[offset..offset + d_t].copy_from_slice(&wt_l);
+        w_r[offset..offset + d_t].copy_from_slice(&wt_r);
+        offset += d_t;
+    }
+
+    Ok((w_l, w_r))
 }
 
 /// Per-stem toggleable sufficient-statistic capsule for `< 0.2 ms` zero-WAV `.dnam-proj` Vault
@@ -312,5 +425,42 @@ mod tests {
             enabled: true,
         };
         assert!(merge_stat_stems_and_solve(&[s_ok, disabled, s_mismatch], 1e-6).is_err());
+    }
+
+    #[test]
+    fn test_shared_gram_stereo_solve_is_0ulp_exact_against_independent_1ch_solves() {
+        let block_dims = STAT_SONA_V5_BLOCK_DIMS.to_vec();
+        let dim: usize = block_dims.iter().sum();
+        let packed = uplo_u_packed_len(dim);
+        let mut gram = vec![0.0_f64; packed];
+        for j in 0..dim {
+            for i in 0..=j {
+                let idx = uplo_u_index(i, j);
+                gram[idx] = if i == j {
+                    2.5 + 0.03 * (j as f64)
+                } else {
+                    0.02 / ((1 + j - i) as f64)
+                };
+            }
+        }
+        let rhs_l: Vec<f64> = (0..dim).map(|i| ((i as f64) * 0.17).sin()).collect();
+        let rhs_r: Vec<f64> = (0..dim).map(|i| ((i as f64) * 0.23).cos()).collect();
+        let payload = BlockTriangularStatPayload {
+            dim,
+            block_dims: block_dims.clone(),
+            gram_l: gram.clone(),
+            gram_r: gram.clone(),
+            rhs_l: rhs_l.clone(),
+            rhs_r: rhs_r.clone(),
+            input_digest_v3: [0; 32],
+            mono_shared_gram: true,
+        };
+        let (wl, wr) = payload.solve_stereo(1.0e-6).unwrap();
+        let ref_l = solve_block_triangular_stat_1ch(&gram, &rhs_l, &block_dims, 1.0e-6).unwrap();
+        let ref_r = solve_block_triangular_stat_1ch(&gram, &rhs_r, &block_dims, 1.0e-6).unwrap();
+        for i in 0..dim {
+            assert_eq!(wl[i].to_bits(), ref_l[i].to_bits(), "L mismatch at {i}");
+            assert_eq!(wr[i].to_bits(), ref_r[i].to_bits(), "R mismatch at {i}");
+        }
     }
 }
