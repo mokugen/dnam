@@ -1,10 +1,12 @@
-//! Audio I/O topologies, leveling configurations, and slimmable tier profiles.
+//! Audio I/O topologies, leveling configurations, and slimmable `SONA v5.0` tier profiles.
 //!
-//! Canonical Reference: `docs/containers/dnam_binary_format.md` and `docs/overview/psychoacoustic_quality_and_tiers.md`.
+//! Canonical Reference: `docs/specs/containers/dnam_binary_format.md` and
+//! `docs/specs/architecture/psychoacoustic_quality_and_tiers.md`.
 
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use serde::{Deserialize, Serialize};
 
+use super::error::DnamError;
 use super::fidelity::TierFidelityProfile;
 
 pub const fn default_true() -> bool {
@@ -25,10 +27,6 @@ pub const fn default_inputs() -> u8 {
 
 pub fn default_output_mode() -> String {
     "stereo".into()
-}
-
-pub const fn default_head_svd_rank() -> u8 {
-    8
 }
 
 /// Host dry/wet blend capability mode (`IoConfig::capabilities.blend_mode`).
@@ -169,27 +167,9 @@ impl Default for IoConfig {
 pub const fn default_oversample_factor() -> u8 {
     2
 }
-pub const fn default_tier_er_sparse_taps() -> u8 {
-    8
-}
 
 pub fn default_pro_tier_profile() -> TierProfile {
-    TierProfile {
-        feature_bus_dim: 192,
-        channels: 32,
-        tiles: 4,
-        oversample_factor: 2,
-        early_fir_taps: 96,
-        er_sparse_taps: 24,
-        kautz_modes: 24,
-        tank_lines: 12,
-        head_svd_rank: 8,
-        loudness_lufs: -20.5,
-        output_trim_db: 0.0,
-        arena_end_byte_offset: crate::container::ARENA_OFFSET_PRO_END,
-        prefix_crc32c: 0,
-        fidelity_profile: None,
-    }
+    TierProfile::reference_for_tier(crate::Tier::Pro)
 }
 
 /// Slimmable tier profiles (`lite`, `full`, `pro`, `ultra`).
@@ -207,76 +187,203 @@ pub struct SlimmableTiersConfig {
     pub ultra: TierProfile,
 }
 
-/// Metadata and prefix checksum for an individual slimmable tier.
+impl SlimmableTiersConfig {
+    /// Constructs the canonical compile-time derived `SONA v5.0` four-tier profile map.
+    #[inline]
+    #[must_use]
+    pub const fn reference_v5() -> Self {
+        Self {
+            lite: TierProfile::reference_for_tier(crate::Tier::Lite),
+            full: TierProfile::reference_for_tier(crate::Tier::Full),
+            pro: TierProfile::reference_for_tier(crate::Tier::Pro),
+            ultra: TierProfile::reference_for_tier(crate::Tier::Ultra),
+        }
+    }
+}
+
+/// Metadata, topological capacity, and prefix checksum for an individual slimmable `SONA v5.0` tier
+/// (`ref[container.dnam.jcs-header-schema]`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct TierProfile {
-    /// Dimension of the shared physical feature bus ($D_{\text{feat}} \in \{64, 128, 192, 256\}$).
-    #[serde(default)]
-    pub feature_bus_dim: u16,
-    /// Active `SONA` core stereo lanes ($C \in \{8, 16, 32, 64\}$ across `[1, 2, 4, 8]` strips).
-    pub channels: u8,
-    /// Cumulative active `SONA` atomic strips (`1 | 2 | 4 | 8`).
-    #[serde(default)]
-    pub tiles: u8,
-    /// Core oversampling factor (`2` base Live, `4` Master core).
+    /// Cumulative active `SONA v5.0` seven-atom strips (`1 | 2 | 4 | 8`).
+    pub strips: u8,
+    /// Active core stereo lanes (`8 | 16 | 32 | 64`, `8 * strips`).
+    pub stereo_lanes: u8,
+    /// Cumulative convex `VarPro` / `STAT` column count (`30 | 58 | 114 | 226`, `28 * strips + 2`).
+    pub varpro_cols: u16,
+    /// Core oversampling factor (`2` Live `HB31_LIVE`, `4` Master `HB63+23`).
     #[serde(default = "default_oversample_factor")]
     pub oversample_factor: u8,
-    /// Active `ModalConvolver` direct SIMD early-reflection FIR taps ($M_{\text{early}} \in \{32, 48, 96, 128\}$).
-    #[serde(default)]
-    pub early_fir_taps: u8,
-    /// Active `ErSparseBank` sparse MIMO early-reflection taps (`8 | 16 | 24 | 32`).
-    #[serde(default = "default_tier_er_sparse_taps")]
-    pub er_sparse_taps: u8,
-    /// Active `ModalConvolver` `L_modal` biquad pole pairs ($M_{\text{modal}} \in \{8, 16, 24, 32\}$).
-    #[serde(default)]
-    pub kautz_modes: u8,
-    /// Active `Transport` delay lines ($M \in \{4, 8, 12, 16\}$).
-    pub tank_lines: u8,
-    /// Latent readout head rank ($D_h = 8$).
-    #[serde(default = "default_head_svd_rank")]
-    pub head_svd_rank: u8,
+    /// Total coupled `TPT-SVF` biquads per channel across `L_0..L_5` (`24 | 48 | 96 | 192`).
+    pub coupled_biquads_per_ch: u8,
+    /// Cumulative continuous-lag damped `1x` `T` reflection taps (`16 | 32 | 48 | 64`).
+    pub t_reflection_taps: u8,
+    /// Active unified `1x` `Op-T` transport delay lines (`4..=16`).
+    pub transport_lines: u8,
     /// Integrated loudness in LUFS (`-20.5` target).
     #[serde(default = "default_input_ref_dbfs")]
     pub loudness_lufs: f32,
     /// Linear output loudness trim in dB (`0.0` default).
     #[serde(default)]
     pub output_trim_db: f32,
-    /// End byte offset of this tier's cumulative prefix relative to `arena_offset_start`.
+    /// End byte offset of this tier's cumulative prefix relative to `tier_start`.
     pub arena_end_byte_offset: u32,
-    /// Castagnoli `CRC32C` over `arena[0 .. arena_end_byte_offset]`.
+    /// Castagnoli `CRC-32C` over `arena[0 .. arena_end_byte_offset]`.
     pub prefix_crc32c: u32,
     /// Optional non-blocking `8-Domain UATT` perceptual fidelity telemetry (`schema_version = 1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fidelity_profile: Option<TierFidelityProfile>,
 }
 
+const _: () = {
+    let lite = TierProfile::reference_for_tier(crate::Tier::Lite);
+    let full = TierProfile::reference_for_tier(crate::Tier::Full);
+    let pro = TierProfile::reference_for_tier(crate::Tier::Pro);
+    let ultra = TierProfile::reference_for_tier(crate::Tier::Ultra);
+    assert!(lite.strips == 1 && full.strips == 2 && pro.strips == 4 && ultra.strips == 8);
+    assert!(
+        lite.stereo_lanes == 8
+            && full.stereo_lanes == 16
+            && pro.stereo_lanes == 32
+            && ultra.stereo_lanes == 64
+    );
+    assert!(
+        lite.varpro_cols == 30
+            && full.varpro_cols == 58
+            && pro.varpro_cols == 114
+            && ultra.varpro_cols == 226
+    );
+    assert!(
+        lite.coupled_biquads_per_ch == 24
+            && full.coupled_biquads_per_ch == 48
+            && pro.coupled_biquads_per_ch == 96
+            && ultra.coupled_biquads_per_ch == 192
+    );
+    assert!(
+        lite.t_reflection_taps == 16
+            && full.t_reflection_taps == 32
+            && pro.t_reflection_taps == 48
+            && ultra.t_reflection_taps == 64
+    );
+    assert!(
+        lite.transport_lines == 4
+            && full.transport_lines == 8
+            && pro.transport_lines == 12
+            && ultra.transport_lines == 16
+    );
+    assert!(
+        lite.arena_end_byte_offset == 15_552
+            && full.arena_end_byte_offset == 18_624
+            && pro.arena_end_byte_offset == 24_320
+            && ultra.arena_end_byte_offset == 35_264
+    );
+};
+
 impl TierProfile {
-    /// Early reflection taps accessor (`early_fir_taps`).
+    /// Constructs the canonical compile-time derived `SONA v5.0` [`TierProfile`] for `tier`
+    /// (`ref[container.dnam.jcs-header-schema]`, `ref[repo.code.constant-eval-and-derivations]`).
     #[inline]
-    pub const fn early_taps(&self) -> u8 {
-        self.early_fir_taps
+    #[must_use]
+    pub const fn reference_for_tier(tier: crate::Tier) -> Self {
+        let spec = tier.v5_spec();
+        Self {
+            strips: spec.strips as u8,
+            stereo_lanes: spec.stereo_lanes() as u8,
+            varpro_cols: tier.varpro_columns() as u16,
+            oversample_factor: default_oversample_factor(),
+            coupled_biquads_per_ch: tier.coupled_biquads_per_ch() as u8,
+            t_reflection_taps: spec.t_reflection_taps as u8,
+            transport_lines: (spec.t_mod_quads * dnam_kernels::SONA_V5_LANES_PER_CHANNEL) as u8,
+            loudness_lufs: default_input_ref_dbfs(),
+            output_trim_db: 0.0,
+            arena_end_byte_offset: tier.expected_arena_bytes() as u32,
+            prefix_crc32c: 0,
+            fidelity_profile: None,
+        }
     }
 
-    /// Tank delay lines accessor (`tank_lines`).
+    /// Validates all topological, oversampling, and loudness invariants for a `SONA v5.0` tier.
+    pub fn validate(&self) -> Result<(), DnamError> {
+        if !matches!(self.strips, 1 | 2 | 4 | 8) {
+            return Err(DnamError::SchemaValidationError(
+                "TierProfile.strips must be 1, 2, 4, or 8".to_string(),
+            ));
+        }
+        if self.stereo_lanes != self.strips * (dnam_kernels::SONA_V5_STEREO_LANES_PER_STRIP as u8) {
+            return Err(DnamError::SchemaValidationError(
+                "TierProfile.stereo_lanes must equal 8 * strips (8, 16, 32, or 64)".to_string(),
+            ));
+        }
+        let expected_varpro = u16::from(self.strips)
+            * (dnam_kernels::SONA_V5_FEATURES_PER_STRIP as u16)
+            + (dnam_kernels::SONA_V5_DRY_COLUMNS as u16);
+        if self.varpro_cols != expected_varpro {
+            return Err(DnamError::SchemaValidationError(
+                "TierProfile.varpro_cols must equal 28 * strips + 2 (30, 58, 114, or 226)"
+                    .to_string(),
+            ));
+        }
+        if !matches!(self.oversample_factor, 2 | 4) {
+            return Err(DnamError::SchemaValidationError(
+                "TierProfile.oversample_factor must be 2 or 4".to_string(),
+            ));
+        }
+        let biquads_per_strip =
+            (dnam_kernels::SONA_V5_STAGES_L * dnam_kernels::SONA_V5_LANES_PER_CHANNEL) as u8;
+        if self.coupled_biquads_per_ch != self.strips * biquads_per_strip {
+            return Err(DnamError::SchemaValidationError(
+                "TierProfile.coupled_biquads_per_ch must equal 24 * strips (24, 48, 96, or 192)"
+                    .to_string(),
+            ));
+        }
+        if !matches!(self.t_reflection_taps, 16 | 32 | 48 | 64) {
+            return Err(DnamError::SchemaValidationError(
+                "TierProfile.t_reflection_taps must be 16, 32, 48, or 64".to_string(),
+            ));
+        }
+        if !(4..=16).contains(&self.transport_lines) {
+            return Err(DnamError::SchemaValidationError(
+                "TierProfile.transport_lines must be in 4..=16".to_string(),
+            ));
+        }
+        if !self.loudness_lufs.is_finite() || !self.output_trim_db.is_finite() {
+            return Err(DnamError::SchemaValidationError(
+                "TierProfile loudness_lufs and output_trim_db must be finite".to_string(),
+            ));
+        }
+        if let Some(ref profile) = self.fidelity_profile {
+            profile.validate()?;
+        }
+        Ok(())
+    }
+
+    /// Continuous-lag `1x` `T` reflection tap count accessor (`t_reflection_taps`).
+    #[inline]
+    pub const fn reflection_taps(&self) -> u8 {
+        self.t_reflection_taps
+    }
+
+    /// Unified `1x` `Op-T` transport delay lines accessor (`transport_lines`).
     #[inline]
     pub const fn fdn_lines(&self) -> u8 {
-        self.tank_lines
+        self.transport_lines
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
+    /// verify[container.dnam.jcs-header-schema]
     #[test]
-    fn test_io_and_tiers_defaults() {
+    fn test_io_and_tiers_defaults_and_validation() {
         assert!(default_true());
         assert_eq!(default_blend_one(), 1.0);
         assert_eq!(default_input_ref_dbfs(), -20.5);
         assert_eq!(default_inputs(), 2);
         assert_eq!(default_output_mode(), "stereo");
-        assert_eq!(default_head_svd_rank(), 8);
 
         let mc = ModelCapabilities::default();
         assert_eq!(mc.blend_mode, BlendMode::None);
@@ -290,17 +397,104 @@ mod tests {
         assert_eq!(io.inputs, 2);
         assert_eq!(io.latency_samples, 0);
 
+        let tiers = SlimmableTiersConfig::reference_v5();
+        for profile in [&tiers.lite, &tiers.full, &tiers.pro, &tiers.ultra] {
+            assert!(profile.validate().is_ok());
+        }
+
         let pro = default_pro_tier_profile();
-        assert_eq!(pro.feature_bus_dim, 192);
-        assert_eq!(pro.channels, 32);
-        assert_eq!(pro.early_fir_taps, 96);
-        assert_eq!(pro.early_taps(), 96);
-        assert_eq!(pro.kautz_modes, 24);
-        assert_eq!(pro.tank_lines, 12);
+        assert_eq!(pro.strips, 4);
+        assert_eq!(pro.stereo_lanes, 32);
+        assert_eq!(pro.varpro_cols, 114);
+        assert_eq!(pro.oversample_factor, 2);
+        assert_eq!(pro.coupled_biquads_per_ch, 96);
+        assert_eq!(pro.t_reflection_taps, 48);
+        assert_eq!(pro.reflection_taps(), 48);
+        assert_eq!(pro.transport_lines, 12);
         assert_eq!(pro.fdn_lines(), 12);
         assert_eq!(
             pro.arena_end_byte_offset,
             crate::container::ARENA_OFFSET_PRO_END
         );
+
+        let mut bad = pro.clone();
+        bad.strips = 3;
+        assert!(bad.validate().is_err());
+
+        let mut bad = pro.clone();
+        bad.stereo_lanes = 16;
+        assert!(bad.validate().is_err());
+
+        let mut bad = pro.clone();
+        bad.varpro_cols = 100;
+        assert!(bad.validate().is_err());
+
+        let mut bad = pro.clone();
+        bad.oversample_factor = 8;
+        assert!(bad.validate().is_err());
+
+        let mut bad = pro.clone();
+        bad.coupled_biquads_per_ch = 48;
+        assert!(bad.validate().is_err());
+
+        let mut bad = pro.clone();
+        bad.t_reflection_taps = 20;
+        assert!(bad.validate().is_err());
+
+        let mut bad = pro.clone();
+        bad.transport_lines = 2;
+        assert!(bad.validate().is_err());
+
+        let mut bad = pro.clone();
+        bad.loudness_lufs = f32::NAN;
+        assert!(bad.validate().is_err());
+
+        // Retired v4 TierProfile JSON keys must fail closed under deny_unknown_fields.
+        for retired_key in [
+            "early_fir_taps",
+            "er_sparse_taps",
+            "kautz_modes",
+            "feature_bus_dim",
+            "tiles",
+            "channels",
+            "tank_lines",
+            "head_svd_rank",
+        ] {
+            let mut val = serde_json::to_value(&pro).unwrap();
+            val[retired_key] = serde_json::json!(8);
+            assert!(
+                serde_json::from_value::<TierProfile>(val).is_err(),
+                "retired key `{retired_key}` must fail closed"
+            );
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn prop_tier_profile_json_roundtrip(
+            tier_idx in 0u8..=3u8,
+            use_master_os in any::<bool>(),
+            transport_lines in 4u8..=16u8,
+            trim_db in -24.0f32..=24.0f32,
+            crc in any::<u32>(),
+        ) {
+            let mut profile = TierProfile::reference_for_tier(crate::Tier::from_u8(tier_idx));
+            profile.oversample_factor = if use_master_os { 4 } else { 2 };
+            profile.transport_lines = transport_lines;
+            profile.output_trim_db = trim_db;
+            profile.prefix_crc32c = crc;
+            prop_assert!(profile.validate().is_ok());
+
+            let raw = serde_json::to_string(&profile).unwrap();
+            let decoded: TierProfile = serde_json::from_str(&raw).unwrap();
+            prop_assert_eq!(decoded.strips, profile.strips);
+            prop_assert_eq!(decoded.stereo_lanes, profile.stereo_lanes);
+            prop_assert_eq!(decoded.varpro_cols, profile.varpro_cols);
+            prop_assert_eq!(decoded.oversample_factor, profile.oversample_factor);
+            prop_assert_eq!(decoded.coupled_biquads_per_ch, profile.coupled_biquads_per_ch);
+            prop_assert_eq!(decoded.t_reflection_taps, profile.t_reflection_taps);
+            prop_assert_eq!(decoded.transport_lines, profile.transport_lines);
+            prop_assert_eq!(decoded.prefix_crc32c, profile.prefix_crc32c);
+        }
     }
 }

@@ -334,7 +334,6 @@ mod tests {
         hdr.io_config.tail_time_ms = 120.0;
         hdr.io_config.capabilities.default_blend = 1.0;
         hdr.io_config.leveling.auto_unity_enabled = false;
-        hdr.linear_readout.ro_pole_48k = 0.99;
 
         let mut a0 = DnamBinBuildInput::default_arena0_lite();
         a0.meta_and_pooled_pq.cell_desc.tier_flags = U16::new(0x000F);

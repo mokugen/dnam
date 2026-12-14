@@ -10,19 +10,19 @@ pub const fn default_envelopes() -> u8 {
     4
 }
 pub const fn default_lfos() -> u8 {
-    2
-}
-pub const fn default_fm_rank() -> u8 {
     4
 }
-pub const fn default_gra_hidden_dim() -> u8 {
+pub const fn default_fm_rank() -> u8 {
     8
+}
+pub const fn default_gra_hidden_dim() -> u8 {
+    16
 }
 pub const fn default_entmax_prototypes() -> u8 {
-    8
+    16
 }
 pub const fn default_modulation_bus_dim() -> u8 {
-    32
+    16
 }
 pub const fn default_k_ctrl_44k1_48k() -> u8 {
     16
@@ -34,32 +34,32 @@ pub const fn default_trust_radius() -> f32 {
     2.5
 }
 
-/// Control-Bus configuration (`control_bus`).
+/// Unified Arena 0 Control-Bus (`GRA`) configuration (`control_bus`, `ref[container.dnam.cp1-profile]`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ControlBusConfig {
-    /// Number of envelope follower bands (`4`: Low, Mid, High, Aux Key).
+    /// Number of `D_0` envelope follower lanes (`4`).
     #[serde(default = "default_envelopes")]
     pub envelopes: u8,
-    /// Number of LFO oscillators (`2`).
+    /// Number of `Q0.192` skewed LFO oscillators (`4`).
     #[serde(default = "default_lfos")]
     pub lfo_oscillators: u8,
-    /// Factorization Machine (FM) interaction rank ($R = 4$).
+    /// Rational Padé-`[1/1]` / interaction rank ($R = 8$).
     #[serde(default = "default_fm_rank")]
     pub fm_interaction_rank: u8,
-    /// `GRA` hidden SwiGLU dimension ($8 \mid 16$).
+    /// `GRA` hidden SwiGLU dimension ($H = 16$).
     #[serde(default = "default_gra_hidden_dim")]
     pub gra_hidden_dim: u8,
-    /// Sparse `1.5`-Entmax prototype count ($8 \mid 16$).
+    /// Sparse `1.5`-Entmax prototype count ($M = 16$).
     #[serde(default = "default_entmax_prototypes")]
     pub entmax_prototypes: u8,
-    /// Dimension of the unified modulation bus ($D = 32$).
+    /// Dimension of the unified Arena 0 control latent basis ($D = 16$).
     #[serde(default = "default_modulation_bus_dim")]
     pub modulation_bus_dim: u8,
     /// Base control decimation stride at `44.1`/`48 kHz` (`16` samples = `3 kHz`).
     #[serde(default = "default_k_ctrl_44k1_48k")]
     pub k_ctrl_44k1_48k: u8,
-    /// Crossbar/head micro-ramp length (`4` control frames).
+    /// Crossbar/head micro-ramp length (`4` host frames).
     #[serde(default = "default_micro_ramp_frames")]
     pub micro_ramp_frames: u8,
     /// Trust-region soft-clip radius $M_h$ (`ref[dsp.ctrl.op-n.trust-clip]`, default `2.5`).
@@ -79,76 +79,6 @@ impl Default for ControlBusConfig {
             k_ctrl_44k1_48k: default_k_ctrl_44k1_48k(),
             micro_ramp_frames: default_micro_ramp_frames(),
             head_trust_region_radius: default_trust_radius(),
-        }
-    }
-}
-
-pub const fn default_fir_taps() -> u8 {
-    32
-}
-pub const fn default_er_sparse_taps() -> u8 {
-    8
-}
-pub const fn default_voicing_morph_bases() -> u8 {
-    2
-}
-pub const fn default_kautz_modals() -> u8 {
-    8
-}
-pub const fn default_per_bank_kautz_onset() -> bool {
-    true
-}
-
-/// Early FIR + Orthonormal Kautz Modal Bank convolver configuration (`modal_convolver`).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct ModalConvolverConfig {
-    /// Number of direct early FIR taps per channel (`32, 48, 96, 128`).
-    #[serde(default = "default_fir_taps")]
-    pub fir_taps: u8,
-    /// Number of sparse MIMO early-reflection taps (`8 | 16`).
-    #[serde(default = "default_er_sparse_taps")]
-    pub er_sparse_taps: u8,
-    /// Number of `fp16` FIR voicing morph basis vectors (`2`).
-    #[serde(default = "default_voicing_morph_bases")]
-    pub voicing_morph_bases: u8,
-    /// Number of shared Kautz modal pole pairs (`8, 12, 24, 32`).
-    #[serde(default = "default_kautz_modals")]
-    pub kautz_modals: u8,
-    /// Whether each Kautz bank carries an explicit `onset_delay_samp` offset (`true`).
-    #[serde(default = "default_per_bank_kautz_onset")]
-    pub per_bank_kautz_onset: bool,
-}
-
-impl Default for ModalConvolverConfig {
-    fn default() -> Self {
-        Self {
-            fir_taps: default_fir_taps(),
-            er_sparse_taps: default_er_sparse_taps(),
-            voicing_morph_bases: default_voicing_morph_bases(),
-            kautz_modals: default_kautz_modals(),
-            per_bank_kautz_onset: default_per_bank_kautz_onset(),
-        }
-    }
-}
-
-pub const fn default_ro_pole_48k() -> f32 {
-    0.0
-}
-
-/// Learned 48 kHz linear readout leak pole configuration (`linear_readout`).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct LinearReadoutConfig {
-    /// Learned 48 kHz readout leak pole clamped to `[0.0, dnam_kernels::MAX_PARALRU_R_F32]` (`0.0` disables `hp_lp`).
-    #[serde(default = "default_ro_pole_48k")]
-    pub ro_pole_48k: f32,
-}
-
-impl Default for LinearReadoutConfig {
-    fn default() -> Self {
-        Self {
-            ro_pole_48k: default_ro_pole_48k(),
         }
     }
 }
@@ -263,26 +193,19 @@ impl Default for TransportConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     #[test]
     fn test_subsystem_configs_serde_and_defaults() {
         let bus = ControlBusConfig::default();
         assert_eq!(bus.envelopes, 4);
-        assert_eq!(bus.gra_hidden_dim, 8);
-        assert_eq!(bus.entmax_prototypes, 8);
-        assert_eq!(bus.modulation_bus_dim, 32);
+        assert_eq!(bus.lfo_oscillators, 4);
+        assert_eq!(bus.fm_interaction_rank, 8);
+        assert_eq!(bus.gra_hidden_dim, 16);
+        assert_eq!(bus.entmax_prototypes, 16);
+        assert_eq!(bus.modulation_bus_dim, 16);
         assert_eq!(bus.k_ctrl_44k1_48k, 16);
         assert_eq!(bus.micro_ramp_frames, 4);
-
-        let convolver = ModalConvolverConfig::default();
-        assert_eq!(convolver.fir_taps, 32);
-        assert_eq!(convolver.er_sparse_taps, 8);
-        assert_eq!(convolver.voicing_morph_bases, 2);
-        assert_eq!(convolver.kautz_modals, 8);
-        assert!(convolver.per_bank_kautz_onset);
-
-        let readout = LinearReadoutConfig::default();
-        assert_eq!(readout.ro_pole_48k, 0.0);
 
         let transport = TransportConfig::default();
         assert_eq!(transport.delay_storage, "fp16");
@@ -293,8 +216,7 @@ mod tests {
         assert_eq!(transport.sigma_sat_ceiling, 4.0);
 
         // Unknown fields fail serde deserialization on all subsystem configs.
-        assert!(serde_json::from_str::<ModalConvolverConfig>(r#"{"shape":"bad"}"#).is_err());
-        assert!(serde_json::from_str::<LinearReadoutConfig>(r#"{"extra":0.5}"#).is_err());
+        assert!(serde_json::from_str::<ControlBusConfig>(r#"{"extra":1}"#).is_err());
         assert!(serde_json::from_str::<TransportConfig>(r#"{"extra":1}"#).is_err());
 
         // Test allpass delays deserializer
@@ -305,5 +227,33 @@ mod tests {
 
         let json_invalid = serde_json::json!([1, 2, 3]);
         assert!(deserialize_allpass_delays(json_invalid).is_err());
+    }
+
+    proptest! {
+        #[test]
+        fn prop_control_bus_and_transport_json_roundtrip(
+            envelopes in 1u8..=8u8,
+            lfos in 1u8..=8u8,
+            quad0_frames in 64u16..=512u16,
+            xfade in 16u16..=512u16,
+        ) {
+            let bus = ControlBusConfig {
+                envelopes,
+                lfo_oscillators: lfos,
+                ..ControlBusConfig::default()
+            };
+            let bus_json = serde_json::to_string(&bus).unwrap();
+            let bus_rt: ControlBusConfig = serde_json::from_str(&bus_json).unwrap();
+            prop_assert_eq!(bus_rt, bus);
+
+            let tr = TransportConfig {
+                inline_quad0_frames: quad0_frames,
+                switch_xfade_samples: xfade,
+                ..TransportConfig::default()
+            };
+            let tr_json = serde_json::to_string(&tr).unwrap();
+            let tr_rt: TransportConfig = serde_json::from_str(&tr_json).unwrap();
+            prop_assert_eq!(tr_rt, tr);
+        }
     }
 }

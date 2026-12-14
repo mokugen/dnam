@@ -20,20 +20,17 @@ pub use unknown_keys::check_no_unknown_header_keys;
 
 pub use super::io_and_tiers::{
     BlendMode, IoConfig, LevelingConfig, LevelingMetric, ModelCapabilities, SlimmableTiersConfig,
-    TierProfile, default_blend_one, default_head_svd_rank, default_input_ref_dbfs, default_inputs,
-    default_output_mode, default_oversample_factor, default_pro_tier_profile,
-    default_tier_er_sparse_taps, default_true,
+    TierProfile, default_blend_one, default_input_ref_dbfs, default_inputs, default_output_mode,
+    default_oversample_factor, default_pro_tier_profile, default_true,
 };
 pub use super::json_wire::TensorSliceEntry;
 pub use super::topology::{
-    ControlBusConfig, LinearReadoutConfig, ModalConvolverConfig, TransportConfig,
-    default_allpass_delays, default_dc_pole, default_delay_storage, default_entmax_prototypes,
-    default_envelopes, default_er_sparse_taps, default_fir_taps, default_fm_rank,
+    ControlBusConfig, TransportConfig, default_allpass_delays, default_dc_pole,
+    default_delay_storage, default_entmax_prototypes, default_envelopes, default_fm_rank,
     default_gra_hidden_dim, default_inline_quad0_frames, default_interp, default_k_ctrl_44k1_48k,
-    default_kautz_modals, default_lfos, default_loop_ceiling, default_micro_ramp_frames,
-    default_modulation_bus_dim, default_per_bank_kautz_onset, default_ramp_rate_max_hz,
-    default_ro_pole_48k, default_sigma_sat_ceiling, default_switch_xfade, default_trust_radius,
-    default_tzf_tap, default_voicing_morph_bases, deserialize_allpass_delays,
+    default_lfos, default_loop_ceiling, default_micro_ramp_frames, default_modulation_bus_dim,
+    default_ramp_rate_max_hz, default_sigma_sat_ceiling, default_switch_xfade,
+    default_trust_radius, default_tzf_tap, deserialize_allpass_delays,
 };
 
 /// Semantic version (`major.minor.patch`) of the `.dnam` container schema.
@@ -170,7 +167,7 @@ const fn default_sample_rate() -> u32 {
     48_000
 }
 
-/// Top-level UTF-8 JSON header in Region 3 of a canonical `v4.0` `.dnam` container.
+/// Top-level UTF-8 JSON header in Region 3 of a canonical `v5.0` `.dnam` container.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct DnamJsonHeader {
@@ -207,12 +204,6 @@ pub struct DnamJsonHeader {
     /// Control-Bus parameter definitions.
     #[serde(default)]
     pub control_bus: ControlBusConfig,
-    /// Early FIR + Orthonormal Kautz Modal Bank convolver configuration (`modal_convolver`).
-    #[serde(default)]
-    pub modal_convolver: ModalConvolverConfig,
-    /// Learned 48 kHz linear readout leak pole configuration (`linear_readout`).
-    #[serde(default)]
-    pub linear_readout: LinearReadoutConfig,
     /// Symmetric coercive `Op-T` Transport configuration (`transport`).
     #[serde(default)]
     pub transport: TransportConfig,
@@ -276,77 +267,10 @@ impl DnamJsonHeader {
             user_metadata: BTreeMap::new(),
             stem_user_metadata: BTreeMap::new(),
             io_config: IoConfig::default(),
-            slimmable_tiers: SlimmableTiersConfig {
-                lite: TierProfile {
-                    feature_bus_dim: 64,
-                    channels: 8,
-                    tiles: 1,
-                    oversample_factor: 2,
-                    early_fir_taps: 32,
-                    er_sparse_taps: 8,
-                    kautz_modes: 8,
-                    tank_lines: 4,
-                    head_svd_rank: 8,
-                    loudness_lufs: -20.5,
-                    output_trim_db: 0.0,
-                    arena_end_byte_offset: crate::container::ARENA_OFFSET_LITE_END,
-                    prefix_crc32c: 0,
-                    fidelity_profile: None,
-                },
-                full: TierProfile {
-                    feature_bus_dim: 128,
-                    channels: 16,
-                    tiles: 2,
-                    oversample_factor: 2,
-                    early_fir_taps: 48,
-                    er_sparse_taps: 16,
-                    kautz_modes: 16,
-                    tank_lines: 8,
-                    head_svd_rank: 8,
-                    loudness_lufs: -20.5,
-                    output_trim_db: 0.0,
-                    arena_end_byte_offset: crate::container::ARENA_OFFSET_FULL_END,
-                    prefix_crc32c: 0,
-                    fidelity_profile: None,
-                },
-                pro: TierProfile {
-                    feature_bus_dim: 192,
-                    channels: 32,
-                    tiles: 4,
-                    oversample_factor: 2,
-                    early_fir_taps: 96,
-                    er_sparse_taps: 24,
-                    kautz_modes: 24,
-                    tank_lines: 12,
-                    head_svd_rank: 8,
-                    loudness_lufs: -20.5,
-                    output_trim_db: 0.0,
-                    arena_end_byte_offset: crate::container::ARENA_OFFSET_PRO_END,
-                    prefix_crc32c: 0,
-                    fidelity_profile: None,
-                },
-                ultra: TierProfile {
-                    feature_bus_dim: 256,
-                    channels: 64,
-                    tiles: 8,
-                    oversample_factor: 2,
-                    early_fir_taps: 128,
-                    er_sparse_taps: 32,
-                    kautz_modes: 32,
-                    tank_lines: 16,
-                    head_svd_rank: 8,
-                    loudness_lufs: -20.5,
-                    output_trim_db: 0.0,
-                    arena_end_byte_offset: crate::container::ARENA_OFFSET_ULTRA_END,
-                    prefix_crc32c: 0,
-                    fidelity_profile: None,
-                },
-            },
+            slimmable_tiers: SlimmableTiersConfig::reference_v5(),
             controls_schema: Vec::new(),
             presets: Vec::new(),
             control_bus: ControlBusConfig::default(),
-            modal_convolver: ModalConvolverConfig::default(),
-            linear_readout: LinearReadoutConfig::default(),
             transport: TransportConfig::default(),
             delay_histories: Vec::new(),
             tensor_directory: BTreeMap::new(),
@@ -386,13 +310,6 @@ impl DnamJsonHeader {
         if self.sample_rate_train_hz != 48_000 {
             return Err(DnamError::InvalidSampleRate(self.sample_rate_train_hz));
         }
-        let ro_pole = self.linear_readout.ro_pole_48k;
-        if !ro_pole.is_finite() || !(0.0..=dnam_kernels::MAX_PARALRU_R_F32).contains(&ro_pole) {
-            return Err(DnamError::SchemaValidationError(alloc::format!(
-                "linear_readout.ro_pole_48k ({ro_pole}) must be finite and in [0.0, {}]",
-                dnam_kernels::MAX_PARALRU_R_F32
-            )));
-        }
         if self.controls_schema.len() > u8::MAX as usize {
             return Err(DnamError::SchemaValidationError(
                 "controls_schema exceeds u8::MAX (255) controls in binary preamble".to_string(),
@@ -408,16 +325,13 @@ impl DnamJsonHeader {
             self.slimmable_tiers.pro.arena_end_byte_offset,
             self.slimmable_tiers.ultra.arena_end_byte_offset,
         ];
-        for profile in [
-            &self.slimmable_tiers.lite.fidelity_profile,
-            &self.slimmable_tiers.full.fidelity_profile,
-            &self.slimmable_tiers.pro.fidelity_profile,
-            &self.slimmable_tiers.ultra.fidelity_profile,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            profile.validate()?;
+        for tier_profile in [
+            &self.slimmable_tiers.lite,
+            &self.slimmable_tiers.full,
+            &self.slimmable_tiers.pro,
+            &self.slimmable_tiers.ultra,
+        ] {
+            tier_profile.validate()?;
         }
         for entry in self.tensor_directory.values() {
             if entry.arena > 3 {
@@ -572,13 +486,38 @@ mod tests {
             },
             "io_config": {},
             "control_bus": {},
-            "modal_convolver": {},
-            "linear_readout": {},
             "transport": {},
             "slimmable_tiers": {
-                "lite": { "channels": 16, "tank_lines": 4, "arena_end_byte_offset": 5440, "prefix_crc32c": 0 },
-                "full": { "channels": 24, "tank_lines": 8, "arena_end_byte_offset": 8896, "prefix_crc32c": 0 },
-                "ultra": { "channels": 40, "tank_lines": 16, "arena_end_byte_offset": 30464, "prefix_crc32c": 0 }
+                "lite": {
+                    "strips": 1,
+                    "stereo_lanes": 8,
+                    "varpro_cols": 30,
+                    "coupled_biquads_per_ch": 24,
+                    "t_reflection_taps": 16,
+                    "transport_lines": 4,
+                    "arena_end_byte_offset": 15552,
+                    "prefix_crc32c": 0
+                },
+                "full": {
+                    "strips": 2,
+                    "stereo_lanes": 16,
+                    "varpro_cols": 58,
+                    "coupled_biquads_per_ch": 48,
+                    "t_reflection_taps": 32,
+                    "transport_lines": 8,
+                    "arena_end_byte_offset": 18624,
+                    "prefix_crc32c": 0
+                },
+                "ultra": {
+                    "strips": 8,
+                    "stereo_lanes": 64,
+                    "varpro_cols": 226,
+                    "coupled_biquads_per_ch": 192,
+                    "t_reflection_taps": 64,
+                    "transport_lines": 16,
+                    "arena_end_byte_offset": 35264,
+                    "prefix_crc32c": 0
+                }
             },
             "controls_schema": [
                 {
@@ -610,23 +549,18 @@ mod tests {
         assert_eq!(h.sample_rate_train_hz, 48_000);
         assert_eq!(h.metadata.input_reference_dbfs, -20.5);
         assert_eq!(h.io_config.inputs, 2);
-        assert_eq!(h.slimmable_tiers.lite.head_svd_rank, 8);
+        assert_eq!(h.slimmable_tiers.lite.strips, 1);
+        assert_eq!(h.slimmable_tiers.lite.varpro_cols, 30);
+        assert_eq!(h.slimmable_tiers.pro.strips, 4);
         assert_eq!(h.slimmable_tiers.pro.arena_end_byte_offset, 24_320);
         assert_eq!(h.control_bus.envelopes, 4);
-        assert_eq!(h.modal_convolver.fir_taps, 32);
-        assert_eq!(h.linear_readout.ro_pole_48k, 0.0);
+        assert_eq!(h.control_bus.modulation_bus_dim, 16);
         assert_eq!(h.transport.dc_blocker_pole, 0.995);
         assert!(h.validate().is_ok());
 
-        h.linear_readout.ro_pole_48k = dnam_kernels::MAX_PARALRU_R_F32;
-        assert!(h.validate().is_ok());
-        h.linear_readout.ro_pole_48k = -0.01;
+        h.slimmable_tiers.lite.strips = 3;
         assert!(h.validate().is_err());
-        h.linear_readout.ro_pole_48k = 1.0;
-        assert!(h.validate().is_err());
-        h.linear_readout.ro_pole_48k = f32::NAN;
-        assert!(h.validate().is_err());
-        h.linear_readout.ro_pole_48k = 0.0;
+        h.slimmable_tiers.lite.strips = 1;
 
         // Legacy v2/v3 or non-"sona" architecture must fail fast with UnsupportedVersion.
         h.version = "2.0.0".to_string();
@@ -778,11 +712,9 @@ mod tests {
         );
         assert!(DnamJsonHeader::validate_and_normalize_json_str(&bad_unknown).is_err());
 
-        // Misplaced optional field ("shape" inside "modal_convolver" or "distribution_policy" at root) must fail
-        let bad_misplaced = minimal_json.replace(
-            "\"modal_convolver\": {}",
-            "\"modal_convolver\": {\"shape\": \"bad\"}",
-        );
+        // Misplaced optional field ("shape" inside "transport" or "distribution_policy" at root) must fail
+        let bad_misplaced =
+            minimal_json.replace("\"transport\": {}", "\"transport\": {\"shape\": \"bad\"}");
         assert!(DnamJsonHeader::validate_and_normalize_json_str(&bad_misplaced).is_err());
         let bad_root_opt = minimal_json.replace(
             "\"metadata\": {",
@@ -790,13 +722,26 @@ mod tests {
         );
         assert!(DnamJsonHeader::validate_and_normalize_json_str(&bad_root_opt).is_err());
 
-        // Legacy fields evicted from the canonical v4.0 SONA schema must fail closed.
+        // Legacy fields evicted from the canonical v5.0 SONA schema must fail closed.
         for legacy_patch in [
             ("\"metadata\": {", "\"io_router\": {}, \"metadata\": {"),
             (
                 "\"metadata\": {",
                 "\"sub_crossover_hz\": 200.0, \"metadata\": {",
             ),
+            (
+                "\"metadata\": {",
+                "\"modal_convolver\": {}, \"metadata\": {",
+            ),
+            ("\"metadata\": {", "\"linear_readout\": {}, \"metadata\": {"),
+            ("\"strips\": 1,", "\"strips\": 1, \"early_fir_taps\": 32,"),
+            ("\"strips\": 1,", "\"strips\": 1, \"er_sparse_taps\": 8,"),
+            ("\"strips\": 1,", "\"strips\": 1, \"kautz_modes\": 8,"),
+            ("\"strips\": 1,", "\"strips\": 1, \"feature_bus_dim\": 64,"),
+            ("\"strips\": 1,", "\"strips\": 1, \"tiles\": 1,"),
+            ("\"strips\": 1,", "\"strips\": 1, \"channels\": 8,"),
+            ("\"strips\": 1,", "\"strips\": 1, \"tank_lines\": 4,"),
+            ("\"strips\": 1,", "\"strips\": 1, \"head_svd_rank\": 8,"),
             (
                 "\"io_config\": {}",
                 "\"io_config\": {\"capabilities\": {\"supports_freeze\": true}}",

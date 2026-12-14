@@ -23,6 +23,15 @@ const REJECTED_LEGACY_KEYS: &[&str] = &[
     "freeze_mutes_dry",
     "freeze_latch",
     "lfo_harmonics",
+    "modal_convolver",
+    "linear_readout",
+    "ro_pole_48k",
+    "early_fir_taps",
+    "er_sparse_taps",
+    "kautz_modes",
+    "feature_bus_dim",
+    "tank_lines",
+    "head_svd_rank",
 ];
 
 fn is_skipped_optional_field(parent_key: Option<&str>, key: &str, v_in: &Value) -> bool {
@@ -77,7 +86,7 @@ pub fn check_no_unknown_header_keys(
             for (k, v_in) in in_map {
                 if REJECTED_LEGACY_KEYS.contains(&k.as_str()) {
                     return Err(DnamError::SchemaValidationError(alloc::format!(
-                        "Legacy v3 schema field '{k}' is rejected"
+                        "Retired schema field '{k}' is rejected"
                     )));
                 }
                 if let Some(v_norm) = norm_map.get(k) {

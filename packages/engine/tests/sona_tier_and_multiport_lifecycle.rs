@@ -726,6 +726,8 @@ fn test_reload_containment_and_legacy_json_rejection() {
         "freeze_mutes_dry",
         "sub_crossover_hz",
         "validation_esr_db",
+        "modal_convolver",
+        "linear_readout",
     ] {
         let mut with_legacy = base_json.clone();
         with_legacy[legacy_key] = serde_json::json!({});
@@ -735,13 +737,25 @@ fn test_reload_containment_and_legacy_json_rejection() {
             "legacy key `{legacy_key}` must fail closed"
         );
     }
-    let mut with_tier_esr = base_json.clone();
-    with_tier_esr["slimmable_tiers"]["lite"]["validation_esr_db"] = serde_json::json!(-40.0);
-    let tier_esr_raw = serde_json::to_vec(&with_tier_esr).unwrap();
-    assert!(
-        DnamJsonHeader::from_json_slice(&tier_esr_raw).is_err(),
-        "retired TierProfile.validation_esr_db must fail closed"
-    );
+    for retired_tier_key in [
+        "validation_esr_db",
+        "early_fir_taps",
+        "er_sparse_taps",
+        "kautz_modes",
+        "feature_bus_dim",
+        "tiles",
+        "channels",
+        "tank_lines",
+        "head_svd_rank",
+    ] {
+        let mut with_retired_tier = base_json.clone();
+        with_retired_tier["slimmable_tiers"]["lite"][retired_tier_key] = serde_json::json!(8);
+        let tier_raw = serde_json::to_vec(&with_retired_tier).unwrap();
+        assert!(
+            DnamJsonHeader::from_json_slice(&tier_raw).is_err(),
+            "retired TierProfile.{retired_tier_key} must fail closed"
+        );
+    }
     base_json["io_config"]["capabilities"]["supports_freeze"] = serde_json::json!(true);
     let cap_raw = serde_json::to_vec(&base_json).unwrap();
     assert!(DnamJsonHeader::from_json_slice(&cap_raw).is_err());

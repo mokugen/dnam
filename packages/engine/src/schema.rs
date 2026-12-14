@@ -32,9 +32,8 @@ pub use fidelity::{
 };
 pub use header::{
     BlendMode, ControlBusConfig, DelayHistoryEntry, DnamJsonHeader, IoConfig, LevelingConfig,
-    LevelingMetric, LinearReadoutConfig, ModalConvolverConfig, ModelCapabilities, ModelMetadata,
-    SchemaVersion, SlimmableTiersConfig, TensorSliceEntry, TierProfile, TransportConfig,
-    check_no_unknown_header_keys,
+    LevelingMetric, ModelCapabilities, ModelMetadata, SchemaVersion, SlimmableTiersConfig,
+    TensorSliceEntry, TierProfile, TransportConfig, check_no_unknown_header_keys,
 };
 pub use signatures::{
     AuthorizedDevice, CreatorSignature, DatasetProvenance, DistributionPolicy,

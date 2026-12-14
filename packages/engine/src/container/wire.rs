@@ -1,6 +1,6 @@
-//! Canonical v4.0 (`"sona"`) `.dnam` (`b"DNAM"`) Hybrid Binary Container Wire Framing,
+//! Canonical v5.0 (`"sona"`) `.dnam` (`b"DNAM"`) Hybrid Binary Container Wire Framing,
 //! RFC 8785 JCS Header Projection, `DMU1`/`DMUE` Mutable Suffix, `CP1` Control Projections,
-//! `ModalConvolver` Slices, Structured Conditional Selectors, and Delay History Declarations.
+//! Structured Conditional Selectors, and Delay History Declarations.
 //!
 //! Implements:
 //! - `ref[container.dnam.formats]`, `ref[container.dnam.wire-framing]`,

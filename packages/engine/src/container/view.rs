@@ -400,8 +400,8 @@ mod tests {
     use crate::container::validate_v4_open_dnam_layout;
     use crate::provenance::DefaultCryptoProvider;
     use crate::schema::{
-        ControlBusConfig, DatasetProvenance, IoConfig, LinearReadoutConfig, ModalConvolverConfig,
-        ModelMetadata, PresetDef, SlimmableTiersConfig, TierProfile, TransportConfig,
+        ControlBusConfig, DatasetProvenance, IoConfig, ModelMetadata, PresetDef,
+        SlimmableTiersConfig, TransportConfig,
     };
     use alloc::collections::BTreeMap;
     use alloc::vec::Vec;
@@ -410,17 +410,6 @@ mod tests {
     use zerocopy::byteorder::little_endian::U32;
 
     fn make_base_header(name: &str) -> DnamJsonHeader {
-        let mk_tier = |ch: u8, fir: u8, kautz: u8, tank: u8, rank: u8, end_off: u32| TierProfile {
-            feature_bus_dim: (ch as u16) * 4,
-            channels: ch,
-            early_fir_taps: fir,
-            kautz_modes: kautz,
-            tank_lines: tank,
-            head_svd_rank: rank,
-            arena_end_byte_offset: end_off,
-            fidelity_profile: None,
-            ..crate::schema::io_and_tiers::default_pro_tier_profile()
-        };
         DnamJsonHeader {
             version: "5.0.0".to_string(),
             container_kind: "dnam".to_string(),
@@ -440,17 +429,10 @@ mod tests {
             user_metadata: BTreeMap::new(),
             stem_user_metadata: BTreeMap::new(),
             io_config: IoConfig::default(),
-            slimmable_tiers: SlimmableTiersConfig {
-                lite: mk_tier(16, 32, 8, 4, 4, ARENA_OFFSET_LITE_END),
-                full: mk_tier(24, 48, 12, 8, 4, ARENA_OFFSET_FULL_END),
-                pro: mk_tier(32, 96, 24, 12, 4, ARENA_OFFSET_PRO_END),
-                ultra: mk_tier(40, 128, 32, 16, 8, ARENA_OFFSET_ULTRA_END),
-            },
+            slimmable_tiers: SlimmableTiersConfig::reference_v5(),
             controls_schema: Vec::new(),
             presets: Vec::new(),
             control_bus: ControlBusConfig::default(),
-            modal_convolver: ModalConvolverConfig::default(),
-            linear_readout: LinearReadoutConfig::default(),
             transport: TransportConfig::default(),
             delay_histories: Vec::new(),
             tensor_directory: BTreeMap::new(),

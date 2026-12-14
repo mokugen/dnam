@@ -341,7 +341,7 @@ mod spec_tests {
       "presets":[{"name":"old"}],
       "controls_schema":[{"id":"gain","user_metadata":{"tag":"a"},"calibration":{"user_metadata":"signed"}}],
       "stems_registry":[{"stem_id":"a","user_metadata":{"tag":"b"}}],
-      "slimmable_tiers":{"lite":{"channels":4,"prefix_crc32c":12},"future":{"prefix_crc32c":13}}
+      "slimmable_tiers":{"lite":{"strips":1,"prefix_crc32c":12},"future":{"prefix_crc32c":13}}
     }"#;
         let orig_val = parse_strict_json_object_bytes(fixture).unwrap();
         let proj_orig = project_immutable_header_value(&orig_val).unwrap();
@@ -355,7 +355,7 @@ mod spec_tests {
       "presets":[{"name":"new"}],
       "controls_schema":[{"id":"gain","user_metadata":{"tag":"b"},"calibration":{"user_metadata":"signed"}}],
       "stems_registry":[{"stem_id":"a","user_metadata":{"tag":"c"}}],
-      "slimmable_tiers":{"lite":{"channels":4,"prefix_crc32c":99},"future":{"prefix_crc32c":13}}
+      "slimmable_tiers":{"lite":{"strips":1,"prefix_crc32c":99},"future":{"prefix_crc32c":13}}
     }"#;
         let mod_val = parse_strict_json_object_bytes(modified).unwrap();
         let proj_mod = project_immutable_header_value(&mod_val).unwrap();

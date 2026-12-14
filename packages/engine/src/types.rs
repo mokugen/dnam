@@ -153,6 +153,21 @@ mod tests {
         assert_eq!(Tier::Pro.v5_spec().strips, 4);
         assert_eq!(Tier::Ultra.v5_spec().strips, 8);
 
+        assert_eq!(Tier::Lite.varpro_columns(), 30);
+        assert_eq!(Tier::Full.varpro_columns(), 58);
+        assert_eq!(Tier::Pro.varpro_columns(), 114);
+        assert_eq!(Tier::Ultra.varpro_columns(), 226);
+
+        assert_eq!(Tier::Lite.coupled_biquads_per_ch(), 24);
+        assert_eq!(Tier::Full.coupled_biquads_per_ch(), 48);
+        assert_eq!(Tier::Pro.coupled_biquads_per_ch(), 96);
+        assert_eq!(Tier::Ultra.coupled_biquads_per_ch(), 192);
+
+        assert_eq!(Tier::Lite.v5_spec().t_reflection_taps, 16);
+        assert_eq!(Tier::Full.v5_spec().t_reflection_taps, 32);
+        assert_eq!(Tier::Pro.v5_spec().t_reflection_taps, 48);
+        assert_eq!(Tier::Ultra.v5_spec().t_reflection_taps, 64);
+
         assert_eq!(Tier::Lite.tank_groups(), 1);
         assert_eq!(Tier::Full.tank_groups(), 2);
         assert_eq!(Tier::Pro.tank_groups(), 3);
