@@ -153,7 +153,7 @@ pub struct DnprProgressWire {
     pub model_wave_i8: [i8; 64],
     /// 32-band `1/3`-octave spectral error quantized at `0.05 dB` (`Q20`) steps into `[-127, 127]`.
     pub ltas_error_q20_i8: [i8; 32],
-    /// Up to 16 shared Kautz poles `[r_u8, f_u8]` across `0.5..=1.0` radius and log `20..20k Hz`.
+    /// Up to 16 top-ranked strip modal poles `[r_u8, f_u8]` across `0.5..=1.0` radius and log `20..20k Hz`.
     pub kautz_poles_q8: [[u8; 2]; 16],
 }
 
@@ -286,7 +286,7 @@ pub struct ProgressMetrics {
     pub model_wave_i8: [i8; 64],
     /// Signed 32-band `1/3`-octave spectral error quantized in `0.05 dB` steps (`[-127, 127]`).
     pub ltas_error_q20_i8: [i8; 32],
-    /// Up to 16 shared Kautz poles encoded as `[r_u8, f_u8]`.
+    /// Up to 16 top-ranked strip modal poles encoded as `[r_u8, f_u8]`.
     pub kautz_poles_q8: [[u8; 2]; 16],
 }
 

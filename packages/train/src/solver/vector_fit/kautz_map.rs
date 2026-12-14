@@ -13,7 +13,7 @@ use crate::linalg::cholesky::solve_uplo_u_cholesky_2ch;
 use crate::solver::model::{SonaV5StripF64, StripLStageF64, StripMStageF64};
 use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
 
-use super::sk_solver::{L_MODAL_MAX_K, L_MODAL_MIN_K, RelocatedModalPole};
+use super::sk_solver::{POST_MODAL_MAX_K, POST_MODAL_MIN_K, RelocatedModalPole};
 
 mod joint_er;
 mod pole_gn;
@@ -86,7 +86,7 @@ pub(super) fn eval_coupled_l45_modal_basis(
         let g = pole.g.clamp(f64::from(MIN_TPT_G), 64.0);
         let k = pole
             .k
-            .clamp(f64::from(L_MODAL_MIN_K), f64::from(L_MODAL_MAX_K));
+            .clamp(f64::from(POST_MODAL_MIN_K), f64::from(POST_MODAL_MAX_K));
         let g2 = g * g;
         let two_k = 2.0 * k;
         let lane = j & 3;
@@ -151,7 +151,7 @@ pub fn eval_coupled_modal_at_freqs(
                 g,
                 log2_fc_hz: b.log2_fc_hz,
                 k: b.k
-                    .clamp(f64::from(L_MODAL_MIN_K), f64::from(L_MODAL_MAX_K)),
+                    .clamp(f64::from(POST_MODAL_MIN_K), f64::from(POST_MODAL_MAX_K)),
             }
         })
         .collect();
@@ -604,7 +604,7 @@ pub fn project_coupled_modal_into_strip_l45(
     for l in 0..4 {
         let k4 = padded[l]
             .k
-            .clamp(f64::from(L_MODAL_MIN_K), f64::from(L_MODAL_MAX_K));
+            .clamp(f64::from(POST_MODAL_MIN_K), f64::from(POST_MODAL_MAX_K));
         l4.log2_fc_hz[l] = padded[l].log2_fc_hz;
         l4.k[l] = k4;
         l4.c_u[l] = 1.0;
@@ -613,7 +613,7 @@ pub fn project_coupled_modal_into_strip_l45(
 
         let k5 = padded[4 + l]
             .k
-            .clamp(f64::from(L_MODAL_MIN_K), f64::from(L_MODAL_MAX_K));
+            .clamp(f64::from(POST_MODAL_MIN_K), f64::from(POST_MODAL_MAX_K));
         l5.log2_fc_hz[l] = padded[4 + l].log2_fc_hz;
         l5.k[l] = k5;
     }

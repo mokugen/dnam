@@ -8,14 +8,15 @@ use core::f64::consts::PI;
 use crate::linalg::cholesky::solve_uplo_u_cholesky;
 use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
 
-/// Minimum admissible TPT-SVF modal damping `k = 1 / Q` (`Q <= 100.0`).
-pub const L_MODAL_MIN_K: f32 = 0.01;
-/// Maximum admissible TPT-SVF modal damping `k = 1 / Q` (`Q >= 0.25`).
-pub const L_MODAL_MAX_K: f32 = 4.0;
+/// Minimum admissible post-clip `L_4` / `L_5` TPT-SVF modal damping `k = 1 / Q` (`Q <= 100.0`).
+pub const POST_MODAL_MIN_K: f32 = 0.01;
+/// Maximum admissible post-clip `L_4` / `L_5` TPT-SVF modal damping `k = 1 / Q` (`Q >= 0.25`).
+pub const POST_MODAL_MAX_K: f32 = 4.0;
 
-const _: () = assert!(L_MODAL_MIN_K > 0.0 && L_MODAL_MIN_K < L_MODAL_MAX_K);
+const _: () = assert!(POST_MODAL_MIN_K > 0.0 && POST_MODAL_MIN_K < POST_MODAL_MAX_K);
 
-/// Relocated passive bilinear-domain biquad pole `(log2_fc_hz, k)` ready for `L_modal`.
+/// Relocated passive bilinear-domain biquad pole `(log2_fc_hz, k)` ready for the post-clip
+/// `[L_4 -> M_4 -> L_5]` strip biquads.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RelocatedModalPole {
     /// Warped natural frequency $g = \tan(\pi f_c / f_s) = \sqrt{\alpha^2 + \beta^2}$.
@@ -38,7 +39,7 @@ impl SPlanePair {
         let g = (PI * fc_hz.clamp(20.0, 0.47 * sample_rate_hz) / sample_rate_hz)
             .tan()
             .clamp(1.0e-4, 32.0);
-        let k_c = k.clamp(f64::from(L_MODAL_MIN_K), 1.98);
+        let k_c = k.clamp(f64::from(POST_MODAL_MIN_K), 1.98);
         let alpha = (0.5 * k_c * g).max(1.0e-5);
         let beta = (g * (1.0 - 0.25 * k_c * k_c).max(1.0e-4).sqrt()).max(1.0e-5);
         Self { alpha, beta }
@@ -49,7 +50,7 @@ impl SPlanePair {
         let b = self.beta.abs().max(1.0e-5);
         let g = a.hypot(b).clamp(1.0e-4, 48.0);
         let fc = (g.atan() * sample_rate_hz / PI).clamp(20.0, 0.47 * sample_rate_hz);
-        let k = (2.0 * a / g).clamp(f64::from(L_MODAL_MIN_K), f64::from(L_MODAL_MAX_K));
+        let k = (2.0 * a / g).clamp(f64::from(POST_MODAL_MIN_K), f64::from(POST_MODAL_MAX_K));
         RelocatedModalPole {
             g,
             log2_fc_hz: fc.log2(),

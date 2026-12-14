@@ -190,7 +190,7 @@ fn test_unlocked_7atom_reduced_manifold_and_envelope_varpro_central_fd_below_1e6
 
     // Part A: Exhaustive central-FD (< 1e-6) across EVERY packed coordinate of `pack_tier_params`
     // (both stereo and mono, including L_1..L_3 LTV, Krein-Cayley M_0..M_3 + ms_couple, staggered
-    // bidirectional D_0..D_3 10 fields, S_0..S_3, and Node 2 acoustic T_dense + L_modal).
+    // bidirectional D_0..D_3 10 fields, S_0..S_3, and the post-clip L_4 -> M_4 -> L_5 modal tail).
     for is_stereo in [true, false] {
         let model = build_interior_7atom_manifold_model(sr, is_stereo);
         let mask = TierParamMask {

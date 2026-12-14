@@ -22,7 +22,7 @@ use super::super::erb_grid::{
 };
 use super::super::kautz_map::SparseErErbCtx;
 use super::super::sk_solver::{
-    L_MODAL_MAX_K, L_MODAL_MIN_K, RelocatedModalPole, relocate_poles_vector_fitting,
+    POST_MODAL_MAX_K, POST_MODAL_MIN_K, RelocatedModalPole, relocate_poles_vector_fitting,
 };
 use super::{
     deconvolve_er_per_channel, prune_and_sort_er_taps, refine_sparse_er_damping_and_gains,
@@ -66,7 +66,7 @@ fn eval_uncoupled_biquad_basis(
         let fc = 2.0_f64.powf(p.log2_fc_hz).clamp(10.0, 0.48 * sr);
         let g = (PI * fc / sr).tan().clamp(f64::from(MIN_TPT_G), 64.0);
         let k =
-            p.k.clamp(f64::from(L_MODAL_MIN_K), f64::from(L_MODAL_MAX_K));
+            p.k.clamp(f64::from(POST_MODAL_MIN_K), f64::from(POST_MODAL_MAX_K));
         let g2 = g * g;
         for i in 0..n {
             let om = omegas[i];

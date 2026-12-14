@@ -14,7 +14,7 @@ use crate::error::TrainError;
 use crate::linalg::cholesky::solve_uplo_u_cholesky_2ch;
 use crate::solver::eval::{CORE_PDC_LIVE_2X, eval_v5_model_forward};
 use crate::solver::model::{SonaV5ModelF64, SonaV5StripF64, SparseErTapF64};
-use crate::solver::vector_fit::sk_solver::{L_MODAL_MAX_K, L_MODAL_MIN_K};
+use crate::solver::vector_fit::sk_solver::{POST_MODAL_MAX_K, POST_MODAL_MIN_K};
 use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
 
 use super::super::super::wire_snap::{enforce_lower_tier_lock, snap_tier_to_exact_wire};
@@ -72,12 +72,12 @@ pub(super) fn eval_wire_snapped_l45_strip_at_freqs(
     for lane in 0..4 {
         let fc4 = 2.0_f64.powf(l4.log2_fc_hz[lane]).clamp(10.0, 0.48 * sr_c);
         let g4 = (PI * fc4 / sr_c).tan().clamp(f64::from(MIN_TPT_G), 64.0);
-        let k4 = l4.k[lane].clamp(f64::from(L_MODAL_MIN_K), f64::from(L_MODAL_MAX_K));
+        let k4 = l4.k[lane].clamp(f64::from(POST_MODAL_MIN_K), f64::from(POST_MODAL_MAX_K));
         let g4_sq = g4 * g4;
 
         let fc5 = 2.0_f64.powf(l5.log2_fc_hz[lane]).clamp(10.0, 0.48 * sr_c);
         let g5 = (PI * fc5 / sr_c).tan().clamp(f64::from(MIN_TPT_G), 64.0);
-        let k5 = l5.k[lane].clamp(f64::from(L_MODAL_MIN_K), f64::from(L_MODAL_MAX_K));
+        let k5 = l5.k[lane].clamp(f64::from(POST_MODAL_MIN_K), f64::from(POST_MODAL_MAX_K));
         let g5_sq = g5 * g5;
 
         let b4 = strip.post_s3_b_modal[lane].clamp(0.0625, 64.0);

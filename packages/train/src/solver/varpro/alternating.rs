@@ -28,7 +28,7 @@ pub struct VarProConfig {
     pub ridge_rel: f64,
     /// Empirical phase coherence $\gamma_{\text{phase}}^2$ (`> 0.15` enables `36`-ERB whitening).
     pub mean_gamma_phase_sq: f64,
-    /// Number of alternating `[W_ro, G_di] <-> [T_dense, L_modal] <-> T_sparse_ER` rounds (`2` default).
+    /// Number of alternating `[W_ro, G_di] <-> T_reflections` rounds (`2` default).
     pub alternating_rounds: usize,
     /// Apply 2 cyclic Gauss–Seidel conditioning sweeps post-Cholesky (`true` default).
     pub gauss_seidel_polish: bool,
@@ -377,7 +377,7 @@ fn solve_single_channel_uplo_u(
 }
 
 /// Runs alternating closed-form `f64` `uplo='U'` Cholesky `VarPro` updates across:
-/// `[W_ro,t, G_di]` <-> `[T_dense, L_modal]` <-> `T_sparse_ER`
+/// `[W_ro,t, G_di]` <-> unlocked `1x` `T` reflection tap gains
 /// on aligned stereo audio, keeping strictly monotone Zone+ERB weighted fit quality.
 pub fn solve_alternating_monic_varpro(
     model: &mut SonaV5ModelF64,

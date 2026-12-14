@@ -9,7 +9,7 @@ use dnam_kernels::{MAX_LTV_TPT_K_BASE, MIN_TPT_G};
 use crate::linalg::solve_uplo_u_cholesky;
 use crate::solver::model::{MAX_LOG2_FC_HZ, MIN_LOG2_FC_HZ, SonaV5StripF64, StripLStageF64};
 use crate::solver::vector_fit::erb_grid::ErbSpectrum2048;
-use crate::solver::vector_fit::sk_solver::{L_MODAL_MAX_K, relocate_poles_vector_fitting};
+use crate::solver::vector_fit::sk_solver::{POST_MODAL_MAX_K, relocate_poles_vector_fitting};
 
 use super::cdiv_reg;
 
@@ -174,7 +174,7 @@ fn solve_weighted_svf_numerator(
     let fc_hz = 2.0_f64.powf(raw_log2_fc_hz).clamp(25.0, 0.42 * f_s_core);
     let k_val = raw_k.clamp(
         0.15,
-        f64::from(MAX_LTV_TPT_K_BASE).min(f64::from(L_MODAL_MAX_K)),
+        f64::from(MAX_LTV_TPT_K_BASE).min(f64::from(POST_MODAL_MAX_K)),
     );
     let g = (PI * fc_hz / f_s_core).tan().max(f64::from(MIN_TPT_G));
     let g2 = g * g;

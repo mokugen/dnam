@@ -1,5 +1,5 @@
 //! Retained physics-driven `SSM-LFO` (`<= 16 Hz` Quad-LFO + `±64 Hz` shimmer / pitch-ramp),
-//! `< 0.5 ms` CPU `Op-P` sub-octave/carrier probe, and GCC-PHAT -> `T_sparse_ER` tap seeder
+//! `< 0.5 ms` CPU `Op-P` sub-octave/carrier probe, and GCC-PHAT -> `1x` `T` reflection tap seeder
 //! (`ref[train.pipeline.physics-probe]`, `ADR-0030`).
 
 use core::f64::consts::TAU;
@@ -220,7 +220,7 @@ pub fn run_cpu_op_p_probe(dry_l: &[f64], target_l: &[f64], sample_rate_hz: f64) 
     }
 }
 
-/// Seeds up to `32` `T_sparse_ER` taps directly from `524,288`-pt GCC-PHAT delay peaks.
+/// Seeds up to `32` `1x` `T` reflection taps directly from `524,288`-pt GCC-PHAT delay peaks.
 #[must_use]
 pub fn seed_sparse_er_from_gcc_phat(
     in_l: &[f64],

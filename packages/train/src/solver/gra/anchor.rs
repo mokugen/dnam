@@ -755,14 +755,14 @@ mod tests {
         seed_strip_ctrl_modulation_basis(&mut unprojected);
         assert_eq!(unprojected.w_ro_head[0][0][0], 0.25);
 
-        let mut high_gain_node2 = SonaV5StripF64::identity();
-        high_gain_node2.w_ro_lr[0][1] = -0.044;
-        high_gain_node2.w_ro_lr[1][1] = -0.044;
-        seed_strip_ctrl_modulation_basis(&mut high_gain_node2);
+        let mut high_gain_strip = SonaV5StripF64::identity();
+        high_gain_strip.w_ro_lr[0][1] = -0.044;
+        high_gain_strip.w_ro_lr[1][1] = -0.044;
+        seed_strip_ctrl_modulation_basis(&mut high_gain_strip);
         assert!(
-            (high_gain_node2.w_ro_head[0][0][0] - 0.066).abs() < 1.0e-12,
+            (high_gain_strip.w_ro_head[0][0][0] - 0.066).abs() < 1.0e-12,
             "expected gauge-covariant head seed 0.066, got {}",
-            high_gain_node2.w_ro_head[0][0][0]
+            high_gain_strip.w_ro_head[0][0][0]
         );
 
         let mut moderate_strip = SonaV5StripF64::identity();

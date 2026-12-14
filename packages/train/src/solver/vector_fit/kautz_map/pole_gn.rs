@@ -10,7 +10,7 @@ use dnam_vm::bin::STRIP_POST_S3_MODAL_BIQUADS;
 
 use crate::error::TrainError;
 use crate::linalg::cholesky::solve_uplo_u_cholesky;
-use crate::solver::vector_fit::sk_solver::{L_MODAL_MAX_K, L_MODAL_MIN_K};
+use crate::solver::vector_fit::sk_solver::{POST_MODAL_MAX_K, POST_MODAL_MIN_K};
 use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
 
 use super::CoupledModalBiquadF64;
@@ -198,8 +198,8 @@ pub(crate) fn refine_coupled_modal_poles_gn(
 
     let min_g = f64::from(MIN_TPT_G);
     let max_g = (PI * 0.47).tan();
-    let min_k = f64::from(L_MODAL_MIN_K);
-    let max_k = f64::from(L_MODAL_MAX_K);
+    let min_k = f64::from(POST_MODAL_MIN_K);
+    let max_k = f64::from(POST_MODAL_MAX_K);
 
     let mut g_vec: Vec<f64> = biquads[..m]
         .iter()

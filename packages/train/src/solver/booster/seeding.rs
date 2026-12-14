@@ -426,7 +426,8 @@ pub(super) fn apply_post_modal_fit_to_model(model: &mut SonaV5ModelF64, fit: &Er
 /// function $H_{\text{core,unity}}(e^{j\omega})$ of a wire-snapped unity-passthrough `Strip 0`
 /// (`HB31_LIVE` + `ADAA1` linear bypass + `DECIM47_LIVE` + `fp16` `W_ro` partition of unity),
 /// smoothly tapering back to $1 + 0j$ across `[20.2, 21.4] kHz` (`[0.421, 0.446] f_s`) so
-/// `Strip 0 -> Node 2` cancels `DECIM47` inverse-sinc passband ripple across `0..20 kHz` without
+/// the `Strip 0` post-clip `[L_4 -> M_4 -> L_5]` warm start cancels `DECIM47` inverse-sinc
+/// passband ripple across `0..20 kHz` without
 /// amplifying the anti-aliasing transition band (`REQ-5.5`, `ADR-0030`).
 pub(super) fn compensate_spec_for_unity_core_response(
     spec: &ErbSpectrum2048,
