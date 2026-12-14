@@ -25,13 +25,13 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Tier {
-    /// `Lite`: `1` atomic strip, `4` tank lines, `15,552 B` (`243` cache lines).
+    /// `Lite`: `1` atomic strip, `16` `1x` `T` reflections, `4` tank lines, `15,552 B` (`243` CL).
     Lite = 0,
-    /// `Full`: `2` atomic strips, `8` tank lines, `18,496 B` (`289` cache lines).
+    /// `Full`: `2` atomic strips, `32` `1x` `T` reflections, `8` tank lines, `18,624 B` (`291` CL).
     Full = 1,
-    /// `Pro`: `4` atomic strips, `12` tank lines, `23,936 B` (`374` cache lines).
+    /// `Pro`: `4` atomic strips, `48` `1x` `T` reflections, `12` tank lines, `24,320 B` (`380` CL).
     Pro = 2,
-    /// `Ultra`: `8` atomic strips, `16` tank lines, `33,728 B` (`527` cache lines).
+    /// `Ultra`: `8` atomic strips, `64` `1x` `T` reflections, `16` tank lines, `35,264 B` (`551` CL).
     Ultra = 3,
 }
 
@@ -99,7 +99,7 @@ impl Tier {
         }
     }
 
-    /// Returns the canonical compile-time [`SonaTierSpec`] from `dnam-kernels`.
+    /// Returns the compile-time [`SonaTierSpec`] from `dnam-kernels`.
     #[inline]
     pub const fn spec(self) -> SonaTierSpec {
         match self {
@@ -110,7 +110,7 @@ impl Tier {
         }
     }
 
-    /// Returns the number of active `SONA` core channels (`16`, `24`, `32`, or `40`).
+    /// Returns the number of core lane descriptors (`16`, `24`, `32`, or `40`).
     #[inline]
     pub const fn channels(self) -> usize {
         self.spec().lanes()
@@ -128,28 +128,16 @@ impl Tier {
         self.channels() / 4
     }
 
-    /// Returns the number of Stage IV tank quads (`1`, `2`, `3`, or `4`).
+    /// Returns the number of unified `1x` `T` modulated delay quads (`1`, `2`, `3`, or `4`).
     #[inline]
     pub const fn tank_groups(self) -> usize {
-        self.spec().tank_quads()
+        self.v5_spec().t_mod_quads
     }
 
-    /// Returns the number of active Stage IV tank delay lines (`4`, `8`, `12`, or `16`).
+    /// Returns the number of active unified `1x` `T` delay lines (`4`, `8`, `12`, or `16`).
     #[inline]
     pub const fn tank_lines(self) -> usize {
         self.tank_groups() * 4
-    }
-
-    /// Returns the cumulative Cabinet early FIR tap count (`32`, `48`, `96`, or `128`).
-    #[inline]
-    pub const fn early_fir_taps(self) -> usize {
-        self.spec().fir_taps
-    }
-
-    /// Returns the cumulative Cabinet shared Kautz pole pair count (`8`, `12`, `24`, or `32`).
-    #[inline]
-    pub const fn kautz_pairs(self) -> usize {
-        self.spec().kautz_pairs
     }
 
     /// Returns the canonical compile-time `SONA v5.0` [`SonaV5TierSpec`] from `dnam-kernels`.
@@ -169,19 +157,31 @@ impl Tier {
         self.v5_spec().strips
     }
 
-    /// Returns the cumulative `SONA v5.0` All-Pass-Chained `L_modal` biquad count (`8`, `16`, `24`, or `32`).
+    /// Returns the cumulative `1x` `T` continuous-lag damped reflection tap count (`16`, `32`, `48`, or `64`).
     #[inline]
-    pub const fn l_modal_biquads(self) -> usize {
-        self.v5_spec().l_modal_biquads
+    pub const fn t_reflection_taps(self) -> usize {
+        self.v5_spec().t_reflection_taps
     }
 
-    /// Returns the cumulative `SONA v5.0` cascaded `T_sparse_ER` tap count (`8`, `16`, `24`, or `32`).
+    /// Returns the cumulative `1x` `T` modulated delay quad count (`1`, `2`, `3`, or `4`).
     #[inline]
-    pub const fn t_sparse_er_taps(self) -> usize {
-        self.v5_spec().t_sparse_er_taps
+    pub const fn t_mod_quads(self) -> usize {
+        self.v5_spec().t_mod_quads
     }
 
-    /// Returns the convex `VarPro`/`STAT` readout column count (`26`, `50`, `98`, or `194`).
+    /// Returns the cumulative post-`S_3` coupled `[L_4 -> M_4 -> L_5]` modal biquads per channel (`8`, `16`, `32`, or `64`).
+    #[inline]
+    pub const fn post_s3_modal_biquads_per_ch(self) -> usize {
+        self.v5_spec().post_s3_modal_biquads_per_ch()
+    }
+
+    /// Returns total coupled `L` (`TPT-SVF`) biquads per channel across all active strips (`24`, `48`, `96`, or `192`).
+    #[inline]
+    pub const fn coupled_biquads_per_ch(self) -> usize {
+        self.v5_spec().svf_modes()
+    }
+
+    /// Returns the convex `VarPro`/`STAT` readout column count (`30`, `58`, `114`, or `226`).
     #[inline]
     pub const fn varpro_columns(self) -> usize {
         self.v5_spec().varpro_columns()
@@ -205,7 +205,7 @@ impl Tier {
         16
     }
 
-    /// Returns the cumulative `SONA v5.0` arena byte footprint (`15,552`, `18,496`, `23,936`, or `33,728`).
+    /// Returns the cumulative `SONA v5.0` arena byte footprint (`15,552`, `18,624`, `24,320`, or `35,264`).
     #[inline]
     pub const fn expected_arena_bytes(self) -> usize {
         crate::bin::ARENA_TIER_BYTES[self.index()]
@@ -217,7 +217,7 @@ impl Tier {
         self.expected_arena_bytes()
     }
 
-    /// Returns the cumulative number of `64 B` cache lines (`243`, `289`, `374`, or `527`).
+    /// Returns the cumulative number of `64 B` cache lines (`243`, `291`, `380`, or `551`).
     #[inline]
     pub const fn expected_cache_lines(self) -> usize {
         self.expected_arena_bytes() / 64
@@ -278,23 +278,24 @@ mod tests {
         assert_eq!(Tier::Pro.tank_lines(), 12);
         assert_eq!(Tier::Ultra.tank_lines(), 16);
 
-        assert_eq!(Tier::Lite.early_fir_taps(), 32);
-        assert_eq!(Tier::Full.early_fir_taps(), 48);
-        assert_eq!(Tier::Pro.early_fir_taps(), 96);
-        assert_eq!(Tier::Ultra.early_fir_taps(), 128);
-        assert_eq!(Tier::Lite.kautz_pairs(), 8);
-        assert_eq!(Tier::Ultra.kautz_pairs(), 32);
-
         assert_eq!(Tier::Lite.strips(), 1);
         assert_eq!(Tier::Full.strips(), 2);
         assert_eq!(Tier::Pro.strips(), 4);
         assert_eq!(Tier::Ultra.strips(), 8);
-        assert_eq!(Tier::Lite.l_modal_biquads(), 8);
-        assert_eq!(Tier::Ultra.l_modal_biquads(), 32);
-        assert_eq!(Tier::Lite.t_sparse_er_taps(), 8);
-        assert_eq!(Tier::Ultra.t_sparse_er_taps(), 32);
-        assert_eq!(Tier::Lite.varpro_columns(), 26);
-        assert_eq!(Tier::Ultra.varpro_columns(), 194);
+        assert_eq!(Tier::Lite.t_reflection_taps(), 16);
+        assert_eq!(Tier::Full.t_reflection_taps(), 32);
+        assert_eq!(Tier::Pro.t_reflection_taps(), 48);
+        assert_eq!(Tier::Ultra.t_reflection_taps(), 64);
+        assert_eq!(Tier::Lite.t_mod_quads(), 1);
+        assert_eq!(Tier::Ultra.t_mod_quads(), 4);
+        assert_eq!(Tier::Lite.post_s3_modal_biquads_per_ch(), 8);
+        assert_eq!(Tier::Ultra.post_s3_modal_biquads_per_ch(), 64);
+        assert_eq!(Tier::Lite.coupled_biquads_per_ch(), 24);
+        assert_eq!(Tier::Ultra.coupled_biquads_per_ch(), 192);
+        assert_eq!(Tier::Lite.varpro_columns(), 30);
+        assert_eq!(Tier::Full.varpro_columns(), 58);
+        assert_eq!(Tier::Pro.varpro_columns(), 114);
+        assert_eq!(Tier::Ultra.varpro_columns(), 226);
         for tier in Tier::ALL {
             assert_eq!(tier.stage_latent_dim(), 16);
             assert_eq!(tier.svd_control_modes(), 8);
@@ -302,13 +303,13 @@ mod tests {
         }
 
         assert_eq!(Tier::Lite.arena_bytes(), 15_552);
-        assert_eq!(Tier::Full.arena_bytes(), 18_496);
-        assert_eq!(Tier::Pro.arena_bytes(), 23_936);
-        assert_eq!(Tier::Ultra.arena_bytes(), 33_728);
+        assert_eq!(Tier::Full.arena_bytes(), 18_624);
+        assert_eq!(Tier::Pro.arena_bytes(), 24_320);
+        assert_eq!(Tier::Ultra.arena_bytes(), 35_264);
         assert_eq!(Tier::Lite.expected_cache_lines(), 243);
-        assert_eq!(Tier::Full.expected_cache_lines(), 289);
-        assert_eq!(Tier::Pro.expected_cache_lines(), 374);
-        assert_eq!(Tier::Ultra.expected_cache_lines(), 527);
+        assert_eq!(Tier::Full.expected_cache_lines(), 291);
+        assert_eq!(Tier::Pro.expected_cache_lines(), 380);
+        assert_eq!(Tier::Ultra.expected_cache_lines(), 551);
 
         let cl = CacheLine64::default();
         assert_eq!(cl.0, [0u8; 64]);

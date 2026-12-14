@@ -1,5 +1,6 @@
-//! Canonical `3 kHz` `Op-T` `TransportQuad` (`slots 12..=25`), `Op-P` crossbar phasor (`slot 29`),
-//! and `SensoryQuad` VCA bias (`slot 30`) modulation SSOT helpers (`#![no_std]`, `#![forbid(unsafe_code)]`,
+//! Canonical `3 kHz` `Op-T` `TransportQuad` (`slots 12..=25`), `1x` `T` reflection gain (`slot 22`),
+//! `Op-P` crossbar phasor (`slot 29`), and front-end `D_0` Log-Knee VCA bias (`slot 30`) modulation
+//! SSOT helpers (`#![no_std]`, `#![forbid(unsafe_code)]`,
 //! `ref[dsp.ctrl.dispatch.modulation-laws]`, `ref[dsp.router.modulation-bus]`,
 //! `ref[dsp.op-t.window.partition-of-unity]`).
 
@@ -157,7 +158,36 @@ pub fn eval_transport_damp_pole(base_damp_pole_zoh: f32, stage_target_21: f32) -
     )
 }
 
-/// Evaluates stage-level `Transport` dry pass-through mix from `slot 22` (`op_t_dry_mix_mod`)
+/// Evaluates `slot 10` (`highway_intertier_gain_mod` in `[-1.5, +1.5]` octaves) linear scale
+/// modulating lower-tier `s_core_<t` Strip-Highway ingress (`1.0` at `+0.0` `StarCenter`).
+#[inline]
+#[must_use]
+pub fn eval_highway_intertier_gain_mod(stage_target_10: f32) -> f32 {
+    exp2_signed_oct_f32(clamp_finite_f32(stage_target_10, -1.5, 1.5, 0.0))
+}
+
+/// Evaluates `slot 11` (`highway_vt_return_mod` in `[-1.5, +1.5]` octaves) linear scale
+/// modulating causal `v_T -> Strip` feedback ingress (`1.0` at `+0.0` `StarCenter`).
+#[inline]
+#[must_use]
+pub fn eval_highway_vt_return_mod(stage_target_11: f32) -> f32 {
+    exp2_signed_oct_f32(clamp_finite_f32(stage_target_11, -1.5, 1.5, 0.0))
+}
+
+/// Evaluates `slot 22` (`op_t_refl_gain_mod` in `[-1.0, +1.0]`) effective linear reflection gain
+/// `clamp(1.0 + clamp(t[22], -1.0, 1.0), 0.0, 2.0)` (`1.0` at `+0.0` `StarCenter`).
+#[inline]
+#[must_use]
+pub fn eval_op_t_refl_gain_mod(stage_target_22: f32) -> f32 {
+    clamp_finite_f32(
+        1.0 + clamp_finite_f32(stage_target_22, -1.0, 1.0, 0.0),
+        0.0,
+        2.0,
+        1.0,
+    )
+}
+
+/// Evaluates stage-level `Transport` dry pass-through mix from `slot 22`
 /// clamped inside `[-2.0, 2.0]` (`ref[dsp.ctrl.dispatch.modulation-laws]`).
 #[inline]
 pub fn eval_transport_dry_mix_stage(base_dry_mix: f32, stage_target_22: f32) -> f32 {
@@ -245,6 +275,14 @@ pub fn eval_op_t_freeze_mix_eff(
         .clamp(0.0, 1.0)
 }
 
+/// Evaluates `slot 30` (`sense_vca_log_bias_delta`) Log-Knee VCA threshold/makeup octave bias
+/// clamped inside `[-5.0, +4.0]` octaves (`-30..+24 dB`).
+#[inline]
+#[must_use]
+pub fn eval_d0_front_vca_log_bias_slot30(stage_target_30: f32) -> f32 {
+    clamp_finite_f32(stage_target_30, -5.0, 4.0, 0.0)
+}
+
 /// Evaluates `slot 30` (`sense_vca_gain_delta`) threshold bias clamped inside `[-1.0, 1.0]`.
 #[inline]
 pub fn eval_sensory_vca_bias_slot30(stage_target_30: f32) -> f32 {
@@ -328,7 +366,7 @@ mod tests {
         assert_eq!(eval_op_t_freeze_mix_eff(0.0, -1.0, true), 1.0);
         assert_eq!(eval_op_t_freeze_mix_eff(f32::NAN, f32::NAN, false), 0.0);
 
-        // Slot 22 stage dry mix and slot 30 SensoryQuad VCA bias.
+        // Slot 22 reflection gain / dry mix and slot 30 front-end D_0 VCA bias.
         assert_eq!(eval_transport_dry_mix_stage(0.5, 0.25), 0.75);
         assert_eq!(eval_transport_dry_mix_stage(1.5, 1.0), 2.0);
         assert_eq!(eval_transport_dry_mix_stage(-1.5, -1.0), -2.0);
@@ -408,5 +446,14 @@ mod tests {
             eval_transport_allpass_gains(&[0.6, -0.6, 0.0, 0.1], 1.0, 0.5),
             [0.0; 4]
         );
+        // Highway slots 10..=11, unified 1x T reflection slot 22, and D_0 front VCA slot 30.
+        assert_eq!(eval_highway_intertier_gain_mod(0.0), 1.0);
+        assert_eq!(eval_highway_intertier_gain_mod(1.0), 2.0);
+        assert_eq!(eval_highway_vt_return_mod(-1.0), 0.5);
+        assert_eq!(eval_op_t_refl_gain_mod(0.0), 1.0);
+        assert_eq!(eval_op_t_refl_gain_mod(0.5), 1.5);
+        assert_eq!(eval_op_t_refl_gain_mod(-2.0), 0.0);
+        assert_eq!(eval_d0_front_vca_log_bias_slot30(-9.0), -5.0);
+        assert_eq!(eval_d0_front_vca_log_bias_slot30(9.0), 4.0);
     }
 }

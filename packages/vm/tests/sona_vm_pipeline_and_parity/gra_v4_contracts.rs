@@ -25,8 +25,6 @@ fn build_gra_fixture_bin(include_ultra: bool, with_tsyn: bool) -> Vec<u8> {
         U16::new(if include_ultra { 0x000F } else { 0x0001 });
     a0.meta_and_pooled_pq.g_di_lr = [F32::new(0.5), F32::new(0.5)];
     a0.strip_0 = make_strip(0);
-    a0.t_dense_lite.fir_l[0] = F32::new(0.6);
-    a0.t_dense_lite.fir_r[0] = F32::new(0.6);
     a0.transport_lite = make_transport_quad(0);
 
     let mut gra = GraBaseWeights::zeros(GraTierProfile::Ultra);
@@ -49,7 +47,7 @@ fn build_gra_fixture_bin(include_ultra: bool, with_tsyn: bool) -> Vec<u8> {
     gra.v_proto[1][dnam_vm::control::gra::GRA_OFF_OP_T_Q] = -0.4; // op_t_q[0] (quad 0 delay oct)
     gra.v_proto[1][dnam_vm::control::gra::GRA_OFF_OP_T_Q + 1] = 0.2; // op_t_q[1] (quad 0 g_loop delta)
     gra.enforce_anchor_invariant();
-    a0.control_bus = ControlBusV5Wire::from_gra_weights(&gra, [0.0; 4], [0.0; 4], 1.0).unwrap();
+    a0.control_bus = ControlBusV5Wire::from_gra_weights(&gra, [0.0; 4], [0.0; 4]).unwrap();
 
     let desc0 = ControlClampDescriptor::range(100.0, 1000.0, 550.0, 1, [0.0; 3]).to_wire();
     let controls = [desc0];

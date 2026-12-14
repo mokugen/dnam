@@ -14,13 +14,10 @@ pub use arenas::{
     ARENA0_LITE_BYTES, ARENA1_FULL_CUMULATIVE_BYTES, ARENA1_FULL_DELTA_BYTES,
     ARENA2_PRO_CUMULATIVE_BYTES, ARENA2_PRO_DELTA_BYTES, ARENA3_ULTRA_CUMULATIVE_BYTES,
     ARENA3_ULTRA_DELTA_BYTES, Arena0LiteWire, Arena1FullDeltaWire, Arena2ProDeltaWire,
-    Arena3UltraDeltaWire, CONTROL_BUS_V5_BASE, CONVOLVER_EARLY_FIR_BASES,
-    CONVOLVER_KAUTZ_BLOCKS_PER_TIER, L_MODAL_BASES, L_MODAL_QUADS_PER_TIER, STRIP_BASES,
-    STRIPS_PER_TIER_DELTA, T_DENSE_BASES, T_SPARSE_ER_BASES, TRANSPORT_DELAY_BASES,
+    Arena3UltraDeltaWire, CONTROL_BUS_V5_BASE, POST_S3_MODAL_QUADS_PER_TIER_DELTA, STRIP_BASES,
+    STRIPS_PER_TIER_DELTA, T_REFL_BASES, TRANSPORT_DELAY_BASES,
 };
-pub use blocks::{
-    ConvolverFir16Wire, ConvolverFir32Wire, ConvolverFir48Wire, SonaCellDescWire, TransportQuadWire,
-};
+pub use blocks::{SonaCellDescWire, TransportQuadWire};
 pub use control_bus::{
     CONTROL_BUS_V5_MAGIC, CONTROL_BUS_V5_WIRE_BYTES, CTRL_BUS_V5_ALL_FLAGS,
     CTRL_BUS_V5_FLAG_ACTIVE, CTRL_BUS_V5_FLAG_LOG_INERTIA, CTRL_BUS_V5_FLAG_QUAD_LFO,
@@ -28,16 +25,17 @@ pub use control_bus::{
     GRA_V5_NON_ANCHOR_PROTOS, quantize_log_inertia_v5_q8,
 };
 pub use strip::{
-    SONA_V5_STRIP_WIRE_BYTES, STRIP_D_STAGE_BYTES, STRIP_L_STAGE_BYTES, STRIP_M_STAGE_BYTES,
-    STRIP_RECT_SIGN_MASK_VALID, STRIP_S_STAGE_BYTES, SonaV5AtomicStripWire, StripDStageWire,
-    StripLStageWire, StripMStageWire, StripSStageWire,
+    SONA_V5_STRIP_WIRE_BYTES, STRIP_D_STAGE_BYTES, STRIP_HIGHWAY_INGRESS_BYTES,
+    STRIP_L_STAGE_BYTES, STRIP_M_STAGE_BYTES, STRIP_POST_S3_B_MODAL_BYTES,
+    STRIP_POST_S3_MODAL_BIQUADS, STRIP_RECT_SIGN_MASK_VALID, STRIP_S_STAGE_BYTES,
+    SonaV5AtomicStripWire, StripDStageWire, StripLStageWire, StripMStageWire, StripSStageWire,
 };
 pub use v5_blocks::{
-    L_MODAL_SVF_QUAD_WIRE_BYTES, LModalSvfQuadWire, NODE1_MIN_TAU_FB_48K, PIPE_CANONICAL_V5_SONA,
-    POOLED_QUANTIZER_ROUTE_BYTES, PooledQuantizerRouteWire, SONA_V5_CELL_VERSION_MAJOR,
-    SONA_V5_CELL_VERSION_MINOR, SONA_V5_META_AND_POOLED_PQ_BYTES, SPARSE_ER_BANK8_WIRE_BYTES,
-    STAGE_TEMPORAL_NODE_ROUTE_BYTES, SonaV5MetaAndPooledPQWire, SparseErBank8Wire,
-    StageTemporalNodeRouteWire,
+    PIPE_CANONICAL_V5_SONA, POOLED_QUANTIZER_ROUTE_BYTES, PooledQuantizerRouteWire,
+    SONA_V5_CELL_VERSION_MAJOR, SONA_V5_CELL_VERSION_MINOR, SONA_V5_META_AND_POOLED_PQ_BYTES,
+    SonaV5MetaAndPooledPQWire, T_REFL_BANK_TAPS, TRANSPORT_REFLECTION_BANK16_WIRE_BYTES,
+    TRANSPORT_REFLECTION_TAP_WIRE_BYTES, TransportReflectionBank16Wire, TransportReflectionTapWire,
+    UNIFIED_TEMPORAL_ROUTE_BYTES, UnifiedTemporalRouteWire,
 };
 
 /// `sona_meta_flags` bit 4: base `2x` `HB31_LIVE` oversampling active.
@@ -70,11 +68,15 @@ mod tests {
     fn arena_wire_v5_sizes_and_64b_alignment_hold() {
         assert_eq!(size_of::<SonaCellDescWire>(), 16);
         assert_eq!(size_of::<SonaV5MetaAndPooledPQWire>(), 512);
-        assert_eq!(size_of::<SonaV5AtomicStripWire>(), 2_240);
-        assert_eq!(size_of::<LModalSvfQuadWire>(), 128);
-        assert_eq!(size_of::<SparseErBank8Wire>(), 128);
+        assert_eq!(size_of::<SonaV5AtomicStripWire>(), 2_624);
+        assert_eq!(size_of::<TransportReflectionTapWire>(), 16);
+        assert_eq!(size_of::<TransportReflectionBank16Wire>(), 256);
         assert_eq!(size_of::<TransportQuadWire>(), 192);
         assert_eq!(size_of::<ControlBusV5Wire>(), 11_968);
+        assert_eq!(ARENA0_LITE_BYTES, 15_552);
+        assert_eq!(ARENA1_FULL_CUMULATIVE_BYTES, 18_624);
+        assert_eq!(ARENA2_PRO_CUMULATIVE_BYTES, 24_320);
+        assert_eq!(ARENA3_ULTRA_CUMULATIVE_BYTES, 35_264);
         assert_eq!(ARENA0_LITE_BYTES % 64, 0);
         assert_eq!(ARENA1_FULL_CUMULATIVE_BYTES % 64, 0);
         assert_eq!(ARENA2_PRO_CUMULATIVE_BYTES % 64, 0);

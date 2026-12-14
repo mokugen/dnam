@@ -18,7 +18,7 @@ use super::{
 
 const UPPER_SLACK_F32: f32 = 1.000_01_f32;
 
-/// Canonical `SONA v4.0` stability bounds for `stage_targets[0..32]` in `binary32`.
+/// Canonical `SONA v5.0` stability bounds for `stage_targets[0..32]` in `binary32`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GraStageTargetBoundsF32 {
     pub min: [f32; STAGE_TARGET_SLOTS_COUNT],
@@ -26,10 +26,11 @@ pub struct GraStageTargetBoundsF32 {
 }
 
 impl GraStageTargetBoundsF32 {
-    /// Returns normative `SONA v4.0` stage-target bounds (`slot 31` differential stereo AM
-    /// in `[-4.0, +4.0]` octaves, `slot 13` bipolar `[-1.998, +1.998]`).
+    /// Returns normative `SONA v5.0` stage-target bounds (`slots 10..=11` highway gains in
+    /// `[-1.5, +1.5]` octaves, `slot 22` `op_t_refl_gain_mod` in `[-1.0, +1.0]`, `slot 30`
+    /// `sense_vca_log_bias_delta` in `[-5.0, +4.0]` octaves, `slot 31` stereo AM in `[-4.0, +4.0]`).
     #[must_use]
-    pub const fn canonical_v4(min_tau_samp: f32) -> Self {
+    pub const fn canonical_v5(min_tau_samp: f32) -> Self {
         let floor = if min_tau_samp > 5.0 {
             min_tau_samp
         } else {
@@ -82,8 +83,8 @@ impl GraStageTargetBoundsF32 {
         max[20] = 4.0;
         min[21] = -1.0;
         max[21] = 0.999_95;
-        min[22] = -2.0;
-        max[22] = 2.0;
+        min[22] = -1.0;
+        max[22] = 1.0;
         min[23] = -4.0;
         max[23] = 4.0;
         min[24] = -1.0;
@@ -103,6 +104,12 @@ impl GraStageTargetBoundsF32 {
         min[31] = -4.0;
         max[31] = 4.0;
         Self { min, max }
+    }
+
+    /// Alias for [`Self::canonical_v5`].
+    #[must_use]
+    pub const fn canonical_v4(min_tau_samp: f32) -> Self {
+        Self::canonical_v5(min_tau_samp)
     }
 }
 

@@ -6,7 +6,7 @@
 #![forbid(unsafe_code)]
 
 use dnam_kernels::{
-    QUAD_FLAG_HAS_EXT, QUAD_FLAG_HOST_WRITE_LOCK, SONA_V5_MAX_STRIPS,
+    QUAD_FLAG_HAS_EXT, QUAD_FLAG_HOST_WRITE_LOCK, SONA_V5_MAX_STRIPS, SONA_V5_TIER_COUNT,
     compute_t1_dc_blocker_coeffs_clamped, interpolate_hilbert_h1_alphas_f64,
     os_rate_bracket_from_sr_hz,
 };
@@ -17,8 +17,9 @@ use crate::control::bus::laws::{
 };
 use crate::graph::GraphBackend;
 use crate::graph::oversample::RenderMode;
-use crate::graph::pooled_bus::SparseErBank8Hot;
-use crate::graph::t_dense::ConvolverHighSrFirExt;
+use crate::graph::t_reflections::{
+    T_REFL_EXT_RING_CAP, T_REFL_EXT_STORAGE_F32_LEN, T_REFL_INLINE_RING_CAP, TransportReflBank16Hot,
+};
 use crate::graph::transport::{
     QuadCtrlRoute, QuadEffectiveTargets, QuadHydrateConfig, TRANSPORT_MAX_QUADS, TransportModSlots,
     TransportQuadHotCompact, compute_quad_ext_requirements, compute_schroeder_requirements,
@@ -28,12 +29,15 @@ use crate::graph::zoh::ZohRateContext;
 use crate::types::{Tier, VmError};
 
 use super::super::ctrl_latch::latch_immediate_at_init_or_reset;
-use super::super::hot_tiers::MAX_L_MODAL_BANKS;
+use super::super::hot_tiers::MAX_T_REFL_BANKS;
 use super::super::layout::{
-    FLAG_COLD_FIR_EXT, FLAG_OS2X, FLAG_XFADE_ACTIVE, SonaHotSlab, TIER_SWITCH_XFADE_SAMPLES,
+    FLAG_OS2X, FLAG_REFL_EXT_RING, FLAG_XFADE_ACTIVE, SonaHotSlab, TIER_SWITCH_XFADE_SAMPLES,
 };
 use super::super::strip_hot::{AtomicStripStateHot, retime_strip_core_rate};
-use super::{banks_for_tier, strips_for_tier, sync_transport_crossbar_latency_masks};
+use super::{
+    banks_for_tier, hydrate_d0_front_from_wire, refl_wires_need_ext_ring, strips_for_tier,
+    sync_transport_crossbar_latency_masks,
+};
 
 pub(super) fn setup_phasor_increments_with_mod<B: GraphBackend>(
     slab: &mut SonaHotSlab<'_, B>,
@@ -59,6 +63,19 @@ pub(super) fn setup_phasor_increments<B: GraphBackend>(
     setup_phasor_increments_with_mod(slab, zoh, 0.0);
 }
 
+fn reset_tier_highway_oversamplers<B: GraphBackend>(
+    slab: &mut SonaHotSlab<'_, B>,
+    tier_idx: usize,
+) {
+    let cold = slab.cold_mut();
+    cold.tier_live_os_2ch[tier_idx].reset();
+    cold.tier_live_os_1ch[tier_idx].reset();
+    cold.tier_master_os_2ch[tier_idx].reset();
+    cold.tier_master_os_1ch[tier_idx].reset();
+    cold.tier_sharpener_2ch[tier_idx].reset();
+    cold.tier_sharpener_1ch[tier_idx].reset();
+}
+
 fn zero_newly_activated_tier_states<B: GraphBackend>(
     slab: &mut SonaHotSlab<'_, B>,
     from_tier: Tier,
@@ -75,8 +92,8 @@ fn zero_newly_activated_tier_states<B: GraphBackend>(
     let to_b = banks_for_tier(to_tier);
     if to_b > from_b {
         for b in from_b..to_b {
-            slab.l_modal_bank_mut(b).reset_state();
-            slab.cold_mut().er_damp[b].reset();
+            slab.cold_mut().refl_damp[b].reset();
+            reset_tier_highway_oversamplers(slab, b);
         }
     }
 }
@@ -111,35 +128,19 @@ pub fn switch_tier<B: GraphBackend>(
         let cold = slab.cold_mut();
         cold.zoh = zoh;
         cold.active_strips = new_strips;
-        cold.active_l_modal_banks = new_banks;
+        cold.active_refl_banks = new_banks;
         cold.active_transport_quads = new_banks;
         if let Some(bus) = cold.ctrl_bus.as_mut() {
             bus.mark_dirty_for_tier_switch(to_tier);
         }
-        cold.modal_poles_q8 = cold
-            .l_modal_meta
-            .compute_modal_poles_q8(new_banks, zoh.f_s_vm);
     }
 
     setup_phasor_increments(slab, &zoh);
     sync_transport_crossbar_latency_masks(slab, to_tier, &zoh);
-    if slab.cold_fir_ext() {
-        let active_taps = to_tier.early_fir_taps();
-        let (fl, fr) = (
-            slab.cold().tier_fir_l[to_tier.index()],
-            slab.cold().tier_fir_r[to_tier.index()],
-        );
-        slab.cold_mut().convolver_fir_ext.prepare(
-            &fl[..active_taps],
-            &fr[..active_taps],
-            zoh.f_s_vm,
-            false,
-        )?;
-    }
-
     slab.cold_mut().xfade_rem = TIER_SWITCH_XFADE_SAMPLES;
     slab.set_flag(FLAG_XFADE_ACTIVE, true);
     latch_immediate_at_init_or_reset(slab);
+    slab.refresh_modal_poles_q8();
     Ok(())
 }
 
@@ -152,8 +153,10 @@ fn retime_with_mode<B: GraphBackend>(
     let ref_hz = slab.cold().zoh.reference_rate_hz;
     let zoh = ZohRateContext::compute(ref_hz, new_host_rate_hz, new_mode)?;
 
-    let req_fir_len = ConvolverHighSrFirExt::required_f32_len(zoh.f_s_vm, false);
-    if req_fir_len > slab.cold().convolver_fir_ext.backing_f32_capacity() {
+    let refl_wires = slab.cold().wire_refl_banks;
+    let retained_q = banks_for_tier(slab.cold().retained_tier).min(TRANSPORT_MAX_QUADS);
+    let need_refl_ext = refl_wires_need_ext_ring(&refl_wires, retained_q, zoh.f_s_vm);
+    if need_refl_ext && slab.cold().refl_ext_ring.len() < T_REFL_EXT_STORAGE_F32_LEN {
         return Err(VmError::InsufficientBackingCapacity);
     }
 
@@ -163,7 +166,6 @@ fn retime_with_mode<B: GraphBackend>(
         slab.cold().ext_ring_pow2_frames,
         slab.cold().dc_blocker_pole_5hz,
     );
-    let retained_q = banks_for_tier(slab.cold().retained_tier).min(TRANSPORT_MAX_QUADS);
     {
         let cold = slab.cold();
         for (q, wire) in wires.iter().enumerate().take(retained_q) {
@@ -181,20 +183,33 @@ fn retime_with_mode<B: GraphBackend>(
 
     let mode_changed = slab.cold().render_mode != new_mode;
     if mode_changed {
-        let cold = slab.cold_mut();
-        cold.render_mode = new_mode;
-        cold.master_os.reset();
-        cold.live_os_mono.reset();
-        cold.sharpener_1x_mono.reset();
+        {
+            let cold = slab.cold_mut();
+            cold.render_mode = new_mode;
+            cold.master_os.reset();
+            cold.live_os_mono.reset();
+            cold.sharpener_1x_mono.reset();
+        }
+        for t in 0..SONA_V5_TIER_COUNT {
+            reset_tier_highway_oversamplers(slab, t);
+        }
         slab.lite.live_os.reset();
         slab.lite.sharpener_1x.reset();
     }
 
+    let prev_refl_ext = slab.refl_ext_ring_active();
     slab.set_flag(FLAG_OS2X, zoh.m_core >= 2);
-    slab.set_flag(FLAG_COLD_FIR_EXT, req_fir_len > 0);
+    slab.set_flag(FLAG_REFL_EXT_RING, need_refl_ext);
+    if need_refl_ext != prev_refl_ext {
+        let cold = slab.cold_mut();
+        cold.y_strips_ring_l.fill(0.0);
+        cold.y_strips_ring_r.fill(0.0);
+        cold.y_strips_ring_pos = 0;
+        cold.refl_ext_ring.as_mut_slice().fill(0.0);
+    }
     slab.lite.os_rate_idx = os_rate_bracket_from_sr_hz(zoh.host_rate_hz);
 
-    // Retime Pooled P (`H1` + `T1` DC).
+    // Retime Pooled P (`H1` + `T1` DC) and front `1x` `D_0`.
     let (ai, aq) = interpolate_hilbert_h1_alphas_f64(zoh.f_s_core);
     let rem_hist = slab.cold().rem_hist;
     slab.lite
@@ -203,49 +218,39 @@ fn retime_with_mode<B: GraphBackend>(
         .remap_section_states_from_outputs(ai, aq, &rem_hist);
     let (dc_pole, _) = compute_t1_dc_blocker_coeffs_clamped(zoh.f_s_core);
     slab.lite.pooled_p.t1_dc.set_pole(dc_pole);
+    let tr = slab.cold().wire_temporal_route;
+    let prev_d0_env = slab.lite.d0_front.env_state;
+    slab.lite.d0_front = hydrate_d0_front_from_wire(&tr, zoh.f_s_vm);
+    slab.lite.d0_front.env_state = prev_d0_env;
 
-    // Retime all strips (`L` prewarped tan + `D` ZOH pole).
+    // Retime all strips (`L_0..L_5` prewarped tan + `D_0..D_3` ZOH pole).
     let retained_strips = strips_for_tier(slab.cold().retained_tier);
     for s in 0..retained_strips {
         let meta = slab.cold().strip_meta[s];
         retime_strip_core_rate(slab.strip_params_mut(s), &meta, zoh.f_s_core);
     }
 
-    // Retime `L_modal` banks + `T_sparse_ER` banks.
-    let l_modal_meta = slab.cold().l_modal_meta;
-    let er_wires = slab.cold().wire_er_banks;
-    for b in 0..retained_q.min(MAX_L_MODAL_BANKS) {
-        l_modal_meta.hydrate_bank(
-            b,
-            zoh.f_s_vm,
-            l_modal_meta.last_oct_mod,
-            l_modal_meta.last_damp_mod,
-            slab.l_modal_bank_mut(b),
-        );
-        *slab.er_sparse_bank_mut(b) = SparseErBank8Hot::from_wire(&er_wires[b], zoh.f_s_vm);
+    // Retime `[16, 32, 48, 64]` `1x` `T` reflection banks.
+    let refl_cap = if need_refl_ext {
+        T_REFL_EXT_RING_CAP
+    } else {
+        T_REFL_INLINE_RING_CAP
+    };
+    for (b, rw) in refl_wires
+        .iter()
+        .enumerate()
+        .take(retained_q.min(MAX_T_REFL_BANKS))
+    {
+        *slab.t_refl_bank_mut(b) = TransportReflBank16Hot::from_wire(rw, zoh.f_s_vm, refl_cap);
     }
 
-    // Retime `ControlBus`, `T_dense`, `Node 1`, and `modal_poles_q8`.
+    // Retime `ControlBus`.
     {
-        let active_banks = banks_for_tier(tier);
-        let poles_q8 = l_modal_meta.compute_modal_poles_q8(active_banks, zoh.f_s_vm);
-        let tr = slab.cold().wire_temporal_route;
         let cold = slab.cold_mut();
         cold.zoh = zoh;
-        cold.modal_poles_q8 = poles_q8;
-        cold.node1_bridge
-            .hydrate_from_wire(&tr, zoh.f_s_vm, zoh.m_core);
         if let Some(bus) = cold.ctrl_bus.as_mut() {
             bus.retime_sample_rate(zoh.f_s_vm as f32);
         }
-        let active_taps = tier.early_fir_taps();
-        let (fl, fr) = (cold.tier_fir_l[tier.index()], cold.tier_fir_r[tier.index()]);
-        cold.convolver_fir_ext.prepare(
-            &fl[..active_taps],
-            &fr[..active_taps],
-            zoh.f_s_vm,
-            false,
-        )?;
     }
 
     // Retime `Transport` quads & Schroeder banks (preserving host write-lock bit).
@@ -284,6 +289,7 @@ fn retime_with_mode<B: GraphBackend>(
     sync_transport_crossbar_latency_masks(slab, tier, &zoh);
     slab.cold_mut().hoisted_initialized = false;
     latch_immediate_at_init_or_reset(slab);
+    slab.refresh_modal_poles_q8();
     Ok(())
 }
 
@@ -329,6 +335,9 @@ pub fn set_render_mode<B: GraphBackend>(
     slab.set_flag(FLAG_OS2X, zoh.m_core >= 2);
     slab.lite.live_os.reset();
     slab.lite.sharpener_1x.reset();
+    for t in 0..SONA_V5_TIER_COUNT {
+        reset_tier_highway_oversamplers(slab, t);
+    }
     let (ai, aq) = interpolate_hilbert_h1_alphas_f64(zoh.f_s_core);
     let rem_hist = slab.cold().rem_hist;
     slab.lite
@@ -351,31 +360,33 @@ pub fn set_render_mode<B: GraphBackend>(
         cold.live_os_mono.reset();
         cold.master_os.reset();
         cold.sharpener_1x_mono.reset();
-        let tr = cold.wire_temporal_route;
-        cold.node1_bridge
-            .hydrate_from_wire(&tr, zoh.f_s_vm, zoh.m_core);
         cold.hoisted_initialized = false;
         cold.latched_stage_params[29]
     };
 
     setup_phasor_increments_with_mod(slab, &zoh, slot29);
     sync_transport_crossbar_latency_masks(slab, tier, &zoh);
+    slab.refresh_modal_poles_q8();
     Ok(())
 }
 
-/// Restores deterministic resting zero equilibrium across every strip, `L_modal`, `T_dense`,
-/// `T_sparse`, `Pooled P/Q`, oversamplers, and `ControlBus`, preserving `HOST_WRITE_LOCK` (bit 2).
+/// Restores deterministic resting zero equilibrium across every strip, `1x` `T` reflections and
+/// quads, `D_0` front sensory detector, `Pooled P/Q`, oversamplers, and `ControlBus`, preserving
+/// `HOST_WRITE_LOCK` (bit 2).
 pub fn reset_to_dc_equilibrium<B: GraphBackend>(slab: &mut SonaHotSlab<'_, B>) {
     for s in 0..SONA_V5_MAX_STRIPS {
         *slab.strip_state_mut(s) = AtomicStripStateHot::zero();
     }
-    for b in 0..MAX_L_MODAL_BANKS {
-        slab.l_modal_bank_mut(b).reset_state();
-        slab.cold_mut().er_damp[b].reset();
+    for b in 0..MAX_T_REFL_BANKS {
+        slab.cold_mut().refl_damp[b].reset();
+    }
+    for t in 0..SONA_V5_TIER_COUNT {
+        reset_tier_highway_oversamplers(slab, t);
     }
     slab.lite.live_os.reset();
     slab.lite.sharpener_1x.reset();
     slab.lite.pooled_p.reset_state();
+    slab.lite.d0_front.reset();
     slab.lite.pooled_q.reset();
     slab.lite.phasors.phase = slab.cold().base_phasor_init_phase_q32;
     slab.lite.transport0_ring = [[0; 4]; crate::graph::transport::TRANSPORT_INLINE_QUAD0_CAP];
@@ -398,29 +409,20 @@ pub fn reset_to_dc_equilibrium<B: GraphBackend>(slab: &mut SonaHotSlab<'_, B>) {
     cold.master_os.reset();
     cold.live_os_mono.reset();
     cold.sharpener_1x_mono.reset();
-    cold.node1_bridge.reset();
     cold.pooled_q_post.reset();
-    cold.convolver_fir_ext.reset();
     cold.u_1x_ring_l.fill(0.0);
     cold.u_1x_ring_r.fill(0.0);
     cold.u_1x_ring_pos = 0;
-    cold.s_core_ring_l.fill(0.0);
-    cold.s_core_ring_r.fill(0.0);
-    cold.s_core_ring_pos = 0;
-    cold.s_cab_ring_l.fill(0.0);
-    cold.s_cab_ring_r.fill(0.0);
-    cold.s_cab_ring_pos = 0;
+    cold.y_strips_ring_l.fill(0.0);
+    cold.y_strips_ring_r.fill(0.0);
+    cold.y_strips_ring_pos = 0;
+    cold.refl_ext_ring.as_mut_slice().fill(0.0);
     cold.d0_env_accum = [0.0; 4];
     cold.d0_env_sub_count = 0;
     cold.last_d0_q_env = [0.0; 4];
-    cold.node1_prev_s1_send = [[0.0; 2]; 4];
     cold.rem_hist = dnam_kernels::HilbertH1RemapHistory::default();
     cold.xfade_rem = 0;
     cold.xfade_prev_out = [0.0; 2];
-    cold.xfade_prev_core = [0.0; 2];
-    cold.xfade_prev_wet = [0.0; 2];
-    cold.last_core_lr = [0.0; 2];
-    cold.last_transport_wet_lr = [0.0; 2];
     cold.saturation_flags = 0;
     cold.hoisted_initialized = false;
     if let Some(bus) = cold.ctrl_bus.as_mut() {

@@ -1,13 +1,13 @@
-//! Causal `SONA v5.0` `4`-frame micro-chunking, `1`-frame peel, `Node 0/1/2` pooled `{T, P, Q}`,
-//! `1 -> 1` mono fast path, and `0-ULP` chunk-split invariant block execution
-//! (`#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`, `ADR-0030`).
+//! Causal `SONA v5.0` `4`-frame micro-chunking, `1`-frame peel, Strip-Highway `(u_in, s_core_<t,
+//! v_T <= t)`, unified `1x` `T` delay bus, `1 -> 1` mono fast path, and `0-ULP` chunk-split
+//! invariant block execution (`#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`, `ADR-0030`).
 
 #![forbid(unsafe_code)]
 
 pub(super) mod core_runner;
 mod inline_hot;
-pub(super) mod node2;
 pub(super) mod telemetry;
+pub(super) mod temporal_bus;
 
 use crate::graph::GraphBackend;
 use crate::graph::slab::ctrl_latch::{
@@ -20,79 +20,15 @@ use crate::types::VmError;
 
 use super::layout::SonaHotSlab;
 use core_runner::{capture_tsyn_relock, run_core_chunk4, run_core_single_frame};
-use node2::{step_node2_post_and_transport_end, step_node2_s_cab, step_node2_s_cab_chunk4};
 use telemetry::{BlockTelemetry, finalize_frame_output_with_telem};
+use temporal_bus::{
+    eval_tier_causal_vt_1x, eval_tier_causal_vt_1x_chunk4, step_unified_1x_t_and_sum,
+};
 
 #[cfg(target_arch = "x86_64")]
 pub(crate) use inline_hot::{
     process_block_sona_inline, process_tick16_const_inline, step_frame_sona_inline,
 };
-
-#[inline(always)]
-fn eval_node0_temporal_taps_chunk4<B: GraphBackend>(
-    slab: &SonaHotSlab<'_, B>,
-    reads_4: &[[QuadTopRead; TRANSPORT_MAX_QUADS]; 4],
-) -> [[f32; 2]; 4] {
-    let op_t_gain = fp16_to_f32(slab.lite.op_t_gain_fp16);
-    let ret_l = fp16_to_f32(slab.lite.node0_t_route_fp16[2]);
-    let ret_r = fp16_to_f32(slab.lite.node0_t_route_fp16[3]);
-    if op_t_gain == 0.0 && ret_l == 0.0 && ret_r == 0.0 {
-        return [[0.0, 0.0]; 4];
-    }
-    let active_q = slab.cold().active_transport_quads.min(TRANSPORT_MAX_QUADS);
-    let mut wl = [[0.0_f32; 4]; TRANSPORT_MAX_QUADS];
-    let mut wr = [[0.0_f32; 4]; TRANSPORT_MAX_QUADS];
-    for q in 0..active_q {
-        let base = q * 4;
-        let p0 = slab.opt_to_lr_fp16(base);
-        let p1 = slab.opt_to_lr_fp16(base + 1);
-        let p2 = slab.opt_to_lr_fp16(base + 2);
-        let p3 = slab.opt_to_lr_fp16(base + 3);
-        wl[q] = B::fp16x4_to_f32x4(&[p0[0], p1[0], p2[0], p3[0]]);
-        wr[q] = B::fp16x4_to_f32x4(&[p0[1], p1[1], p2[1], p3[1]]);
-    }
-    let scale_l = op_t_gain + ret_l;
-    let scale_r = op_t_gain + ret_r;
-    let mut out = [[0.0_f32; 2]; 4];
-    for f in 0..4 {
-        let mut acc_l = 0.0_f32;
-        let mut acc_r = 0.0_f32;
-        for q in 0..active_q {
-            let v = &reads_4[f][q].cb_v_read;
-            for l in 0..4 {
-                acc_l += v[l] * wl[q][l];
-                acc_r += v[l] * wr[q][l];
-            }
-        }
-        out[f] = [scale_l * acc_l, scale_r * acc_r];
-    }
-    out
-}
-
-#[inline(always)]
-fn eval_node0_temporal_taps<B: GraphBackend>(
-    slab: &SonaHotSlab<'_, B>,
-    reads: &[QuadTopRead; TRANSPORT_MAX_QUADS],
-) -> [f32; 2] {
-    let op_t_gain = fp16_to_f32(slab.lite.op_t_gain_fp16);
-    let ret_l = fp16_to_f32(slab.lite.node0_t_route_fp16[2]);
-    let ret_r = fp16_to_f32(slab.lite.node0_t_route_fp16[3]);
-    if op_t_gain == 0.0 && ret_l == 0.0 && ret_r == 0.0 {
-        return [0.0, 0.0];
-    }
-    let active_lines = slab.cold().active_transport_quads.min(TRANSPORT_MAX_QUADS) * 4;
-    let mut acc_l = 0.0_f32;
-    let mut acc_r = 0.0_f32;
-    for idx in 0..active_lines {
-        let v = reads[idx >> 2].cb_v_read[idx & 3];
-        let [wl, wr] = slab.opt_to_lr_fp16(idx);
-        acc_l += v * fp16_to_f32(wl);
-        acc_r += v * fp16_to_f32(wr);
-    }
-    let scale_l = op_t_gain + ret_l;
-    let scale_r = op_t_gain + ret_r;
-    [scale_l * acc_l, scale_r * acc_r]
-}
 
 #[inline(always)]
 fn step_transport_top_via_slab<B: GraphBackend>(
@@ -158,8 +94,8 @@ fn step_transport_top_chunk4_via_slab<B: GraphBackend>(
 }
 
 /// Evaluates `ControlBus` at the start of a host frame, draining stereo-symmetric `D_0` CIC
-/// envelope feedback (`0.5 * (|e_{0,L}| + |e_{0,R}|) / (K_ctrl * m_core)`) on `3 kHz` boundaries
-/// and latching strictly on `4`-frame microchunk boundaries (`0-ULP` `process(1) == process(16)`).
+/// envelope feedback (`Strip 0` `D_0` + optional `1x` `D0FrontHot`) on `3 kHz` boundaries and
+/// latching strictly on `4`-frame microchunk boundaries (`0-ULP` `process(1) == process(16)`).
 #[inline(always)]
 fn control_step_frame_inner<B: GraphBackend, const INLINE_HOT: bool>(
     slab: &mut SonaHotSlab<'_, B>,
@@ -254,15 +190,26 @@ fn control_step_frame_inner<B: GraphBackend, const INLINE_HOT: bool>(
 }
 
 #[inline(always)]
-fn apply_node0_q<B: GraphBackend>(slab: &mut SonaHotSlab<'_, B>, u_lr: [f32; 2]) -> [f32; 2] {
-    let mix = fp16_to_f32(slab.lite.q_node0_mix_fp16);
+fn apply_front_d0_and_pre_q<B: GraphBackend>(
+    slab: &mut SonaHotSlab<'_, B>,
+    u_lr: [f32; 2],
+) -> [f32; 2] {
+    let m_core_weight = slab.cold().zoh.m_core as f32;
+    let (d0_l, d0_r) = {
+        let cold = &mut slab.cold.as_mut_slice()[0];
+        slab.lite
+            .d0_front
+            .step_frame(u_lr[0], u_lr[1], m_core_weight, &mut cold.d0_env_accum)
+    };
+    let u_d0 = [d0_l, d0_r];
+    let mix = fp16_to_f32(slab.lite.q_pre_mix_fp16);
     if mix <= 0.0 {
-        return u_lr;
+        return u_d0;
     }
     let hoisted = slab.cold().op_n_pre_hoisted;
     slab.lite
         .pooled_q
-        .step_blended_stereo(u_lr[0], u_lr[1], mix, &hoisted)
+        .step_blended_stereo(u_d0[0], u_d0[1], mix, &hoisted)
 }
 
 #[inline]
@@ -280,18 +227,19 @@ fn step_frame_with_telem<B: GraphBackend, const INLINE_HOT: bool>(
     let mono_fast = slab.can_use_mono_fast_path();
 
     let reads = step_transport_top_via_slab(slab)?;
-    let cb_t = eval_node0_temporal_taps(slab, &reads);
-    let u_node0 = apply_node0_q(slab, [clean_l + cb_t[0], clean_r + cb_t[1]]);
-    let s_core = run_core_single_frame(slab, u_node0, mono_fast, tsyn_relock);
-    let s_cab = step_node2_s_cab(slab, s_core, [clean_l, clean_r], mono_fast);
-    let post = step_node2_post_and_transport_end(slab, &reads, s_cab, mono_fast, tel)?;
-    let out = finalize_frame_output_with_telem(
-        post.tank_lr.0,
-        post.tank_lr.1,
-        post.core_lr,
-        post.wet_lr,
+    let vt_1x = eval_tier_causal_vt_1x(slab, &reads);
+    let u_front = apply_front_d0_and_pre_q(slab, [clean_l, clean_r]);
+    let core_out = run_core_single_frame(slab, u_front, &vt_1x, mono_fast, tsyn_relock);
+    let (raw_l, raw_r) = step_unified_1x_t_and_sum(
+        slab,
+        &reads,
+        &core_out,
+        [clean_l, clean_r],
+        u_front,
+        mono_fast,
         tel,
-    );
+    )?;
+    let out = finalize_frame_output_with_telem(raw_l, raw_r, tel);
     slab.lite.sample_tick = slab.lite.sample_tick.wrapping_add(1);
     Ok(out)
 }
@@ -332,28 +280,25 @@ fn process_microchunk_4_inner<B: GraphBackend, const INLINE_HOT: bool>(
     let mut reads_4 = [[QuadTopRead::default(); TRANSPORT_MAX_QUADS]; 4];
     step_transport_top_chunk4_via_slab(slab, &mut reads_4)?;
 
-    let cb_t_4 = eval_node0_temporal_taps_chunk4(slab, &reads_4);
-    let mut u_node0_4 = [[0.0_f32; 2]; 4];
+    let vt_1x_4 = eval_tier_causal_vt_1x_chunk4(slab, &reads_4);
+    let mut u_front_4 = [[0.0_f32; 2]; 4];
     for f in 0..4 {
-        u_node0_4[f] = apply_node0_q(
-            slab,
-            [clean_4[f][0] + cb_t_4[f][0], clean_4[f][1] + cb_t_4[f][1]],
-        );
+        u_front_4[f] = apply_front_d0_and_pre_q(slab, clean_4[f]);
     }
 
-    let s_core_4 = run_core_chunk4(slab, &u_node0_4, mono_fast, &tsyn_relock_4);
-    let s_cab_4 = step_node2_s_cab_chunk4(slab, &s_core_4, &clean_4, mono_fast);
+    let core_4 = run_core_chunk4(slab, &u_front_4, &vt_1x_4, mono_fast, &tsyn_relock_4);
 
     for f in 0..4 {
-        let post =
-            step_node2_post_and_transport_end(slab, &reads_4[f], s_cab_4[f], mono_fast, tel)?;
-        let (ol, or) = finalize_frame_output_with_telem(
-            post.tank_lr.0,
-            post.tank_lr.1,
-            post.core_lr,
-            post.wet_lr,
+        let (raw_l, raw_r) = step_unified_1x_t_and_sum(
+            slab,
+            &reads_4[f],
+            &core_4[f],
+            clean_4[f],
+            u_front_4[f],
+            mono_fast,
             tel,
-        );
+        )?;
+        let (ol, or) = finalize_frame_output_with_telem(raw_l, raw_r, tel);
         out_l[f] = ol;
         out_r[f] = or;
     }

@@ -1,22 +1,10 @@
-//! Unified `SONA v5.0` Stage-Addressable Pooled Buses `{P, Q, T}` (`PooledBusPHot` `328 B`,
-//! `PooledBusQHot` `36 B`, `SparseErBank8Hot` `128 B`, and gated cold `Node1MidStripBridgeCold`;
-//! `ADR-0030`, `ref[arch.operators.tri-kernel]`, `ref[dsp.crossbar.top-of-frame]`).
+//! Unified `SONA v5.0` Stage-Addressable Pooled Buses `{P, Q}` (`PooledBusPHot` `328 B` and
+//! `PooledBusQHot` `36 B`; `ADR-0030`, `ref[arch.operators.tri-kernel]`,
+//! `ref[dsp.crossbar.top-of-frame]`).
 //!
 //! Strictly `#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`, zero `FDIV`/`FSQRT`/`IDIV`/`libm`.
 
 #![forbid(unsafe_code)]
-
-pub mod node1;
-pub mod sparse_er;
-
-pub use node1::{
-    NODE1_BRIDGE_DELAY_2X, NODE1_BRIDGE_DELAY_4X, NODE1_MAX_FB_GAIN, NODE1_MIN_TAU_RING,
-    NODE1_RING_CAP, NODE1_RING_MASK, Node1MidStripBridgeCold, compute_node1_tau_ring,
-    node1_bridge_delay_samples,
-};
-pub use sparse_er::{
-    SPARSE_ER_BANK8_HOT_BYTES, SPARSE_ER_DAMP_STATE_BYTES, SparseErBank8Hot, SparseErDampState,
-};
 
 use core::mem::{align_of, size_of};
 
@@ -112,7 +100,7 @@ impl PooledBusPHot {
 }
 
 /// Exact `36 B` (`align(4)`) Pooled Atom `Q` hot state (`OpNPreV4HotState`, `4`-FMA `C^1` Hermite
-/// staircase quantizer + `Q0.32` phase-wrap ZOH, routable across `Node 0` and `Node 2`).
+/// staircase quantizer + `Q0.32` phase-wrap ZOH, routable pre-core and post-sum at `1x` host rate).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct PooledBusQHot {
@@ -209,7 +197,7 @@ pub struct PooledPStepParams<V: KernelVec4> {
 /// Evaluates one core-rate subsample of Pooled Atom `P` (`H1` Hilbert + `T1` DC + `T1+` sub-octaves
 /// + `4x Q0.32` quadrature phasors) and returns:
 /// - `p_carrier: B::Stereo8` (`4L + 4R` strip carrier driving `P -> L` and `P -> D`),
-/// - `sub_inject_lr: [f32; 2]` (`-1/-2 Oct` sub-octave stereo mix for `Node 0` / strip feed).
+/// - `sub_inject_lr: [f32; 2]` (`-1/-2 Oct` sub-octave stereo mix for core strip feed).
 #[inline(always)]
 pub fn step_pooled_p_subsample<B: MathBackend>(
     p: &mut PooledBusPHot,

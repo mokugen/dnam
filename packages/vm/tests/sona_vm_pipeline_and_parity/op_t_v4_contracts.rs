@@ -42,17 +42,23 @@ fn make_passthrough_core_arena0(
     a0.strip_0 = dnam_vm::bin::SonaV5AtomicStripWire::identity();
     a0.strip_0.w_in_mid_fp16 = fp16_arr([1.0, 0.0, 0.0, 0.0]);
     a0.strip_0.w_in_side_fp16 = fp16_arr([1.0, 0.0, 0.0, 0.0]);
-    for c in 0..4 {
+    if op_t_gain != 0.0 {
+        a0.strip_0.w_vt_mid_fp16 = fp16_arr([1.0, 0.0, 0.0, 0.0]);
+        a0.strip_0.w_vt_side_fp16 = fp16_arr([1.0, 0.0, 0.0, 0.0]);
+    }
+    for c in 0..5 {
         a0.strip_0.stages_l[c].c_u_fp16 = fp16_arr([1.0, 0.0, 0.0, 0.0]);
+    }
+    for c in 0..4 {
         a0.strip_0.stages_s[c].lin_mix_fp16 = fp16_arr([1.0, 0.0, 0.0, 0.0]);
     }
-    a0.strip_0.stages_l[4].k_fp16 = fp16_arr([2.0; 4]);
-    a0.strip_0.w_ro_lr_f32[0][12] = F32::new(1.0);
-    a0.strip_0.w_ro_lr_f32[0][16] = F32::new(2.0);
-    a0.strip_0.w_ro_lr_f32[0][20] = F32::new(1.0);
-    a0.strip_0.w_ro_lr_f32[1][12] = F32::new(1.0);
-    a0.strip_0.w_ro_lr_f32[1][16] = F32::new(2.0);
-    a0.strip_0.w_ro_lr_f32[1][20] = F32::new(1.0);
+    a0.strip_0.stages_l[5].k_fp16 = fp16_arr([2.0; 4]);
+    a0.strip_0.w_ro_lr_f32[0][16] = F32::new(1.0);
+    a0.strip_0.w_ro_lr_f32[0][20] = F32::new(2.0);
+    a0.strip_0.w_ro_lr_f32[0][24] = F32::new(1.0);
+    a0.strip_0.w_ro_lr_f32[1][16] = F32::new(1.0);
+    a0.strip_0.w_ro_lr_f32[1][20] = F32::new(2.0);
+    a0.strip_0.w_ro_lr_f32[1][24] = F32::new(1.0);
     a0.meta_and_pooled_pq.g_di_lr = [F32::new(0.0), F32::new(0.0)];
     a0.transport_lite = q0;
     a0
@@ -184,9 +190,9 @@ fn test_op_t_v4_crossbar_latency_invariance_set_render_mode_and_series_routing()
         vm_sw.slab().cold().transport_quad_runtime[0].d_curr,
         d_curr_before
     );
-    let (_, wet_after_switch) = {
-        let _ = vm_sw.step_frame(0.0, 0.0).unwrap();
-        vm_sw.last_wdw_partition()
+    let wet_after_switch = {
+        let (ol, or) = vm_sw.step_frame(0.0, 0.0).unwrap();
+        [ol, or]
     };
     assert!(
         wet_after_switch[0].abs() > 1.0e-3 && wet_after_switch[1].abs() > 1.0e-3,
@@ -338,18 +344,18 @@ fn test_op_t_v4_convex_mfb_bipolar_gloop_shimmer_am_bspline_freeze_and_0ulp_pari
     let bin_neg = encode_v4_two_quad_bin(q_neg, q_neg, [[0.0; 2]; 4], 0.0);
     let mut vm_neg =
         SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin_neg, Tier::Lite, 48_000.0).unwrap();
-    let mut wet_hist = Vec::with_capacity(64);
+    let mut out_hist = Vec::with_capacity(64);
     for i in 0..64 {
         let x = if i == 0 { 0.25 } else { 0.0 };
-        let _ = vm_neg.step_frame(x, 0.0).unwrap();
-        wet_hist.push(vm_neg.last_wdw_partition().1[0]);
+        let (ol, _) = vm_neg.step_frame(x, 0.0).unwrap();
+        out_hist.push(ol);
     }
     let d_os = vm_neg.get_latency_samples();
     assert!(
-        wet_hist[d_os + 16] > 0.05 && wet_hist[d_os + 32] < -0.02,
+        out_hist[d_os + 16] > 0.05 && out_hist[d_os + 32] < -0.02,
         "bipolar g_loop must invert echo sign (d_os={d_os}): e1={}, e2={}",
-        wet_hist[d_os + 16],
-        wet_hist[d_os + 32]
+        out_hist[d_os + 16],
+        out_hist[d_os + 32]
     );
 }
 

@@ -9,12 +9,12 @@
 use dnam_kernels::interpolate_hilbert_h1_alphas;
 use dnam_vm::bin::{
     DNBN_FLAG_STEREO_OUT, DnamBinBuildInput, SONA_META_GRA_CONTROL_BUS, SONA_META_OS2X,
-    SparseErBank8Wire, encode_dnam_bin_into,
+    TransportReflectionBank16Wire, encode_dnam_bin_into,
 };
+use dnam_vm::graph::RenderMode;
 use dnam_vm::graph::oversample::{
     SONA_V5_LIVE_2X_PDC, SONA_V5_MASTER_2X_PDC, SONA_V5_MASTER_4X_PDC,
 };
-use dnam_vm::graph::{ConvolverHighSrMode, RenderMode};
 use dnam_vm::{
     Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire, ControlClampDescriptor,
     DefaultMathBackend, SonaVm, Tier, VmReloadHeadroom,
@@ -25,7 +25,7 @@ use zerocopy::byteorder::little_endian::{F32, U16, U32};
 
 use super::helpers::{
     assert_finite_non_silent, encode_gra_v5_slots, encode_lite_fixture, fp16_arr, fp16_val, le_f32,
-    make_l_modal, make_strip, stereo_test_signal,
+    make_strip, stereo_test_signal,
 };
 
 /// verify[dsp.op-m.tracker.t1-plus]
@@ -45,9 +45,6 @@ fn test_v4_opp_native_core_rate_t1_plus_and_wet_scale_decoupling() {
     ];
     a0.strip_0 = make_strip(0);
     a0.strip_0.stages_d[0].w_p_fp16 = fp16_arr([0.75; 4]);
-    a0.t_dense_lite.fir_l[0] = F32::new(1.0);
-    a0.t_dense_lite.fir_r[0] = F32::new(1.0);
-    a0.control_bus.tank_dry_mix_fp16 = fp16_val(1.0);
 
     let bin_t1_v3 = encode_lite_fixture(&a0, DNBN_FLAG_STEREO_OUT, &[]);
 
@@ -142,33 +139,24 @@ fn test_v4_modal_convolver_er_sparse_kautz_onset_cross_and_high_sr_kaiser() {
     a0_base.strip_0.w_in_mid_fp16 = fp16_arr([1.0, 0.5, 0.5, 0.5]);
     a0_base.strip_0.stages_l[4].k_fp16 = fp16_arr([2.0; 4]);
     for l in 0..4 {
-        a0_base.strip_0.w_ro_lr_f32[0][12 + l] = F32::new(0.45);
-        a0_base.strip_0.w_ro_lr_f32[1][12 + l] = F32::new(0.45);
+        a0_base.strip_0.w_ro_lr_f32[0][16 + l] = F32::new(0.45);
+        a0_base.strip_0.w_ro_lr_f32[1][16 + l] = F32::new(0.45);
     }
     a0_base.meta_and_pooled_pq.g_di_lr = le_f32([0.5, 0.5]);
-    a0_base.control_bus.tank_dry_mix_fp16 = fp16_val(1.0);
-    a0_base.t_dense_lite.fir_l[0] = F32::new(0.1);
-    a0_base.t_dense_lite.fir_r[0] = F32::new(0.1);
-    a0_base.l_modal_lite[0] = make_l_modal(0);
-    a0_base.l_modal_lite[0].c_cross_fp16 = [U16::new(0); 4];
-    a0_base.l_modal_lite[0].b_gamma = le_f32([0.3; 4]);
-    a0_base.l_modal_lite[0].w_lp_l = le_f32([0.4; 4]);
-    a0_base.l_modal_lite[0].w_lp_r = le_f32([0.35; 4]);
 
     let mut a0_er = a0_base;
-    a0_er.t_sparse_er_lite.delay_samples_48k[0] = F32::new(6.0);
-    a0_er.t_sparse_er_lite.gain_l_f32[0] = F32::new(0.5);
-    a0_er.t_sparse_er_lite.gain_r_f32[0] = F32::new(-0.35);
-    a0_er.l_modal_lite[0].w_lp_r = le_f32([0.6; 4]);
-    a0_er.l_modal_lite[0].onset_delay_samp_48k =
-        [U16::new(4), U16::new(12), U16::new(4), U16::new(4)];
-    a0_er.l_modal_lite[0].c_cross_fp16 = [fp16_val(0.5); 4];
+    a0_er.reflections_lite.delay_samples_48k[0] = F32::new(6.0);
+    a0_er.reflections_lite.gain_l_f32[0] = F32::new(0.5);
+    a0_er.reflections_lite.gain_r_f32[0] = F32::new(-0.35);
+    a0_er.reflections_lite.delay_samples_48k[1] = F32::new(2_500.0);
+    a0_er.reflections_lite.gain_l_f32[1] = F32::new(0.2);
+    a0_er.reflections_lite.gain_r_f32[1] = F32::new(0.2);
 
     let mut a1_er = Arena1FullDeltaWire::new_zeroed();
     a1_er.strip_1 = make_strip(1);
-    a1_er.t_sparse_er_full.delay_samples_48k[0] = F32::new(10.0);
-    a1_er.t_sparse_er_full.gain_l_f32[0] = F32::new(0.45);
-    a1_er.t_sparse_er_full.gain_r_f32[0] = F32::new(0.45);
+    a1_er.reflections_full.delay_samples_48k[0] = F32::new(10.0);
+    a1_er.reflections_full.gain_l_f32[0] = F32::new(0.45);
+    a1_er.reflections_full.gain_r_f32[0] = F32::new(0.45);
 
     let encode_pair = |a0: &dnam_vm::Arena0LiteWire, a1: Option<&Arena1FullDeltaWire>| -> Vec<u8> {
         let mut a0_local = *a0;
@@ -205,7 +193,6 @@ fn test_v4_modal_convolver_er_sparse_kautz_onset_cross_and_high_sr_kaiser() {
     let bin_er_lite = encode_pair(&a0_er, None);
     let bin_er_full = encode_pair(&a0_er, Some(&a1_er));
 
-    // Left-only excitation tests ErSparseBank MIMO L->R cross-tap & Kautz c_cross L->R bleed.
     let mut in_l = [0.0_f32; 96];
     let in_r = [0.0_f32; 96];
     for (i, slot) in in_l.iter_mut().enumerate() {
@@ -225,12 +212,7 @@ fn test_v4_modal_convolver_er_sparse_kautz_onset_cross_and_high_sr_kaiser() {
             SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin_er_full, Tier::Full, fs)
                 .unwrap();
 
-        if fs > 48_000.0 {
-            assert_eq!(
-                vm_f.slab().cold().convolver_fir_ext.mode(),
-                ConvolverHighSrMode::HighSrKaiser
-            );
-        }
+        assert_eq!(vm_f.slab().refl_ext_ring_active(), fs > 48_000.0);
 
         let (mut lb, mut rb) = ([0.0_f32; 96], [0.0_f32; 96]);
         let (mut ll, mut rl) = ([0.0_f32; 96], [0.0_f32; 96]);
@@ -246,7 +228,7 @@ fn test_v4_modal_convolver_er_sparse_kautz_onset_cross_and_high_sr_kaiser() {
             .fold(0.0_f32, f32::max);
         assert!(
             er_diff_r > 1.0e-3,
-            "fs={fs} ErSparse L->R + c_cross too small: {er_diff_r}"
+            "fs={fs} 1x T reflection L->R diff too small: {er_diff_r}"
         );
 
         let full_diff = lf
@@ -256,21 +238,13 @@ fn test_v4_modal_convolver_er_sparse_kautz_onset_cross_and_high_sr_kaiser() {
             .fold(0.0_f32, f32::max);
         assert!(
             full_diff > 1.0e-3,
-            "fs={fs} Full ErSparse +8 taps diff too small: {full_diff}"
+            "fs={fs} Full +16 reflections diff too small: {full_diff}"
         );
 
         for i in 0..96 {
             let (sl, sr) = vm_f_step.step_frame(in_l[i], in_r[i]).unwrap();
-            assert_eq!(
-                sl.to_bits(),
-                lf[i].to_bits(),
-                "fs={fs} ErSparse 0-ULP L@{i}"
-            );
-            assert_eq!(
-                sr.to_bits(),
-                rf[i].to_bits(),
-                "fs={fs} ErSparse 0-ULP R@{i}"
-            );
+            assert_eq!(sl.to_bits(), lf[i].to_bits(), "fs={fs} Refl 0-ULP L@{i}");
+            assert_eq!(sr.to_bits(), rf[i].to_bits(), "fs={fs} Refl 0-ULP R@{i}");
         }
     }
 }
@@ -291,9 +265,6 @@ fn test_v4_master_box2_lin_mix_phase_parity_across_zero_mid_and_full() {
             a0.strip_0.w_ro_lr_f32[0][l] = F32::new(0.25);
             a0.strip_0.w_ro_lr_f32[1][l] = F32::new(0.25);
         }
-        a0.t_dense_lite.fir_l[0] = F32::new(1.0);
-        a0.t_dense_lite.fir_r[0] = F32::new(1.0);
-        a0.control_bus.tank_dry_mix_fp16 = fp16_val(1.0);
 
         let bin = encode_lite_fixture(&a0, DNBN_FLAG_STEREO_OUT, &[]);
         let n_frames = 256;
@@ -371,13 +342,10 @@ proptest! {
         a0.meta_and_pooled_pq.op_p_alpha_oct_fp16 = fp16_val(alpha_oct);
         a0.strip_0 = make_strip(0);
         a0.strip_0.stages_s[0].lin_mix_fp16 = fp16_arr([lin_mix; 4]);
-        a0.t_dense_lite.fir_l[0] = F32::new(0.6);
-        a0.t_dense_lite.fir_r[0] = F32::new(0.6);
-        a0.t_sparse_er_lite.delay_samples_48k[0] = F32::new(3.0);
-        a0.t_sparse_er_lite.gain_l_f32[0] = F32::new(0.2);
-        a0.t_sparse_er_lite.gain_r_f32[0] = F32::new(0.2);
+        a0.reflections_lite.delay_samples_48k[0] = F32::new(3.0);
+        a0.reflections_lite.gain_l_f32[0] = F32::new(0.2);
+        a0.reflections_lite.gain_r_f32[0] = F32::new(0.2);
         a0.meta_and_pooled_pq.g_di_lr = le_f32([0.5, 0.5]);
-        a0.control_bus.tank_dry_mix_fp16 = fp16_val(1.0);
 
         let bin = encode_lite_fixture(&a0, DNBN_FLAG_STEREO_OUT, &[]);
         let n_frames = (0.01 * f64::from(fs)).round() as usize;
@@ -422,13 +390,6 @@ fn test_v4_er_sparse_two_bank_full_pro_ultra_zero_ulp_parity_and_lifecycle() {
         a0.strip_0.w_ro_lr_f32[1][l] = F32::new(0.45);
     }
     a0.meta_and_pooled_pq.g_di_lr = le_f32([0.45, 0.45]);
-    a0.control_bus.tank_dry_mix_fp16 = fp16_val(1.0);
-    a0.t_dense_lite.fir_l[0] = F32::new(0.15);
-    a0.t_dense_lite.fir_r[0] = F32::new(0.15);
-    a0.l_modal_lite[0] = make_l_modal(0);
-    a0.l_modal_lite[0].b_gamma = le_f32([0.28; 4]);
-    a0.l_modal_lite[0].w_lp_l = le_f32([0.35; 4]);
-    a0.l_modal_lite[0].w_lp_r = le_f32([0.30; 4]);
 
     let mut a1 = Arena1FullDeltaWire::new_zeroed();
     a1.strip_1 = make_strip(1);
@@ -437,15 +398,15 @@ fn test_v4_er_sparse_two_bank_full_pro_ultra_zero_ulp_parity_and_lifecycle() {
     let mut a3 = Arena3UltraDeltaWire::new_zeroed();
     a3.strips_ultra = [make_strip(4), make_strip(5), make_strip(6), make_strip(7)];
 
-    for i in 0..8 {
-        let g = 0.08 + 0.015 * (i as f32);
-        a0.t_sparse_er_lite.delay_samples_48k[i] = F32::new((i as f32) * 3.0 + 2.0);
-        a0.t_sparse_er_lite.gain_l_f32[i] = F32::new(g);
-        a0.t_sparse_er_lite.gain_r_f32[i] = F32::new(g * 0.9);
+    for i in 0..16 {
+        let g = 0.04 + 0.008 * (i as f32);
+        a0.reflections_lite.delay_samples_48k[i] = F32::new((i as f32) * 2.0 + 2.0);
+        a0.reflections_lite.gain_l_f32[i] = F32::new(g);
+        a0.reflections_lite.gain_r_f32[i] = F32::new(g * 0.9);
 
-        a1.t_sparse_er_full.delay_samples_48k[i] = F32::new((i as f32) * 4.0 + 3.0);
-        a1.t_sparse_er_full.gain_l_f32[i] = F32::new(-g * 0.7);
-        a1.t_sparse_er_full.gain_r_f32[i] = F32::new(g * 0.65);
+        a1.reflections_full.delay_samples_48k[i] = F32::new((i as f32) * 2.5 + 3.0);
+        a1.reflections_full.gain_l_f32[i] = F32::new(-g * 0.7);
+        a1.reflections_full.gain_r_f32[i] = F32::new(g * 0.65);
     }
 
     let mut bin_buf = vec![0_u8; 65_536];
@@ -490,9 +451,9 @@ fn test_v4_er_sparse_two_bank_full_pro_ultra_zero_ulp_parity_and_lifecycle() {
         }
     };
 
-    // Verify the fixture actually drives both ErSparse banks (non-vacuous Full/Pro/Ultra deltas).
+    // Verify the fixture actually drives both reflection banks (non-vacuous Full/Pro/Ultra deltas).
     let mut a1_no_er = a1;
-    a1_no_er.t_sparse_er_full = SparseErBank8Wire::new_zeroed();
+    a1_no_er.reflections_full = TransportReflectionBank16Wire::new_zeroed();
     let mut bin_no_full_buf = vec![0_u8; 65_536];
     let bin_no_full_len = encode_dnam_bin_into(
         &DnamBinBuildInput {
@@ -532,7 +493,7 @@ fn test_v4_er_sparse_two_bank_full_pro_ultra_zero_ulp_parity_and_lifecycle() {
     vm_no_full
         .process_block(&in_l[..128], &in_r[..128], &mut l_no_full, &mut r_no_full)
         .unwrap();
-    assert_eq!(vm_both.slab().cold().active_l_modal_banks, 2);
+    assert_eq!(vm_both.slab().cold().active_refl_banks, 2);
     let er_full_delta = l_both
         .iter()
         .zip(l_no_full.iter())
@@ -637,9 +598,7 @@ fn test_v4_block0_matched_front_svf_pre_bank_e2e_parity_lockstep_and_lifecycle()
             s
         };
         a0.strip_0 = mk(0);
-        a0.t_dense_lite.fir_l[0] = F32::new(0.75);
-        a0.t_dense_lite.fir_r[0] = F32::new(0.75);
-        a0.control_bus = encode_gra_v5_slots(&[(0, 1.5)], 1.0);
+        a0.control_bus = encode_gra_v5_slots(&[(0, 1.5)]);
 
         let mut a1 = Arena1FullDeltaWire::new_zeroed();
         a1.strip_1 = mk(1);

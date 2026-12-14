@@ -39,11 +39,11 @@ pub struct DnamBinView<'a> {
     pub retained_tier: Tier,
     /// Self-contained Arena 0 Lite payload (`15,552 B`).
     pub arena0: &'a Arena0LiteWire,
-    /// Optional Arena 1 Full delta (`2,944 B`, present when `retained_tier >= Full`).
+    /// Optional Arena 1 Full delta (`3,072 B`, present when `retained_tier >= Full`).
     pub arena1: Option<&'a Arena1FullDeltaWire>,
-    /// Optional Arena 2 Pro delta (`5,440 B`, present when `retained_tier >= Pro`).
+    /// Optional Arena 2 Pro delta (`5,696 B`, present when `retained_tier >= Pro`).
     pub arena2: Option<&'a Arena2ProDeltaWire>,
-    /// Optional Arena 3 Ultra delta (`9,792 B`, present when `retained_tier == Ultra`).
+    /// Optional Arena 3 Ultra delta (`10,944 B`, present when `retained_tier == Ultra`).
     pub arena3: Option<&'a Arena3UltraDeltaWire>,
 }
 

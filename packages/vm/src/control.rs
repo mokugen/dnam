@@ -12,7 +12,7 @@ pub mod tempo;
 pub use bus::dispatch::{
     ANTI_ZIPPER_SNAP_EPS, DEFAULT_ANTI_ZIPPER_POLE, MICRO_RAMP_FRAMES, STAGE_TARGET_SLOTS,
     control_stride_for_rate, control_tick_ratio, is_unramped_kautz_or_psi_slot,
-    micro_ramp_alpha_chunk,
+    is_unramped_psi_slot, micro_ramp_alpha_chunk,
 };
 pub use bus::{
     ControlBus, ControlBusBacking, ControlTsynBacking, DefaultControlBus, GraRampBank,

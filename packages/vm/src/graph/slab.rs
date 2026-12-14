@@ -1,4 +1,4 @@
-//! Prefix-nested `SONA v5.0` L1D hot execution slab (`3,904 / 6,400 / 11,008 / 19,008 B`),
+//! Prefix-nested `SONA v5.0` L1D hot execution slab (`4,032 / 6,528 / 11,520 / 20,480 B`),
 //! `!alloc` continuous-time hydration, `3 kHz` control latching, and `0-ULP` chunk-split
 //! invariant micro-chunking (`#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`, `ADR-0030`).
 
@@ -25,14 +25,14 @@ pub use hydrate::{
     set_offline_bounce, set_op_t_write_enable, set_quad_write_enable, set_render_mode, switch_tier,
 };
 pub use layout::{
-    AtomicStripParamsHot, AtomicStripStateHot, FLAG_COLD_FIR_EXT, FLAG_CROSSBAR_ACTIVE,
-    FLAG_MONO_OUT, FLAG_OS2X, FLAG_SINGLE_INPUT, FLAG_WET_POLARITY_INV, FLAG_XFADE_ACTIVE,
-    LModalColdMeta, MAX_L_MODAL_BANKS, MAX_L_MODAL_BIQUADS, SONA_FULL_HOT_DELTA_BYTES,
-    SONA_LITE_HOT_BYTES, SONA_PRO_HOT_DELTA_BYTES, SONA_ULTRA_HOT_DELTA_BYTES,
-    SONA_V5_STRIP_HOT_PARAMS_BYTES, SONA_V5_STRIP_TOTAL_HOT_BYTES, SonaColdTail, SonaFullHotDelta,
-    SonaHotSlab, SonaLiteHotPrefix, SonaProHotDelta, SonaSlabBacking, SonaUltraHotDelta,
-    StripColdMeta, TIER_SWITCH_XFADE_SAMPLES, U1X_PDC_RING_CAP, U1X_PDC_RING_MASK,
-    apply_strip_ctrl_latch, hydrate_strip_from_wire, retime_strip_core_rate,
+    AtomicStripParamsHot, AtomicStripStateHot, FLAG_CROSSBAR_ACTIVE, FLAG_MONO_OUT, FLAG_OS2X,
+    FLAG_REFL_EXT_RING, FLAG_SINGLE_INPUT, FLAG_WET_POLARITY_INV, FLAG_XFADE_ACTIVE,
+    MAX_STRIP_MODAL_BIQUADS, MAX_T_REFL_BANKS, SONA_FULL_HOT_DELTA_BYTES, SONA_LITE_HOT_BYTES,
+    SONA_PRO_HOT_DELTA_BYTES, SONA_ULTRA_HOT_DELTA_BYTES, SONA_V5_STRIP_HOT_PARAMS_BYTES,
+    SONA_V5_STRIP_TOTAL_HOT_BYTES, SonaColdTail, SonaFullHotDelta, SonaHotSlab, SonaLiteHotPrefix,
+    SonaProHotDelta, SonaSlabBacking, SonaUltraHotDelta, StripColdMeta, TIER_SWITCH_XFADE_SAMPLES,
+    U1X_PDC_RING_CAP, U1X_PDC_RING_MASK, apply_strip_ctrl_latch, compute_strip_modal_poles_q8,
+    hydrate_strip_from_wire, retime_strip_core_rate,
 };
 pub use microchunk::{process_block_sona, process_tick16_const, step_frame_sona};
 #[cfg(target_arch = "x86_64")]
@@ -75,7 +75,6 @@ mod tests {
     #[cfg(feature = "alloc")]
     use crate::bin::{
         Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire, DNBN_FLAG_SINGLE_INPUT,
-        LModalSvfQuadWire,
     };
     use crate::bin::{DNBN_FLAG_STEREO_OUT, DnamBinBuildInput, DnamBinView, encode_dnam_bin_into};
     use crate::control::{ControlBusBacking, ControlClampDescriptor};
@@ -90,7 +89,6 @@ mod tests {
         let mut a0 = DnamBinBuildInput::default_arena0_lite();
         a0.transport_lite.delay_samples = [12.0, 17.0, 23.0, 31.0].map(F32::new);
         a0.transport_lite.g_loop = F32::new(0.4);
-        a0.control_bus.tank_dry_mix_fp16 = U16::new(f32_to_fp16(1.0));
         a0.transport_lite.input_gains_fp16 = [0.25; 4].map(|v| U16::new(f32_to_fp16(v)));
         a0.transport_lite.wet_tap_l_fp16 = [0.25; 4].map(|v| U16::new(f32_to_fp16(v)));
         a0.transport_lite.wet_tap_r_fp16 = [0.25; 4].map(|v| U16::new(f32_to_fp16(v)));
@@ -98,8 +96,8 @@ mod tests {
         a0.strip_0.w_in_mid_fp16 = [0.5, 0.25, 0.0, 0.0].map(|v| U16::new(f32_to_fp16(v)));
         a0.strip_0.stages_l[0].k_fp16 = [U16::new(f32_to_fp16(0.7)); 4];
         a0.strip_0.stages_l[0].c_u_fp16 = [U16::new(f32_to_fp16(1.0)); 4];
-        a0.strip_0.w_ro_lr_f32[0][16] = F32::new(0.5);
-        a0.strip_0.w_ro_lr_f32[1][16] = F32::new(0.5);
+        a0.strip_0.w_ro_lr_f32[0][0] = F32::new(0.5);
+        a0.strip_0.w_ro_lr_f32[1][0] = F32::new(0.5);
         let input = DnamBinBuildInput {
             reference_sample_rate_hz: 48_000,
             header_flags: DNBN_FLAG_STEREO_OUT,
@@ -147,7 +145,7 @@ mod tests {
                 &[],
             )
             .unwrap(),
-            convolver_fir_ext: &mut [],
+            refl_ext_ring: &mut [],
             transport_ext_fp16: [&mut [], &mut [], &mut [], &mut []],
             transport_ext_f32: [&mut [], &mut [], &mut [], &mut []],
             transport_schroeder: [&mut [], &mut [], &mut [], &mut []],
@@ -163,7 +161,7 @@ mod tests {
                 &[],
             )
             .unwrap(),
-            convolver_fir_ext: &mut [],
+            refl_ext_ring: &mut [],
             transport_ext_fp16: [&mut [], &mut [], &mut [], &mut []],
             transport_ext_f32: [&mut [], &mut [], &mut [], &mut []],
             transport_schroeder: [&mut [], &mut [], &mut [], &mut []],
@@ -220,12 +218,11 @@ mod tests {
         a0.strip_0.stages_l[0].c_u_fp16 = [U16::new(f32_to_fp16(0.5)); 4];
         a0.strip_0.stages_s[0].drive_fp16 = [U16::new(f32_to_fp16(1.5)); 4];
         a0.strip_0.stages_s[0].lin_mix_fp16 = [U16::new(f32_to_fp16(0.25)); 4];
-        a0.strip_0.w_ro_lr_f32[0][12] = F32::new(0.4);
-        a0.strip_0.w_ro_lr_f32[1][12] = F32::new(0.4);
-        a0.l_modal_lite[0] = LModalSvfQuadWire::neutral();
-        a0.l_modal_lite[0].b_gamma[0] = F32::new(0.5);
-        a0.l_modal_lite[0].w_lp_l[0] = F32::new(0.25);
-        a0.l_modal_lite[0].w_lp_r[0] = F32::new(0.25);
+        a0.strip_0.w_ro_lr_f32[0][8] = F32::new(0.4);
+        a0.strip_0.w_ro_lr_f32[1][8] = F32::new(0.4);
+        a0.reflections_lite.delay_samples_48k[0] = F32::new(6.0);
+        a0.reflections_lite.gain_l_f32[0] = F32::new(0.25);
+        a0.reflections_lite.gain_r_f32[0] = F32::new(0.25);
 
         let mut a1 = Arena1FullDeltaWire::new_zeroed();
         a1.strip_1 = a0.strip_0;

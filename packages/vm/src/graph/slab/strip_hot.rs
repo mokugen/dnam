@@ -1,6 +1,8 @@
-//! `SONA v5.0` per-strip L1D hot state (`720 B`, `align(16)`) and compact hot parameters
-//! (`1,072 B`, `align(4)`) (`ADR-0030`, `ref[arch.tiers.state-ram]`,
-//! `ref[dsp.op-n.core.interblock-tiles]`).
+//! `SONA v5.0` per-strip L1D hot state (`784 B`, `align(16)`) and compact hot parameters
+//! (`1,264 B`, `align(4)`) for homogeneous `[L -> M -> D -> S] x 4 + [L_4 -> M_4 -> L_5]`
+//! Strip-Highway execution (`784 + 1,264 = 2,048 B = 32 CL` per strip; `ADR-0030`,
+//! `ref[arch.tiers.state-ram]`, `ref[dsp.op-n.core.interblock-tiles]`,
+//! `ref[dsp.op-m.kautz.coupled-form]`).
 //!
 //! Strictly `#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`, zero `FDIV`/`FSQRT`/`IDIV`/`libm`.
 
@@ -16,36 +18,36 @@ use core::mem::{align_of, size_of};
 
 use dnam_kernels::{
     DynDParams4, KernelVec4, MixMParams, SONA_V5_CELLS_PER_STRIP, SONA_V5_FEATURES_PER_STRIP,
-    SONA_V5_STAGES_L, SONA_V5_STRIP_HOT_STATE_BYTES, ShapeSParams4, SonaToneFolded3, StereoVec8,
-    StripCellParams4, StripHotStateMono4, StripHotStateStereo8, StripParamsV5, TptSvfLtvParams4,
-    UnifiedLogKneeVcaParamsVec4,
+    SONA_V5_STAGES_L, SONA_V5_STAGES_M, SONA_V5_STRIP_HOT_STATE_BYTES, ShapeSParams4,
+    SonaToneFolded3, StereoVec8, StripCellParams4, StripHotStateMono4, StripHotStateStereo8,
+    StripParamsV5, TptSvfLtvParams4, UnifiedLogKneeVcaParamsVec4,
 };
 
-use crate::math::{MathBackend, f32_to_fp16};
+use crate::math::{MathBackend, f32_to_fp16, fp16_to_f32};
 
-/// Exact L1D hot parameter footprint per homogeneous strip (`1,072 B`).
-pub const SONA_V5_STRIP_HOT_PARAMS_BYTES: usize = 1_072;
+/// Exact L1D hot parameter footprint per homogeneous `SONA v5.0` strip (`1,264 B`).
+pub const SONA_V5_STRIP_HOT_PARAMS_BYTES: usize = 1_264;
 
-/// Combined L1D hot footprint per homogeneous strip (`720 + 1,072 = 1,792 B = 28 CL`).
+/// Combined L1D hot footprint per homogeneous strip (`784 + 1,264 = 2,048 B = 32 CL`).
 pub const SONA_V5_STRIP_TOTAL_HOT_BYTES: usize =
     SONA_V5_STRIP_HOT_STATE_BYTES + SONA_V5_STRIP_HOT_PARAMS_BYTES;
 
-const _: () = assert!(SONA_V5_STRIP_HOT_STATE_BYTES == 720);
-const _: () = assert!(SONA_V5_STRIP_HOT_PARAMS_BYTES == 1_072);
-const _: () = assert!(SONA_V5_STRIP_TOTAL_HOT_BYTES == 1_792);
+const _: () = assert!(SONA_V5_STRIP_HOT_STATE_BYTES == 784);
+const _: () = assert!(SONA_V5_STRIP_HOT_PARAMS_BYTES == 1_264);
+const _: () = assert!(SONA_V5_STRIP_TOTAL_HOT_BYTES == 2_048);
 const _: () = assert!(SONA_V5_STRIP_TOTAL_HOT_BYTES.is_multiple_of(64));
 
-/// ISA-independent `720 B` (`align(16)`) L1D hot state for one `[L -> M -> D -> S] x 4 + L_4`
-/// stereo strip (`ref[arch.tiers.state-ram]`).
+/// ISA-independent `784 B` (`align(16)`) L1D hot state for one
+/// `[L -> M -> D -> S] x 4 + [L_4 -> M_4 -> L_5]` stereo strip (`ref[arch.tiers.state-ram]`).
 ///
-/// Stored as plain `[f32; 4]` arrays rather than backend-generic `B::Stereo8` so `size_of == 720`
+/// Stored as plain `[f32; 4]` arrays rather than backend-generic `B::Stereo8` so `size_of == 784`
 /// holds identically on every ISA (including `x86_64` AVX2 where `__m256` has `align(32)`).
 #[repr(C, align(16))]
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct AtomicStripStateHot {
-    /// `L_0..L_4` integrator `s1` (`[stage][0=L, 1=R][lane]`, `160 B`).
+    /// `L_0..L_5` integrator `s1` (`[stage][0=L, 1=R][lane]`, `192 B`).
     pub l_s1: [[[f32; 4]; 2]; SONA_V5_STAGES_L],
-    /// `L_0..L_4` integrator `s2` (`[stage][0=L, 1=R][lane]`, `160 B`).
+    /// `L_0..L_5` integrator `s2` (`[stage][0=L, 1=R][lane]`, `192 B`).
     pub l_s2: [[[f32; 4]; 2]; SONA_V5_STAGES_L],
     /// `D_0..D_3` envelope states (`[cell][0=L, 1=R][lane]`, `128 B`).
     pub d_env: [[[f32; 4]; 2]; SONA_V5_CELLS_PER_STRIP],
@@ -82,7 +84,7 @@ impl AtomicStripStateHot {
         }
     }
 
-    /// Loads this `720 B` hot state into register-resident `StripHotStateStereo8<B::Stereo8>`.
+    /// Loads this `784 B` hot state into register-resident `StripHotStateStereo8<B::Stereo8>`.
     #[inline(always)]
     #[must_use]
     pub fn load_stereo8<B: MathBackend>(&self) -> StripHotStateStereo8<B::Stereo8> {
@@ -119,7 +121,7 @@ impl AtomicStripStateHot {
         out
     }
 
-    /// Stores register-resident `StripHotStateStereo8<B::Stereo8>` back into `720 B` L1D state.
+    /// Stores register-resident `StripHotStateStereo8<B::Stereo8>` back into `784 B` L1D state.
     #[inline(always)]
     pub fn store_stereo8<B: MathBackend>(&mut self, src: &StripHotStateStereo8<B::Stereo8>) {
         let mut s = 0_usize;
@@ -196,24 +198,33 @@ impl AtomicStripStateHot {
     }
 }
 
-/// Exact `1,072 B` (`align(4)`) compact L1D hot parameters for one homogeneous `SONA v5.0` strip
-/// (`720 + 1,072 = 1,792 B = 28 CL` total hot strip footprint; `ref[arch.tiers.state-ram]`).
+/// Exact `1,264 B` (`align(4)`) compact L1D hot parameters for one homogeneous `SONA v5.0` strip
+/// (`784 + 1,264 = 2,048 B = 32 CL` total hot strip footprint; `ref[arch.tiers.state-ram]`).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct AtomicStripParamsHot {
     pub g_strip: f32,
+    pub g_hwy_scale: f32,
+    pub g_vt_scale: f32,
     pub l_g_host: [[f32; 4]; SONA_V5_STAGES_L],
     pub d_alpha: [[f32; 4]; SONA_V5_CELLS_PER_STRIP],
     pub w_ro_eff: [[f32; SONA_V5_FEATURES_PER_STRIP]; 2],
     pub w_in_mid_fp16: [u16; 4],
     pub w_in_side_fp16: [u16; 4],
+    pub w_hwy_mid_fp16: [u16; 4],
+    pub w_hwy_side_fp16: [u16; 4],
+    pub w_vt_mid_fp16: [u16; 4],
+    pub w_vt_side_fp16: [u16; 4],
     pub l_k_fp16: [[u16; 4]; SONA_V5_STAGES_L],
-    pub l_tone_fp16: [[[u16; 4]; 3]; SONA_V5_CELLS_PER_STRIP],
-    pub l_env_w_g_fp16: [[u16; 4]; SONA_V5_CELLS_PER_STRIP],
-    pub l_env_w_k_fp16: [[u16; 4]; SONA_V5_CELLS_PER_STRIP],
+    /// Folded 3-tap tone combinations `[c_lp, c_bp, c_u]` for `L_0..L_4` (`5` stages).
+    pub l_tone_fp16: [[[u16; 4]; 3]; 5],
+    /// Causal `e -> L` cutoff octave modulation weights for `L_1..L_5` (`5` stages).
+    pub l_env_w_g_fp16: [[u16; 4]; 5],
+    /// Causal `e -> L` damping modulation weights for `L_1..L_5` (`5` stages).
+    pub l_env_w_k_fp16: [[u16; 4]; 5],
     pub l_p_w_g_fp16: [[u16; 4]; SONA_V5_STAGES_L],
-    pub m_cols_fp16: [[[u16; 4]; 4]; SONA_V5_CELLS_PER_STRIP],
-    pub m_ms_couple_fp16: [u16; SONA_V5_CELLS_PER_STRIP],
+    pub m_cols_fp16: [[[u16; 4]; 4]; SONA_V5_STAGES_M],
+    pub m_ms_couple_fp16: [u16; SONA_V5_STAGES_M],
     pub d_beta_signed_fp16: [[u16; 4]; SONA_V5_CELLS_PER_STRIP],
     pub d_beta_rect_fp16: [[u16; 4]; SONA_V5_CELLS_PER_STRIP],
     pub d_stereo_link_fp16: [[u16; 4]; SONA_V5_CELLS_PER_STRIP],
@@ -228,7 +239,9 @@ pub struct AtomicStripParamsHot {
     pub vca_active_mask: u8,
     pub lin_bypass_mask: u8,
     pub mono_eligible: u8,
-    pub _pad_tail: [u8; 7],
+    pub vt_active: u8,
+    pub hwy_active: u8,
+    pub _pad_tail: [u8; 19],
 }
 
 const _: () = assert!(size_of::<AtomicStripParamsHot>() == SONA_V5_STRIP_HOT_PARAMS_BYTES);
@@ -247,26 +260,32 @@ impl AtomicStripParamsHot {
     pub fn identity_silent() -> Self {
         let one = f32_to_fp16(1.0);
         let k_def = f32_to_fp16(core::f32::consts::FRAC_1_SQRT_2);
-        let mut m_cols = [[[0_u16; 4]; 4]; SONA_V5_CELLS_PER_STRIP];
-        for c in 0..SONA_V5_CELLS_PER_STRIP {
-            for i in 0..4 {
-                m_cols[c][i][i] = one;
+        let mut m_cols = [[[0_u16; 4]; 4]; SONA_V5_STAGES_M];
+        for stage in &mut m_cols {
+            for (i, col) in stage.iter_mut().enumerate() {
+                col[i] = one;
             }
         }
         Self {
             g_strip: 1.0,
+            g_hwy_scale: 1.0,
+            g_vt_scale: 1.0,
             l_g_host: [[0.065_44; 4]; SONA_V5_STAGES_L],
             d_alpha: [[0.0; 4]; SONA_V5_CELLS_PER_STRIP],
             w_ro_eff: [[0.0; SONA_V5_FEATURES_PER_STRIP]; 2],
             w_in_mid_fp16: [0; 4],
             w_in_side_fp16: [0; 4],
+            w_hwy_mid_fp16: [0; 4],
+            w_hwy_side_fp16: [0; 4],
+            w_vt_mid_fp16: [0; 4],
+            w_vt_side_fp16: [0; 4],
             l_k_fp16: [[k_def; 4]; SONA_V5_STAGES_L],
-            l_tone_fp16: [[[0; 4], [0; 4], [one; 4]]; SONA_V5_CELLS_PER_STRIP],
-            l_env_w_g_fp16: [[0; 4]; SONA_V5_CELLS_PER_STRIP],
-            l_env_w_k_fp16: [[0; 4]; SONA_V5_CELLS_PER_STRIP],
+            l_tone_fp16: [[[0; 4], [0; 4], [one; 4]]; 5],
+            l_env_w_g_fp16: [[0; 4]; 5],
+            l_env_w_k_fp16: [[0; 4]; 5],
             l_p_w_g_fp16: [[0; 4]; SONA_V5_STAGES_L],
             m_cols_fp16: m_cols,
-            m_ms_couple_fp16: [0; SONA_V5_CELLS_PER_STRIP],
+            m_ms_couple_fp16: [0; SONA_V5_STAGES_M],
             d_beta_signed_fp16: [[0; 4]; SONA_V5_CELLS_PER_STRIP],
             d_beta_rect_fp16: [[0; 4]; SONA_V5_CELLS_PER_STRIP],
             d_stereo_link_fp16: [[0; 4]; SONA_V5_CELLS_PER_STRIP],
@@ -281,11 +300,13 @@ impl AtomicStripParamsHot {
             vca_active_mask: 0,
             lin_bypass_mask: 0x0F,
             mono_eligible: 1,
-            _pad_tail: [0; 7],
+            vt_active: 0,
+            hwy_active: 0,
+            _pad_tail: [0; 19],
         }
     }
 
-    /// Decodes this `1,072 B` hot parameter block (plus gated cold Cells `1..3` VCA when active)
+    /// Decodes this `1,264 B` hot parameter block (plus gated cold Cells `1..3` VCA when active)
     /// into register-ready [`StripParamsV5<B::Vec4>`] once per `4`-frame microchunk (`0 FDIV`)
     /// using hardware SIMD `B::fp16x4_to_vec4` / `B::fp16x4_to_f32x4`.
     #[inline]
@@ -294,7 +315,12 @@ impl AtomicStripParamsHot {
         &self,
         cold: &StripColdMeta,
     ) -> StripParamsV5<B::Vec4> {
-        let m_ms_couple = B::fp16x4_to_f32x4(&self.m_ms_couple_fp16);
+        let m_ms_couple_03 = B::fp16x4_to_f32x4(&[
+            self.m_ms_couple_fp16[0],
+            self.m_ms_couple_fp16[1],
+            self.m_ms_couple_fp16[2],
+            self.m_ms_couple_fp16[3],
+        ]);
         let mut cells = [StripCellParams4::<B::Vec4>::identity_bypass(); SONA_V5_CELLS_PER_STRIP];
         let mut c = 0_usize;
         while c < SONA_V5_CELLS_PER_STRIP {
@@ -328,7 +354,7 @@ impl AtomicStripParamsHot {
                     B::fp16x4_to_f32x4(&self.m_cols_fp16[c][2]),
                     B::fp16x4_to_f32x4(&self.m_cols_fp16[c][3]),
                 ],
-                ms_couple: m_ms_couple[c],
+                ms_couple: m_ms_couple_03[c],
             };
             let vca = if (self.vca_active_mask & (1 << c)) == 0 {
                 UnifiedLogKneeVcaParamsVec4::idle()
@@ -376,12 +402,43 @@ impl AtomicStripParamsHot {
             w_p: B::fp16x4_to_vec4(&self.l_p_w_g_fp16[4]),
             w_k: B::fp16x4_to_vec4(&self.l_env_w_k_fp16[3]),
         };
+        let l4_tone = SonaToneFolded3 {
+            c_lp: B::fp16x4_to_vec4(&self.l_tone_fp16[4][0]),
+            c_bp: B::fp16x4_to_vec4(&self.l_tone_fp16[4][1]),
+            c_u: B::fp16x4_to_vec4(&self.l_tone_fp16[4][2]),
+        };
+        let m4 = MixMParams {
+            cols: [
+                B::fp16x4_to_f32x4(&self.m_cols_fp16[4][0]),
+                B::fp16x4_to_f32x4(&self.m_cols_fp16[4][1]),
+                B::fp16x4_to_f32x4(&self.m_cols_fp16[4][2]),
+                B::fp16x4_to_f32x4(&self.m_cols_fp16[4][3]),
+            ],
+            ms_couple: fp16_to_f32(self.m_ms_couple_fp16[4]),
+        };
+        let l5 = TptSvfLtvParams4 {
+            g_base: <B::Vec4 as KernelVec4>::load(&self.l_g_host[5]),
+            k_base: B::fp16x4_to_vec4(&self.l_k_fp16[5]),
+            w_g: B::fp16x4_to_vec4(&self.l_env_w_g_fp16[4]),
+            w_p: B::fp16x4_to_vec4(&self.l_p_w_g_fp16[5]),
+            w_k: B::fp16x4_to_vec4(&self.l_env_w_k_fp16[4]),
+        };
+
+        let hwy_s = <B::Vec4 as KernelVec4>::splat(self.g_hwy_scale);
+        let vt_s = <B::Vec4 as KernelVec4>::splat(self.g_vt_scale);
 
         StripParamsV5 {
             w_in_mid: B::fp16x4_to_vec4(&self.w_in_mid_fp16),
             w_in_side: B::fp16x4_to_vec4(&self.w_in_side_fp16),
+            w_hwy_mid: B::fp16x4_to_vec4(&self.w_hwy_mid_fp16).mul(hwy_s),
+            w_hwy_side: B::fp16x4_to_vec4(&self.w_hwy_side_fp16).mul(hwy_s),
+            w_vt_mid: B::fp16x4_to_vec4(&self.w_vt_mid_fp16).mul(vt_s),
+            w_vt_side: B::fp16x4_to_vec4(&self.w_vt_side_fp16).mul(vt_s),
             cells,
             l4,
+            l4_tone,
+            m4,
+            l5,
             w_ro: self.w_ro_eff,
             g_strip: self.g_strip,
         }
@@ -405,27 +462,31 @@ mod tests {
     /// verify[dsp.op-t.ducking.vca]
     #[test]
     fn test_strip_hot_sizes_continuous_time_hydration_ctrl_latch_and_mono_roundtrip() {
-        assert_eq!(size_of::<AtomicStripStateHot>(), 720);
-        assert_eq!(size_of::<AtomicStripParamsHot>(), 1_072);
+        assert_eq!(size_of::<AtomicStripStateHot>(), 784);
+        assert_eq!(size_of::<AtomicStripParamsHot>(), 1_264);
         assert_eq!(
             size_of::<AtomicStripStateHot>() + size_of::<AtomicStripParamsHot>(),
-            1_792
+            2_048
         );
 
         let mut wire = SonaV5AtomicStripWire::identity();
         wire.w_in_mid_fp16 = [U16::new(f32_to_fp16(0.5)); 4];
+        wire.w_hwy_mid_fp16[0] = U16::new(f32_to_fp16(0.25));
+        wire.w_vt_mid_fp16[0] = U16::new(f32_to_fp16(0.125));
         wire.stages_l[0].log2_fc_hz = [F32::new(10.0); 4];
         wire.stages_d[0].tau_rel_inv_hz = [F32::new(100.0); 4];
         wire.stages_s[0].drive_fp16 = [U16::new(f32_to_fp16(2.0)); 4];
-        wire.w_ro_lr_f32[0][12] = F32::new(0.75);
-        wire.w_ro_lr_f32[1][12] = F32::new(0.75);
+        wire.w_ro_lr_f32[0][16] = F32::new(0.75);
+        wire.w_ro_lr_f32[1][16] = F32::new(0.75);
         wire.z_stage_l_g_fp16[0][0] = U16::new(f32_to_fp16(1.0));
         wire.z_stage_s_drive_fp16[0][0] = U16::new(f32_to_fp16(0.5));
-        wire.w_ro_head_fp16[0][0][12] = U16::new(f32_to_fp16(0.25));
-        wire.w_ro_head_fp16[0][1][12] = U16::new(f32_to_fp16(0.25));
+        wire.w_ro_head_fp16[0][0][16] = U16::new(f32_to_fp16(0.25));
+        wire.w_ro_head_fp16[0][1][16] = U16::new(f32_to_fp16(0.25));
 
         let (mut hot_96k, cold) = hydrate_strip_from_wire(&wire, 96_000.0);
         assert_eq!(hot_96k.mono_eligible, 1);
+        assert_eq!(hot_96k.hwy_active, 1);
+        assert_eq!(hot_96k.vt_active, 1);
         let g_96k = hot_96k.l_g_host[0][0];
         let a_96k = hot_96k.d_alpha[0][0];
 
@@ -442,24 +503,31 @@ mod tests {
             1.0,
             96_000.0,
         );
-        assert_eq!(hot_96k.w_ro_eff[0][12].to_bits(), 0.75_f32.to_bits());
+        assert_eq!(hot_96k.w_ro_eff[0][16].to_bits(), 0.75_f32.to_bits());
 
         let mut z_st = [0.0_f32; 16];
         z_st[0] = 1.0;
         let mut z_hd = [0.0_f32; 8];
         z_hd[0] = 1.0;
-        apply_strip_ctrl_latch(&mut hot_96k, &cold, &[0.0; 32], &z_st, &z_hd, 1.5, 96_000.0);
+        let mut stage_t = [0.0_f32; 32];
+        stage_t[10] = 1.0;
+        stage_t[11] = -1.0;
+        apply_strip_ctrl_latch(&mut hot_96k, &cold, &stage_t, &z_st, &z_hd, 1.5, 96_000.0);
         assert_eq!(hot_96k.g_strip, 1.5);
-        assert!((hot_96k.w_ro_eff[0][12] - 1.0).abs() < 1.0e-5);
+        assert!((hot_96k.g_hwy_scale - 2.0).abs() < 1.0e-6);
+        assert!((hot_96k.g_vt_scale - 0.5).abs() < 1.0e-6);
+        assert!((hot_96k.w_ro_eff[0][16] - 1.0).abs() < 1.0e-5);
         assert!(hot_96k.l_g_host[0][0] > g_96k * 1.9);
         assert!(fp16_to_f32(hot_96k.s_drive_fp16[0][0]) > 2.5);
 
         let kparams = hot_96k.decode_to_kernel_params::<ScalarBackend>(&cold);
         assert_eq!(kparams.g_strip, 1.5);
+        assert!((kparams.w_hwy_mid.to_array()[0] - 0.5).abs() < 1.0e-5);
+        assert!((kparams.w_vt_mid.to_array()[0] - 0.0625).abs() < 1.0e-5);
 
         let mut st = AtomicStripStateHot::zero();
-        st.l_s1[0][0] = [0.1, -0.2, 0.3, -0.4];
-        st.l_s1[0][1] = st.l_s1[0][0];
+        st.l_s1[5][0] = [0.1, -0.2, 0.3, -0.4];
+        st.l_s1[5][1] = st.l_s1[5][0];
         let m4 = st.load_mono4::<ScalarBackend>();
         let mut st2 = AtomicStripStateHot::zero();
         st2.store_mono4::<ScalarBackend>(&m4);

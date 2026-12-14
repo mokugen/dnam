@@ -60,11 +60,11 @@ pub struct DnamBinBuildInput<'a> {
     pub tsyn: &'a [TempoSyncEntryWire],
     /// Required Arena 0 Lite payload (`15,552 B`).
     pub arena0: &'a Arena0LiteWire,
-    /// Optional Arena 1 Full delta (`2,944 B`).
+    /// Optional Arena 1 Full delta (`3,072 B`).
     pub arena1: Option<&'a Arena1FullDeltaWire>,
-    /// Optional Arena 2 Pro delta (`5,440 B`, requires `arena1.is_some()`).
+    /// Optional Arena 2 Pro delta (`5,696 B`, requires `arena1.is_some()`).
     pub arena2: Option<&'a Arena2ProDeltaWire>,
-    /// Optional Arena 3 Ultra delta (`9,792 B`, requires `arena1` and `arena2`).
+    /// Optional Arena 3 Ultra delta (`10,944 B`, requires `arena1` and `arena2`).
     pub arena3: Option<&'a Arena3UltraDeltaWire>,
 }
 

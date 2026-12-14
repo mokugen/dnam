@@ -1,14 +1,15 @@
-//! Fail-closed `SONA v5.0` arena header, continuous-time strip/modal/ER/FIR/transport, and
-//! `ControlBusV5Wire` validation (`#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`, `ADR-0030`).
+//! Fail-closed `SONA v5.0` arena header, continuous-time Strip-Highway, `1x` `T` reflection bank,
+//! `TransportQuad`, and `ControlBusV5Wire` validation (`#![no_std]`, `!alloc`,
+//! `#![forbid(unsafe_code)]`, `ADR-0030`, `ref[container.dnam.load-validation]`).
 
 #![forbid(unsafe_code)]
 
 use crate::bin::arena_wire::{
     Arena0LiteWire, Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire,
-    LModalSvfQuadWire, NODE1_MIN_TAU_FB_48K, PIPE_CANONICAL_V5_SONA, SONA_META_RESERVED_MASK,
-    SONA_V5_CELL_VERSION_MAJOR, SONA_V5_CELL_VERSION_MINOR, STRIP_RECT_SIGN_MASK_VALID,
-    SonaV5AtomicStripWire, SonaV5MetaAndPooledPQWire, SparseErBank8Wire, TRANSPORT_FLAG_EXT_F32,
-    TransportQuadWire,
+    PIPE_CANONICAL_V5_SONA, SONA_META_RESERVED_MASK, SONA_V5_CELL_VERSION_MAJOR,
+    SONA_V5_CELL_VERSION_MINOR, STRIP_RECT_SIGN_MASK_VALID, SonaV5AtomicStripWire,
+    SonaV5MetaAndPooledPQWire, TRANSPORT_FLAG_EXT_F32, TransportQuadWire,
+    TransportReflectionBank16Wire,
 };
 use crate::bin::header::{DnamBinRuntimeMetaWire, SONA_CELL_MAGIC};
 use crate::math::fp16_to_f32;
@@ -39,6 +40,7 @@ fn validate_meta_and_pooled_pq(
 ) -> Result<(), VmError> {
     let cd = &meta_pq.cell_desc;
     let expected_tier_mask = (1_u16 << (max_present_tier + 1)) - 1;
+    let tr = &meta_pq.temporal_route;
     if cd.magic != SONA_CELL_MAGIC
         || cd.version_major.get() != SONA_V5_CELL_VERSION_MAJOR
         || cd.version_minor.get() != SONA_V5_CELL_VERSION_MINOR
@@ -52,7 +54,7 @@ fn validate_meta_and_pooled_pq(
         || meta_pq.reserved_p.iter().any(|&b| b != 0)
         || meta_pq.reserved_tail.iter().any(|&b| b != 0)
         || meta_pq.quantizer.reserved.iter().any(|&b| b != 0)
-        || meta_pq.temporal_route.reserved.iter().any(|&b| b != 0)
+        || tr.reserved.get() != 0
     {
         return Err(VmError::InvalidArenaHeader);
     }
@@ -64,11 +66,14 @@ fn validate_meta_and_pooled_pq(
         || !meta_pq.quantizer.gamma_bc.get().is_finite()
         || !meta_pq.quantizer.zoh_rate_hz.get().is_finite()
         || meta_pq.quantizer.zoh_rate_hz.get() < 0.0
+        || !fp16_to_f32(meta_pq.quantizer.pre_mix_fp16.get()).is_finite()
+        || !fp16_to_f32(meta_pq.quantizer.post_mix_fp16.get()).is_finite()
+        || !tr.opt_to_lr_fp16.iter().all(|lr| all_fp16_finite(lr))
+        || !all_fp16_finite(&tr.sense_in_l_fp16)
+        || !all_fp16_finite(&tr.sense_in_r_fp16)
+        || !all_fp16_finite(&tr.sense_vca_params_fp16)
+        || !fp16_to_f32(tr.quad_uin_send_fp16.get()).is_finite()
     {
-        return Err(VmError::InvalidArenaHeader);
-    }
-    let tau_fb = meta_pq.temporal_route.node1_tau_fb_48k.get();
-    if !tau_fb.is_finite() || (tau_fb != 0.0 && tau_fb < NODE1_MIN_TAU_FB_48K) {
         return Err(VmError::InvalidArenaHeader);
     }
     Ok(())
@@ -78,7 +83,13 @@ fn validate_strip(strip: &SonaV5AtomicStripWire) -> Result<(), VmError> {
     if strip._pad_64.iter().any(|&b| b != 0) {
         return Err(VmError::InvalidArenaHeader);
     }
-    if !all_fp16_finite(&strip.w_in_mid_fp16) || !all_fp16_finite(&strip.w_in_side_fp16) {
+    if !all_fp16_finite(&strip.w_in_mid_fp16)
+        || !all_fp16_finite(&strip.w_in_side_fp16)
+        || !all_fp16_finite(&strip.w_hwy_mid_fp16)
+        || !all_fp16_finite(&strip.w_hwy_side_fp16)
+        || !all_fp16_finite(&strip.w_vt_mid_fp16)
+        || !all_fp16_finite(&strip.w_vt_side_fp16)
+    {
         return Err(VmError::InvalidArenaHeader);
     }
     for st in &strip.stages_l {
@@ -132,7 +143,23 @@ fn validate_strip(strip: &SonaV5AtomicStripWire) -> Result<(), VmError> {
             return Err(VmError::InvalidArenaHeader);
         }
     }
+    for &bm in &strip.post_s3_b_modal_f32 {
+        let x = bm.get();
+        if !x.is_finite() || x < 0.0 || (x > 0.0 && !(0.0625..=16.0).contains(&x)) {
+            return Err(VmError::InvalidArenaHeader);
+        }
+    }
     if !all_f32_finite(&strip.w_ro_lr_f32[0]) || !all_f32_finite(&strip.w_ro_lr_f32[1]) {
+        return Err(VmError::InvalidArenaHeader);
+    }
+    if !strip.z_stage_l_g_fp16.iter().all(|r| all_fp16_finite(r))
+        || !strip.z_stage_l_k_fp16.iter().all(|r| all_fp16_finite(r))
+        || !strip
+            .z_stage_s_drive_fp16
+            .iter()
+            .all(|r| all_fp16_finite(r))
+        || !strip.z_stage_d_bias_fp16.iter().all(|r| all_fp16_finite(r))
+    {
         return Err(VmError::InvalidArenaHeader);
     }
     for mode in &strip.w_ro_head_fp16 {
@@ -143,30 +170,15 @@ fn validate_strip(strip: &SonaV5AtomicStripWire) -> Result<(), VmError> {
     Ok(())
 }
 
-fn validate_l_modal_quads(quads: &[LModalSvfQuadWire; 2]) -> Result<(), VmError> {
-    for q in quads {
-        if q._pad_64.iter().any(|&b| b != 0)
-            || !all_f32_finite(&q.log2_fc_hz)
-            || !all_fp16_finite(&q.k_fp16)
-            || !all_fp16_finite(&q.c_cross_fp16)
-            || !all_f32_finite(&q.b_gamma)
-            || !all_f32_finite(&q.w_lp_l)
-            || !all_f32_finite(&q.w_lp_r)
-            || !all_f32_finite(&q.w_bp_l)
-            || !all_f32_finite(&q.w_bp_r)
-        {
-            return Err(VmError::InvalidArenaHeader);
-        }
-    }
-    Ok(())
-}
-
-fn validate_sparse_er(er: &SparseErBank8Wire) -> Result<(), VmError> {
-    if !all_f32_finite(&er.delay_samples_48k)
-        || er.delay_samples_48k.iter().any(|v| v.get() < 0.0)
-        || !all_f32_finite(&er.gain_l_f32)
-        || !all_f32_finite(&er.gain_r_f32)
-        || !all_f32_finite(&er.damp_log2_fc_hz)
+fn validate_reflection_bank(refl: &TransportReflectionBank16Wire) -> Result<(), VmError> {
+    if !all_f32_finite(&refl.delay_samples_48k)
+        || refl
+            .delay_samples_48k
+            .iter()
+            .any(|v| v.get() < 0.0 || (v.get() > 0.0 && v.get() < 1.0))
+        || !all_f32_finite(&refl.damp_log2_fc_hz)
+        || !all_f32_finite(&refl.gain_l_f32)
+        || !all_f32_finite(&refl.gain_r_f32)
     {
         return Err(VmError::InvalidArenaHeader);
     }
@@ -204,24 +216,14 @@ pub(in crate::bin::view) fn validate_arenas_v5(
 ) -> Result<(), VmError> {
     validate_meta_and_pooled_pq(&inp.arena0.meta_and_pooled_pq, inp.max_present_tier)?;
     validate_strip(&inp.arena0.strip_0)?;
-    if !all_f32_finite(&inp.arena0.t_dense_lite.fir_l)
-        || !all_f32_finite(&inp.arena0.t_dense_lite.fir_r)
-    {
-        return Err(VmError::InvalidArenaHeader);
-    }
-    validate_l_modal_quads(&inp.arena0.l_modal_lite)?;
-    validate_sparse_er(&inp.arena0.t_sparse_er_lite)?;
+    validate_reflection_bank(&inp.arena0.reflections_lite)?;
     validate_transport_quad(&inp.arena0.transport_lite)?;
     inp.arena0.control_bus.validate()?;
 
     let mut any_ext = (inp.arena0.transport_lite.flags & TRANSPORT_FLAG_EXT_F32) != 0;
     if let Some(a1) = inp.arena1 {
         validate_strip(&a1.strip_1)?;
-        if !all_f32_finite(&a1.t_dense_full.fir_l) || !all_f32_finite(&a1.t_dense_full.fir_r) {
-            return Err(VmError::InvalidArenaHeader);
-        }
-        validate_l_modal_quads(&a1.l_modal_full)?;
-        validate_sparse_er(&a1.t_sparse_er_full)?;
+        validate_reflection_bank(&a1.reflections_full)?;
         validate_transport_quad(&a1.transport_full)?;
         any_ext |= (a1.transport_full.flags & TRANSPORT_FLAG_EXT_F32) != 0;
     }
@@ -229,11 +231,7 @@ pub(in crate::bin::view) fn validate_arenas_v5(
         for s in &a2.strips_pro {
             validate_strip(s)?;
         }
-        if !all_f32_finite(&a2.t_dense_pro.fir_l) || !all_f32_finite(&a2.t_dense_pro.fir_r) {
-            return Err(VmError::InvalidArenaHeader);
-        }
-        validate_l_modal_quads(&a2.l_modal_pro)?;
-        validate_sparse_er(&a2.t_sparse_er_pro)?;
+        validate_reflection_bank(&a2.reflections_pro)?;
         validate_transport_quad(&a2.transport_pro)?;
         any_ext |= (a2.transport_pro.flags & TRANSPORT_FLAG_EXT_F32) != 0;
     }
@@ -241,11 +239,7 @@ pub(in crate::bin::view) fn validate_arenas_v5(
         for s in &a3.strips_ultra {
             validate_strip(s)?;
         }
-        if !all_f32_finite(&a3.t_dense_ultra.fir_l) || !all_f32_finite(&a3.t_dense_ultra.fir_r) {
-            return Err(VmError::InvalidArenaHeader);
-        }
-        validate_l_modal_quads(&a3.l_modal_ultra)?;
-        validate_sparse_er(&a3.t_sparse_er_ultra)?;
+        validate_reflection_bank(&a3.reflections_ultra)?;
         validate_transport_quad(&a3.transport_ultra)?;
         any_ext |= (a3.transport_ultra.flags & TRANSPORT_FLAG_EXT_F32) != 0;
     }
@@ -278,11 +272,11 @@ mod tests {
             .is_ok()
         );
 
-        let mut bad_tau = a0;
-        bad_tau.meta_and_pooled_pq.temporal_route.node1_tau_fb_48k = F32::new(32.0);
+        let mut bad_refl_lag = a0;
+        bad_refl_lag.reflections_lite.delay_samples_48k[0] = F32::new(0.5);
         assert_eq!(
             validate_arenas_v5(ArenaValidationInput {
-                arena0: &bad_tau,
+                arena0: &bad_refl_lag,
                 arena1: None,
                 arena2: None,
                 arena3: None,
@@ -297,6 +291,20 @@ mod tests {
         assert_eq!(
             validate_arenas_v5(ArenaValidationInput {
                 arena0: &bad_rect,
+                arena1: None,
+                arena2: None,
+                arena3: None,
+                max_present_tier: 0,
+                meta: &meta,
+            }),
+            Err(VmError::InvalidArenaHeader)
+        );
+
+        let mut bad_b_modal = a0;
+        bad_b_modal.strip_0.post_s3_b_modal_f32[0] = F32::new(-1.0);
+        assert_eq!(
+            validate_arenas_v5(ArenaValidationInput {
+                arena0: &bad_b_modal,
                 arena1: None,
                 arena2: None,
                 arena3: None,

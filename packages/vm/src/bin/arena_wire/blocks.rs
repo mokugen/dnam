@@ -1,5 +1,5 @@
-//! Shared `zerocopy 0.8` `SONA v5.0` cell descriptor, `T_dense` early FIR, and `TransportQuad`
-//! wire structs (`#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`, `ADR-0030`,
+//! Shared `zerocopy 0.8` `SONA v5.0` cell descriptor and unified `1x` `TransportQuad` wire structs
+//! (`#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`, `ADR-0030`,
 //! `ref[container.dnam.tensor-directory]`).
 
 #![forbid(unsafe_code)]
@@ -7,7 +7,7 @@
 use core::mem::{align_of, offset_of, size_of};
 
 use zerocopy::byteorder::little_endian::{F32, U16, U32};
-use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout, Unaligned};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 /// `16 B` `SONA v5.0` cell descriptor (`"SONA"`, `version_major = 5`, `version_minor = 0`,
 /// `ref[container.dnam.load-validation]`).
@@ -33,52 +33,7 @@ pub struct SonaCellDescWire {
 const _: () = assert!(size_of::<SonaCellDescWire>() == 16);
 const _: () = assert!(align_of::<SonaCellDescWire>() == 1);
 
-/// `128 B` (`2 CL`) 16-tap stereo monic early FIR block (`T_dense` Full delta, `k >= 1`).
-#[repr(C)]
-#[derive(
-    Copy, Clone, Debug, Default, PartialEq, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned,
-)]
-pub struct ConvolverFir16Wire {
-    pub fir_l: [F32; 16],
-    pub fir_r: [F32; 16],
-}
-
-const _: () = assert!(size_of::<ConvolverFir16Wire>() == 128);
-const _: () = assert!(align_of::<ConvolverFir16Wire>() == 1);
-
-/// `256 B` (`4 CL`) 32-tap stereo monic early FIR block (`T_dense` Lite & Ultra delta, `k >= 1`).
-#[repr(C)]
-#[derive(
-    Copy, Clone, Debug, Default, PartialEq, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned,
-)]
-pub struct ConvolverFir32Wire {
-    pub fir_l: [F32; 32],
-    pub fir_r: [F32; 32],
-}
-
-const _: () = assert!(size_of::<ConvolverFir32Wire>() == 256);
-const _: () = assert!(align_of::<ConvolverFir32Wire>() == 1);
-
-/// `384 B` (`6 CL`) 48-tap stereo monic early FIR block (`T_dense` Pro delta, `k >= 1`).
-#[repr(C)]
-#[derive(
-    Copy, Clone, Debug, PartialEq, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned,
-)]
-pub struct ConvolverFir48Wire {
-    pub fir_l: [F32; 48],
-    pub fir_r: [F32; 48],
-}
-
-impl Default for ConvolverFir48Wire {
-    fn default() -> Self {
-        Self::new_zeroed()
-    }
-}
-
-const _: () = assert!(size_of::<ConvolverFir48Wire>() == 384);
-const _: () = assert!(align_of::<ConvolverFir48Wire>() == 1);
-
-/// `192 B` (`3 CL`) continuous-time `48 kHz`-normalized pooled `T_sparse_Mod` (`TransportQuad`)
+/// `192 B` (`3 CL`) continuous-time `48 kHz`-normalized unified `1x` `T` (`TransportQuad`)
 /// wire block (`1` quad per tier = `[1, 2, 3, 4]` quads across `Lite..Ultra`).
 #[repr(C)]
 #[derive(

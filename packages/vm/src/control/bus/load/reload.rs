@@ -67,7 +67,7 @@ mod tests {
     #[test]
     fn test_in_place_reload_preserves_backing_addrs_and_fails_closed() {
         let mut a0_a = DnamBinBuildInput::default_arena0_lite();
-        a0_a.control_bus.tank_dry_mix_fp16 = U16::new(f32_to_fp16(0.25));
+        a0_a.control_bus.trust_radius_fp16 = U16::new(f32_to_fp16(1.25));
         let desc0 = ControlClampDescriptor::range(0.0, 1.0, 0.5, 1, [0.0; 3]).to_wire();
         let ctrls_a = [desc0];
         let in_a = DnamBinBuildInput {
@@ -93,7 +93,7 @@ mod tests {
         let view_a = DnamBinView::parse(&buf_a[..len_a]).unwrap();
 
         let mut a0_b = DnamBinBuildInput::default_arena0_lite();
-        a0_b.control_bus.tank_dry_mix_fp16 = U16::new(f32_to_fp16(0.75));
+        a0_b.control_bus.trust_radius_fp16 = U16::new(f32_to_fp16(2.75));
         a0_b.control_bus.lfo_skew_fp16[0] = U16::new(f32_to_fp16(0.5));
         let ctrls_b = [desc0, desc0];
         let mut tsyn_row = TempoSyncEntryWire::new_zeroed();
@@ -154,7 +154,7 @@ mod tests {
             VmError::InsufficientBackingCapacity
         );
         assert_eq!(bus.num_controls, 1);
-        assert_eq!(bus.base_tank_dry_mix(), 0.25);
+        assert_eq!(bus.trust_radius_mh, 1.25);
 
         bus.reload_from_dnam_bin_in_place(&view_b, Tier::Lite, 384_000.0)
             .unwrap();
@@ -162,7 +162,7 @@ mod tests {
         assert_eq!(bus.ctrl_stride, 128);
         assert_eq!(bus.num_controls, 2);
         assert_eq!(bus.tsyn_count, 1);
-        assert_eq!(bus.base_tank_dry_mix(), 0.75);
+        assert_eq!(bus.trust_radius_mh, 2.75);
         assert_eq!(bus.lfo_skew, [0.5, 0.0, 0.0, 0.0]);
         assert_eq!(bus.apply_tempo_bpm(120.0), 1);
 

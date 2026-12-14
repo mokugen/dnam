@@ -10,9 +10,9 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use dnam_vm::bin::{
-    ControlBusV5Wire, DNBN_FLAG_STEREO_OUT, LModalSvfQuadWire, PIPE_CANONICAL_V5_SONA,
-    SONA_META_GRA_CONTROL_BUS, SONA_META_OS2X, SONA_META_TRANSPORT_LFO,
-    SONA_META_TRANSPORT_TAP_GAINS, SonaV5AtomicStripWire, TRANSPORT_FLAG_EXT_F32,
+    ControlBusV5Wire, DNBN_FLAG_STEREO_OUT, PIPE_CANONICAL_V5_SONA, SONA_META_GRA_CONTROL_BUS,
+    SONA_META_OS2X, SONA_META_TRANSPORT_LFO, SONA_META_TRANSPORT_TAP_GAINS, SonaV5AtomicStripWire,
+    TRANSPORT_FLAG_EXT_F32, TransportReflectionBank16Wire,
 };
 use dnam_vm::control::gra::{GraBaseWeights, GraTierProfile};
 use dnam_vm::math::{TANK_DC_BLOCKER_48K_F32, f32_to_fp16};
@@ -42,6 +42,10 @@ fn make_strip(idx: usize) -> SonaV5AtomicStripWire {
     let scale = 0.25 * (idx as f32);
     s.w_in_mid_fp16 = fp16_arr([0.22, -0.18, 0.24, -0.16]);
     s.w_in_side_fp16 = fp16_arr([0.06, -0.05, 0.05, -0.04]);
+    if idx > 0 {
+        s.w_hwy_mid_fp16 = fp16_arr([0.15, -0.10, 0.12, -0.08]);
+        s.w_hwy_side_fp16 = fp16_arr([0.05, 0.04, -0.04, 0.03]);
+    }
     s.stages_l[0].log2_fc_hz = le_f32([8.0 + scale, 9.0 + scale, 10.0 + scale, 11.0 + scale]);
     s.stages_l[0].k_fp16 = fp16_arr([0.70, 0.75, 0.80, 0.85]);
     s.stages_l[0].c_lp_fp16 = fp16_arr([0.35, 0.30, 0.25, 0.20]);
@@ -54,27 +58,36 @@ fn make_strip(idx: usize) -> SonaV5AtomicStripWire {
     s.stages_s[0].wf_mix_fp16 = fp16_arr([0.04; 4]);
     s.stages_s[0].lin_mix_fp16 = [U16::new(0); 4];
     s.stages_s[0].rect_sign_mask = U16::new(0b0101);
+    s.stages_l[4].log2_fc_hz = le_f32([9.5, 10.2, 11.0, 11.8]);
+    s.stages_l[4].k_fp16 = fp16_arr([0.35, 0.40, 0.45, 0.50]);
+    s.stages_l[4].c_bp_fp16 = fp16_arr([0.30; 4]);
+    s.stages_l[4].c_u_fp16 = fp16_arr([0.70; 4]);
+    s.stages_l[5].log2_fc_hz = le_f32([10.0, 10.8, 11.5, 12.2]);
+    s.stages_l[5].k_fp16 = fp16_arr([0.30, 0.35, 0.40, 0.45]);
+    s.stages_l[5].c_lp_fp16 = fp16_arr([0.35; 4]);
+    s.stages_l[5].c_u_fp16 = fp16_arr([0.65; 4]);
     for l in 0..4 {
         s.w_ro_lr_f32[0][l] = F32::new(0.04);
         s.w_ro_lr_f32[1][l] = F32::new(0.035);
         s.w_ro_lr_f32[0][16 + l] = F32::new(0.04);
         s.w_ro_lr_f32[1][16 + l] = F32::new(0.035);
+        s.w_ro_lr_f32[0][24 + l] = F32::new(0.02);
+        s.w_ro_lr_f32[1][24 + l] = F32::new(0.02);
     }
     s
 }
 
-fn make_l_modal() -> LModalSvfQuadWire {
-    let mut m = LModalSvfQuadWire::new_zeroed();
-    m.log2_fc_hz = le_f32([9.0, 10.0, 11.0, 12.0]);
-    m.k_fp16 = fp16_arr([0.4, 0.5, 0.6, 0.7]);
-    m.onset_delay_samp_48k = [0, 2, 4, 6].map(U16::new);
-    m.c_cross_fp16 = fp16_arr([0.04, 0.05, 0.04, 0.06]);
-    m.b_gamma = le_f32([0.08, 0.07, 0.06, 0.05]);
-    m.w_lp_l = le_f32([0.025, -0.018, 0.015, -0.012]);
-    m.w_bp_l = le_f32([0.010, 0.014, -0.011, 0.009]);
-    m.w_lp_r = le_f32([0.022, 0.016, -0.014, 0.011]);
-    m.w_bp_r = le_f32([-0.012, 0.011, 0.013, -0.008]);
-    m
+fn make_refl_bank(bank_idx: usize) -> TransportReflectionBank16Wire {
+    let mut b = TransportReflectionBank16Wire::new_zeroed();
+    let base = 2.0 + 18.0 * (bank_idx as f32);
+    for i in 0..16 {
+        let sign = if (i & 1) == 0 { 1.0_f32 } else { -1.0_f32 };
+        b.delay_samples_48k[i] = F32::new(base + (i as f32) * 1.25);
+        b.damp_log2_fc_hz[i] = F32::new(11.5);
+        b.gain_l_f32[i] = F32::new(0.025 * sign);
+        b.gain_r_f32[i] = F32::new(-0.022 * sign);
+    }
+    b
 }
 
 fn make_quad(q: usize) -> TransportQuadWire {
@@ -140,9 +153,7 @@ fn build_bench_ultra_fixture(_active_front_svf: bool) -> Vec<u8> {
     a0.meta_and_pooled_pq.phasor_freq_hz = le_f32([1.5, 3.0, 5.0, 7.0]);
     a0.meta_and_pooled_pq.g_di_lr = le_f32([0.5, 0.5]);
     a0.strip_0 = make_strip(0);
-    a0.t_dense_lite.fir_l[0] = F32::new(0.5);
-    a0.t_dense_lite.fir_r[0] = F32::new(0.5);
-    a0.l_modal_lite = [make_l_modal(), make_l_modal()];
+    a0.reflections_lite = make_refl_bank(0);
     a0.transport_lite = make_quad(0);
 
     let mut gra = GraBaseWeights::zeros(GraTierProfile::Ultra);
@@ -154,22 +165,22 @@ fn build_bench_ultra_fixture(_active_front_svf: bool) -> Vec<u8> {
     gra.dyn_gate.w_lfo_base = [0.25, 0.25, 0.0, 0.0];
     gra.dyn_gate.dyn_to_out[0][0] = 0.015;
     gra.enforce_anchor_invariant();
-    a0.control_bus = ControlBusV5Wire::from_gra_weights(&gra, [1.5, 3.0, 0.0, 0.0], [0.0; 4], 0.5)
+    a0.control_bus = ControlBusV5Wire::from_gra_weights(&gra, [1.5, 3.0, 0.0, 0.0], [0.0; 4])
         .expect("encode bench control_bus");
 
     let mut a1 = Arena1FullDeltaWire::new_zeroed();
     a1.strip_1 = make_strip(1);
-    a1.l_modal_full = [make_l_modal(), make_l_modal()];
+    a1.reflections_full = make_refl_bank(1);
     a1.transport_full = make_quad(1);
 
     let mut a2 = Arena2ProDeltaWire::new_zeroed();
     a2.strips_pro = [make_strip(2), make_strip(3)];
-    a2.l_modal_pro = [make_l_modal(), make_l_modal()];
+    a2.reflections_pro = make_refl_bank(2);
     a2.transport_pro = make_quad(2);
 
     let mut a3 = Arena3UltraDeltaWire::new_zeroed();
     a3.strips_ultra = [make_strip(4), make_strip(5), make_strip(6), make_strip(7)];
-    a3.l_modal_ultra = [make_l_modal(), make_l_modal()];
+    a3.reflections_ultra = make_refl_bank(3);
     a3.transport_ultra = make_quad(3);
 
     let c0 = ControlClampDescriptor::range(0.0, 1.0, 0.5, 2, [0.0; 3]).to_wire();
@@ -304,7 +315,7 @@ fn main() {
             EXPECTED_PRO_HOT,
             EXPECTED_ULTRA_HOT,
         ],
-        [4_032, 6_528, 11_136, 19_136]
+        [4_032, 6_528, 11_520, 20_480]
     );
     assert_eq!(
         [

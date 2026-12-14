@@ -71,8 +71,8 @@ pub struct ControlBusV5Wire {
     pub lfo_skew_fp16: [U16; 4],
     /// Strictly lower-triangular causal LFO-FM weights `[w10, w20, w21, w30, w31, w32]` (`fp16`).
     pub lfo_fm_lt_fp16: [U16; 6],
-    /// Base `Op-T` tank dry mix (`[-2.0, 2.0]`, `fp16`).
-    pub tank_dry_mix_fp16: U16,
+    /// Reserved alignment field at bytes `56..58` (strictly `0`; `ref[container.dnam.cp1-profile]`).
+    pub reserved_56_58: U16,
     /// Outward 4-D trust-region radius (`[0.01, 16.0]`, `fp16`).
     pub trust_radius_fp16: U16,
     /// Anchored `1.5-Entmax` StarCenter margin (`[1.0, 16.0]`, `fp16`).
@@ -132,12 +132,11 @@ const _: () = assert!(
 );
 const _: () = assert!(offset_of!(ControlBusV5Wire, _pad_64) == CONTROL_BUS_V5_WIRE_BYTES - 42);
 
-/// Decoded continuous-time LFO & tank metadata alongside [`GraWeights<16, 16, 16, 8>`].
+/// Decoded continuous-time LFO & trust-region metadata alongside [`GraWeights<16, 16, 16, 8>`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DecodedControlBusV5Meta {
     pub lfo_base_hz: [f32; 4],
     pub lfo_skew: [f32; 4],
-    pub base_tank_dry_mix: f32,
     pub trust_radius_mh: f32,
 }
 
@@ -185,11 +184,10 @@ pub fn quantize_log_inertia_v5_q8(alpha_3k: f32) -> u8 {
 }
 
 impl ControlBusV5Wire {
-    /// Returns a clean inactive identity `ControlBusV5Wire` (`tank_dry_mix = 1.0`, `trust = 2.0`).
+    /// Returns a clean inactive identity `ControlBusV5Wire` (`trust = 2.0`, `anchor = 1.0`).
     #[must_use]
     pub fn inactive_default() -> Self {
         let mut wire = Self::new_zeroed();
-        wire.tank_dry_mix_fp16 = U16::new(f32_to_fp16(1.0));
         wire.trust_radius_fp16 = U16::new(f32_to_fp16(2.0));
         wire.anchor_margin_fp16 = U16::new(f32_to_fp16(1.0));
         wire.lfo_alpha_up_q8 = [239; 4];
@@ -200,6 +198,7 @@ impl ControlBusV5Wire {
     /// Validates all header invariants, reserved zero fields, `xi_dim <= 64`, and finite weights.
     pub fn validate(&self) -> Result<(), VmError> {
         if self.reserved_hdr != [0; 3]
+            || self.reserved_56_58.get() != 0
             || self.reserved_meta != [0; 2]
             || self._pad_64.iter().any(|&b| b != 0)
             || (self.flags & !CTRL_BUS_V5_ALL_FLAGS) != 0
@@ -312,13 +311,11 @@ impl ControlBusV5Wire {
         gra: &GraWeights<GRA_MAX_D, GRA_MAX_H, GRA_MAX_M, GRA_MAX_R_PADE>,
         lfo_base_hz: [f32; 4],
         lfo_skew: [f32; 4],
-        tank_dry_mix: f32,
     ) -> Result<Self, VmError> {
         if usize::from(gra.xi_dim) > GRA_MAX_XI {
             return Err(VmError::InvalidControlDescriptor);
         }
         let mut wire = Self::inactive_default();
-        wire.tank_dry_mix_fp16 = encode_fp16_finite(tank_dry_mix)?;
         for j in 0..4 {
             wire.lfo_base_hz[j] = F32::new(clamp_finite_f32(lfo_base_hz[j], 0.0, 16.0, 0.0));
             wire.lfo_skew_fp16[j] =
@@ -447,12 +444,6 @@ impl ControlBusV5Wire {
         ];
         let lfo_skew = [0, 1, 2, 3]
             .map(|j| clamp_finite_f32(fp16_to_f32(self.lfo_skew_fp16[j].get()), -1.0, 1.0, 0.0));
-        let raw_dry = self.tank_dry_mix_fp16.get();
-        let base_tank_dry_mix = if raw_dry == 0 {
-            0.0
-        } else {
-            clamp_finite_f32(fp16_to_f32(raw_dry), -2.0, 2.0, 1.0)
-        };
         let trust_radius_mh = clamp_finite_f32(
             fp16_to_f32(self.trust_radius_fp16.get()),
             TRUST_RAD_MIN,
@@ -465,7 +456,6 @@ impl ControlBusV5Wire {
             return Ok(DecodedControlBusV5Meta {
                 lfo_base_hz,
                 lfo_skew,
-                base_tank_dry_mix,
                 trust_radius_mh,
             });
         }
@@ -578,7 +568,6 @@ impl ControlBusV5Wire {
         Ok(DecodedControlBusV5Meta {
             lfo_base_hz,
             lfo_skew,
-            base_tank_dry_mix,
             trust_radius_mh,
         })
     }
@@ -628,7 +617,6 @@ mod tests {
             &gra,
             [0.5, 2.0, 4.5, 8.0],
             [0.25, -0.25, 0.5, -0.5],
-            0.75,
         )
         .unwrap();
         let bytes = wire.as_bytes();
@@ -638,7 +626,7 @@ mod tests {
         let meta = view.decode_into(&mut decoded).unwrap();
         assert_eq!(meta.lfo_base_hz, [0.5, 2.0, 4.5, 8.0]);
         assert_eq!(meta.lfo_skew, [0.25, -0.25, 0.5, -0.5]);
-        assert_eq!(meta.base_tank_dry_mix, 0.75);
+        assert_eq!(view.reserved_56_58.get(), 0);
         assert_eq!(decoded.xi_dim, 48);
         assert_eq!(decoded.w_in[15][47], 0.5);
         assert_eq!(decoded.v_proto[15][GRA_OFF_OP_T_Q + 15], 0.75);
@@ -663,6 +651,10 @@ mod tests {
         let mut bad_mask = wire;
         bad_mask.lfo_active_mask = 0x1F;
         assert_eq!(bad_mask.validate(), Err(VmError::InvalidArenaHeader));
+
+        let mut bad_res = wire;
+        bad_res.reserved_56_58 = U16::new(1);
+        assert_eq!(bad_res.validate(), Err(VmError::InvalidArenaHeader));
 
         let mut bad_nan = wire;
         bad_nan.w_in_fp16[0][0] = U16::new(0x7E00);

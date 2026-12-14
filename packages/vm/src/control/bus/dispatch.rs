@@ -50,11 +50,19 @@ pub fn control_tick_ratio(sample_rate_hz: f32, ref_sample_rate_hz: f32) -> f64 {
     (k_host * fs_ref) * rcp_nr6_f64(fs * k_ref)
 }
 
-/// Returns `true` iff `slot` is an un-ramped Kautz/Psi recursive target (`{10, 11, 14}`).
+/// Returns `true` iff `slot` is an un-ramped Givens angle slew target (`slot == 14`, slewed
+/// independently at `<= 0.25 rad/tick` at control boundaries; `slots 10..=11` micro-ramp Strip-Highway gains).
+#[inline(always)]
+#[must_use]
+pub const fn is_unramped_psi_slot(slot: usize) -> bool {
+    slot == 14
+}
+
+/// Alias for [`is_unramped_psi_slot`].
 #[inline(always)]
 #[must_use]
 pub const fn is_unramped_kautz_or_psi_slot(slot: usize) -> bool {
-    slot == 10 || slot == 11 || slot == 14
+    is_unramped_psi_slot(slot)
 }
 
 /// Computes 4-frame aligned micro-ramp chunk step $\alpha_{\text{chunk}} = \mathrm{clamp}(4.0 / K_{\text{ctrl}}, 0.0, 1.0)$
@@ -100,9 +108,9 @@ mod tests {
 
         let mut bank = GraRampBank::zeroed();
         bank.target[0] = 1.0;
-        bank.target[10] = -0.75; // Un-ramped modal oct
-        bank.target[11] = 0.5; // Un-ramped modal damp
-        bank.target[14] = 1.25; // Un-ramped Psi
+        bank.target[10] = -0.8; // Micro-ramped highway inter-tier gain mod
+        bank.target[11] = 0.4; // Micro-ramped highway v_T return mod
+        bank.target[14] = 1.25; // Un-ramped Psi (slewed at control tick)
         bank.target[31] = 0.8; // Slot 31 L
         bank.target[RAMP_OFF_SLOT31_R] = -0.4; // Slot 31 R
         bank.target[RAMP_OFF_Z_STAGE + 15] = 0.5;
@@ -112,9 +120,9 @@ mod tests {
         bank.target[RAMP_OFF_OP_T_Q + 15] = -0.8;
 
         bank.start_window_and_step_chunk0::<ScalarBackend>(0.25, 4);
-        // Un-ramped slots {10, 11, 14} snap on chunk 0, and alignment pad [33..36] stays zero!
-        assert_eq!(bank.current[10], -0.75);
-        assert_eq!(bank.current[11], 0.5);
+        // Un-ramped slot 14 snaps on chunk 0; highway slots {10, 11} micro-ramp 0.25/chunk; pad [33..36] stays zero!
+        assert!((bank.current[10] - (-0.20)).abs() < 1.0e-6);
+        assert!((bank.current[11] - 0.10).abs() < 1.0e-6);
         assert_eq!(bank.current[14], 1.25);
         assert_eq!(&bank.current[33..36], &[0.0, 0.0, 0.0]);
         // Ramped targets step 0.25 per 4-frame microchunk.

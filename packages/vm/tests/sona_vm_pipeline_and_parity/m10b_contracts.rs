@@ -40,10 +40,7 @@ fn test_m10b_routing_modes_1x1_2x1_1x2_2x2_and_step_vs_block_0ulp_parity() {
     a0.strip_0 = make_strip(0);
     a0.strip_0.w_in_mid_fp16 = fp16_arr([0.6, 0.3, -0.2, 0.1]);
     a0.strip_0.w_in_side_fp16 = fp16_arr([0.4, -0.3, 0.25, -0.15]);
-    a0.t_dense_lite.fir_l[0] = F32::new(0.9);
-    a0.t_dense_lite.fir_r[0] = F32::new(0.7);
     a0.meta_and_pooled_pq.g_di_lr = le_f32([0.55, 0.35]);
-    a0.control_bus.tank_dry_mix_fp16 = fp16_val(1.0);
     a0.transport_lite = make_transport_quad(0);
 
     let bin_1to1 = encode_lite_fixture(&a0, DNBN_FLAG_SINGLE_INPUT, &[]);
@@ -161,21 +158,20 @@ fn test_m10b_sensory_quad_vca_slot30_and_control_bus_envelope_loop() {
     a0_pass.strip_0 = dnam_vm::bin::SonaV5AtomicStripWire::identity();
     a0_pass.strip_0.w_in_mid_fp16 = fp16_arr([1.0; 4]);
     a0_pass.strip_0.w_in_side_fp16 = fp16_arr([1.0; 4]);
-    for c in 0..4 {
+    for c in 0..5 {
         a0_pass.strip_0.stages_l[c].c_u_fp16 = fp16_arr([1.0; 4]);
+    }
+    for c in 0..4 {
         a0_pass.strip_0.stages_s[c].lin_mix_fp16 = fp16_arr([1.0; 4]);
     }
-    a0_pass.strip_0.stages_l[4].k_fp16 = fp16_arr([2.0; 4]);
-    a0_pass.strip_0.w_ro_lr_f32[0][12] = F32::new(1.0);
-    a0_pass.strip_0.w_ro_lr_f32[0][16] = F32::new(2.0);
-    a0_pass.strip_0.w_ro_lr_f32[0][20] = F32::new(1.0);
-    a0_pass.strip_0.w_ro_lr_f32[1][12] = F32::new(1.0);
-    a0_pass.strip_0.w_ro_lr_f32[1][16] = F32::new(2.0);
-    a0_pass.strip_0.w_ro_lr_f32[1][20] = F32::new(1.0);
-    a0_pass.t_dense_lite.fir_l[0] = F32::new(0.8);
-    a0_pass.t_dense_lite.fir_r[0] = F32::new(0.8);
+    a0_pass.strip_0.stages_l[5].k_fp16 = fp16_arr([2.0; 4]);
+    a0_pass.strip_0.w_ro_lr_f32[0][16] = F32::new(1.0);
+    a0_pass.strip_0.w_ro_lr_f32[0][20] = F32::new(2.0);
+    a0_pass.strip_0.w_ro_lr_f32[0][24] = F32::new(1.0);
+    a0_pass.strip_0.w_ro_lr_f32[1][16] = F32::new(1.0);
+    a0_pass.strip_0.w_ro_lr_f32[1][20] = F32::new(2.0);
+    a0_pass.strip_0.w_ro_lr_f32[1][24] = F32::new(1.0);
     a0_pass.meta_and_pooled_pq.g_di_lr = le_f32([0.0, 0.0]);
-    a0_pass.control_bus.tank_dry_mix_fp16 = fp16_val(1.0);
 
     let mut a0_vca = a0_pass;
     // Engage Strip 0 D_0 ballistic dynamics compression + ControlBus CIC envelope feedback.
@@ -192,7 +188,7 @@ fn test_m10b_sensory_quad_vca_slot30_and_control_bus_envelope_loop() {
     gra.dyn_gate.dyn_to_out[0][4] = -0.35;
     gra.dyn_gate.dyn_to_out[dnam_vm::control::gra::GRA_OFF_G_STRIP][4] = -0.45;
     gra.enforce_anchor_invariant();
-    a0_vca.control_bus = ControlBusV5Wire::from_gra_weights(&gra, [0.0; 4], [0.0; 4], 1.0).unwrap();
+    a0_vca.control_bus = ControlBusV5Wire::from_gra_weights(&gra, [0.0; 4], [0.0; 4]).unwrap();
 
     let bin_pass = encode_lite_fixture(&a0_pass, DNBN_FLAG_STEREO_OUT, &[]);
     let bin_vca = encode_lite_fixture(&a0_vca, DNBN_FLAG_STEREO_OUT, &[]);
@@ -255,11 +251,9 @@ fn test_m10b_op_n_pre_smooth_zoh_depth_and_sample_rate_invariance() {
     a0.meta_and_pooled_pq.quantizer.gamma_bc = F32::new(1.0);
     a0.meta_and_pooled_pq.quantizer.zoh_rate_hz = F32::new(5_760.0);
     a0.meta_and_pooled_pq.quantizer.beta_q_fp16 = fp16_val(6.0);
+    a0.meta_and_pooled_pq.quantizer.pre_mix_fp16 = fp16_val(1.0);
     a0.strip_0 = make_strip(0);
-    a0.t_dense_lite.fir_l[0] = F32::new(1.0);
-    a0.t_dense_lite.fir_r[0] = F32::new(1.0);
     a0.meta_and_pooled_pq.g_di_lr = le_f32([0.8, 0.8]);
-    a0.control_bus.tank_dry_mix_fp16 = fp16_val(1.0);
     let bin = encode_lite_fixture(&a0, DNBN_FLAG_STEREO_OUT, &[]);
 
     let mut rms_by_rate = Vec::new();
@@ -294,9 +288,6 @@ fn test_m10b_ro_pole_48k_zoh_sample_rate_invariance() {
     let mut a0 = DnamBinBuildInput::default_arena0_lite();
     a0.strip_0 = make_strip(0);
     a0.strip_0.stages_l[0].log2_fc_hz = le_f32([10.0, 10.5, 11.0, 11.5]);
-    a0.t_dense_lite.fir_l[0] = F32::new(1.0);
-    a0.t_dense_lite.fir_r[0] = F32::new(1.0);
-    a0.control_bus.tank_dry_mix_fp16 = fp16_val(1.0);
 
     let bin = encode_lite_fixture(&a0, DNBN_FLAG_STEREO_OUT, &[]);
 
@@ -336,7 +327,6 @@ fn test_m10b_ro_pole_48k_live_vs_master_cutoff_parity() {
     a0.strip_0.stages_l[0].c_lp_fp16 = fp16_arr([1.0; 4]);
     a0.strip_0.stages_l[0].c_bp_fp16 = fp16_arr([0.0; 4]);
     a0.strip_0.stages_l[0].c_u_fp16 = fp16_arr([0.0; 4]);
-    a0.control_bus.tank_dry_mix_fp16 = fp16_val(1.0);
     let bin = encode_lite_fixture(&a0, DNBN_FLAG_STEREO_OUT, &[]);
     let view = DnamBinView::parse(&bin).unwrap();
 
@@ -419,9 +409,6 @@ fn test_m10b_core_quad_ms_coupling_duhem_stereo_link_and_glu_mix() {
         s0.w_ro_lr_f32[1][16 + l] = F32::new(0.25);
     }
     base_a0.strip_0 = s0;
-    base_a0.t_dense_lite.fir_l[0] = F32::new(1.0);
-    base_a0.t_dense_lite.fir_r[0] = F32::new(1.0);
-    base_a0.control_bus.tank_dry_mix_fp16 = fp16_val(1.0);
 
     // 1) Pure Mid coupling rejects pure Side [x, -x]; pure Side rejects pure Mid [x, x].
     let bin_mid = encode_lite_fixture(&base_a0, DNBN_FLAG_STEREO_OUT, &[]);
@@ -518,10 +505,7 @@ fn test_m10b_t1_subharmonic_rotor_28b_octave_harmonics() {
     a0.meta_and_pooled_pq.cell_desc.cell_flags = U32::new(SONA_META_OS2X);
     a0.meta_and_pooled_pq.crossbar_op_gains_fp16 = fp16_arr([1.0, 0.0]);
     a0.strip_0 = make_strip(0);
-    a0.t_dense_lite.fir_l[0] = F32::new(0.9);
-    a0.t_dense_lite.fir_r[0] = F32::new(0.9);
     a0.meta_and_pooled_pq.g_di_lr = le_f32([0.4, 0.4]);
-    a0.control_bus.tank_dry_mix_fp16 = fp16_val(1.0);
     let bin = encode_lite_fixture(&a0, DNBN_FLAG_STEREO_OUT, &[]);
     let mut vm =
         SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin, Tier::Lite, 48_000.0).unwrap();
@@ -538,22 +522,22 @@ fn test_m10b_op_t_sigma_sat_freeze_mix_dry_mix_and_immediate_write_lock() {
     let mut a0 = DnamBinBuildInput::default_arena0_lite();
     a0.meta_and_pooled_pq.sona_meta_flags = U32::new(SONA_META_TRANSPORT_TAP_GAINS);
     a0.meta_and_pooled_pq.cell_desc.cell_flags = U32::new(SONA_META_TRANSPORT_TAP_GAINS);
-    a0.strip_0 = make_strip(0);
-    a0.t_dense_lite.fir_l[0] = F32::new(0.9);
-    a0.t_dense_lite.fir_r[0] = F32::new(0.9);
-    a0.meta_and_pooled_pq.g_di_lr = le_f32([1.0, 1.0]);
+    a0.strip_0 = dnam_vm::bin::SonaV5AtomicStripWire::identity();
+    a0.meta_and_pooled_pq.g_di_lr = le_f32([0.0, 0.0]);
+    a0.meta_and_pooled_pq.temporal_route.quad_uin_send_fp16 = fp16_val(1.0);
     a0.transport_lite = make_transport_quad(0);
+    a0.transport_lite.delay_samples = le_f32([24.0, 31.0, 37.0, 43.0]);
     a0.transport_lite.g_loop = F32::new(0.98);
     a0.transport_lite.sigma_knee_fp16 = fp16_val(0.50);
     a0.transport_lite.freeze_mix_fp16 = fp16_val(0.25);
-    a0.control_bus.tank_dry_mix_fp16 = fp16_val(0.0); // pure wet transport
 
     let bin_pure_wet = encode_lite_fixture(&a0, DNBN_FLAG_STEREO_OUT, &[]);
-    a0.control_bus.tank_dry_mix_fp16 = fp16_val(1.0);
+    a0.strip_0 = make_strip(0);
+    a0.meta_and_pooled_pq.g_di_lr = le_f32([1.0, 1.0]);
     let bin_with_dry = encode_lite_fixture(&a0, DNBN_FLAG_STEREO_OUT, &[]);
 
-    // 1) Stage tank_dry_mix law (0.0 vs 1.0): Live HB31 PDC = 16; pure wet outputs 0 across 0..=16,
-    // while dry path arrives at n = SONA_V5_LIVE_2X_PDC.
+    // 1) Pure wet transport (`delay_samples >= 24` at 48 kHz, zero strip & zero G_di) outputs 0
+    // across 0..=SONA_V5_LIVE_2X_PDC, while active strip + G_di arrives at n <= SONA_V5_LIVE_2X_PDC.
     let mut vm_wet =
         SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin_pure_wet, Tier::Lite, 48_000.0)
             .unwrap();
@@ -601,11 +585,12 @@ fn test_m10b_op_t_sigma_sat_freeze_mix_dry_mix_and_immediate_write_lock() {
     let mut a0_freeze = DnamBinBuildInput::default_arena0_lite();
     a0_freeze.meta_and_pooled_pq.sona_meta_flags = U32::new(SONA_META_TRANSPORT_TAP_GAINS);
     a0_freeze.meta_and_pooled_pq.cell_desc.cell_flags = U32::new(SONA_META_TRANSPORT_TAP_GAINS);
-    a0_freeze.strip_0 = make_strip(0);
-    a0_freeze.t_dense_lite.fir_l[0] = F32::new(0.9);
-    a0_freeze.t_dense_lite.fir_r[0] = F32::new(0.9);
-    a0_freeze.meta_and_pooled_pq.g_di_lr = le_f32([1.0, 1.0]);
-    a0_freeze.control_bus.tank_dry_mix_fp16 = fp16_val(0.0);
+    a0_freeze.strip_0 = dnam_vm::bin::SonaV5AtomicStripWire::identity();
+    a0_freeze.meta_and_pooled_pq.g_di_lr = le_f32([0.0, 0.0]);
+    a0_freeze
+        .meta_and_pooled_pq
+        .temporal_route
+        .quad_uin_send_fp16 = fp16_val(1.0);
     a0_freeze.transport_lite = make_transport_quad(0);
     a0_freeze.transport_lite.flags = 0;
     a0_freeze.transport_lite.allpass_delays = [0; 4];
@@ -769,18 +754,18 @@ fn test_m10b_tier_switching_monotonicity_and_bounded_rt_invariants() {
     );
     assert_eq!(
         SonaHotSlab::<DefaultMathBackend>::active_hot_bytes(Tier::Pro),
-        11_136
+        11_520
     );
     assert_eq!(
         SonaHotSlab::<DefaultMathBackend>::active_hot_bytes(Tier::Ultra),
-        19_136
+        20_480
     );
     assert_eq!(
         SONA_LITE_HOT_BYTES
             + SONA_FULL_HOT_DELTA_BYTES
             + SONA_PRO_HOT_DELTA_BYTES
             + SONA_ULTRA_HOT_DELTA_BYTES,
-        19_136
+        20_480
     );
 
     let ultra = build_full_pipeline_ultra_fixture();
@@ -803,7 +788,7 @@ fn test_m10b_tier_switching_monotonicity_and_bounded_rt_invariants() {
         vm.switch_tier(tier).unwrap();
         let cold = vm.slab().cold();
         assert_eq!(cold.active_strips, exp_strips);
-        assert_eq!(cold.active_l_modal_banks, exp_modal);
+        assert_eq!(cold.active_refl_banks, exp_modal);
         assert_eq!(cold.active_transport_quads, exp_trans);
         assert!(exp_strips > last_strips && exp_modal > last_modal && exp_trans > last_trans);
         last_strips = exp_strips;

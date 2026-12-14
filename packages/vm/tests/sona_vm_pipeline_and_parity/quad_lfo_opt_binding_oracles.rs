@@ -71,8 +71,6 @@ fn build_quad_lfo_bin(spec: QuadLfoFixtureSpec<'_>) -> Vec<u8> {
         U16::new(if include_ultra { 0x000F } else { 0x0001 });
     a0.meta_and_pooled_pq.g_di_lr = [F32::new(0.5), F32::new(0.5)];
     a0.strip_0 = make_strip(0);
-    a0.t_dense_lite.fir_l[0] = F32::new(0.5);
-    a0.t_dense_lite.fir_r[0] = F32::new(0.5);
 
     let mut tq = make_transport_quad(0);
     tq.delay_samples = op_t_delay_48k.map(F32::new);
@@ -86,7 +84,7 @@ fn build_quad_lfo_bin(spec: QuadLfoFixtureSpec<'_>) -> Vec<u8> {
     a0.transport_lite = tq;
 
     a0.control_bus =
-        ControlBusV5Wire::from_gra_weights(gra, lfo_base_hz, lfo_skew, 1.0).expect("encode bus");
+        ControlBusV5Wire::from_gra_weights(gra, lfo_base_hz, lfo_skew).expect("encode bus");
 
     let mut a1 = Arena1FullDeltaWire::new_zeroed();
     let mut a2 = Arena2ProDeltaWire::new_zeroed();
@@ -300,7 +298,7 @@ fn verify_quad_lfo_horn_inertia_brake_causal_fm_and_bibo_12ch() {
     bibo_w.dyn_gate.dyn_to_out[dnam_vm::control::gra::GRA_OFF_G_STRIP][0] = 0.25;
     bibo_w.dyn_gate.dyn_to_out_lfo_ext[dnam_vm::control::gra::GRA_OFF_OP_T_Q + 4][2] = 0.5;
     bibo_w.enforce_anchor_invariant();
-    let bounds = GraStageTargetBoundsF32::canonical_v4(5.0);
+    let bounds = GraStageTargetBoundsF32::canonical_v5(5.0);
     let (q01_max, q23_max) = quad_lfo_q2_bounds([0.5, 0.0, 0.5, -0.5]);
     let rep_ok = audit_gra_bibo_hull_12ch_f32(&bibo_w, &bounds, q01_max, q23_max, [1.0; 4]);
     assert!(rep_ok.is_bibo_safe);

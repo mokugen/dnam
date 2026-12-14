@@ -121,7 +121,6 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
         self.lfo_inc_vm_q32 = [0; 4];
         self.gra_lfo_rate_state = 0.0;
         self.env_states = [0.0; 4];
-        self.base_tank_dry_mix = decoded.meta.base_tank_dry_mix;
         self.trust_radius_mh = decoded.meta.trust_radius_mh;
         self.anti_zipper_scale = decoded.anti_zipper_scale;
         self.tier = tier;
@@ -193,7 +192,6 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
             inv_fs_vm_q32: crate::math::Q32_SCALE_F64 / 48_000.0,
             gra_lfo_rate_state: 0.0,
             env_states: [0.0; 4],
-            base_tank_dry_mix: decoded.meta.base_tank_dry_mix,
             trust_radius_mh: decoded.meta.trust_radius_mh,
             anti_zipper_scale: decoded.anti_zipper_scale,
             alpha_ramp: micro_ramp_alpha_chunk(16),
@@ -265,7 +263,7 @@ mod tests {
     use zerocopy::byteorder::little_endian::U16;
 
     #[test]
-    fn test_from_dnam_bin_rejects_missing_tier_and_decodes_lfo_skew_and_dry_mix() {
+    fn test_from_dnam_bin_rejects_missing_tier_and_decodes_lfo_skew() {
         let mut a0 = DnamBinBuildInput::default_arena0_lite();
         a0.control_bus.lfo_skew_fp16 = [
             U16::new(f32_to_fp16(0.5)),
@@ -273,7 +271,7 @@ mod tests {
             U16::new(f32_to_fp16(0.25)),
             U16::new(f32_to_fp16(-0.25)),
         ];
-        a0.control_bus.tank_dry_mix_fp16 = U16::new(f32_to_fp16(0.625));
+        a0.control_bus.trust_radius_fp16 = U16::new(f32_to_fp16(3.5));
         let input = DnamBinBuildInput {
             reference_sample_rate_hz: 48_000,
             header_flags: 0,
@@ -318,6 +316,6 @@ mod tests {
         assert_eq!(bus.ctrl_stride, 128);
         assert_eq!(bus.alpha_ramp, 0.03125);
         assert_eq!(bus.lfo_skew, [0.5, -0.5, 0.25, -0.25]);
-        assert_eq!(bus.base_tank_dry_mix(), 0.625);
+        assert_eq!(bus.trust_radius_mh, 3.5);
     }
 }

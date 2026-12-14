@@ -1,12 +1,15 @@
-//! Declarative `zerocopy 0.8` wire structs for homogeneous `SONA v5.0` `[L -> M -> D -> S] x 4 + L_4`
-//! atomic strips (`SonaV5AtomicStripWire`, continuous-time SR-invariant `44.1..384 kHz`,
-//! `#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`, `ADR-0030`, `ref[container.dnam.tensor-directory]`).
+//! Declarative `zerocopy 0.8` wire structs for homogeneous `SONA v5.0`
+//! `[L -> M -> D -> S] x 4 + [L_4 -> M_4 -> L_5]` atomic strips (`SonaV5AtomicStripWire`,
+//! `2,624 B` = `41 x 64 B`, continuous-time SR-invariant `44.1..384 kHz`, `#![no_std]`, `!alloc`,
+//! `#![forbid(unsafe_code)]`, `ADR-0030`, `ref[container.dnam.tensor-directory]`).
 
 #![forbid(unsafe_code)]
 
 use core::mem::{align_of, offset_of, size_of};
 
-use dnam_kernels::{SONA_V5_CELLS_PER_STRIP, SONA_V5_FEATURES_PER_STRIP, SONA_V5_STAGES_L};
+use dnam_kernels::{
+    SONA_V5_CELLS_PER_STRIP, SONA_V5_FEATURES_PER_STRIP, SONA_V5_STAGES_L, SONA_V5_STAGES_M,
+};
 use zerocopy::byteorder::little_endian::{F32, U16};
 use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout, Unaligned};
 
@@ -16,8 +19,11 @@ use crate::math::f32_to_fp16;
 /// Valid low-4-bit rectifier sign mask (`bits 0..=3`); upper bits `4..=15` must be zero.
 pub const STRIP_RECT_SIGN_MASK_VALID: u16 = 0x000F;
 
+/// Number of post-`S_3` modal biquads per channel in `[L_4 -> M_4 -> L_5]` (`4 + 4 = 8`).
+pub const STRIP_POST_S3_MODAL_BIQUADS: usize = 8;
+
 /// `72 B` continuous-time `L` (`TPT-SVF` + folded tone + causal `e_{c-1} -> L_c` + `P -> L`)
-/// wire block for one strip stage (`L_0..L_4`, `ref[container.dnam.load-validation]`).
+/// wire block for one strip stage (`L_0..L_5`, `ref[container.dnam.load-validation]`).
 #[repr(C)]
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned,
@@ -27,13 +33,13 @@ pub struct StripLStageWire {
     pub log2_fc_hz: [F32; 4],
     /// Passive linear `TPT-SVF` damping `k` across 4 lanes (`[0.01, 8.0]`, `fp16`).
     pub k_fp16: [U16; 4],
-    /// Folded 3-tap tone lowpass weight `c_lp` (`[-16.0, 16.0]`, `fp16`).
+    /// Folded 3-tap tone lowpass weight `c_lp` (`[-16.0, 16.0]`, unused on `L_5`, `fp16`).
     pub c_lp_fp16: [U16; 4],
-    /// Folded 3-tap tone bandpass weight `c_bp` (`[-16.0, 16.0]`, `fp16`).
+    /// Folded 3-tap tone bandpass weight `c_bp` (`[-16.0, 16.0]`, unused on `L_5`, `fp16`).
     pub c_bp_fp16: [U16; 4],
-    /// Folded 3-tap tone direct weight `c_u` (`[-16.0, 16.0]`, `fp16`).
+    /// Folded 3-tap tone direct weight `c_u` (`[-16.0, 16.0]`, unused on `L_5`, `fp16`).
     pub c_u_fp16: [U16; 4],
-    /// Causal `e_{c-1} -> L_c` cutoff octave modulation weight (`0` on `L_0`, `fp16`).
+    /// Causal `e_{c-1} -> L_c` cutoff octave modulation weight (`0` on `L_0`, `e_3` on `L_4..L_5`, `fp16`).
     pub env_w_g_fp16: [U16; 4],
     /// Causal `e_{c-1} -> L_c` passive damping modulation weight (`>= 0`, `0` on `L_0`, `fp16`).
     pub env_w_k_fp16: [U16; 4],
@@ -41,7 +47,8 @@ pub struct StripLStageWire {
     pub p_w_g_fp16: [U16; 4],
 }
 
-/// `36 B` stateless contractive `M` (`4x4` lane mixer + `ms_couple` stereo cross-feed) wire block.
+/// `36 B` stateless contractive `M` (`4x4` lane mixer + `ms_couple` stereo cross-feed) wire block
+/// (`M_0..M_4`, including post-`S_3` modal coupling `M_4`).
 #[repr(C)]
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned,
@@ -56,7 +63,7 @@ pub struct StripMStageWire {
 }
 
 /// `112 B` continuous-time `D` (bidirectional ballistic/signed-flux + `UnifiedLogKneeVca` +
-/// `stereo_link` + `P -> D` + `b_dyn`) wire block.
+/// `stereo_link` + `P -> D` + `b_dyn`) wire block (`D_0..D_3`).
 #[repr(C)]
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned,
@@ -89,7 +96,7 @@ pub struct StripDStageWire {
 }
 
 /// `36 B` `S` (clamped `AlgADAA1(4096, NR3)` + `g_even` + `C^2` wavefolder + `lin_mix` + explicit
-/// `u16` `rect_sign_mask`) wire block.
+/// `u16` `rect_sign_mask`) wire block (`S_0..S_3`).
 #[repr(C)]
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned,
@@ -109,47 +116,62 @@ pub struct StripSStageWire {
     pub reserved: U16,
 }
 
-/// `2,240 B` (`35 x 64 B`) homogeneous `SONA v5.0` `[L -> M -> D -> S] x 4 + L_4` atomic strip
-/// with binary32 `W_ro_L/R[24]` (`192 B`), per-`(stage, lane)` `z_stage` weights, and cold `fp16`
-/// `W_ro_head[8][2][24]` (`768 B`, `ref[container.dnam.tensor-directory]`).
+/// `2,624 B` (`41 x 64 B`) homogeneous `SONA v5.0` `[L -> M -> D -> S] x 4 + [L_4 -> M_4 -> L_5]`
+/// atomic strip with causal 3-source Mid/Side Strip-Highway ingress `(u_in, s_core_<t, v_T)`,
+/// reciprocal post-`S_3` modal gauge scale `post_s3_b_modal_f32[8]`, binary32 `W_ro_L/R[28]`
+/// (`224 B`), per-`(stage, lane)` `z_stage` weights, and cold `fp16` `W_ro_head[8][2][28]`
+/// (`896 B`, `ref[container.dnam.tensor-directory]`, `ref[sec.watermark.reciprocal-gauge]`).
 #[repr(C)]
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned,
 )]
 pub struct SonaV5AtomicStripWire {
-    /// Direct Mid input projection weights (`0.5 * (L + R)`, `8 B` `fp16`).
+    /// Direct Mid input projection weights for `u_in` (`0.5 * (L + R)`, `8 B` `fp16`).
     pub w_in_mid_fp16: [U16; 4],
-    /// Direct Side input projection weights (`0.5 * (L - R)`, `8 B` `fp16`).
+    /// Direct Side input projection weights for `u_in` (`0.5 * (L - R)`, `8 B` `fp16`).
     pub w_in_side_fp16: [U16; 4],
-    /// Five `L` linear filter stages (`L_0..L_4`, `5 x 72 = 360 B`).
+    /// Causal lower-tier Strip-Highway Mid projection weights for `s_core_<t` (`8 B` `fp16`).
+    pub w_hwy_mid_fp16: [U16; 4],
+    /// Causal lower-tier Strip-Highway Side projection weights for `s_core_<t` (`8 B` `fp16`).
+    pub w_hwy_side_fp16: [U16; 4],
+    /// Tier-causal `1x` `T` return Mid projection weights for `v_T` (`tau >= 4`, `8 B` `fp16`).
+    pub w_vt_mid_fp16: [U16; 4],
+    /// Tier-causal `1x` `T` return Side projection weights for `v_T` (`tau >= 4`, `8 B` `fp16`).
+    pub w_vt_side_fp16: [U16; 4],
+    /// Six `L` linear filter stages (`L_0..L_5`, `6 x 72 = 432 B`).
     pub stages_l: [StripLStageWire; SONA_V5_STAGES_L],
-    /// Four `M` cross-lane mixing stages (`M_0..M_3`, `4 x 36 = 144 B`).
-    pub stages_m: [StripMStageWire; SONA_V5_CELLS_PER_STRIP],
+    /// Five `M` cross-lane mixing stages (`M_0..M_4`, `5 x 36 = 180 B`).
+    pub stages_m: [StripMStageWire; SONA_V5_STAGES_M],
     /// Four `D` bidirectional dynamics/VCA stages (`D_0..D_3`, `4 x 112 = 448 B`).
     pub stages_d: [StripDStageWire; SONA_V5_CELLS_PER_STRIP],
     /// Four `S` static waveshaper stages (`S_0..S_3`, `4 x 36 = 144 B`).
     pub stages_s: [StripSStageWire; SONA_V5_CELLS_PER_STRIP],
-    /// Binary32 base linear readout `[ch 0=L / 1=R][24 features]` (`192 B`, zero `fp16` cancellation).
+    /// Reciprocal post-`S_3` `[L_4(0..4), L_5(0..4)]` modal excitation gauge factors
+    /// (`32 B` `f32`, default `1.0`, `0.0` interpreted as `1.0`; `ref[sec.watermark.reciprocal-gauge]`).
+    pub post_s3_b_modal_f32: [F32; STRIP_POST_S3_MODAL_BIQUADS],
+    /// Binary32 base linear readout `[ch 0=L / 1=R][28 features]` (`224 B`, zero `fp16` cancellation).
     pub w_ro_lr_f32: [[F32; SONA_V5_FEATURES_PER_STRIP]; 2],
-    /// Cold `fp16` per-`(stage, lane)` `z_stage` cutoff octave modulation weights (`40 B`).
+    /// Cold `fp16` per-`(stage, lane)` `z_stage` cutoff octave modulation weights (`48 B`).
     pub z_stage_l_g_fp16: [[U16; 4]; SONA_V5_STAGES_L],
-    /// Cold `fp16` per-`(stage, lane)` `z_stage` damping modulation weights (`40 B`).
+    /// Cold `fp16` per-`(stage, lane)` `z_stage` damping modulation weights (`48 B`).
     pub z_stage_l_k_fp16: [[U16; 4]; SONA_V5_STAGES_L],
     /// Cold `fp16` per-`(cell, lane)` `z_stage` drive modulation weights (`32 B`).
     pub z_stage_s_drive_fp16: [[U16; 4]; SONA_V5_CELLS_PER_STRIP],
     /// Cold `fp16` per-`(cell, lane)` `z_stage` bias modulation weights (`32 B`).
     pub z_stage_d_bias_fp16: [[U16; 4]; SONA_V5_CELLS_PER_STRIP],
-    /// Single unified cold `fp16` head readout basis `[mode 0..8][ch 0..2][feat 0..24]` (`768 B`).
+    /// Single unified cold `fp16` head readout basis `[mode 0..8][ch 0..2][feat 0..28]` (`896 B`).
     pub w_ro_head_fp16: [[[U16; SONA_V5_FEATURES_PER_STRIP]; 2]; GRA_Z_HEAD_DIM],
-    /// Explicit zero padding aligning `SonaV5AtomicStripWire` to `2,240 B` (`35 x 64 B`).
-    pub _pad_64: [u8; 24],
+    /// Explicit zero padding aligning `SonaV5AtomicStripWire` to `2,624 B` (`41 x 64 B`).
+    pub _pad_64: [u8; 60],
 }
 
+pub const STRIP_HIGHWAY_INGRESS_BYTES: usize = 48;
 pub const STRIP_L_STAGE_BYTES: usize = 72;
 pub const STRIP_M_STAGE_BYTES: usize = 36;
 pub const STRIP_D_STAGE_BYTES: usize = 112;
 pub const STRIP_S_STAGE_BYTES: usize = 36;
-pub const SONA_V5_STRIP_WIRE_BYTES: usize = 2_240;
+pub const STRIP_POST_S3_B_MODAL_BYTES: usize = STRIP_POST_S3_MODAL_BIQUADS * 4;
+pub const SONA_V5_STRIP_WIRE_BYTES: usize = 2_624;
 
 const _: () = assert!(size_of::<StripLStageWire>() == STRIP_L_STAGE_BYTES);
 const _: () = assert!(size_of::<StripMStageWire>() == STRIP_M_STAGE_BYTES);
@@ -158,19 +180,23 @@ const _: () = assert!(size_of::<StripSStageWire>() == STRIP_S_STAGE_BYTES);
 const _: () = assert!(size_of::<SonaV5AtomicStripWire>() == SONA_V5_STRIP_WIRE_BYTES);
 const _: () = assert!(align_of::<SonaV5AtomicStripWire>() == 1);
 const _: () = assert!(SONA_V5_STRIP_WIRE_BYTES.is_multiple_of(64));
-const _: () = assert!(offset_of!(SonaV5AtomicStripWire, stages_l) == 16);
+const _: () = assert!(offset_of!(SonaV5AtomicStripWire, stages_l) == STRIP_HIGHWAY_INGRESS_BYTES);
 const _: () = assert!(
-    offset_of!(SonaV5AtomicStripWire, stages_m) == 16 + SONA_V5_STAGES_L * STRIP_L_STAGE_BYTES
+    offset_of!(SonaV5AtomicStripWire, stages_m)
+        == STRIP_HIGHWAY_INGRESS_BYTES + SONA_V5_STAGES_L * STRIP_L_STAGE_BYTES
 );
 const _: () = assert!(
-    offset_of!(SonaV5AtomicStripWire, w_ro_lr_f32)
-        == 16
+    offset_of!(SonaV5AtomicStripWire, post_s3_b_modal_f32)
+        == STRIP_HIGHWAY_INGRESS_BYTES
             + SONA_V5_STAGES_L * STRIP_L_STAGE_BYTES
-            + SONA_V5_CELLS_PER_STRIP
-                * (STRIP_M_STAGE_BYTES + STRIP_D_STAGE_BYTES + STRIP_S_STAGE_BYTES)
+            + SONA_V5_STAGES_M * STRIP_M_STAGE_BYTES
+            + SONA_V5_CELLS_PER_STRIP * (STRIP_D_STAGE_BYTES + STRIP_S_STAGE_BYTES)
 );
-const _: () = assert!(offset_of!(SonaV5AtomicStripWire, w_ro_lr_f32) == 1_112);
-const _: () = assert!(offset_of!(SonaV5AtomicStripWire, w_ro_head_fp16) == 1_448);
+const _: () = assert!(offset_of!(SonaV5AtomicStripWire, post_s3_b_modal_f32) == 1_252);
+const _: () = assert!(offset_of!(SonaV5AtomicStripWire, w_ro_lr_f32) == 1_284);
+const _: () = assert!(offset_of!(SonaV5AtomicStripWire, z_stage_l_g_fp16) == 1_508);
+const _: () = assert!(offset_of!(SonaV5AtomicStripWire, w_ro_head_fp16) == 1_668);
+const _: () = assert!(offset_of!(SonaV5AtomicStripWire, _pad_64) == 2_564);
 
 impl StripLStageWire {
     /// Returns a clean pass-through identity `L` stage (`fc = 1 kHz`, `k = 1/sqrt(2)`, `c_u = 1.0`).
@@ -226,9 +252,10 @@ impl SonaV5AtomicStripWire {
     pub fn identity() -> Self {
         let mut strip = Self::new_zeroed();
         strip.stages_l = [StripLStageWire::identity(); SONA_V5_STAGES_L];
-        strip.stages_m = [StripMStageWire::identity(); SONA_V5_CELLS_PER_STRIP];
+        strip.stages_m = [StripMStageWire::identity(); SONA_V5_STAGES_M];
         strip.stages_d = [StripDStageWire::identity(); SONA_V5_CELLS_PER_STRIP];
         strip.stages_s = [StripSStageWire::identity(); SONA_V5_CELLS_PER_STRIP];
+        strip.post_s3_b_modal_f32 = [F32::new(1.0); STRIP_POST_S3_MODAL_BIQUADS];
         strip
     }
 }
@@ -245,7 +272,11 @@ mod tests {
         assert_eq!(bytes.len() % 64, 0);
         let decoded = SonaV5AtomicStripWire::ref_from_bytes(bytes).unwrap();
         assert_eq!(decoded, &strip);
-        assert_eq!(decoded._pad_64, [0; 24]);
+        assert_eq!(decoded._pad_64, [0; 60]);
+        assert_eq!(decoded.stages_l.len(), 6);
+        assert_eq!(decoded.stages_m.len(), 5);
+        assert_eq!(decoded.w_ro_lr_f32[0].len(), 28);
+        assert_eq!(decoded.post_s3_b_modal_f32[0].get(), 1.0);
         for m in &decoded.stages_m {
             assert_eq!(m.reserved.get(), 0);
             assert_eq!(m.cols_fp16[0][0].get(), f32_to_fp16(1.0));

@@ -227,7 +227,7 @@ impl GraRampBank {
     }
 
     /// Prepares per-4-frame-chunk linear micro-ramp deltas (`delta = (target - current) * alpha_chunk`),
-    /// snaps un-ramped modal/Psi slots `{10, 11, 14}` immediately, and applies chunk 0.
+    /// snaps un-ramped Psi slot `14` immediately (while micro-ramping highway slots `10..=11`), and applies chunk 0.
     pub fn start_window_and_step_chunk0<B: MathBackend>(
         &mut self,
         alpha_chunk: f32,
@@ -247,10 +247,8 @@ impl GraRampBank {
             let tgt = B::Vec4::load(tgt_q);
             tgt.sub(cur).mul(alpha_vec).store(delta_q);
         }
-        for slot in [10_usize, 11, 14] {
-            self.delta[slot] = 0.0;
-            self.current[slot] = self.target[slot];
-        }
+        self.delta[14] = 0.0;
+        self.current[14] = self.target[14];
         for pad in RAMP_OFF_SLOT31_PAD..RAMP_OFF_Z_STAGE {
             self.target[pad] = 0.0;
             self.current[pad] = 0.0;
@@ -458,8 +456,6 @@ pub struct ControlBus<'a, B: MathBackend> {
     pub gra_lfo_rate_state: f32,
     /// Latched 4-band envelope vector `[e_0, e_1, e_2, e_3]` (`q3`).
     pub env_states: [f32; 4],
-    /// Learned base `Op-T` tank dry mix (`[-2.0, 2.0]`).
-    pub base_tank_dry_mix: f32,
     /// 4-D trust-region radius (`[0.01, 16.0]`, default `2.0`).
     pub trust_radius_mh: f32,
     /// Wire anti-zipper pole scalar (`(0.0, 1.0]`).

@@ -1,6 +1,7 @@
-//! Gauge-invariant `z_stage` modulation sensitivity laws, continuous passive `freeze_mix`
-//! and stage `tank_dry_mix` rules, `Op-T` `Q32` phase increments, `Op-N[Pre]` clamps, `SensoryQuad`
-//! VCA bias, `Op-P` phasors, and per-block / per-`CoreQuad` / per-lane `ADAA` / `ParaLRU` / `TPT-SVF`
+//! Gauge-invariant `z_stage` modulation sensitivity laws, Strip-Highway `slots 10..=11` octave
+//! scaling, continuous passive `freeze_mix` and `1x` `T` reflection gain (`slot 22`) rules,
+//! `Op-T` `Q32` phase increments, pooled `Q` clamps, front-end `D_0` VCA bias (`slot 30`),
+//! `Op-P` phasors, and per-lane `ADAA` / `ParaLRU` / `TPT-SVF`
 //! scaling (`#![no_std]`, `#![forbid(unsafe_code)]`, `ref[dsp.ctrl.dispatch.modulation-laws]`).
 
 #![forbid(unsafe_code)]

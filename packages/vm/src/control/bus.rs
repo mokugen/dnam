@@ -451,13 +451,6 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
         self.ramp_bank.current_op_t_q()
     }
 
-    /// Returns the learned base `Op-T` tank dry mix (`[-2.0, 2.0]`).
-    #[inline]
-    #[must_use]
-    pub const fn base_tank_dry_mix(&self) -> f32 {
-        self.base_tank_dry_mix
-    }
-
     /// Returns read-only view of the live `HostTempoPhaseLock` state.
     #[inline]
     #[must_use]
@@ -598,8 +591,7 @@ mod tests {
         base_gra.v_proto[1][GRA_OFF_G_STRIP] = 0.4;
         base_gra.v_proto[1][GRA_OFF_OP_T_Q] = -0.6;
         base_gra.enforce_anchor_invariant();
-        a0.control_bus =
-            ControlBusV5Wire::from_gra_weights(&base_gra, [0.0; 4], [0.0; 4], 1.0).unwrap();
+        a0.control_bus = ControlBusV5Wire::from_gra_weights(&base_gra, [0.0; 4], [0.0; 4]).unwrap();
 
         let input = DnamBinBuildInput {
             reference_sample_rate_hz: 48_000,

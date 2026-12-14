@@ -12,10 +12,7 @@ use dnam_vm::bin::{
 };
 use dnam_vm::math::{ScalarBackend, TANK_DC_BLOCKER_48K_F32};
 use dnam_vm::{DefaultMathBackend, GraphBackend, SonaVm, Tier, VmError};
-use zerocopy::{
-    FromZeros,
-    byteorder::little_endian::{F32, U16},
-};
+use zerocopy::{FromZeros, byteorder::little_endian::U16};
 
 use super::helpers::{
     build_full_pipeline_ultra_fixture, encode_lite_fixture, fp16_val, le_f32, make_strip,
@@ -102,9 +99,6 @@ fn test_m16_block0_phs_chunk_and_cross_isa_parity_and_fail_closed_blocks_1_to_3(
     nl_a0.strip_0.stages_s[0].drive_fp16 = [fp16_val(2.0); 4];
     nl_a0.strip_0.stages_s[0].wf_mix_fp16 = [fp16_val(0.25); 4];
     nl_a0.strip_0.stages_s[0].lin_mix_fp16 = [U16::new(0); 4];
-    nl_a0.t_dense_lite.fir_l[0] = F32::new(0.8);
-    nl_a0.t_dense_lite.fir_r[0] = F32::new(0.8);
-    nl_a0.control_bus.tank_dry_mix_fp16 = fp16_val(1.0);
     let mut lin_a0 = nl_a0;
     lin_a0.strip_0.stages_s[0].lin_mix_fp16 = [fp16_val(1.0); 4];
     let bin_nl = encode_lite_fixture(&nl_a0, DNBN_FLAG_STEREO_OUT, &[]);
@@ -224,10 +218,7 @@ fn test_m16_op_t_so4_zero_byte_regimes_retired_bit0_and_host_write_lock() {
     {
         let mut a0 = DnamBinBuildInput::default_arena0_lite();
         a0.strip_0 = make_strip(0);
-        a0.t_dense_lite.fir_l[0] = F32::new(0.8);
-        a0.t_dense_lite.fir_r[0] = F32::new(0.8);
         a0.meta_and_pooled_pq.g_di_lr = le_f32([0.6, 0.6]);
-        a0.control_bus.tank_dry_mix_fp16 = fp16_val(0.5);
         a0.transport_lite = make_transport_quad(0);
         a0.transport_lite.allpass_delays = ap_delays;
         a0.transport_lite.scat_psi_fp16 = fp16_val(0.65);

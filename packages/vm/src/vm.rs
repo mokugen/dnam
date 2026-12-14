@@ -1,4 +1,4 @@
-//! Deterministic `#![no_std]` + `!alloc`-capable `SONA v4.0` Virtual Machine (`SonaVm`),
+//! Deterministic `#![no_std]` + `!alloc`-capable `SONA v5.0` Virtual Machine (`SonaVm`),
 //! `!alloc` [`SonaVmBacking`], optional `alloc` [`SonaInstance`] / [`dynamic::DynamicSonaVm`],
 //! telemetry, and concrete RT disassembly audit roots (`#![forbid(unsafe_code)]`).
 
@@ -55,7 +55,7 @@ pub struct SonaTelemetrySnapshot {
     pub sample_tick: u32,
 }
 
-/// Deterministic pure `2x2` `SONA v4.0` Virtual Machine wrapping [`SonaHotSlab`]
+/// Deterministic pure `2x2` `SONA v5.0` Virtual Machine wrapping [`SonaHotSlab`]
 /// (`#![no_std]`, `#![forbid(unsafe_code)]`).
 #[derive(Debug)]
 pub struct SonaVm<'a, B: GraphBackend = DefaultMathBackend> {
@@ -183,17 +183,8 @@ impl<'a, B: GraphBackend> SonaVm<'a, B> {
         check_reload_slab_capacity(&self.slab, view, active_tier, host_rate_hz, offline_bounce)
     }
 
-    /// Returns the latest frame's pre-spatial `s_cab` `[L, R]` vs spatial wet delta `[L, R]`
-    /// partition (`core_lr[ch] + wet_lr[ch] ~= out[ch]`, `ADR-0030`).
-    #[inline]
-    #[must_use]
-    pub fn last_wdw_partition(&self) -> ([f32; 2], [f32; 2]) {
-        let cold = self.slab.cold();
-        (cold.last_core_lr, cold.last_transport_wet_lr)
-    }
-
-    /// Returns the Top-16 quantized `(r_u8, f_u8)` `L_modal` biquad poles for `DNPR` telemetry
-    /// (`r_u8 = round(clamp((r - 0.5)/0.5, 0, 1) * 255)`,
+    /// Returns the Top-16 quantized `(r_u8, f_u8)` active strip `L_0..L_5` biquad poles for
+    /// `DNPR` telemetry (`r_u8 = round(clamp((r - 0.5)/0.5, 0, 1) * 255)`,
     /// `f_u8 = round(clamp(ln(fc / 20) / ln(1000), 0, 1) * 255)`).
     #[inline]
     #[must_use]
@@ -400,8 +391,8 @@ impl<'a, B: GraphBackend> SonaVm<'a, B> {
         switch_tier(&mut self.slab, to_tier)
     }
 
-    /// Re-times all internal ZOH filters, `SensoryQuad`, Hilbert H1, `ModalConvolver` FIR,
-    /// Kautz, `Transport`, and `ControlBus`.
+    /// Re-times all internal ZOH filters, front-end `D_0`, Hilbert `H1`, Strip-Highway `L_0..L_5`
+    /// & `D_0..D_3` stages, `1x` `T` reflections, `TransportQuad`s, and `ControlBus`.
     pub fn retime_sample_rate(&mut self, new_host_rate_hz: f32) -> Result<(), VmError> {
         retime_sample_rate(&mut self.slab, new_host_rate_hz)
     }
@@ -517,7 +508,7 @@ mod tests {
                 .unwrap();
         let backing = SonaVmBacking {
             control_bus: ctrl,
-            convolver_fir_ext: &mut [],
+            refl_ext_ring: &mut [],
             transport_ext_fp16: [&mut [], &mut [], &mut [], &mut []],
             transport_ext_f32: [&mut [], &mut [], &mut [], &mut []],
             transport_schroeder: [&mut [], &mut [], &mut [], &mut []],
@@ -582,7 +573,7 @@ mod tests {
         .unwrap();
         let backing_pre = SonaVmBacking {
             control_bus: ctrl_pre,
-            convolver_fir_ext: &mut [],
+            refl_ext_ring: &mut [],
             transport_ext_fp16: [&mut [], &mut [], &mut [], &mut []],
             transport_ext_f32: [&mut [], &mut [], &mut [], &mut []],
             transport_schroeder: [&mut [], &mut [], &mut [], &mut []],
@@ -609,7 +600,7 @@ mod tests {
         }
     }
 
-    fn build_wdw_test_lite_bin(
+    fn build_highway_test_lite_bin(
         header_flags: u16,
         controls: &[crate::bin::ControlClampDescriptorWire],
     ) -> ([u8; 128 + ARENA0_LITE_BYTES + 512], usize) {
@@ -623,10 +614,16 @@ mod tests {
         a0.strip_0.stages_l[0].c_lp_fp16 = [U16::new(f32_to_fp16(0.4)); 4];
         a0.strip_0.stages_l[0].c_u_fp16 = [U16::new(f32_to_fp16(0.8)); 4];
         a0.strip_0.stages_s[0].drive_fp16 = [U16::new(f32_to_fp16(1.2)); 4];
-        a0.t_dense_lite.fir_l[0] = F32::new(0.75);
-        a0.t_dense_lite.fir_r[0] = F32::new(0.65);
-        a0.t_dense_lite.fir_l[1] = F32::new(0.15);
-        a0.t_dense_lite.fir_r[1] = F32::new(-0.1);
+        a0.strip_0.stages_l[4].log2_fc_hz = [F32::new(10.0); 4];
+        a0.strip_0.stages_l[4].k_fp16 = [U16::new(f32_to_fp16(0.15)); 4];
+        a0.strip_0.stages_l[4].c_bp_fp16 = [U16::new(f32_to_fp16(0.5)); 4];
+        a0.strip_0.stages_l[4].c_u_fp16 = [U16::new(f32_to_fp16(1.0)); 4];
+        a0.reflections_lite.delay_samples_48k[0] = F32::new(4.0);
+        a0.reflections_lite.gain_l_f32[0] = F32::new(0.45);
+        a0.reflections_lite.gain_r_f32[0] = F32::new(0.35);
+        a0.reflections_lite.delay_samples_48k[1] = F32::new(2_500.0);
+        a0.reflections_lite.gain_l_f32[1] = F32::new(0.15);
+        a0.reflections_lite.gain_r_f32[1] = F32::new(-0.1);
         a0.meta_and_pooled_pq.g_di_lr = [F32::new(0.8), F32::new(0.7)];
         a0.strip_0.w_ro_lr_f32[0][0] = F32::new(0.4);
         a0.strip_0.w_ro_lr_f32[1][0] = F32::new(0.3);
@@ -640,7 +637,6 @@ mod tests {
             [0.35, -0.2, 0.25, 0.15].map(|v| U16::new(f32_to_fp16(v)));
         a0.transport_lite.wet_tap_r_fp16 =
             [-0.2, 0.4, 0.15, 0.25].map(|v| U16::new(f32_to_fp16(v)));
-        a0.control_bus.tank_dry_mix_fp16 = U16::new(f32_to_fp16(0.75));
         let input = DnamBinBuildInput {
             reference_sample_rate_hz: 48_000,
             header_flags,
@@ -665,21 +661,20 @@ mod tests {
     }
 
     #[test]
-    fn test_sona_vm_last_wdw_partition_1x_mono_and_4x_bounce() {
-        let (buf_st, n_st) = build_wdw_test_lite_bin(DNBN_FLAG_STEREO_OUT, &[]);
-        let (buf_mo, n_mo) = build_wdw_test_lite_bin(0, &[]);
+    fn test_sona_vm_strip_highway_1x_t_mono_folding_4x_bounce_and_dnpr_poles() {
+        let (buf_st, n_st) = build_highway_test_lite_bin(DNBN_FLAG_STEREO_OUT, &[]);
+        let (buf_mo, n_mo) = build_highway_test_lite_bin(0, &[]);
 
-        // 1x stereo + process_block parity + reset.
         let mut cold = [SonaColdTail::<DefaultMathBackend>::empty()];
         let mut descs = [ControlClampDescriptor::empty(); 1];
         let (mut raw, mut cl, mut norm, mut sw) = ([0.0; 1], [0.0; 1], [0.0; 1], [0; 1]);
-        let mut fir_ext = [0.0_f32; crate::graph::EXT_FIR_STORAGE_F32_LEN];
+        let mut refl_ext = [0.0_f32; crate::graph::T_REFL_EXT_STORAGE_F32_LEN];
         let ctrl =
             ControlBusBacking::from_slices(&mut descs, &mut raw, &mut cl, &mut norm, &mut sw, &[])
                 .unwrap();
         let backing = SonaVmBacking {
             control_bus: ctrl,
-            convolver_fir_ext: &mut fir_ext,
+            refl_ext_ring: &mut refl_ext,
             transport_ext_fp16: [&mut [], &mut [], &mut [], &mut []],
             transport_ext_f32: [&mut [], &mut [], &mut [], &mut []],
             transport_schroeder: [&mut [], &mut [], &mut [], &mut []],
@@ -692,72 +687,59 @@ mod tests {
             backing,
         )
         .unwrap();
-        assert_eq!(vm.last_wdw_partition(), ([0.0; 2], [0.0; 2]));
+        let poles = vm.modal_poles_q8();
+        assert!(poles.iter().any(|&(r, _)| r > 0));
 
-        let (mut max_core, mut max_wet) = (0.0_f32, 0.0_f32);
+        let mut max_out = 0.0_f32;
         for i in 0..40 {
             let xl = 0.4 * ((i as f32) * 0.21).sin();
             let xr = -0.3 * ((i as f32) * 0.17).cos();
             let (ol, or) = vm.step_frame(xl, xr).unwrap();
-            let (core_lr, wet_lr) = vm.last_wdw_partition();
-            max_core = max_core.max(core_lr[0].abs()).max(core_lr[1].abs());
-            max_wet = max_wet.max(wet_lr[0].abs()).max(wet_lr[1].abs());
-            assert!(((core_lr[0] + wet_lr[0]) - ol).abs() < 1.0e-5);
-            assert!(((core_lr[1] + wet_lr[1]) - or).abs() < 1.0e-5);
+            max_out = max_out.max(ol.abs()).max(or.abs());
         }
-        assert!(max_core > 1.0e-2 && max_wet > 1.0e-3);
+        assert!(max_out > 1.0e-2);
 
         let in_l = [0.25_f32; 16];
         let in_r = [-0.2_f32; 16];
         let (mut out_l, mut out_r) = ([0.0_f32; 16], [0.0_f32; 16]);
         vm.process_block(&in_l, &in_r, &mut out_l, &mut out_r)
             .unwrap();
-        let (blk_core, blk_wet) = vm.last_wdw_partition();
-        assert!(((blk_core[0] + blk_wet[0]) - out_l[15]).abs() < 1.0e-5);
-        assert!(((blk_core[1] + blk_wet[1]) - out_r[15]).abs() < 1.0e-5);
+        assert!(out_l[15].is_finite() && out_r[15].is_finite());
 
         vm.reset();
-        assert_eq!(vm.last_wdw_partition(), ([0.0; 2], [0.0; 2]));
+        assert_eq!(vm.step_frame(0.0, 0.0).unwrap(), (0.0, 0.0));
 
-        // 4x offline bounce steady-state partition consistency.
+        // 4x offline bounce execution.
         vm.set_offline_bounce(true).unwrap();
         let (mut last_out_l, mut last_out_r) = (0.0_f32, 0.0_f32);
         for _ in 0..96 {
             (last_out_l, last_out_r) = vm.step_frame(0.4, -0.25).unwrap();
         }
-        let (bnc_core, bnc_wet) = vm.last_wdw_partition();
-        assert!(bnc_core[0].abs() > 1.0e-2 && bnc_wet[0].abs() > 1.0e-3);
-        assert!(((bnc_core[0] + bnc_wet[0]) - last_out_l).abs() < 1.0e-5);
-        assert!(((bnc_core[1] + bnc_wet[1]) - last_out_r).abs() < 1.0e-5);
+        assert!(last_out_l.abs() > 1.0e-2 && last_out_r.is_finite());
 
         // mono_out = true folding parity.
         let view_mo = DnamBinView::parse(&buf_mo[..n_mo]).unwrap();
         vm.reload_from_view_in_place(&view_mo, Tier::Lite, 48_000.0, false)
             .unwrap();
-        let (mut mo_max_core, mut mo_max_wet) = (0.0_f32, 0.0_f32);
+        let mut mo_max = 0.0_f32;
         for i in 0..36 {
             let (ol, or) = vm
                 .step_frame(0.45, -0.15 * ((i as f32) * 0.19).cos())
                 .unwrap();
-            let (core_lr, wet_lr) = vm.last_wdw_partition();
             assert_eq!(ol.to_bits(), or.to_bits());
-            assert_eq!(core_lr[0].to_bits(), core_lr[1].to_bits());
-            assert_eq!(wet_lr[0].to_bits(), wet_lr[1].to_bits());
-            mo_max_core = mo_max_core.max(core_lr[0].abs());
-            mo_max_wet = mo_max_wet.max(wet_lr[0].abs());
-            assert!(((core_lr[0] + wet_lr[0]) - ol).abs() < 1.0e-5);
+            mo_max = mo_max.max(ol.abs());
         }
-        assert!(mo_max_core > 1.0e-2 && mo_max_wet > 1.0e-3);
+        assert!(mo_max > 1.0e-2);
     }
 
     #[test]
     fn test_sona_vm_check_reload_capacity_fail_closed_and_non_mutating() {
-        let (buf_1, n_1) = build_wdw_test_lite_bin(DNBN_FLAG_STEREO_OUT, &[]);
+        let (buf_1, n_1) = build_highway_test_lite_bin(DNBN_FLAG_STEREO_OUT, &[]);
         let c2 = [
             ControlClampDescriptor::range(0.0, 1.0, 0.5, 1, [0.0; 3]).to_wire(),
             ControlClampDescriptor::range(0.0, 1.0, 0.25, 1, [0.0; 3]).to_wire(),
         ];
-        let (buf_2, n_2) = build_wdw_test_lite_bin(DNBN_FLAG_STEREO_OUT, &c2);
+        let (buf_2, n_2) = build_highway_test_lite_bin(DNBN_FLAG_STEREO_OUT, &c2);
         let view_1 = DnamBinView::parse(&buf_1[..n_1]).unwrap();
         let view_2 = DnamBinView::parse(&buf_2[..n_2]).unwrap();
 
@@ -783,7 +765,7 @@ mod tests {
             48_000.0,
             SonaVmBacking {
                 control_bus: ctrl_a,
-                convolver_fir_ext: &mut [],
+                refl_ext_ring: &mut [],
                 transport_ext_fp16: [&mut [], &mut [], &mut [], &mut []],
                 transport_ext_f32: [&mut [], &mut [], &mut [], &mut []],
                 transport_schroeder: [&mut [], &mut [], &mut [], &mut []],
@@ -797,7 +779,7 @@ mod tests {
             48_000.0,
             SonaVmBacking {
                 control_bus: ctrl_b,
-                convolver_fir_ext: &mut [],
+                refl_ext_ring: &mut [],
                 transport_ext_fp16: [&mut [], &mut [], &mut [], &mut []],
                 transport_ext_f32: [&mut [], &mut [], &mut [], &mut []],
                 transport_schroeder: [&mut [], &mut [], &mut [], &mut []],
@@ -812,7 +794,7 @@ mod tests {
             let _ = vm_b.step_frame(x, -x).unwrap();
         }
         let snap_before = vm_a.telemetry();
-        let part_before = vm_a.last_wdw_partition();
+        let poles_before = vm_a.modal_poles_q8();
 
         assert!(
             vm_a.check_reload_capacity(&view_1, Tier::Lite, 48_000.0, false)
@@ -835,7 +817,7 @@ mod tests {
             Err(VmError::InvalidSampleRate)
         );
         assert_eq!(vm_a.telemetry(), snap_before);
-        assert_eq!(vm_a.last_wdw_partition(), part_before);
+        assert_eq!(vm_a.modal_poles_q8(), poles_before);
 
         for i in 0..8 {
             let x = 0.15 * ((i as f32) + 1.0) * 0.1;

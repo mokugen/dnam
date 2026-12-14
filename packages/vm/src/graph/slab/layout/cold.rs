@@ -1,5 +1,5 @@
 //! `SONA v5.0` cold tail storage, `!alloc` [`SonaSlabBacking`], and cumulative [`SonaHotSlab`]
-//! container (`4,032 / 6,528 / 11,136 / 19,136 B` exact hot L1D prefix/delta offsets;
+//! container (`4,032 / 6,528 / 11,520 / 20,480 B` exact hot L1D prefix/delta offsets;
 //! `#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`, `ADR-0030`, `ref[arch.tiers.state-ram]`).
 
 #![forbid(unsafe_code)]
@@ -8,20 +8,26 @@ use core::fmt;
 use core::mem::offset_of;
 
 use dnam_kernels::{
-    ApModalBank8, ER_SPARSE_RING_CAP, HilbertH1RemapHistory, OpNPreV4Hoisted, SONA_V5_MAX_STRIPS,
-    Sharpener3Mono, T1PlusParams,
+    HilbertH1RemapHistory, OpNPreV4Hoisted, SONA_V5_MAX_STRIPS, SONA_V5_TIER_COUNT, Sharpener3Mono,
+    Sharpener3Stereo, T1PlusParams,
 };
 use zerocopy::FromZeros;
 
-use crate::bin::{PooledQuantizerRouteWire, StageTemporalNodeRouteWire, TransportQuadWire};
+use crate::bin::{
+    PooledQuantizerRouteWire, TransportQuadWire, TransportReflectionBank16Wire,
+    UnifiedTemporalRouteWire,
+};
 use crate::control::gra::{GRA_NUM_OP_T_MODS, GRA_NUM_STRIPS, GRA_Z_HEAD_DIM, GRA_Z_STAGE_DIM};
 use crate::control::{ControlBus, ControlBusBacking, STAGE_TARGET_SLOTS};
 use crate::graph::GraphBackend;
-use crate::graph::oversample::{CoreOversamplerLiveMono1Ch, CoreOversamplerMasterCold, RenderMode};
-use crate::graph::pooled_bus::{
-    Node1MidStripBridgeCold, PooledBusQHot, SparseErBank8Hot, SparseErDampState,
+use crate::graph::oversample::{
+    CoreOversamplerLiveHotV5, CoreOversamplerLiveMono1Ch, CoreOversamplerMasterCold,
+    MasterFir1ChBank, MasterFir2ChBank, RenderMode,
 };
-use crate::graph::t_dense::{ConvolverHighSrFirExt, T_DENSE_RING_CAP};
+use crate::graph::pooled_bus::PooledBusQHot;
+use crate::graph::t_reflections::{
+    T_REFL_INLINE_RING_CAP, TransportReflBank16Hot, TransportReflDampState,
+};
 use crate::graph::transport::ring::{PartitionedSchroederBank, TransportExtRing};
 use crate::graph::transport::{
     QuadColdMeta, QuadColdRuntime, QuadEffectiveTargets, TRANSPORT_MAX_QUADS,
@@ -32,15 +38,15 @@ use crate::math::{DefaultMathBackend, ScalarBackend};
 use crate::types::{ColdBuf, Tier};
 
 use super::{
-    AtomicStripParamsHot, AtomicStripStateHot, FLAG_COLD_FIR_EXT, FLAG_CROSSBAR_ACTIVE,
-    FLAG_MONO_OUT, FLAG_OS2X, FLAG_SINGLE_INPUT, FLAG_WET_POLARITY_INV, FLAG_XFADE_ACTIVE,
-    LModalColdMeta, MAX_L_MODAL_BANKS, SONA_FULL_HOT_DELTA_BYTES, SONA_LITE_HOT_BYTES,
-    SONA_PRO_HOT_DELTA_BYTES, SONA_ULTRA_HOT_DELTA_BYTES, SonaFullHotDelta, SonaLiteHotPrefix,
-    SonaProHotDelta, SonaUltraHotDelta, StripColdMeta,
+    AtomicStripParamsHot, AtomicStripStateHot, FLAG_CROSSBAR_ACTIVE, FLAG_MONO_OUT, FLAG_OS2X,
+    FLAG_REFL_EXT_RING, FLAG_SINGLE_INPUT, FLAG_WET_POLARITY_INV, FLAG_XFADE_ACTIVE,
+    MAX_T_REFL_BANKS, SONA_FULL_HOT_DELTA_BYTES, SONA_LITE_HOT_BYTES, SONA_PRO_HOT_DELTA_BYTES,
+    SONA_ULTRA_HOT_DELTA_BYTES, SonaFullHotDelta, SonaLiteHotPrefix, SonaProHotDelta,
+    SonaUltraHotDelta, StripColdMeta, compute_strip_modal_poles_q8,
 };
 
 /// Power-of-two capacity (`64` host frames > max `PDC = 38`) for the `1x` dry alignment ring
-/// serving `G_di * u_1x[n - PDC]` in `Node 2` `s_cab`.
+/// serving `G_di * u_1x[n - PDC]`.
 pub const U1X_PDC_RING_CAP: usize = 64;
 pub const U1X_PDC_RING_MASK: usize = U1X_PDC_RING_CAP - 1;
 
@@ -52,19 +58,19 @@ const CUM_COLD_OFFSET: usize = CUM_ULTRA_OFFSET + SONA_ULTRA_HOT_DELTA_BYTES;
 const _: () = assert!(U1X_PDC_RING_CAP.is_power_of_two() && U1X_PDC_RING_CAP > 38);
 const _: () = assert!(CUM_FULL_OFFSET == 4_032);
 const _: () = assert!(CUM_PRO_OFFSET == 6_528);
-const _: () = assert!(CUM_ULTRA_OFFSET == 11_136);
-const _: () = assert!(CUM_COLD_OFFSET == 19_136);
+const _: () = assert!(CUM_ULTRA_OFFSET == 11_520);
+const _: () = assert!(CUM_COLD_OFFSET == 20_480);
 
 /// Out-of-L1D `SONA v5.0` cold tail holding unified Arena 0 `ControlBus`, per-strip continuous-time
-/// bases & `W_ro_head`, `L_modal` bases & `modal_poles_q8`, `Master` oversampler, `1Ch` mono `Live`
-/// oversampler, gated `Node 1` bridge, shared `1x` history rings, and `Transport` cold extensions.
+/// bases & `W_ro_head[8][2][28]`, `modal_poles_q8[16]`, `Master` oversampler, `1Ch` mono `Live`
+/// oversampler, gated per-tier `v_T` upsamplers & tier-causal `y_strips_<=q` downsamplers,
+/// shared `1x` `y_strips` reflection ring, and `Transport` cold extensions.
 #[derive(Debug)]
 pub struct SonaColdTail<'a, B: GraphBackend> {
     pub ctrl_bus: Option<ControlBus<'a, B>>,
     pub strip_meta: [StripColdMeta; SONA_V5_MAX_STRIPS],
-    pub l_modal_meta: LModalColdMeta,
-    pub er_damp: [SparseErDampState; MAX_L_MODAL_BANKS],
-    pub convolver_fir_ext: ConvolverHighSrFirExt<'a>,
+    pub refl_damp: [TransportReflDampState; MAX_T_REFL_BANKS],
+    pub refl_ext_ring: ColdBuf<'a, f32>,
     pub transport_quad_meta: [QuadColdMeta; TRANSPORT_MAX_QUADS],
     pub transport_quad_eff: [QuadEffectiveTargets; TRANSPORT_MAX_QUADS],
     pub transport_quad_runtime: [QuadColdRuntime; TRANSPORT_MAX_QUADS],
@@ -73,19 +79,27 @@ pub struct SonaColdTail<'a, B: GraphBackend> {
     pub master_os: CoreOversamplerMasterCold,
     pub live_os_mono: CoreOversamplerLiveMono1Ch,
     pub sharpener_1x_mono: Sharpener3Mono,
-    pub node1_bridge: Node1MidStripBridgeCold,
+    /// Per-tier gated `Live 2x` `2Ch` FIR banks (`up31` upsamples `v_T[t]`, `dn47` decimates causal `s_core_<=q`).
+    pub tier_live_os_2ch: [CoreOversamplerLiveHotV5; SONA_V5_TIER_COUNT],
+    /// Per-tier gated `Live 2x` `1Ch` FIR banks (`0-ULP` mono fast path).
+    pub tier_live_os_1ch: [CoreOversamplerLiveMono1Ch; SONA_V5_TIER_COUNT],
+    /// Per-tier gated `Master` `2Ch` FIR banks (`up*` upsamples `v_T[t]`, `dn*` decimates causal `s_core_<=q`).
+    pub tier_master_os_2ch: [MasterFir2ChBank; SONA_V5_TIER_COUNT],
+    /// Per-tier gated `Master` `1Ch` FIR banks (`0-ULP` mono fast path).
+    pub tier_master_os_1ch: [MasterFir1ChBank; SONA_V5_TIER_COUNT],
+    /// Per-tier gated `1x` (`352.8..384 kHz`) stereo sharpeners for causal `s_core_<=q`.
+    pub tier_sharpener_2ch: [Sharpener3Stereo; SONA_V5_TIER_COUNT],
+    /// Per-tier gated `1x` (`352.8..384 kHz`) mono sharpeners for causal `s_core_<=q`.
+    pub tier_sharpener_1ch: [Sharpener3Mono; SONA_V5_TIER_COUNT],
     pub pooled_q_post: PooledBusQHot,
     pub wire_transport_quads: [TransportQuadWire; TRANSPORT_MAX_QUADS],
     pub wire_quantizer: PooledQuantizerRouteWire,
-    pub wire_temporal_route: StageTemporalNodeRouteWire,
-    pub wire_er_banks: [crate::bin::SparseErBank8Wire; MAX_L_MODAL_BANKS],
-    pub tier_fir_l: [[f32; 128]; 4],
-    pub tier_fir_r: [[f32; 128]; 4],
+    pub wire_temporal_route: UnifiedTemporalRouteWire,
+    pub wire_refl_banks: [TransportReflectionBank16Wire; MAX_T_REFL_BANKS],
     pub base_phasor_freq_hz: [f32; 4],
     pub base_phasor_init_phase_q32: [u32; 4],
     pub base_op_p_gain: f32,
     pub base_op_t_gain: f32,
-    pub base_tank_dry_mix: f32,
     pub tier_gain_trim: [f32; 4],
     pub meta_flags: u32,
     pub max_present_tier: Tier,
@@ -111,35 +125,25 @@ pub struct SonaColdTail<'a, B: GraphBackend> {
     pub u_1x_ring_l: [f32; U1X_PDC_RING_CAP],
     pub u_1x_ring_r: [f32; U1X_PDC_RING_CAP],
     pub u_1x_ring_pos: usize,
-    /// Single shared `1x` `s_core` history ring (`128` frames for `T_dense`, `0` duplicate `conv_ring`).
-    pub s_core_ring_l: [f32; T_DENSE_RING_CAP],
-    pub s_core_ring_r: [f32; T_DENSE_RING_CAP],
-    pub s_core_ring_pos: usize,
-    /// Single shared `1x` `s_cab` history ring (`1,024` frames for `T_sparse_ER` banks `0..4`).
-    pub s_cab_ring_l: [f32; ER_SPARSE_RING_CAP],
-    pub s_cab_ring_r: [f32; ER_SPARSE_RING_CAP],
-    pub s_cab_ring_pos: usize,
+    /// Single shared `1x` `y_strips` reflection history ring (`4,096` frames/ch inline = `85.3 ms` @ `48 kHz`).
+    pub y_strips_ring_l: [f32; T_REFL_INLINE_RING_CAP],
+    pub y_strips_ring_r: [f32; T_REFL_INLINE_RING_CAP],
+    pub y_strips_ring_pos: usize,
     /// Stereo-symmetric `D_0` envelope CIC accumulator feeding `ControlBus` `q_env[0..4]`.
     pub d0_env_accum: [f32; 4],
     pub d0_env_sub_count: u32,
     pub last_d0_q_env: [f32; 4],
-    /// Previous frame's `S_1` stereo send samples `[sub][L, R]` fed into `Node 1` (`tau_fb >= 64`).
-    pub node1_prev_s1_send: [[f32; 2]; 4],
     pub rem_hist: HilbertH1RemapHistory,
     pub modal_poles_q8: [(u8, u8); 16],
     pub xfade_rem: u16,
     pub xfade_prev_out: [f32; 2],
-    pub xfade_prev_core: [f32; 2],
-    pub xfade_prev_wet: [f32; 2],
-    pub last_core_lr: [f32; 2],
-    pub last_transport_wet_lr: [f32; 2],
     pub saturation_flags: u32,
     pub render_mode: RenderMode,
     pub declared_max_delay_48k: u32,
     pub ext_ring_pow2_frames: u8,
     pub dc_blocker_pole_5hz: f32,
     pub active_strips: usize,
-    pub active_l_modal_banks: usize,
+    pub active_refl_banks: usize,
     pub active_transport_quads: usize,
 }
 
@@ -150,9 +154,8 @@ impl<B: GraphBackend> SonaColdTail<'_, B> {
         Self {
             ctrl_bus: None,
             strip_meta: [StripColdMeta::identity_silent(); SONA_V5_MAX_STRIPS],
-            l_modal_meta: LModalColdMeta::neutral(),
-            er_damp: [SparseErDampState::zero(); MAX_L_MODAL_BANKS],
-            convolver_fir_ext: ConvolverHighSrFirExt::empty(),
+            refl_damp: [TransportReflDampState::zero(); MAX_T_REFL_BANKS],
+            refl_ext_ring: ColdBuf::Borrowed(&mut []),
             transport_quad_meta: [QuadColdMeta::default(); TRANSPORT_MAX_QUADS],
             transport_quad_eff: [QuadEffectiveTargets::default(); TRANSPORT_MAX_QUADS],
             transport_quad_runtime: [QuadColdRuntime::default(); TRANSPORT_MAX_QUADS],
@@ -171,19 +174,21 @@ impl<B: GraphBackend> SonaColdTail<'_, B> {
             master_os: CoreOversamplerMasterCold::new(),
             live_os_mono: CoreOversamplerLiveMono1Ch::new(),
             sharpener_1x_mono: Sharpener3Mono::new(),
-            node1_bridge: Node1MidStripBridgeCold::inactive(),
+            tier_live_os_2ch: [CoreOversamplerLiveHotV5::new(); SONA_V5_TIER_COUNT],
+            tier_live_os_1ch: [CoreOversamplerLiveMono1Ch::new(); SONA_V5_TIER_COUNT],
+            tier_master_os_2ch: [MasterFir2ChBank::new(); SONA_V5_TIER_COUNT],
+            tier_master_os_1ch: [MasterFir1ChBank::new(); SONA_V5_TIER_COUNT],
+            tier_sharpener_2ch: [Sharpener3Stereo::new(); SONA_V5_TIER_COUNT],
+            tier_sharpener_1ch: [Sharpener3Mono::new(); SONA_V5_TIER_COUNT],
             pooled_q_post: PooledBusQHot::zero(),
             wire_transport_quads: [TransportQuadWire::new_zeroed(); TRANSPORT_MAX_QUADS],
             wire_quantizer: PooledQuantizerRouteWire::new_zeroed(),
-            wire_temporal_route: StageTemporalNodeRouteWire::new_zeroed(),
-            wire_er_banks: [crate::bin::SparseErBank8Wire::new_zeroed(); MAX_L_MODAL_BANKS],
-            tier_fir_l: [[0.0; 128]; 4],
-            tier_fir_r: [[0.0; 128]; 4],
+            wire_temporal_route: UnifiedTemporalRouteWire::new_zeroed(),
+            wire_refl_banks: [TransportReflectionBank16Wire::new_zeroed(); MAX_T_REFL_BANKS],
             base_phasor_freq_hz: [0.0; 4],
             base_phasor_init_phase_q32: [0; 4],
             base_op_p_gain: 0.0,
             base_op_t_gain: 0.0,
-            base_tank_dry_mix: 1.0,
             tier_gain_trim: [1.0; 4],
             meta_flags: 0,
             max_present_tier: Tier::Lite,
@@ -208,31 +213,23 @@ impl<B: GraphBackend> SonaColdTail<'_, B> {
             u_1x_ring_l: [0.0; U1X_PDC_RING_CAP],
             u_1x_ring_r: [0.0; U1X_PDC_RING_CAP],
             u_1x_ring_pos: 0,
-            s_core_ring_l: [0.0; T_DENSE_RING_CAP],
-            s_core_ring_r: [0.0; T_DENSE_RING_CAP],
-            s_core_ring_pos: 0,
-            s_cab_ring_l: [0.0; ER_SPARSE_RING_CAP],
-            s_cab_ring_r: [0.0; ER_SPARSE_RING_CAP],
-            s_cab_ring_pos: 0,
+            y_strips_ring_l: [0.0; T_REFL_INLINE_RING_CAP],
+            y_strips_ring_r: [0.0; T_REFL_INLINE_RING_CAP],
+            y_strips_ring_pos: 0,
             d0_env_accum: [0.0; 4],
             d0_env_sub_count: 0,
             last_d0_q_env: [0.0; 4],
-            node1_prev_s1_send: [[0.0; 2]; 4],
             rem_hist: HilbertH1RemapHistory::default(),
             modal_poles_q8: [(0, 0); 16],
             xfade_rem: 0,
             xfade_prev_out: [0.0; 2],
-            xfade_prev_core: [0.0; 2],
-            xfade_prev_wet: [0.0; 2],
-            last_core_lr: [0.0; 2],
-            last_transport_wet_lr: [0.0; 2],
             saturation_flags: 0,
             render_mode: RenderMode::Live,
             declared_max_delay_48k: 0,
             ext_ring_pow2_frames: 0,
             dc_blocker_pole_5hz: crate::math::TANK_DC_BLOCKER_48K_F32,
             active_strips: 1,
-            active_l_modal_banks: 1,
+            active_refl_banks: 1,
             active_transport_quads: 1,
         }
     }
@@ -241,7 +238,9 @@ impl<B: GraphBackend> SonaColdTail<'_, B> {
 /// Caller-supplied `!alloc` cold backing buffers required to hydrate a [`SonaHotSlab`].
 pub struct SonaSlabBacking<'a, B: GraphBackend = DefaultMathBackend> {
     pub control_bus: ControlBusBacking<'a>,
-    pub convolver_fir_ext: &'a mut [f32],
+    /// Optional `65,536`-float (`2 x 32,768`) stereo `1x` `y_strips` ring for high-sample-rate
+    /// reflection lags exceeding `4,093` host samples (`&mut []` when lags fit inline `4,096` frames).
+    pub refl_ext_ring: &'a mut [f32],
     pub transport_ext_fp16: [&'a mut [u16]; TRANSPORT_MAX_QUADS],
     pub transport_ext_f32: [&'a mut [f32]; TRANSPORT_MAX_QUADS],
     pub transport_schroeder: [&'a mut [f32]; TRANSPORT_MAX_QUADS],
@@ -251,12 +250,12 @@ pub struct SonaSlabBacking<'a, B: GraphBackend = DefaultMathBackend> {
 impl<B: GraphBackend> fmt::Debug for SonaSlabBacking<'_, B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SonaSlabBacking")
-            .field("convolver_fir_ext_len", &self.convolver_fir_ext.len())
+            .field("refl_ext_ring_len", &self.refl_ext_ring.len())
             .finish()
     }
 }
 
-/// Complete `SONA v5.0` cache-locked execution slab (`4,032 / 6,528 / 11,136 / 19,136 B` exact
+/// Complete `SONA v5.0` cache-locked execution slab (`4,032 / 6,528 / 11,520 / 20,480 B` exact
 /// hot L1D tiers strictly preceding the out-of-L1D [`SonaColdTail`] pointer).
 #[repr(C, align(64))]
 #[derive(Debug)]
@@ -285,7 +284,7 @@ const _: () =
     assert!(offset_of!(SonaHotSlab<'static, DefaultMathBackend>, cold) == CUM_COLD_OFFSET);
 
 impl<'a, B: GraphBackend> SonaHotSlab<'a, B> {
-    /// Returns the exact cumulative `Live 2x` hot L1D footprint for `tier` (`4,032 / 6,528 / 11,136 / 19,136 B`).
+    /// Returns the exact cumulative `Live 2x` hot L1D footprint for `tier` (`4,032 / 6,528 / 11,520 / 20,480 B`).
     #[inline(always)]
     #[must_use]
     pub const fn active_hot_bytes(tier: Tier) -> usize {
@@ -355,14 +354,42 @@ impl<'a, B: GraphBackend> SonaHotSlab<'a, B> {
 
     #[inline(always)]
     #[must_use]
-    pub const fn cold_fir_ext(&self) -> bool {
-        self.has_flag(FLAG_COLD_FIR_EXT)
+    pub const fn refl_ext_ring_active(&self) -> bool {
+        self.has_flag(FLAG_REFL_EXT_RING)
     }
 
     #[inline(always)]
     #[must_use]
     pub const fn wet_polarity_inv(&self) -> bool {
         self.has_flag(FLAG_WET_POLARITY_INV)
+    }
+
+    /// Recomputes `DNPR` `modal_poles_q8[16]` across active strips `0..active_strips`.
+    pub fn refresh_modal_poles_q8(&mut self) {
+        let (metas, active_strips, stage_t, z_stage, f_s_core) = {
+            let cold = self.cold();
+            (
+                cold.strip_meta,
+                cold.active_strips,
+                cold.latched_stage_params,
+                cold.latched_z_stage,
+                cold.zoh.f_s_core,
+            )
+        };
+        let poles = {
+            let hots = [
+                &self.lite.strip0_params,
+                &self.full_delta.strip1_params,
+                &self.pro_delta.strips_pro_params[0],
+                &self.pro_delta.strips_pro_params[1],
+                &self.ultra_delta.strips_ultra_params[0],
+                &self.ultra_delta.strips_ultra_params[1],
+                &self.ultra_delta.strips_ultra_params[2],
+                &self.ultra_delta.strips_ultra_params[3],
+            ];
+            compute_strip_modal_poles_q8(&metas, &hots, active_strips, &stage_t, &z_stage, f_s_core)
+        };
+        self.cold_mut().modal_poles_q8 = poles;
     }
 
     /// Returns an immutable reference to hot strip state `s in 0..8`.
@@ -419,37 +446,26 @@ impl<'a, B: GraphBackend> SonaHotSlab<'a, B> {
         }
     }
 
-    /// Returns a mutable reference to `ApModalBank8` `b in 0..4`.
-    #[inline(always)]
-    pub fn l_modal_bank_mut(&mut self, b: usize) -> &mut ApModalBank8 {
-        match b {
-            0 => &mut self.lite.l_modal_lite,
-            1 => &mut self.full_delta.l_modal_full,
-            2 => &mut self.pro_delta.l_modal_pro,
-            _ => &mut self.ultra_delta.l_modal_ultra,
-        }
-    }
-
-    /// Returns an immutable reference to `SparseErBank8Hot` `b in 0..4`.
+    /// Returns an immutable reference to `TransportReflBank16Hot` `b in 0..4`.
     #[inline(always)]
     #[must_use]
-    pub fn er_sparse_bank(&self, b: usize) -> &SparseErBank8Hot {
+    pub fn t_refl_bank(&self, b: usize) -> &TransportReflBank16Hot {
         match b {
-            0 => &self.lite.er_sparse_lite,
-            1 => &self.full_delta.er_sparse_full,
-            2 => &self.pro_delta.er_sparse_pro,
-            _ => &self.ultra_delta.er_sparse_ultra,
+            0 => &self.lite.t_refl_lite,
+            1 => &self.full_delta.t_refl_full,
+            2 => &self.pro_delta.t_refl_pro,
+            _ => &self.ultra_delta.t_refl_ultra,
         }
     }
 
-    /// Returns a mutable reference to `SparseErBank8Hot` `b in 0..4`.
+    /// Returns a mutable reference to `TransportReflBank16Hot` `b in 0..4`.
     #[inline(always)]
-    pub fn er_sparse_bank_mut(&mut self, b: usize) -> &mut SparseErBank8Hot {
+    pub fn t_refl_bank_mut(&mut self, b: usize) -> &mut TransportReflBank16Hot {
         match b {
-            0 => &mut self.lite.er_sparse_lite,
-            1 => &mut self.full_delta.er_sparse_full,
-            2 => &mut self.pro_delta.er_sparse_pro,
-            _ => &mut self.ultra_delta.er_sparse_ultra,
+            0 => &mut self.lite.t_refl_lite,
+            1 => &mut self.full_delta.t_refl_full,
+            2 => &mut self.pro_delta.t_refl_pro,
+            _ => &mut self.ultra_delta.t_refl_ultra,
         }
     }
 
@@ -476,7 +492,7 @@ impl<'a, B: GraphBackend> SonaHotSlab<'a, B> {
         }
     }
 
-    /// Returns `[L, R]` `opt_to_lr` crossbar tap weights for global transport line `idx in 0..16`.
+    /// Returns `[L, R]` `opt_to_lr` `v_T` crossbar tap weights for global transport line `idx in 0..16`.
     #[inline(always)]
     #[must_use]
     pub fn opt_to_lr_fp16(&self, idx: usize) -> [u16; 2] {
@@ -489,7 +505,7 @@ impl<'a, B: GraphBackend> SonaHotSlab<'a, B> {
         }
     }
 
-    /// Sets `[L, R]` `opt_to_lr` crossbar tap weights for global transport line `idx in 0..16`.
+    /// Sets `[L, R]` `opt_to_lr` `v_T` crossbar tap weights for global transport line `idx in 0..16`.
     #[inline(always)]
     pub fn set_opt_to_lr_fp16(&mut self, idx: usize, val: [u16; 2]) {
         match idx {
@@ -501,31 +517,36 @@ impl<'a, B: GraphBackend> SonaHotSlab<'a, B> {
         }
     }
 
-    /// Returns `true` iff every active strip, `P`, `G_di`, and `Node 1` qualify for the `1 -> 1`
-    /// `KernelVec4` + `1Ch` mono fast path (`0-ULP` parity with centered stereo, `REQ-7.4`).
+    /// Returns `true` iff every active strip, `D_0` front sensory stage, `P`, `G_di`, and `v_T`
+    /// tap routing qualify for the `1 -> 1` `KernelVec4` + `1Ch` mono fast path (`0-ULP` parity
+    /// with centered stereo, `REQ-7.4`).
     #[inline(always)]
     #[must_use]
     pub fn can_use_mono_fast_path(&self) -> bool {
         if !self.single_input() || !self.mono_out() {
             return false;
         }
-        let cold = self.cold();
-        if cold.node1_bridge.active {
+        if !self.lite.d0_front.is_mono_symmetric() {
             return false;
         }
         if self.lite.g_di_lr[0].to_bits() != self.lite.g_di_lr[1].to_bits()
             || self.lite.slot31_lr_gain_fp16[0] != self.lite.slot31_lr_gain_fp16[1]
-            || self.lite.q_node0_mix_fp16 != 0
-            || self.lite.q_node2_mix_fp16 != 0
+            || self.lite.q_pre_mix_fp16 != 0
+            || self.lite.q_post_mix_fp16 != 0
         {
             return false;
         }
+        let cold = self.cold();
         let mut s = 0_usize;
         while s < cold.active_strips {
             if self.strip_params(s).mono_eligible == 0 {
                 return false;
             }
             s += 1;
+        }
+        if self.lite.vt_tier_active_mask != 0 {
+            // Stereo `v_T` taps require stereo core execution unless `opt_to_lr` is unused.
+            return false;
         }
         let one_fp16 = crate::math::f32_to_fp16(1.0);
         if self.crossbar_active() {

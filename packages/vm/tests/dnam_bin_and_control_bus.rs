@@ -14,8 +14,9 @@ use dnam_vm::bin::{
     SonaV5MetaAndPooledPQWire, TRANSPORT_FLAG_EXT_F32, TransportQuadWire,
 };
 use dnam_vm::control::bus::laws::{
-    eval_crossbar_wet_scale, eval_op_t_freeze_mix_eff, eval_sensory_vca_bias_slot30,
-    eval_svf_g_oct, eval_transport_dry_mix_stage,
+    eval_crossbar_wet_scale, eval_d0_front_vca_log_bias_slot30, eval_highway_intertier_gain_mod,
+    eval_highway_vt_return_mod, eval_op_t_freeze_mix_eff, eval_op_t_refl_gain_mod,
+    eval_sensory_vca_bias_slot30, eval_svf_g_oct,
 };
 use dnam_vm::control::bus::state::{
     RAMP_OFF_G_STRIP, RAMP_OFF_OP_T_Q, RAMP_OFF_SLOT31_R, RAMP_OFF_Z_HEAD, RAMP_OFF_Z_STAGE,
@@ -104,8 +105,7 @@ fn build_rich_ultra_fixture(rot_q_head: Option<[[f32; 4]; 4]>) -> Vec<u8> {
     base_gra.enforce_anchor_invariant();
 
     a0.control_bus =
-        ControlBusV5Wire::from_gra_weights(&base_gra, [0.0; 4], [0.5, -0.5, 0.0, 0.0], 0.75)
-            .unwrap();
+        ControlBusV5Wire::from_gra_weights(&base_gra, [0.0; 4], [0.5, -0.5, 0.0, 0.0]).unwrap();
 
     let tsyn = [
         TempoSyncEntryWire {
@@ -347,7 +347,6 @@ fn test_starcenter_0ulp_sweeps_no_alloc_parity_and_so4_head_invariance() {
 
     assert_eq!(bus_alloc.stage_targets, [0.0; 32]);
     assert_eq!(bus_alloc.current_z_stage_16(), [0.0; 16]);
-    assert!((bus_alloc.base_tank_dry_mix() - 0.75).abs() < 1.0e-6);
 
     // Sweep controls 200 times and return to StarCenter.
     for step in 0..200 {
@@ -400,10 +399,11 @@ fn test_starcenter_0ulp_sweeps_no_alloc_parity_and_so4_head_invariance() {
     );
     assert_eq!(eval_op_t_freeze_mix_eff(0.25, 2.0, false), 1.0);
     assert_eq!(eval_op_t_freeze_mix_eff(0.25, -2.0, true), 1.0);
-    assert_eq!(
-        eval_transport_dry_mix_stage(bus_alloc.base_tank_dry_mix(), 5.0),
-        2.0
-    );
+    assert!((eval_highway_intertier_gain_mod(1.0) - 2.0).abs() < 1.0e-6);
+    assert!((eval_highway_intertier_gain_mod(5.0) - exp2_signed_oct_f32(1.5)).abs() < 1.0e-6);
+    assert_eq!(eval_highway_vt_return_mod(0.0), 1.0);
+    assert_eq!(eval_op_t_refl_gain_mod(0.0), 1.0);
+    assert_eq!(eval_d0_front_vca_log_bias_slot30(-8.0), -5.0);
     assert_eq!(eval_sensory_vca_bias_slot30(-2.5), -1.0);
 
     // Return to StarCenter -> exact 0-ULP +0.0 targets immediately and exact +0.0 after 16-frame ramp!
@@ -624,13 +624,9 @@ fn test_control_bus_skewed_lfo_uniform_ramping_and_table4_bounds() {
     gra.dyn_gate.dyn_to_out[0][4] = 0.5;
     gra.dyn_gate.dyn_to_out[13][7] = -1.0;
     gra.enforce_anchor_invariant();
-    a0.control_bus = ControlBusV5Wire::from_gra_weights(
-        &gra,
-        [16.0, 16.0, 0.0, 0.0],
-        [1.0, -1.0, 0.0, 0.0],
-        1.0,
-    )
-    .unwrap();
+    a0.control_bus =
+        ControlBusV5Wire::from_gra_weights(&gra, [16.0, 16.0, 0.0, 0.0], [1.0, -1.0, 0.0, 0.0])
+            .unwrap();
 
     let a1 = Arena1FullDeltaWire::new_zeroed();
     let a2 = Arena2ProDeltaWire::new_zeroed();
@@ -659,7 +655,6 @@ fn test_control_bus_skewed_lfo_uniform_ramping_and_table4_bounds() {
     let mut bus =
         ControlBus::<ScalarBackend>::from_dnam_bin_owned(&view, Tier::Ultra, 48_000.0).unwrap();
 
-    assert_eq!(bus.base_tank_dry_mix(), 1.0);
     // At reset: phase=0 => (c, s) = (1, 0), skewed q2 = [1 + 1*(2*1-1), 0, 1 + (-1)*(2*1-1), 0] = [2, 0, 0, 0].
     assert!((bus.stage_targets[0] - 2.0).abs() < 1.0e-6);
     assert_eq!(bus.stage_targets[15], 0.0);

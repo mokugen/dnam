@@ -13,9 +13,8 @@ use dnam_vm::bin::{
     Arena1FullDeltaWire, Arena2ProDeltaWire, DNBN_FLAG_STEREO_OUT, DnamBinBuildInput,
     encode_dnam_bin,
 };
-use dnam_vm::graph::ConvolverHighSrMode;
 use dnam_vm::graph::oversample::RenderMode;
-use dnam_vm::math::{TANK_DC_BLOCKER_48K_F32, f32_to_fp16};
+use dnam_vm::math::TANK_DC_BLOCKER_48K_F32;
 use dnam_vm::{
     DefaultMathBackend, DynamicSonaVm, SonaVm, TIER_SWITCH_XFADE_SAMPLES, Tier, VmError,
     VmReloadHeadroom,
@@ -23,7 +22,7 @@ use dnam_vm::{
 
 use super::helpers::{
     assert_finite_non_silent, build_full_pipeline_ultra_fixture, encode_lite_fixture, fp16_arr,
-    fp16_val, le_f32, make_strip, make_transport_quad, stereo_test_signal,
+    le_f32, make_strip, make_transport_quad, stereo_test_signal,
 };
 
 fn build_zero_crossbar_lite_full_fixture() -> Vec<u8> {
@@ -44,17 +43,18 @@ fn build_zero_crossbar_lite_full_fixture() -> Vec<u8> {
     strip.stages_s[0].wf_mix_fp16 = fp16_arr([0.04; 4]);
     a0.strip_0 = strip;
 
-    a0.t_dense_lite.fir_l[0] = F32::new(0.8);
-    a0.t_dense_lite.fir_r[0] = F32::new(0.8);
+    a0.reflections_lite.delay_samples_48k[0] = F32::new(2.0);
+    a0.reflections_lite.gain_l_f32[0] = F32::new(0.4);
+    a0.reflections_lite.gain_r_f32[0] = F32::new(0.4);
     a0.transport_lite = make_transport_quad(0);
     a0.transport_lite.delay_samples = [F32::new(12.0); 4];
     a0.transport_lite.g_loop = F32::new(0.20);
-    a0.control_bus.tank_dry_mix_fp16 = U16::new(f32_to_fp16(1.0));
 
     let mut a1 = Arena1FullDeltaWire::new_zeroed();
     a1.strip_1 = strip;
-    a1.t_dense_full.fir_l[0] = F32::new(0.2);
-    a1.t_dense_full.fir_r[0] = F32::new(0.2);
+    a1.reflections_full.delay_samples_48k[0] = F32::new(4.0);
+    a1.reflections_full.gain_l_f32[0] = F32::new(0.2);
+    a1.reflections_full.gain_r_f32[0] = F32::new(0.2);
     a1.transport_full = make_transport_quad(1);
     a1.transport_full.delay_samples = [F32::new(16.0); 4];
     a1.transport_full.g_loop = F32::new(0.15);
@@ -117,26 +117,18 @@ fn test_retime_384k_and_failure_atomic_offline_bounce_192k() {
         vm_1x.retime_sample_rate(384_000.0).unwrap_err(),
         VmError::InsufficientBackingCapacity
     );
-    assert_eq!(
-        owned_vm.slab().cold().convolver_fir_ext.mode(),
-        ConvolverHighSrMode::HighSrKaiser
-    );
     assert!(!owned_vm.telemetry().os2x_active);
     owned_vm
         .process_block(&in_l, &in_r, &mut ol, &mut or)
         .unwrap();
     assert_finite_non_silent(&ol, &or, "SonaVm retime 384k");
 
-    // 192 kHz Master oversampling activates 2x core (384 kHz) with PDC = 32 and HighSrKaiser.
+    // 192 kHz Master oversampling activates 2x core (384 kHz) with PDC = 32.
     let mut vm_192 =
         SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&ultra, Tier::Ultra, 192_000.0).unwrap();
     vm_192.set_offline_bounce(true).unwrap();
     assert_eq!(vm_192.slab().cold().render_mode, RenderMode::Master);
     assert_eq!(vm_192.get_latency_samples(), 32);
-    assert_eq!(
-        vm_192.slab().cold().convolver_fir_ext.mode(),
-        ConvolverHighSrMode::HighSrKaiser
-    );
     vm_192
         .process_block(&in_l, &in_r, &mut ol, &mut or)
         .unwrap();
@@ -162,10 +154,6 @@ fn test_retime_384k_and_failure_atomic_offline_bounce_192k() {
     assert_eq!(
         vm_fail.get_latency_samples(),
         dnam_vm::graph::oversample::SONA_V5_LIVE_2X_PDC
-    );
-    assert_eq!(
-        vm_fail.slab().cold().convolver_fir_ext.mode(),
-        ConvolverHighSrMode::HighSrKaiser
     );
 
     let (mut l_fail, mut r_fail, mut l_twin, mut r_twin) =
@@ -342,7 +330,7 @@ fn test_mid_window_ctrl_dirty_waits_for_3khz_boundary_with_zero_ulp_chunk_parity
         .stage_targets;
     let psi_5 = vm_step.slab().lite.transport_quad0.current_psi;
     let gloop_5 = vm_step.slab().lite.transport_quad0.g_loop;
-    let oct_5 = vm_step.slab().cold().l_modal_meta.last_oct_mod;
+    let slot10_5 = vm_step.slab().cold().latched_stage_params[10];
 
     // Mid-window writes at frame 5 (ctrl_sub_counter == 5) must defer until the 3 kHz boundary.
     vm_step
@@ -376,8 +364,8 @@ fn test_mid_window_ctrl_dirty_waits_for_3khz_boundary_with_zero_ulp_chunk_parity
             gloop_5.to_bits()
         );
         assert_eq!(
-            vm_step.slab().cold().l_modal_meta.last_oct_mod.to_bits(),
-            oct_5.to_bits()
+            vm_step.slab().cold().latched_stage_params[10].to_bits(),
+            slot10_5.to_bits()
         );
     }
 
@@ -470,11 +458,8 @@ fn test_retained_quad_write_lock_sync_across_tier_downgrade_and_upgrade() {
 fn test_deterministic_live_and_master_null_identity_across_control_windows() {
     let mut a0 = DnamBinBuildInput::default_arena0_lite();
     a0.strip_0 = make_strip(0);
-    a0.t_dense_lite.fir_l[0] = F32::new(0.8);
-    a0.t_dense_lite.fir_r[0] = F32::new(0.8);
     a0.transport_lite = make_transport_quad(0);
     a0.meta_and_pooled_pq.g_di_lr = le_f32([0.5, 0.5]);
-    a0.control_bus.tank_dry_mix_fp16 = U16::new(f32_to_fp16(1.0));
     a0.control_bus.lfo_base_hz = le_f32([2.4, 1.5, 0.0, 0.0]);
 
     let bin = encode_lite_fixture(&a0, DNBN_FLAG_STEREO_OUT, &[]);
@@ -518,16 +503,15 @@ fn test_deterministic_live_and_master_null_identity_across_control_windows() {
     );
 }
 
-fn build_wdw_core_conv_transport_multi_tier_bin(stereo_out: bool) -> Vec<u8> {
+fn build_multi_tier_highway_xfade_bin(stereo_out: bool) -> Vec<u8> {
     let mut a0 = DnamBinBuildInput::default_arena0_lite();
     a0.meta_and_pooled_pq.cell_desc.tier_flags = U16::new(0x0007);
     a0.meta_and_pooled_pq.cell_desc.oversample_factor = U16::new(2);
-    a0.meta_and_pooled_pq.g_di_lr = le_f32([0.75, 0.70]);
+    a0.meta_and_pooled_pq.g_di_lr = le_f32([0.45, 0.40]);
     a0.strip_0 = make_strip(0);
-    a0.t_dense_lite.fir_l[0] = F32::new(0.70);
-    a0.t_dense_lite.fir_r[0] = F32::new(0.65);
-    a0.t_dense_lite.fir_l[1] = F32::new(0.15);
-    a0.t_dense_lite.fir_r[1] = F32::new(-0.10);
+    a0.reflections_lite.delay_samples_48k[0] = F32::new(2.0);
+    a0.reflections_lite.gain_l_f32[0] = F32::new(0.35);
+    a0.reflections_lite.gain_r_f32[0] = F32::new(0.30);
     a0.transport_lite.delay_samples = le_f32([12.0, 16.0, 20.0, 24.0]);
     a0.transport_lite.g_loop = F32::new(0.7);
     a0.transport_lite.r_dc = F32::new(TANK_DC_BLOCKER_48K_F32);
@@ -535,19 +519,20 @@ fn build_wdw_core_conv_transport_multi_tier_bin(stereo_out: bool) -> Vec<u8> {
     a0.transport_lite.input_gains_fp16 = fp16_arr([0.5, 0.4, -0.35, 0.3]);
     a0.transport_lite.wet_tap_l_fp16 = fp16_arr([0.4, -0.25, 0.3, 0.2]);
     a0.transport_lite.wet_tap_r_fp16 = fp16_arr([-0.25, 0.45, 0.2, 0.3]);
-    a0.control_bus.tank_dry_mix_fp16 = fp16_val(0.6);
 
     let mut a1 = Arena1FullDeltaWire::new_zeroed();
     a1.strip_1 = make_strip(1);
-    a1.t_dense_full.fir_l[0] = F32::new(0.20);
-    a1.t_dense_full.fir_r[0] = F32::new(0.18);
+    a1.reflections_full.delay_samples_48k[0] = F32::new(6.0);
+    a1.reflections_full.gain_l_f32[0] = F32::new(0.20);
+    a1.reflections_full.gain_r_f32[0] = F32::new(0.18);
     a1.transport_full = make_transport_quad(1);
     a1.transport_full.g_loop = F32::new(0.7);
 
     let mut a2 = Arena2ProDeltaWire::new_zeroed();
     a2.strips_pro = [make_strip(2), make_strip(3)];
-    a2.t_dense_pro.fir_l[0] = F32::new(0.15);
-    a2.t_dense_pro.fir_r[0] = F32::new(-0.12);
+    a2.reflections_pro.delay_samples_48k[0] = F32::new(10.0);
+    a2.reflections_pro.gain_l_f32[0] = F32::new(0.15);
+    a2.reflections_pro.gain_r_f32[0] = F32::new(-0.12);
     a2.transport_pro = make_transport_quad(2);
     a2.transport_pro.g_loop = F32::new(0.7);
     a2.transport_pro.wet_tap_l_fp16 = fp16_arr([0.35, -0.2, 0.25, 0.15]);
@@ -571,14 +556,14 @@ fn build_wdw_core_conv_transport_multi_tier_bin(stereo_out: bool) -> Vec<u8> {
         arena2: Some(&a2),
         arena3: None,
     })
-    .expect("encode multi-tier WDW fixture")
+    .expect("encode multi-tier Strip-Highway xfade fixture")
 }
 
 #[test]
-fn test_wdw_partition_tier_switch_crossfade_parity() {
+fn test_tier_switch_48_frame_crossfade_continuity_and_mono_folding() {
     for &stereo_out in &[true, false] {
         for &offline in &[false, true] {
-            let bin = build_wdw_core_conv_transport_multi_tier_bin(stereo_out);
+            let bin = build_multi_tier_highway_xfade_bin(stereo_out);
             let mut vm =
                 SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin, Tier::Lite, 48_000.0)
                     .unwrap();
@@ -586,27 +571,18 @@ fn test_wdw_partition_tier_switch_crossfade_parity() {
                 vm.set_offline_bounce(true).unwrap();
             }
 
-            let mut max_core = 0.0_f32;
-            let mut max_wet = 0.0_f32;
+            let mut max_out = 0.0_f32;
             let mut last_out = [0.0_f32; 2];
-            let mut last_core = [0.0_f32; 2];
-            let mut last_wet = [0.0_f32; 2];
 
             for n in 0..64 {
                 let ph = 2.0 * core::f32::consts::PI * (n as f32) / 48_000.0;
                 let in_l = 0.40 * (440.0 * ph).sin();
                 let in_r = -0.35 * (330.0 * ph).cos();
                 let (ol, or) = vm.step_frame(in_l, in_r).unwrap();
-                let (core_lr, wet_lr) = vm.last_wdw_partition();
-                assert!(((core_lr[0] + wet_lr[0]) - ol).abs() < 1.0e-5);
-                assert!(((core_lr[1] + wet_lr[1]) - or).abs() < 1.0e-5);
-                max_core = max_core.max(core_lr[0].abs()).max(core_lr[1].abs());
-                max_wet = max_wet.max(wet_lr[0].abs()).max(wet_lr[1].abs());
+                max_out = max_out.max(ol.abs()).max(or.abs());
                 last_out = [ol, or];
-                last_core = core_lr;
-                last_wet = wet_lr;
             }
-            assert!(max_core > 1.0e-2 && max_wet > 1.0e-3);
+            assert!(max_out > 1.0e-2);
 
             vm.switch_tier(Tier::Pro).unwrap();
             assert!(vm.slab().xfade_active());
@@ -618,62 +594,38 @@ fn test_wdw_partition_tier_switch_crossfade_parity() {
                 let in_l = 0.40 * (440.0 * ph).sin();
                 let in_r = -0.35 * (330.0 * ph).cos();
                 let (ol, or) = vm.step_frame(in_l, in_r).unwrap();
-                let (core_lr, wet_lr) = vm.last_wdw_partition();
-                assert!(
-                    ((core_lr[0] + wet_lr[0]) - ol).abs() < 1.0e-5,
-                    "stereo={stereo_out} offline={offline} k={k}: core={} wet={} out={ol}",
-                    core_lr[0],
-                    wet_lr[0]
-                );
-                assert!(
-                    ((core_lr[1] + wet_lr[1]) - or).abs() < 1.0e-5,
-                    "stereo={stereo_out} offline={offline} k={k}: core={} wet={} out={or}",
-                    core_lr[1],
-                    wet_lr[1]
-                );
                 if !stereo_out {
                     assert_eq!(ol.to_bits(), or.to_bits());
-                    assert_eq!(core_lr[0].to_bits(), core_lr[1].to_bits());
-                    assert_eq!(wet_lr[0].to_bits(), wet_lr[1].to_bits());
                 }
-                if !offline {
-                    if k == 0 {
-                        assert!((ol - last_out[0]).abs() < 1.0e-5);
-                        assert!((or - last_out[1]).abs() < 1.0e-5);
-                        assert!((core_lr[0] - last_core[0]).abs() < 1.0e-5);
-                        assert!((wet_lr[0] - last_wet[0]).abs() < 1.0e-5);
-                    }
-                    if k < 47 {
-                        assert!(vm.slab().xfade_active());
-                    } else {
-                        assert!(!vm.slab().xfade_active());
-                    }
+                if k == 0 {
+                    assert!((ol - last_out[0]).abs() < 1.0e-5);
+                    assert!((or - last_out[1]).abs() < 1.0e-5);
+                }
+                if k < 47 {
+                    assert!(vm.slab().xfade_active());
+                } else {
+                    assert!(!vm.slab().xfade_active());
                 }
                 assert!((ol - last_out[0]).abs() < 0.25);
-                assert!((core_lr[0] - last_core[0]).abs() < 0.25);
-                assert!((wet_lr[0] - last_wet[0]).abs() < 0.25);
                 last_out = [ol, or];
-                last_core = core_lr;
-                last_wet = wet_lr;
             }
         }
     }
 }
 
 #[test]
-fn test_wdw_partition_4x_bounce_dirac_pdc_and_sinusoid_parity() {
-    use dnam_vm::graph::oversample::{CoreOversamplerMasterCold, SONA_V5_MASTER_4X_PDC};
+fn test_4x_bounce_dirac_pdc_and_reload_xfade_reset() {
+    use dnam_vm::graph::oversample::{CoreOversamplerMasterV5Cold, SONA_V5_MASTER_4X_PDC};
 
-    let bin = build_wdw_core_conv_transport_multi_tier_bin(true);
+    let bin = build_multi_tier_highway_xfade_bin(true);
     let mut vm =
         SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin, Tier::Lite, 48_000.0).unwrap();
     vm.set_offline_bounce(true).unwrap();
     assert_eq!(vm.get_latency_samples(), SONA_V5_MASTER_4X_PDC);
 
-    let mut os_ref = CoreOversamplerMasterCold::new();
+    let mut os_ref = CoreOversamplerMasterV5Cold::new();
     let mut dirac_ref = [0.0_f32; 96];
-    let mut core_l_hist = [0.0_f32; 96];
-    let mut wet_l_hist = [0.0_f32; 96];
+    let mut out_l_hist = [0.0_f32; 96];
 
     for n in 0..96 {
         let (in_l, in_r) = if n == 0 {
@@ -684,26 +636,11 @@ fn test_wdw_partition_4x_bounce_dirac_pdc_and_sinusoid_parity() {
         let up_ref = os_ref.fir_2ch.upsample_1x_to_4x(in_l, in_r);
         dirac_ref[n] = os_ref.fir_2ch.downsample_4x_to_1x(up_ref)[0];
 
-        let (ol, or) = vm.step_frame(in_l, in_r).unwrap();
-        let (core_lr, wet_lr) = vm.last_wdw_partition();
-        assert!(
-            ((core_lr[0] + wet_lr[0]) - ol).abs() < 1.0e-5,
-            "dirac L@{n}: core={} wet={} out={ol}",
-            core_lr[0],
-            wet_lr[0]
-        );
-        assert!(
-            ((core_lr[1] + wet_lr[1]) - or).abs() < 1.0e-5,
-            "dirac R@{n}: core={} wet={} out={or}",
-            core_lr[1],
-            wet_lr[1]
-        );
-        core_l_hist[n] = core_lr[0];
-        wet_l_hist[n] = wet_lr[0];
+        let (ol, _or) = vm.step_frame(in_l, in_r).unwrap();
+        out_l_hist[n] = ol;
     }
 
-    assert_eq!(core_l_hist[0].to_bits(), 0);
-    assert_eq!(wet_l_hist[0].to_bits(), 0);
+    assert_eq!(out_l_hist[0].to_bits(), 0);
     let ref_peak_idx = dirac_ref
         .iter()
         .enumerate()
@@ -712,79 +649,22 @@ fn test_wdw_partition_4x_bounce_dirac_pdc_and_sinusoid_parity() {
         .unwrap();
     assert_eq!(ref_peak_idx + 1, SONA_V5_MASTER_4X_PDC);
 
-    let (core_peak_idx, core_peak) = core_l_hist
+    let (peak_idx, peak_val) = out_l_hist
         .iter()
         .enumerate()
         .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
         .map(|(idx, &v)| (idx, v.abs()))
         .unwrap();
-    assert!(core_peak > 1.0e-2, "core_peak={core_peak}");
+    assert!(peak_val > 1.0e-2, "peak_val={peak_val}");
     assert!(
-        (35..=40).contains(&core_peak_idx),
-        "core peak must reflect 37-sample Master PDC, got idx={core_peak_idx}"
-    );
-    let early_core_energy: f32 = core_l_hist[..20].iter().map(|v| v.abs()).sum();
-    assert!(early_core_energy < 0.05 * core_peak);
-
-    // Transport delay_samples >= 12 at 48 kHz -> zero wet energy before n = 12.
-    for (n, &w) in wet_l_hist.iter().enumerate().take(12) {
-        assert!(w.abs() < 1.0e-6, "unexpected early wet energy @{n}: {w}");
-    }
-    let (wet_peak_idx, wet_peak) = wet_l_hist
-        .iter()
-        .enumerate()
-        .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
-        .map(|(idx, &v)| (idx, v.abs()))
-        .unwrap();
-    assert!(wet_peak > 1.0e-3, "wet_peak={wet_peak}");
-    assert!(
-        wet_peak_idx >= 12,
-        "wet peak must follow transport delay >= 12, got idx={wet_peak_idx}"
+        (36..=41).contains(&peak_idx),
+        "Dirac peak must reflect 38-sample Master PDC, got idx={peak_idx}"
     );
 
-    // Reset clears Master oversampler histories cleanly, and sinusoid maintains parity.
-    vm.reset();
-    assert_eq!(vm.last_wdw_partition(), ([0.0; 2], [0.0; 2]));
-    assert_eq!(vm.step_frame(0.0, 0.0).unwrap(), (0.0, 0.0));
-    assert_eq!(vm.last_wdw_partition(), ([0.0; 2], [0.0; 2]));
-
-    let (mut max_core, mut max_wet) = (0.0_f32, 0.0_f32);
-    for n in 0..96 {
-        let ph = 2.0 * core::f32::consts::PI * (n as f32) / 48_000.0;
-        let in_l = 0.35 * (440.0 * ph).sin();
-        let in_r = -0.30 * (330.0 * ph).cos();
-        let (ol, or) = vm.step_frame(in_l, in_r).unwrap();
-        let (core_lr, wet_lr) = vm.last_wdw_partition();
-        assert!(
-            ((core_lr[0] + wet_lr[0]) - ol).abs() < 1.0e-5,
-            "sine L@{n}: core={} wet={} out={ol}",
-            core_lr[0],
-            wet_lr[0]
-        );
-        assert!(
-            ((core_lr[1] + wet_lr[1]) - or).abs() < 1.0e-5,
-            "sine R@{n}: core={} wet={} out={or}",
-            core_lr[1],
-            wet_lr[1]
-        );
-        max_core = max_core.max(core_lr[0].abs()).max(core_lr[1].abs());
-        max_wet = max_wet.max(wet_lr[0].abs()).max(wet_lr[1].abs());
-    }
-    assert!(max_core > 1.0e-2 && max_wet > 1.0e-2);
-
-    // Core-only mode switching preserves perimeter wet tails while vm.reset() clears all state.
-    vm.set_offline_bounce(false).unwrap();
-    vm.set_offline_bounce(true).unwrap();
-    let (sw_l, sw_r) = vm.step_frame(0.0, 0.0).unwrap();
-    let (sw_core, sw_wet) = vm.last_wdw_partition();
-    assert!(((sw_core[0] + sw_wet[0]) - sw_l).abs() < 1.0e-5);
-    assert!(((sw_core[1] + sw_wet[1]) - sw_r).abs() < 1.0e-5);
-    assert!(sw_wet[0].abs() + sw_wet[1].abs() > 0.0);
     vm.reset();
     assert_eq!(vm.step_frame(0.0, 0.0).unwrap(), (0.0, 0.0));
-    assert_eq!(vm.last_wdw_partition(), ([0.0; 2], [0.0; 2]));
 
-    // Mid-crossfade in-place reload cleanly clears xfade_prev_* and master_os histories.
+    // Mid-crossfade in-place reload cleanly clears xfade_prev_out and master_os histories.
     let _ = vm.step_frame(0.5, -0.4).unwrap();
     vm.switch_tier(Tier::Pro).unwrap();
     let _ = vm.step_frame(0.25, -0.25).unwrap();
@@ -793,8 +673,6 @@ fn test_wdw_partition_4x_bounce_dirac_pdc_and_sinusoid_parity() {
         .unwrap();
     assert!(!vm.slab().xfade_active());
     assert_eq!(vm.slab().cold().xfade_rem, 0);
-    assert_eq!(vm.slab().cold().xfade_prev_core, [0.0; 2]);
-    assert_eq!(vm.slab().cold().xfade_prev_wet, [0.0; 2]);
+    assert_eq!(vm.slab().cold().xfade_prev_out, [0.0; 2]);
     assert_eq!(vm.step_frame(0.0, 0.0).unwrap(), (0.0, 0.0));
-    assert_eq!(vm.last_wdw_partition(), ([0.0; 2], [0.0; 2]));
 }

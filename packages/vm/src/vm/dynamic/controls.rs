@@ -545,30 +545,7 @@ impl DynamicSonaVm {
         }
     }
 
-    /// Returns the latest frame's pre-spatial core `(L, R)` vs transport wet `(L, R)` partition.
-    #[inline(never)]
-    #[must_use]
-    pub fn last_wdw_partition(&self) -> ([f32; 2], [f32; 2]) {
-        match self {
-            Self::Scalar(vm) => vm.last_wdw_partition(),
-            #[cfg(target_arch = "aarch64")]
-            Self::ArmNeon(vm) => vm.last_wdw_partition(),
-            #[cfg(target_arch = "aarch64")]
-            Self::ArmSve2(vm) => vm.last_wdw_partition(),
-            #[cfg(target_arch = "aarch64")]
-            Self::ArmSme(vm) => vm.last_wdw_partition(),
-            #[cfg(target_arch = "x86_64")]
-            Self::X86Sse2(vm) => vm.last_wdw_partition(),
-            #[cfg(target_arch = "x86_64")]
-            Self::X86Sse42(vm) => vm.last_wdw_partition(),
-            #[cfg(target_arch = "x86_64")]
-            Self::X86Avx2Fma(vm) => vm.last_wdw_partition(),
-            #[cfg(target_arch = "wasm32")]
-            Self::WasmSimd128(vm) => vm.last_wdw_partition(),
-        }
-    }
-
-    /// Returns Top-16 quantized `(r_u8, f_u8)` `L_modal` biquad poles for `DNPR` telemetry.
+    /// Returns Top-16 quantized `(r_u8, f_u8)` active strip `L_0..L_5` biquad poles for `DNPR` telemetry.
     #[inline(never)]
     #[must_use]
     pub fn modal_poles_q8(&self) -> [(u8, u8); 16] {

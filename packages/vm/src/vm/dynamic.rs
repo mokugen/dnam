@@ -21,7 +21,7 @@ use crate::types::{Tier, VmError};
 
 use super::SonaVm;
 
-/// Runtime-dispatched owned `SONA v4.0` VM selecting the host's highest safe SIMD backend.
+/// Runtime-dispatched owned `SONA v5.0` VM selecting the host's highest safe SIMD backend.
 pub enum DynamicSonaVm {
     Scalar(Box<SonaVm<'static, ScalarBackend>>),
     #[cfg(target_arch = "aarch64")]
@@ -531,11 +531,9 @@ mod tests {
             vm.step_control_tick_3khz();
             assert_eq!(vm.apply_tempo_bpm(120.0), 0);
             let (ol, or) = vm.step_frame(0.1, -0.1).unwrap();
-            let (core_lr, wet_lr) = vm.last_wdw_partition();
-            assert!(core_lr[0].is_finite() && core_lr[1].is_finite());
-            assert!(wet_lr[0].is_finite() && wet_lr[1].is_finite());
-            assert!(((core_lr[0] + wet_lr[0]) - ol).abs() < 1.0e-5);
-            assert!(((core_lr[1] + wet_lr[1]) - or).abs() < 1.0e-5);
+            assert!(ol.is_finite() && or.is_finite());
+            let poles = vm.modal_poles_q8();
+            assert_eq!(poles.len(), 16);
             vm.set_offline_bounce(true).unwrap();
             assert_eq!(vm.get_latency_samples(), 38);
             vm.set_offline_bounce(false).unwrap();

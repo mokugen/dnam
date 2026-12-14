@@ -1,4 +1,4 @@
-//! Prefix-ordered L1D `SONA v5.0` `SonaHotSlab` (`4,032 / 6,528 / 11,136 / 19,136 B`) layout
+//! Prefix-ordered L1D `SONA v5.0` `SonaHotSlab` (`4,032 / 6,528 / 11,520 / 20,480 B`) layout
 //! facade and runtime flags (`#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`, `ADR-0030`,
 //! `ref[arch.tiers.state-ram]`).
 
@@ -7,13 +7,14 @@
 pub mod cold;
 
 pub use super::hot_tiers::{
-    LModalColdMeta, MAX_L_MODAL_BANKS, MAX_L_MODAL_BIQUADS,
+    MAX_STRIP_MODAL_BIQUADS, MAX_T_REFL_BANKS,
     SONA_V5_FULL_HOT_DELTA_BYTES as SONA_FULL_HOT_DELTA_BYTES,
     SONA_V5_LITE_HOT_BYTES as SONA_LITE_HOT_BYTES,
     SONA_V5_PRO_HOT_DELTA_BYTES as SONA_PRO_HOT_DELTA_BYTES,
     SONA_V5_ULTRA_HOT_DELTA_BYTES as SONA_ULTRA_HOT_DELTA_BYTES,
     SonaFullHotDeltaV5 as SonaFullHotDelta, SonaLiteHotPrefixV5 as SonaLiteHotPrefix,
     SonaProHotDeltaV5 as SonaProHotDelta, SonaUltraHotDeltaV5 as SonaUltraHotDelta,
+    compute_strip_modal_poles_q8,
 };
 pub use super::strip_hot::{
     AtomicStripParamsHot, AtomicStripStateHot, SONA_V5_STRIP_HOT_PARAMS_BYTES,
@@ -30,8 +31,8 @@ pub const FLAG_MONO_OUT: u8 = 1 << 1;
 pub const FLAG_CROSSBAR_ACTIVE: u8 = 1 << 2;
 /// Hot slab flag: deterministic `48`-sample tier-switch output crossfade is active.
 pub const FLAG_XFADE_ACTIVE: u8 = 1 << 3;
-/// Hot slab flag: `T_dense` executes via off-`48 kHz` cold Kaiser polyphase extension.
-pub const FLAG_COLD_FIR_EXT: u8 = 1 << 4;
+/// Hot slab flag: `1x` `T` reflection taps use the `32,768`-frame high-sample-rate cold ring.
+pub const FLAG_REFL_EXT_RING: u8 = 1 << 4;
 /// Hot slab flag: model expects single-channel (`mono_in`) routing on input ports.
 pub const FLAG_SINGLE_INPUT: u8 = 1 << 5;
 /// Hot slab flag: invert wet output polarity (`-1.0`) when configured by container metadata.
@@ -42,11 +43,11 @@ pub const TIER_SWITCH_XFADE_SAMPLES: u16 = 48;
 const _: () = assert!(SONA_LITE_HOT_BYTES == 4_032 && SONA_LITE_HOT_BYTES <= 4_608);
 const _: () = assert!(SONA_LITE_HOT_BYTES + SONA_FULL_HOT_DELTA_BYTES == 6_528);
 const _: () =
-    assert!(SONA_LITE_HOT_BYTES + SONA_FULL_HOT_DELTA_BYTES + SONA_PRO_HOT_DELTA_BYTES == 11_136);
+    assert!(SONA_LITE_HOT_BYTES + SONA_FULL_HOT_DELTA_BYTES + SONA_PRO_HOT_DELTA_BYTES == 11_520);
 const _: () = assert!(
     SONA_LITE_HOT_BYTES
         + SONA_FULL_HOT_DELTA_BYTES
         + SONA_PRO_HOT_DELTA_BYTES
         + SONA_ULTRA_HOT_DELTA_BYTES
-        == 19_136
+        == 20_480
 );

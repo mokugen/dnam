@@ -17,27 +17,26 @@ mod realtime_disassembly_audit {
 use std::collections::{BTreeMap, BTreeSet};
 
 use dnam_kernels::{
-    ApModalBank8, OpNPreHotState, OpNPreV4Hoisted, OpNPreV4HotState, PhasorQ32Bank4, T1PlusKernel,
-    T1PlusParams,
+    OpNPreHotState, OpNPreV4Hoisted, OpNPreV4HotState, PhasorQ32Bank4, T1PlusKernel, T1PlusParams,
 };
 use dnam_vm::graph::{
-    AtomicStripParamsHot, AtomicStripStateHot, PooledBusPHot, PooledPStepParams, SparseErBank8Hot,
-    SparseErDampState, StripColdMeta, sona_graph_l_modal_step_default,
-    sona_graph_pooled_p_step_default, sona_graph_sparse_er_step_default,
-    sona_graph_step_strip_v5_default,
+    AtomicStripParamsHot, AtomicStripStateHot, D0FrontHot, PooledBusPHot, PooledPStepParams,
+    StripColdMeta, T_REFL_INLINE_RING_CAP, TransportReflBank16Hot, TransportReflDampState,
+    sona_graph_d0_front_step_default, sona_graph_pooled_p_step_default,
+    sona_graph_step_strip_v5_default, sona_graph_t_refl_step_default,
 };
 use dnam_vm::{
-    ControlBus, DefaultControlBus, DefaultMathBackend, DnamBinView, DynamicSonaVm,
-    ER_SPARSE_RING_CAP, MathBackend, PartitionedSchroederBank, QuadColdMeta, QuadColdRuntime,
-    QuadCtrlRoute, QuadEffectiveTargets, QuadTopRead, RenderMode, SonaHotSlab,
-    SonaTelemetrySnapshot, SonaVm, TRANSPORT_MAX_QUADS, Tier, TransportExtRing, TransportModSlots,
-    TransportQuadHotCompact, TransportStageState, TransportTopOfFrameResult, VmError,
-    bind_dnam_bin_prevalidated, reload_slab_from_dnam_bin_in_place,
-    sona_graph_dispatch_transport_3khz_default, sona_graph_op_n_pre_step_default,
-    sona_graph_t1_plus_step_default, sona_graph_transport_end_default,
-    sona_graph_transport_top_default, sona_vm_apply_tempo_bpm_with_subdiv_default,
-    sona_vm_clear_saturation_flags_default, sona_vm_process_block_default,
-    sona_vm_process_tick16_default, sona_vm_step_control_tick_default, sona_vm_step_frame_default,
+    ControlBus, DefaultControlBus, DefaultMathBackend, DnamBinView, DynamicSonaVm, MathBackend,
+    PartitionedSchroederBank, QuadColdMeta, QuadColdRuntime, QuadCtrlRoute, QuadEffectiveTargets,
+    QuadTopRead, RenderMode, SonaHotSlab, SonaTelemetrySnapshot, SonaVm, TRANSPORT_MAX_QUADS, Tier,
+    TransportExtRing, TransportModSlots, TransportQuadHotCompact, TransportStageState,
+    TransportTopOfFrameResult, VmError, bind_dnam_bin_prevalidated,
+    reload_slab_from_dnam_bin_in_place, sona_graph_dispatch_transport_3khz_default,
+    sona_graph_op_n_pre_step_default, sona_graph_t1_plus_step_default,
+    sona_graph_transport_end_default, sona_graph_transport_top_default,
+    sona_vm_apply_tempo_bpm_with_subdiv_default, sona_vm_clear_saturation_flags_default,
+    sona_vm_process_block_default, sona_vm_process_tick16_default,
+    sona_vm_step_control_tick_default, sona_vm_step_frame_default,
     sona_vm_sync_transport_beat_phase_default, step_control_frame_default,
     step_control_tick_3khz_default,
 };
@@ -185,18 +184,18 @@ fn retain_vm_realtime_roots() {
     core::hint::black_box::<
         fn([f32; 2], &mut AtomicStripStateHot, &AtomicStripParamsHot, &StripColdMeta) -> [f32; 2],
     >(sona_graph_step_strip_v5_default);
-    core::hint::black_box::<fn(&mut ApModalBank8, [f32; 2]) -> ([f32; 2], [f32; 2])>(
-        sona_graph_l_modal_step_default,
-    );
     core::hint::black_box::<
         fn(
-            &SparseErBank8Hot,
-            &mut SparseErDampState,
-            &[f32; ER_SPARSE_RING_CAP],
-            &[f32; ER_SPARSE_RING_CAP],
+            &TransportReflBank16Hot,
+            &mut TransportReflDampState,
+            &[f32; T_REFL_INLINE_RING_CAP],
+            &[f32; T_REFL_INLINE_RING_CAP],
             usize,
         ) -> [f32; 2],
-    >(sona_graph_sparse_er_step_default);
+    >(sona_graph_t_refl_step_default);
+    core::hint::black_box::<fn(&mut D0FrontHot, f32, f32, &mut [f32; 4]) -> (f32, f32)>(
+        sona_graph_d0_front_step_default,
+    );
     core::hint::black_box::<
         fn(
             &mut PooledBusPHot,
@@ -286,15 +285,14 @@ const EXACT_OR_SUBSTR_ROOTS: &[&str] = &[
     "eval_gra_dynamic_stage_12ch",
     "entmax15_forward_f32",
     "sona_graph_step_strip_v5_default",
-    "sona_graph_l_modal_step_default",
-    "sona_graph_sparse_er_step_default",
+    "sona_graph_t_refl_step_default",
+    "sona_graph_d0_front_step_default",
     "sona_graph_pooled_p_step_default",
     "sona_graph_transport_top_default",
     "sona_graph_transport_end_default",
     "sona_graph_op_n_pre_step_default",
     "sona_graph_t1_plus_step_default",
     "sona_graph_dispatch_transport_3khz_default",
-    "ConvolverHighSrFirExt>::step_frame",
     "bind_dnam_bin_prevalidated",
     "sona_vm_process_block_default",
     "sona_vm_process_tick16_default",
@@ -304,7 +302,6 @@ const EXACT_OR_SUBSTR_ROOTS: &[&str] = &[
     "process_tick16_const",
     "process_microchunk_4",
     "step_frame_sona",
-    "retune_l_modal_banks_3khz",
     "latch_quad_nonslew_targets",
     "tick_quad_3khz",
     "tick_transport_3khz",
@@ -585,15 +582,14 @@ fn test_vm_release_disassembly_zero_pipeline_stalls_and_nondeterministic_calls()
         "ControlBus<dnam_vm::math::scalar::ScalarBackend>>::step_frame",
         "tick_control_boundary",
         "sona_graph_step_strip_v5_default",
-        "sona_graph_l_modal_step_default",
-        "sona_graph_sparse_er_step_default",
+        "sona_graph_t_refl_step_default",
+        "sona_graph_d0_front_step_default",
         "sona_graph_pooled_p_step_default",
         "sona_graph_transport_top_default",
         "sona_graph_transport_end_default",
         "sona_graph_op_n_pre_step_default",
         "sona_graph_t1_plus_step_default",
         "sona_graph_dispatch_transport_3khz_default",
-        "ConvolverHighSrFirExt>::step_frame",
         "bind_dnam_bin_prevalidated",
         "sona_vm_process_block_default",
         "sona_vm_process_tick16_default",
@@ -603,7 +599,6 @@ fn test_vm_release_disassembly_zero_pipeline_stalls_and_nondeterministic_calls()
         "process_tick16_const",
         "process_microchunk_4",
         "step_frame_sona",
-        "retune_l_modal_banks_3khz",
         "set_op_t_write_enable",
         "step_control_tick_3khz",
         "hoist_core_quads_and_readouts",

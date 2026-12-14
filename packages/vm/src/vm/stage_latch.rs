@@ -87,7 +87,7 @@ mod tests {
         gra.v_proto[1][1] = -0.15;
         gra.v_proto[1][2] = 0.60;
         gra.enforce_anchor_invariant();
-        a0.control_bus = ControlBusV5Wire::from_gra_weights(&gra, [0.0; 4], [0.0; 4], 1.0).unwrap();
+        a0.control_bus = ControlBusV5Wire::from_gra_weights(&gra, [0.0; 4], [0.0; 4]).unwrap();
         let raw_desc = ControlClampDescriptor::range(-1.0, 1.0, 0.0, 1, [0.0; 3]).to_wire();
 
         let input = DnamBinBuildInput {
@@ -136,7 +136,7 @@ mod tests {
             48_000.0,
             SonaVmBacking {
                 control_bus: ctrl_ref,
-                convolver_fir_ext: &mut [],
+                refl_ext_ring: &mut [],
                 transport_ext_fp16: [&mut [], &mut [], &mut [], &mut []],
                 transport_ext_f32: [&mut [], &mut [], &mut [], &mut []],
                 transport_schroeder: [&mut [], &mut [], &mut [], &mut []],
@@ -164,7 +164,7 @@ mod tests {
             48_000.0,
             SonaVmBacking {
                 control_bus: ctrl_reuse,
-                convolver_fir_ext: &mut [],
+                refl_ext_ring: &mut [],
                 transport_ext_fp16: [&mut [], &mut [], &mut [], &mut []],
                 transport_ext_f32: [&mut [], &mut [], &mut [], &mut []],
                 transport_schroeder: [&mut [], &mut [], &mut [], &mut []],

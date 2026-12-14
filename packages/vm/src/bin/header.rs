@@ -33,7 +33,7 @@ pub const DNBN_MIN_REF_RATE_HZ: u32 = 44_100;
 pub const DNBN_MAX_REF_RATE_HZ: u32 = 384_000;
 
 /// Fixed cumulative `64 B`-aligned arena byte footprints `[Lite, Full, Pro, Ultra]`
-/// (`[15_552, 18_496, 23_936, 33_728]`, `ref[container.dnam.tier-prefix]`).
+/// (`[15_552, 18_624, 24_320, 35_264]`, `ref[container.dnam.tier-prefix]`).
 pub const ARENA_TIER_BYTES: [usize; 4] = [
     ARENA0_LITE_BYTES,
     ARENA1_FULL_CUMULATIVE_BYTES,

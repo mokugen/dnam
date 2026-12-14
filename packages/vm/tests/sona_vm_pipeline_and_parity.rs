@@ -16,7 +16,6 @@ mod sona_vm_pipeline_and_parity {
     pub(crate) mod v5_contracts;
 }
 
-use dnam_vm::graph::ConvolverHighSrMode;
 use dnam_vm::graph::oversample::{SONA_V5_LIVE_2X_PDC, SONA_V5_MASTER_4X_PDC};
 use dnam_vm::math::{detect_best_backend, saturation_flags};
 use dnam_vm::{
@@ -419,33 +418,28 @@ fn test_multi_rate_zoh_cases_abcd_os2x_bypass_retime_and_4x_pdc() {
     let (mut ol, mut or) = ([0.0_f32; 64], [0.0_f32; 64]);
 
     let rate_cases = [
-        (44_100.0_f32, ConvolverHighSrMode::CaseB, true),
-        (48_000.0_f32, ConvolverHighSrMode::Native48k, true),
-        (88_200.0_f32, ConvolverHighSrMode::HighSrKaiser, true),
-        (96_000.0_f32, ConvolverHighSrMode::HighSrKaiser, true),
-        (176_400.0_f32, ConvolverHighSrMode::HighSrKaiser, true),
-        (192_000.0_f32, ConvolverHighSrMode::HighSrKaiser, true),
-        (220_500.0_f32, ConvolverHighSrMode::HighSrKaiser, false),
-        (384_000.0_f32, ConvolverHighSrMode::HighSrKaiser, false),
+        (44_100.0_f32, true),
+        (48_000.0_f32, true),
+        (88_200.0_f32, true),
+        (96_000.0_f32, true),
+        (176_400.0_f32, true),
+        (192_000.0_f32, true),
+        (220_500.0_f32, false),
+        (384_000.0_f32, false),
     ];
-    for (rate, exp_mode, exp_os2x) in rate_cases {
+    for (rate, exp_os2x) in rate_cases {
         let mut vm =
             SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&ultra, Tier::Ultra, rate).unwrap();
-        assert_eq!(vm.slab().cold().convolver_fir_ext.mode(), exp_mode);
         assert_eq!(vm.telemetry().os2x_active, exp_os2x);
         vm.process_block(&in_l, &in_r, &mut ol, &mut or).unwrap();
         assert_finite_non_silent(&ol, &or, &format!("open rate={rate}"));
     }
 
-    // Core-only Master oversampling at 44.1 kHz keeps f_s_vm == 44.1 kHz (Convolver CaseB) while
-    // running 4x HB63+HB23 core oversampling with PDC = 37.
+    // Core-only Master oversampling at 44.1 kHz keeps f_s_vm == 44.1 kHz while running 4x HB63+HB23
+    // core oversampling with PDC = 38.
     let mut vm_b44 =
         SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&ultra, Tier::Ultra, 44_100.0).unwrap();
     vm_b44.set_offline_bounce(true).unwrap();
-    assert_eq!(
-        vm_b44.slab().cold().convolver_fir_ext.mode(),
-        ConvolverHighSrMode::CaseB
-    );
     assert!(vm_b44.telemetry().os2x_active);
     assert_eq!(vm_b44.get_latency_samples(), SONA_V5_MASTER_4X_PDC);
     vm_b44
@@ -463,9 +457,8 @@ fn test_multi_rate_zoh_cases_abcd_os2x_bypass_retime_and_4x_pdc() {
         retime_headroom,
     )
     .unwrap();
-    for &(rate, exp_mode, exp_os2x) in &rate_cases {
+    for &(rate, exp_os2x) in &rate_cases {
         vm_live.retime_sample_rate(rate).unwrap();
-        assert_eq!(vm_live.slab().cold().convolver_fir_ext.mode(), exp_mode);
         assert_eq!(vm_live.telemetry().os2x_active, exp_os2x);
         vm_live
             .process_block(&in_l, &in_r, &mut ol, &mut or)
@@ -554,11 +547,9 @@ fn test_saturation_telemetry_and_no_alloc_lite_parity() {
     a0_sat.meta_and_pooled_pq.sona_meta_flags = U32::new(SONA_META_TRANSPORT_TAP_GAINS);
     a0_sat.meta_and_pooled_pq.cell_desc.cell_flags = U32::new(SONA_META_TRANSPORT_TAP_GAINS);
     a0_sat.strip_0 = make_strip(0);
-    a0_sat.t_dense_lite.fir_l[0] = F32::new(1.0);
-    a0_sat.t_dense_lite.fir_r[0] = F32::new(1.0);
     a0_sat.meta_and_pooled_pq.g_di_lr = [F32::new(2.0), F32::new(2.0)];
+    a0_sat.meta_and_pooled_pq.temporal_route.quad_uin_send_fp16 = U16::new(f32_to_fp16(1.0));
     a0_sat.transport_lite = make_transport_quad(0);
-    a0_sat.control_bus.tank_dry_mix_fp16 = U16::new(f32_to_fp16(1.0));
     let sat_bin = encode_lite_fixture(&a0_sat, DNBN_FLAG_STEREO_OUT, &[]);
     let mut vm_sat =
         SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&sat_bin, Tier::Lite, 48_000.0).unwrap();

@@ -2,16 +2,26 @@
 //! and cache-locked L1D [`SonaHotSlab`] (`#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`,
 //! `0 FDIV`, `0 FSQRT`, `ADR-0030`).
 //!
-//! Organizes continuous-time [`zoh`], `HB31_LIVE` / `Master` [`oversample`], `T_dense` [`t_dense`],
-//! Stage-Addressable Pooled `{P, Q, T}` [`pooled_bus`], multi-quad orthogonal [`transport`], and
-//! prefix-nested [`slab`] (`ref[arch.pillars.universal-black-box]`, `ref[dsp.router.signal-flow]`).
+//! Organizes continuous-time [`zoh`], `HB31_LIVE` / `Master` [`oversample`], front-end `D_0`
+//! [`d0_front`], Stage-Addressable Pooled `{P, Q}` [`pooled_bus`], unified `1x` `T` damped
+//! reflections [`t_reflections`], multi-quad orthogonal [`transport`], and prefix-nested [`slab`]
+//! (`ref[arch.pillars.universal-black-box]`, `ref[dsp.router.signal-flow]`).
 
+pub mod d0_front;
+pub mod ir_resample;
 pub mod oversample;
 pub mod pooled_bus;
 pub mod slab;
-pub mod t_dense;
+pub mod t_reflections;
 pub mod transport;
 pub mod zoh;
+
+pub use d0_front::{D0_FRONT_HOT_BYTES, D0FrontHot};
+pub use ir_resample::{
+    GAIN_BOUNDED_FIRST_TAP_64_BITS, KAISER_BETA_F64, KAISER_HALF_WIDTH_F64,
+    build_sub48k_first_tap_diff, kaiser_i0_f64, kaiser_window_f64, resample_catmull_rom_dc_norm,
+    sinc_f64, synthesize_kaiser_polyphase_dc_norm,
+};
 
 pub use oversample::{
     CoreOversampler, CoreOversamplerLiveHot, CoreOversamplerLiveHotV5, CoreOversamplerLiveMono1Ch,
@@ -22,22 +32,19 @@ pub use oversample::{
     resolve_v5_m_core_and_pdc, strip_core_mode_for,
 };
 pub use pooled_bus::{
-    NODE1_BRIDGE_DELAY_2X, NODE1_BRIDGE_DELAY_4X, NODE1_MAX_FB_GAIN, NODE1_MIN_TAU_RING,
-    NODE1_RING_CAP, NODE1_RING_MASK, Node1MidStripBridgeCold, POOLED_BUS_P_HOT_BYTES,
-    POOLED_BUS_Q_HOT_BYTES, PooledBusPHot, PooledBusQHot, PooledPStepParams,
-    SPARSE_ER_BANK8_HOT_BYTES, SPARSE_ER_DAMP_STATE_BYTES, SparseErBank8Hot, SparseErDampState,
-    compute_node1_tau_ring, compute_phasor_inc_1x_and_core, node1_bridge_delay_samples,
-    step_pooled_p_subsample, step_pooled_p_subsample_mono4,
+    POOLED_BUS_P_HOT_BYTES, POOLED_BUS_Q_HOT_BYTES, PooledBusPHot, PooledBusQHot,
+    PooledPStepParams, compute_phasor_inc_1x_and_core, step_pooled_p_subsample,
+    step_pooled_p_subsample_mono4,
 };
 pub use slab::{
-    AtomicStripParamsHot, AtomicStripStateHot, FLAG_COLD_FIR_EXT, FLAG_CROSSBAR_ACTIVE,
-    FLAG_MONO_OUT, FLAG_OS2X, FLAG_SINGLE_INPUT, FLAG_WET_POLARITY_INV, FLAG_XFADE_ACTIVE,
-    LModalColdMeta, MAX_L_MODAL_BANKS, MAX_L_MODAL_BIQUADS, SONA_FULL_HOT_DELTA_BYTES,
-    SONA_LITE_HOT_BYTES, SONA_PRO_HOT_DELTA_BYTES, SONA_ULTRA_HOT_DELTA_BYTES,
-    SONA_V5_STRIP_HOT_PARAMS_BYTES, SONA_V5_STRIP_TOTAL_HOT_BYTES, SonaColdTail, SonaFullHotDelta,
-    SonaHotSlab, SonaLiteHotPrefix, SonaProHotDelta, SonaSlabBacking, SonaUltraHotDelta,
-    StripColdMeta, TIER_SWITCH_XFADE_SAMPLES, U1X_PDC_RING_CAP, U1X_PDC_RING_MASK,
-    VmReloadHeadroom, apply_strip_ctrl_latch, check_reload_slab_capacity, compute_pooled_q_hoisted,
+    AtomicStripParamsHot, AtomicStripStateHot, FLAG_CROSSBAR_ACTIVE, FLAG_MONO_OUT, FLAG_OS2X,
+    FLAG_REFL_EXT_RING, FLAG_SINGLE_INPUT, FLAG_WET_POLARITY_INV, FLAG_XFADE_ACTIVE,
+    MAX_STRIP_MODAL_BIQUADS, MAX_T_REFL_BANKS, SONA_FULL_HOT_DELTA_BYTES, SONA_LITE_HOT_BYTES,
+    SONA_PRO_HOT_DELTA_BYTES, SONA_ULTRA_HOT_DELTA_BYTES, SONA_V5_STRIP_HOT_PARAMS_BYTES,
+    SONA_V5_STRIP_TOTAL_HOT_BYTES, SonaColdTail, SonaFullHotDelta, SonaHotSlab, SonaLiteHotPrefix,
+    SonaProHotDelta, SonaSlabBacking, SonaUltraHotDelta, StripColdMeta, TIER_SWITCH_XFADE_SAMPLES,
+    U1X_PDC_RING_CAP, U1X_PDC_RING_MASK, VmReloadHeadroom, apply_strip_ctrl_latch,
+    check_reload_slab_capacity, compute_pooled_q_hoisted, compute_strip_modal_poles_q8,
     hoist_core_quads_and_readouts, hydrate_slab_from_dnam_bin, hydrate_strip_from_wire,
     latch_immediate_at_init_or_reset, process_block_sona, process_tick16_const,
     reload_slab_from_dnam_bin_in_place, reset_to_dc_equilibrium, retime_sample_rate,
@@ -46,11 +53,11 @@ pub use slab::{
 };
 #[cfg(feature = "alloc")]
 pub use slab::{SonaSlabOwnedBacking, hydrate_slab_owned, hydrate_slab_owned_with_headroom};
-pub use t_dense::{
-    ConvolverHighSrFirExt, ConvolverHighSrMode, ER_SPARSE_RING_CAP, ER_SPARSE_RING_MASK,
-    EXT_FIR_STORAGE_F32_LEN, T_DENSE_FULL_DELTA_TAPS, T_DENSE_LITE_TAPS, T_DENSE_MAX_TAPS,
-    T_DENSE_PRO_DELTA_TAPS, T_DENSE_RING_CAP, T_DENSE_RING_MASK, T_DENSE_ULTRA_DELTA_TAPS,
-    eval_t_dense_slice_mono, eval_t_dense_slice_stereo,
+pub use t_reflections::{
+    T_REFL_BANK_TAPS, T_REFL_EXT_RING_CAP, T_REFL_EXT_RING_MASK, T_REFL_EXT_STORAGE_F32_LEN,
+    T_REFL_INLINE_RING_CAP, T_REFL_INLINE_RING_MASK, T_REFL_MAX_DELAY_48K,
+    TRANSPORT_REFL_BANK16_HOT_BYTES, TRANSPORT_REFL_DAMP_STATE_BYTES, TransportReflBank16Hot,
+    TransportReflDampState,
 };
 #[cfg(feature = "alloc")]
 pub use transport::ExtRingAllocSpec;
@@ -175,40 +182,54 @@ pub fn sona_graph_step_strip_v5_default(
     params: &AtomicStripParamsHot,
     meta: &StripColdMeta,
 ) -> [f32; 2] {
+    type S8 = <DefaultMathBackend as MathBackend>::Stereo8;
     let mut st = state.load_stereo8::<DefaultMathBackend>();
     let kp = params.decode_to_kernel_params::<DefaultMathBackend>(meta);
+    let hwy_in = dnam_kernels::StripHighwayInStereo {
+        u_in: u_lr,
+        s_core_lt: [0.0; 2],
+        v_t: [0.0; 2],
+    };
+    let zero_s8 = <S8 as dnam_kernels::StereoVec8>::zero();
     let step = dnam_kernels::step_strip_v5_stereo8(
-        u_lr,
-        dnam_kernels::StereoVec8::zero(),
-        dnam_kernels::StereoVec8::zero(),
+        hwy_in,
+        zero_s8,
         dnam_kernels::StripCoreMode::Live2x,
         &mut st,
         None,
         &kp,
     );
     state.store_stereo8::<DefaultMathBackend>(&st);
-    step.out
+    step.s_core_out
 }
 
-/// Concrete `DefaultMathBackend` audit entry point stepping an `ApModalBank8` `L_modal` bank.
+/// Concrete `DefaultMathBackend` audit entry point stepping a `TransportReflBank16Hot` bank.
 #[inline(never)]
-pub fn sona_graph_l_modal_step_default(
-    bank: &mut dnam_kernels::ApModalBank8,
-    u_lr: [f32; 2],
-) -> ([f32; 2], [f32; 2]) {
-    bank.step_stereo(u_lr)
-}
-
-/// Concrete `DefaultMathBackend` audit entry point stepping a `SparseErBank8Hot` bank.
-#[inline(never)]
-pub fn sona_graph_sparse_er_step_default(
-    bank: &SparseErBank8Hot,
-    damp: &mut SparseErDampState,
-    ring_l: &[f32; ER_SPARSE_RING_CAP],
-    ring_r: &[f32; ER_SPARSE_RING_CAP],
+pub fn sona_graph_t_refl_step_default(
+    bank: &TransportReflBank16Hot,
+    damp: &mut TransportReflDampState,
+    ring_l: &[f32; T_REFL_INLINE_RING_CAP],
+    ring_r: &[f32; T_REFL_INLINE_RING_CAP],
     write_idx: usize,
 ) -> [f32; 2] {
-    bank.step_stereo(damp, ring_l, ring_r, write_idx, ER_SPARSE_RING_MASK)
+    bank.step_stereo_backend::<DefaultMathBackend>(
+        damp,
+        ring_l,
+        ring_r,
+        write_idx,
+        T_REFL_INLINE_RING_MASK,
+    )
+}
+
+/// Concrete `DefaultMathBackend` audit entry point stepping front-end `D0FrontHot`.
+#[inline(never)]
+pub fn sona_graph_d0_front_step_default(
+    d0: &mut D0FrontHot,
+    x_l: f32,
+    x_r: f32,
+    cic_accum: &mut [f32; 4],
+) -> (f32, f32) {
+    d0.step_frame(x_l, x_r, 1.0, cic_accum)
 }
 
 /// Concrete `DefaultMathBackend` audit entry point stepping `PooledBusPHot`.
@@ -312,15 +333,16 @@ mod tests {
         let out = sona_graph_step_strip_v5_default([0.25, -0.25], &mut st, &params, &meta);
         assert!(out[0].is_finite() && out[1].is_finite());
 
-        let mut modal = dnam_kernels::ApModalBank8::new();
-        let (ym, ap) = sona_graph_l_modal_step_default(&mut modal, [0.2, -0.1]);
-        assert!(ym[0].is_finite() && ap[0].is_finite());
+        let refl = TransportReflBank16Hot::zero();
+        let mut damp = TransportReflDampState::zero();
+        let ring = [0.0_f32; T_REFL_INLINE_RING_CAP];
+        let yr = sona_graph_t_refl_step_default(&refl, &mut damp, &ring, &ring, 0);
+        assert!(yr[0].is_finite() && yr[1].is_finite());
 
-        let er = SparseErBank8Hot::zero();
-        let mut damp = SparseErDampState::zero();
-        let ring = [0.0_f32; ER_SPARSE_RING_CAP];
-        let ye = sona_graph_sparse_er_step_default(&er, &mut damp, &ring, &ring, 0);
-        assert!(ye[0].is_finite() && ye[1].is_finite());
+        let mut d0 = D0FrontHot::idle();
+        let mut cic = [0.0_f32; 4];
+        let yd0 = sona_graph_d0_front_step_default(&mut d0, 0.2, -0.1, &mut cic);
+        assert!(yd0.0.is_finite() && yd0.1.is_finite());
 
         let mut bp = PooledBusPHot::new_48k();
         let mut ph = dnam_kernels::PhasorQ32Bank4::new([0; 4], [0; 4]);

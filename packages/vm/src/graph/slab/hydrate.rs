@@ -24,15 +24,17 @@ use dnam_kernels::{
 use crate::bin::{
     DNBN_FLAG_SINGLE_INPUT, DNBN_FLAG_STEREO_OUT, DNBN_FLAG_WET_POLARITY_INV, DnamBinView,
     SONA_META_TRANSPORT_LFO, SONA_META_TRANSPORT_TAP_GAINS, SonaV5AtomicStripWire,
-    TRANSPORT_FLAG_EXT_F32, TransportQuadWire,
+    TRANSPORT_FLAG_EXT_F32, TransportQuadWire, TransportReflectionBank16Wire,
+    UnifiedTemporalRouteWire,
 };
 use crate::control::ControlBus;
 use crate::graph::GraphBackend;
+use crate::graph::d0_front::D0FrontHot;
 use crate::graph::oversample::RenderMode;
-use crate::graph::pooled_bus::{PooledBusPHot, PooledBusQHot, SparseErBank8Hot};
-use crate::graph::t_dense::ConvolverHighSrFirExt;
-#[cfg(feature = "alloc")]
-use crate::graph::t_dense::EXT_FIR_STORAGE_F32_LEN;
+use crate::graph::pooled_bus::{PooledBusPHot, PooledBusQHot};
+use crate::graph::t_reflections::{
+    T_REFL_EXT_RING_CAP, T_REFL_EXT_STORAGE_F32_LEN, T_REFL_INLINE_RING_CAP, TransportReflBank16Hot,
+};
 #[cfg(feature = "alloc")]
 use crate::graph::transport::ring::ExtRingAllocSpec;
 use crate::graph::transport::{
@@ -45,8 +47,9 @@ use crate::math::{clamp_finite_f32, exp_f64, f32_to_fp16, fp16_to_f32, powf_f64,
 use crate::types::{ColdBuf, Tier, VmError};
 
 use super::ctrl_latch::latch_immediate_at_init_or_reset;
+use super::hot_tiers::MAX_T_REFL_BANKS;
 use super::layout::{
-    FLAG_COLD_FIR_EXT, FLAG_CROSSBAR_ACTIVE, FLAG_MONO_OUT, FLAG_OS2X, FLAG_SINGLE_INPUT,
+    FLAG_CROSSBAR_ACTIVE, FLAG_MONO_OUT, FLAG_OS2X, FLAG_REFL_EXT_RING, FLAG_SINGLE_INPUT,
     FLAG_WET_POLARITY_INV, SonaColdTail, SonaFullHotDelta, SonaHotSlab, SonaLiteHotPrefix,
     SonaProHotDelta, SonaSlabBacking, SonaUltraHotDelta,
 };
@@ -142,6 +145,33 @@ fn wire_transport_quads_from_view(
     quads
 }
 
+fn wire_refl_banks_from_view(
+    view: &DnamBinView<'_>,
+) -> [TransportReflectionBank16Wire; MAX_T_REFL_BANKS] {
+    let mut banks = [view.arena0.reflections_lite; MAX_T_REFL_BANKS];
+    if let Some(a1) = view.arena1 {
+        banks[1] = a1.reflections_full;
+    }
+    if let Some(a2) = view.arena2 {
+        banks[2] = a2.reflections_pro;
+    }
+    if let Some(a3) = view.arena3 {
+        banks[3] = a3.reflections_ultra;
+    }
+    banks
+}
+
+pub(super) fn refl_wires_need_ext_ring(
+    banks: &[TransportReflectionBank16Wire; MAX_T_REFL_BANKS],
+    retained_banks: usize,
+    host_rate_hz: f64,
+) -> bool {
+    banks
+        .iter()
+        .take(retained_banks.min(MAX_T_REFL_BANKS))
+        .any(|w| TransportReflBank16Hot::wire_needs_ext_ring(w, host_rate_hz))
+}
+
 fn wire_strip_ref<'a>(view: &'a DnamBinView<'a>, idx: usize) -> Option<&'a SonaV5AtomicStripWire> {
     match idx {
         0 => Some(&view.arena0.strip_0),
@@ -156,61 +186,16 @@ fn wire_strip_ref<'a>(view: &'a DnamBinView<'a>, idx: usize) -> Option<&'a SonaV
     }
 }
 
-fn populate_t_dense_from_view<B: GraphBackend>(
-    view: &DnamBinView<'_>,
-    slab: &mut SonaHotSlab<'_, B>,
-) {
-    let mut fl = [0.0_f32; 128];
-    let mut fr = [0.0_f32; 128];
-    for i in 0..32 {
-        let l = clamp_finite_f32(view.arena0.t_dense_lite.fir_l[i].get(), -16.0, 16.0, 0.0);
-        let r = clamp_finite_f32(view.arena0.t_dense_lite.fir_r[i].get(), -16.0, 16.0, 0.0);
-        fl[i] = l;
-        fr[i] = r;
-        slab.lite.t_dense_l_lite_fp16[i] = f32_to_fp16(l);
-        slab.lite.t_dense_r_lite_fp16[i] = f32_to_fp16(r);
-    }
-    slab.cold_mut().tier_fir_l[0] = fl;
-    slab.cold_mut().tier_fir_r[0] = fr;
-
-    if let Some(a1) = view.arena1 {
-        for i in 0..16 {
-            let l = clamp_finite_f32(a1.t_dense_full.fir_l[i].get(), -16.0, 16.0, 0.0);
-            let r = clamp_finite_f32(a1.t_dense_full.fir_r[i].get(), -16.0, 16.0, 0.0);
-            fl[32 + i] = l;
-            fr[32 + i] = r;
-            slab.full_delta.t_dense_l_full_fp16[i] = f32_to_fp16(l);
-            slab.full_delta.t_dense_r_full_fp16[i] = f32_to_fp16(r);
-        }
-    }
-    slab.cold_mut().tier_fir_l[1] = fl;
-    slab.cold_mut().tier_fir_r[1] = fr;
-
-    if let Some(a2) = view.arena2 {
-        for i in 0..48 {
-            let l = clamp_finite_f32(a2.t_dense_pro.fir_l[i].get(), -16.0, 16.0, 0.0);
-            let r = clamp_finite_f32(a2.t_dense_pro.fir_r[i].get(), -16.0, 16.0, 0.0);
-            fl[48 + i] = l;
-            fr[48 + i] = r;
-            slab.pro_delta.t_dense_l_pro_fp16[i] = f32_to_fp16(l);
-            slab.pro_delta.t_dense_r_pro_fp16[i] = f32_to_fp16(r);
-        }
-    }
-    slab.cold_mut().tier_fir_l[2] = fl;
-    slab.cold_mut().tier_fir_r[2] = fr;
-
-    if let Some(a3) = view.arena3 {
-        for i in 0..32 {
-            let l = clamp_finite_f32(a3.t_dense_ultra.fir_l[i].get(), -16.0, 16.0, 0.0);
-            let r = clamp_finite_f32(a3.t_dense_ultra.fir_r[i].get(), -16.0, 16.0, 0.0);
-            fl[96 + i] = l;
-            fr[96 + i] = r;
-            slab.ultra_delta.t_dense_l_ultra_fp16[i] = f32_to_fp16(l);
-            slab.ultra_delta.t_dense_r_ultra_fp16[i] = f32_to_fp16(r);
-        }
-    }
-    slab.cold_mut().tier_fir_l[3] = fl;
-    slab.cold_mut().tier_fir_r[3] = fr;
+pub(super) fn hydrate_d0_front_from_wire(
+    tr: &UnifiedTemporalRouteWire,
+    f_s_vm_hz: f64,
+) -> D0FrontHot {
+    D0FrontHot::from_raw_fp16(
+        tr.sense_in_l_fp16.map(|v| v.get()),
+        tr.sense_in_r_fp16.map(|v| v.get()),
+        tr.sense_vca_params_fp16.map(|v| v.get()),
+        f_s_vm_hz,
+    )
 }
 
 fn populate_v5_arenas_into_slab<B: GraphBackend>(
@@ -229,9 +214,9 @@ fn populate_v5_arenas_into_slab<B: GraphBackend>(
         clamp_finite_f32(meta.g_di_lr[1].get(), -16.0, 16.0, 0.0),
     ];
     let mut trims = [1.0_f32; 4];
-    for t in 0..4 {
+    for (t, dst) in trims.iter_mut().enumerate() {
         let v = meta.tier_gain_trim[t].get();
-        trims[t] = if v.is_finite() && v > 0.0 {
+        *dst = if v.is_finite() && v > 0.0 {
             v.clamp(0.0625, 16.0)
         } else {
             1.0
@@ -312,16 +297,16 @@ fn populate_v5_arenas_into_slab<B: GraphBackend>(
     slab.lite.op_p_gain_fp16 = f32_to_fp16(op_p_gain);
     slab.lite.op_t_gain_fp16 = f32_to_fp16(op_t_gain);
 
-    // 3. Pooled Q (`Node 0` / `Node 2`) and `StageTemporalNodeRouteWire` (`Node 0/1/2`).
+    // 3. Pooled Q (`pre_mix` / `post_mix`), `D0FrontHot`, and `UnifiedTemporalRouteWire`.
     let q_wire = meta.quantizer;
-    slab.lite.q_node0_mix_fp16 = f32_to_fp16(clamp_finite_f32(
-        fp16_to_f32(q_wire.node0_mix_fp16.get()),
+    slab.lite.q_pre_mix_fp16 = f32_to_fp16(clamp_finite_f32(
+        fp16_to_f32(q_wire.pre_mix_fp16.get()),
         0.0,
         1.0,
         0.0,
     ));
-    slab.lite.q_node2_mix_fp16 = f32_to_fp16(clamp_finite_f32(
-        fp16_to_f32(q_wire.node2_mix_fp16.get()),
+    slab.lite.q_post_mix_fp16 = f32_to_fp16(clamp_finite_f32(
+        fp16_to_f32(q_wire.post_mix_fp16.get()),
         0.0,
         1.0,
         0.0,
@@ -329,12 +314,13 @@ fn populate_v5_arenas_into_slab<B: GraphBackend>(
     slab.lite.pooled_q = PooledBusQHot::zero();
 
     let tr = meta.temporal_route;
-    slab.lite.node0_t_route_fp16 = [
-        tr.node0_send_lr_fp16[0].get(),
-        tr.node0_send_lr_fp16[1].get(),
-        tr.node0_ret_lr_fp16[0].get(),
-        tr.node0_ret_lr_fp16[1].get(),
-    ];
+    slab.lite.d0_front = hydrate_d0_front_from_wire(&tr, zoh.f_s_vm);
+    slab.lite.quad_uin_send_fp16 = f32_to_fp16(clamp_finite_f32(
+        fp16_to_f32(tr.quad_uin_send_fp16.get()),
+        -2.0,
+        2.0,
+        0.0,
+    ));
     for idx in 0..16 {
         slab.set_opt_to_lr_fp16(
             idx,
@@ -358,34 +344,25 @@ fn populate_v5_arenas_into_slab<B: GraphBackend>(
         }
     }
 
-    // 5. Hydrate `L_modal` banks `0..retained_banks` & `T_sparse_ER` banks `0..retained_banks`.
-    let mut l_modal_meta = super::hot_tiers::LModalColdMeta::neutral();
+    // 5. Hydrate `[16, 32, 48, 64]` continuous-lag damped `1x` `T` reflection banks.
+    let refl_wires = wire_refl_banks_from_view(view);
     let retained_banks = banks_for_tier(view.retained_tier);
-    for b in 0..retained_banks {
-        let quads = match b {
-            0 => &view.arena0.l_modal_lite,
-            1 => &view.arena1.expect("arena1 present").l_modal_full,
-            2 => &view.arena2.expect("arena2 present").l_modal_pro,
-            _ => &view.arena3.expect("arena3 present").l_modal_ultra,
-        };
-        l_modal_meta.load_bank_from_wire(b, quads, zoh.f_s_vm, slab.l_modal_bank_mut(b));
-        let er_w = match b {
-            0 => view.arena0.t_sparse_er_lite,
-            1 => view.arena1.expect("arena1 present").t_sparse_er_full,
-            2 => view.arena2.expect("arena2 present").t_sparse_er_pro,
-            _ => view.arena3.expect("arena3 present").t_sparse_er_ultra,
-        };
-        slab.cold_mut().wire_er_banks[b] = er_w;
-        *slab.er_sparse_bank_mut(b) = SparseErBank8Hot::from_wire(&er_w, zoh.f_s_vm);
+    let need_refl_ext = refl_wires_need_ext_ring(&refl_wires, retained_banks, zoh.f_s_vm);
+    if need_refl_ext && slab.cold().refl_ext_ring.len() < T_REFL_EXT_STORAGE_F32_LEN {
+        return Err(VmError::InsufficientBackingCapacity);
+    }
+    let refl_cap = if need_refl_ext {
+        T_REFL_EXT_RING_CAP
+    } else {
+        T_REFL_INLINE_RING_CAP
+    };
+    slab.cold_mut().wire_refl_banks = refl_wires;
+    for (b, rw) in refl_wires.iter().enumerate().take(retained_banks) {
+        *slab.t_refl_bank_mut(b) = TransportReflBank16Hot::from_wire(rw, zoh.f_s_vm, refl_cap);
     }
 
-    // 6. Hydrate `T_dense` weights (native 48 kHz `fp16` + off-48 kHz Kaiser polyphase up to 384 kHz).
-    populate_t_dense_from_view(view, slab);
-
-    let active_taps = active_tier.early_fir_taps();
     let active_banks = banks_for_tier(active_tier);
-    let poles_q8 = l_modal_meta.compute_modal_poles_q8(active_banks, zoh.f_s_vm);
-    let base_tank_dry_mix = {
+    {
         let cold = slab.cold_mut();
         cold.tier_gain_trim = trims;
         cold.meta_flags = meta_flags;
@@ -396,34 +373,16 @@ fn populate_v5_arenas_into_slab<B: GraphBackend>(
         cold.base_op_t_gain = op_t_gain;
         cold.wire_quantizer = q_wire;
         cold.wire_temporal_route = tr;
-        cold.l_modal_meta = l_modal_meta;
-        cold.modal_poles_q8 = poles_q8;
         cold.pooled_q_post = PooledBusQHot::zero();
-        cold.node1_bridge
-            .hydrate_from_wire(&tr, zoh.f_s_vm, zoh.m_core);
         cold.active_strips = strips_for_tier(active_tier);
-        cold.active_l_modal_banks = active_banks;
+        cold.active_refl_banks = active_banks;
         cold.active_transport_quads = active_banks;
-        let (fl, fr) = (
-            cold.tier_fir_l[active_tier.index()],
-            cold.tier_fir_r[active_tier.index()],
-        );
-        cold.convolver_fir_ext.prepare(
-            &fl[..active_taps],
-            &fr[..active_taps],
-            zoh.f_s_vm,
-            false,
-        )?;
-        cold.ctrl_bus
-            .as_ref()
-            .map_or(1.0, ControlBus::base_tank_dry_mix)
-    };
+    }
 
-    let use_cold_fir = ConvolverHighSrFirExt::required_f32_len(zoh.f_s_vm, false) > 0;
     let crossbar_on = op_p_gain != 0.0
         || op_t_gain != 0.0
         || (meta_flags & (SONA_META_TRANSPORT_TAP_GAINS | SONA_META_TRANSPORT_LFO)) != 0;
-    slab.set_flag(FLAG_COLD_FIR_EXT, use_cold_fir);
+    slab.set_flag(FLAG_REFL_EXT_RING, need_refl_ext);
     slab.set_flag(FLAG_OS2X, zoh.m_core >= 2);
     slab.set_flag(FLAG_SINGLE_INPUT, (hdr_flags & DNBN_FLAG_SINGLE_INPUT) != 0);
     slab.set_flag(FLAG_MONO_OUT, (hdr_flags & DNBN_FLAG_STEREO_OUT) == 0);
@@ -435,15 +394,15 @@ fn populate_v5_arenas_into_slab<B: GraphBackend>(
     slab.lite.tier = active_tier;
     slab.lite.os_rate_idx = os_rate_bracket_from_sr_hz(zoh.host_rate_hz);
     slab.lite.phasors.phase = base_phases;
-    slab.lite.tank_dry_mix_eff_fp16 = f32_to_fp16(base_tank_dry_mix);
-    slab.cold_mut().base_tank_dry_mix = base_tank_dry_mix;
+    slab.lite.t_refl_gain_eff_fp16 = f32_to_fp16(1.0);
     lifecycle::setup_phasor_increments(slab, zoh);
+    slab.refresh_modal_poles_q8();
 
     Ok(())
 }
 
-/// Synchronizes per-quad crossbar tap masks and exact `D_os` latency subtraction across
-/// `transport_quad_meta` and `transport_quad_eff` from active `opt_to_lr` crossbar weights.
+/// Synchronizes per-quad `v_T` crossbar tap masks, `quad_vt_causal_mask`, `vt_tier_active_mask`
+/// (`0` cycles upsampling `v_T` when `w_vt == 0`), and `D_os` latency subtraction.
 pub(super) fn sync_transport_crossbar_latency_masks<B: GraphBackend>(
     slab: &mut SonaHotSlab<'_, B>,
     tier: Tier,
@@ -451,8 +410,11 @@ pub(super) fn sync_transport_crossbar_latency_masks<B: GraphBackend>(
 ) {
     let active_q = banks_for_tier(tier).min(TRANSPORT_MAX_QUADS);
     let d_os = zoh.os_latency_samples as f32;
+    let op_t_nonzero = (slab.lite.op_t_gain_fp16 & 0x7FFF) != 0;
     let mut cb_masks = [0_u8; TRANSPORT_MAX_QUADS];
     let mut has_wet_taps = [false; TRANSPORT_MAX_QUADS];
+    let mut quad_vt_causal_mask = 0_u8;
+
     for q in 0..active_q {
         let mut mask = 0_u8;
         for k in 0..4 {
@@ -462,10 +424,32 @@ pub(super) fn sync_transport_crossbar_latency_masks<B: GraphBackend>(
             }
         }
         cb_masks[q] = mask;
+        if op_t_nonzero && mask != 0 {
+            quad_vt_causal_mask |= 1 << q;
+        }
         let q_hot = slab.transport_quad_hot(q);
         has_wet_taps[q] = q_hot.wet_tap_l_fp16.iter().any(|&w| (w & 0x7FFF) != 0)
             || q_hot.wet_tap_r_fp16.iter().any(|&w| (w & 0x7FFF) != 0);
     }
+
+    let mut vt_tier_active_mask = 0_u8;
+    for t in 0..active_q {
+        let tier_strip_range = match t {
+            0 => 0..1,
+            1 => 1..2,
+            2 => 2..4,
+            _ => 4..8,
+        };
+        let tier_reads_vt = tier_strip_range
+            .into_iter()
+            .any(|s| slab.strip_params(s).vt_active != 0);
+        let prefix_quads_export = (quad_vt_causal_mask & ((1_u8 << (t + 1)) - 1)) != 0;
+        if tier_reads_vt && prefix_quads_export {
+            vt_tier_active_mask |= 1 << t;
+        }
+    }
+    slab.lite.quad_vt_causal_mask = quad_vt_causal_mask;
+    slab.lite.vt_tier_active_mask = vt_tier_active_mask;
 
     let cold = slab.cold_mut();
     for q in 0..active_q {
@@ -562,7 +546,6 @@ pub fn hydrate_slab_from_dnam_bin<'a, B: GraphBackend>(
 
     let ctrl_bus =
         ControlBus::<B>::from_dnam_bin(view, active_tier, zoh.f_s_vm as f32, backing.control_bus)?;
-    let fir_ext = ConvolverHighSrFirExt::from_slice(backing.convolver_fir_ext, zoh.f_s_vm, false)?;
 
     let quads = wire_transport_quads_from_view(view);
     let decl_max = view.runtime_meta.declared_max_delay_48k.get();
@@ -619,7 +602,7 @@ pub fn hydrate_slab_from_dnam_bin<'a, B: GraphBackend>(
     let cold_init = &mut backing.cold_tail[0];
     *cold_init = SonaColdTail::empty();
     cold_init.ctrl_bus = Some(ctrl_bus);
-    cold_init.convolver_fir_ext = fir_ext;
+    cold_init.refl_ext_ring = ColdBuf::Borrowed(backing.refl_ext_ring);
     cold_init.transport_ext = ext_rings;
     cold_init.transport_schroeder = sch_banks;
     cold_init.max_present_tier = Tier::from_u8(view.header.max_present_tier);
@@ -667,8 +650,11 @@ pub fn check_reload_slab_capacity<B: GraphBackend>(
         .ok_or(VmError::InsufficientBackingCapacity)?;
     bus.check_reload_capacity(view)?;
 
-    let req_fir = ConvolverHighSrFirExt::required_f32_len(zoh.f_s_vm, false);
-    if req_fir > cold.convolver_fir_ext.backing_f32_capacity() {
+    let refl_wires = wire_refl_banks_from_view(view);
+    let retained_q = banks_for_tier(view.retained_tier).min(TRANSPORT_MAX_QUADS);
+    if refl_wires_need_ext_ring(&refl_wires, retained_q, zoh.f_s_vm)
+        && cold.refl_ext_ring.len() < T_REFL_EXT_STORAGE_F32_LEN
+    {
         return Err(VmError::InsufficientBackingCapacity);
     }
 
@@ -676,7 +662,6 @@ pub fn check_reload_slab_capacity<B: GraphBackend>(
     let decl_max = view.runtime_meta.declared_max_delay_48k.get();
     let pow2 = view.runtime_meta.ext_ring_pow2_frames;
     let dc5 = view.runtime_meta.dc_blocker_pole_5hz.get();
-    let retained_q = banks_for_tier(view.retained_tier).min(TRANSPORT_MAX_QUADS);
     for (q, wire) in quads.iter().enumerate().take(retained_q) {
         let cfg = QuadHydrateConfig {
             quad_idx: q,
@@ -799,12 +784,6 @@ pub fn hydrate_slab_owned_with_headroom<B: GraphBackend>(
         tsyn_cap,
     )?;
 
-    let fir_ext = ConvolverHighSrFirExt::from_cold_buf(
-        ColdBuf::Owned(vec![0.0_f32; EXT_FIR_STORAGE_F32_LEN]),
-        zoh.f_s_vm,
-        false,
-    )?;
-
     let quads = wire_transport_quads_from_view(view);
     let decl_max = view.runtime_meta.declared_max_delay_48k.get();
     let pow2 = view.runtime_meta.ext_ring_pow2_frames;
@@ -845,9 +824,20 @@ pub fn hydrate_slab_owned_with_headroom<B: GraphBackend>(
         )?;
     }
 
+    let refl_wires = wire_refl_banks_from_view(view);
+    let need_refl_ext = refl_wires_need_ext_ring(&refl_wires, retained_q, 384_000.0)
+        || headroom.min_controls > 0
+        || headroom.ext_ring_fp16_frames_per_quad > 0
+        || headroom.ext_ring_f32_frames_per_quad > 0;
+    let refl_ext_buf = if need_refl_ext {
+        ColdBuf::Owned(vec![0.0_f32; T_REFL_EXT_STORAGE_F32_LEN])
+    } else {
+        ColdBuf::Owned(vec![])
+    };
+
     let mut cold_val = SonaColdTail::<B>::empty();
     cold_val.ctrl_bus = Some(ctrl_bus);
-    cold_val.convolver_fir_ext = fir_ext;
+    cold_val.refl_ext_ring = refl_ext_buf;
     cold_val.transport_ext = ext_rings;
     cold_val.transport_schroeder = sch_banks;
     cold_val.max_present_tier = Tier::from_u8(view.header.max_present_tier);

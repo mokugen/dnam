@@ -1,6 +1,7 @@
 //! `SONA v5.0` `3 kHz` / `4`-frame control latching, per-`(cell, lane)` `z_stage[16]` +
-//! `W_ro_eff` hoisting, `L_modal` `0-FDIV` retuning, and `Transport` slew stepping
-//! (`#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`, `ADR-0030`).
+//! `W_ro_eff[28]` hoisting, `slots 10..=11` Strip-Highway scaling, `slot 22` reflection gain,
+//! `slot 30` front `D_0` VCA bias, `DNPR` `modal_poles_q8[16]` refresh, and `Transport` slew
+//! stepping (`#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`, `ADR-0030`).
 
 #![forbid(unsafe_code)]
 
@@ -9,8 +10,8 @@ use core::f32::consts::PI;
 use dnam_kernels::{OpNPreV4Hoisted, algebraic_unit_rotor_f32};
 
 use crate::control::bus::laws::{
-    eval_op_n_pre_modulated, eval_phasor_inc_core_multirate_q32, eval_phasor_inc_vm_q32,
-    eval_transport_dry_mix_stage, eval_transport_target_psi,
+    eval_d0_front_vca_log_bias_slot30, eval_op_n_pre_modulated, eval_op_t_refl_gain_mod,
+    eval_phasor_inc_core_multirate_q32, eval_phasor_inc_vm_q32, eval_transport_target_psi,
 };
 use crate::graph::GraphBackend;
 use crate::graph::transport::{
@@ -19,7 +20,6 @@ use crate::graph::transport::{
 };
 use crate::math::{clamp_finite_f32, f32_to_fp16, fp16_to_f32, rcp_nr6_f64};
 
-use super::hot_tiers::MAX_L_MODAL_BANKS;
 use super::layout::SonaHotSlab;
 use super::strip_hot::apply_strip_ctrl_latch;
 
@@ -49,7 +49,8 @@ pub fn compute_pooled_q_hoisted(
 
 /// Delta-gated `4`-frame / `3 kHz` hoisting of all `81` `ControlBus` targets (`stage_targets[32]`,
 /// `slot31_lr`, `z_stage[16]`, `z_head[8]`, `g_strip[8]`, `op_t_q[16]`) into hot `SonaHotSlab`
-/// strip parameters, `Pooled Q`, `PhasorQ32Bank4`, and `TransportQuad` non-slew registers (`0 FDIV`).
+/// strip parameters, `D0FrontHot`, `Pooled Q`, `PhasorQ32Bank4`, and `TransportQuad` non-slew
+/// registers (`0 FDIV`).
 #[inline(always)]
 pub(crate) fn hoist_core_quads_and_readouts_inline<B: GraphBackend>(slab: &mut SonaHotSlab<'_, B>) {
     let (
@@ -93,12 +94,18 @@ pub(crate) fn hoist_core_quads_and_readouts_inline<B: GraphBackend>(slab: &mut S
     let s31_bits = slot31_lr.map(f32::to_bits);
 
     let strips_dirty = force_all
-        || t_bits[0..=9] != prev_t[0..=9]
+        || t_bits[0..=11] != prev_t[0..=11]
+        || zs_bits != prev_zs
+        || zh_bits != prev_zh
+        || gs_bits != prev_gs;
+    let poles_dirty = force_all
+        || t_bits[0..=1] != prev_t[0..=1]
         || zs_bits != prev_zs
         || zh_bits != prev_zh
         || gs_bits != prev_gs;
     let q_dirty = force_all || t_bits[26..=28] != prev_t[26..=28];
-    let dry_mix_dirty = force_all || t_bits[22] != prev_t[22];
+    let refl_gain_dirty = force_all || t_bits[22] != prev_t[22];
+    let d0_front_dirty = force_all || t_bits[30] != prev_t[30];
     let slot31_dirty = force_all || s31_bits != prev_s31;
     let phasor_dirty = force_all || t_bits[29] != prev_t[29];
     let transport_dirty = force_all || t_bits[12..=25] != prev_t[12..=25] || otq_bits != prev_otq;
@@ -110,6 +117,9 @@ pub(crate) fn hoist_core_quads_and_readouts_inline<B: GraphBackend>(slab: &mut S
             let meta = slab.cold().strip_meta[s];
             let hot = slab.strip_params_mut(s);
             apply_strip_ctrl_latch(hot, &meta, &t, &z_stage, &z_head, g_strip[s], f_s_core);
+        }
+        if poles_dirty {
+            slab.refresh_modal_poles_q8();
         }
     }
 
@@ -136,9 +146,14 @@ pub(crate) fn hoist_core_quads_and_readouts_inline<B: GraphBackend>(slab: &mut S
         slab.cold_mut().pooled_q_post.state.apply_hoisted(&hoisted);
     }
 
-    if dry_mix_dirty {
-        let tank_dry_mix_eff = eval_transport_dry_mix_stage(slab.cold().base_tank_dry_mix, t[22]);
-        slab.lite.tank_dry_mix_eff_fp16 = f32_to_fp16(tank_dry_mix_eff);
+    if refl_gain_dirty {
+        let refl_gain = eval_op_t_refl_gain_mod(t[22]);
+        slab.lite.t_refl_gain_eff_fp16 = f32_to_fp16(refl_gain);
+    }
+
+    if d0_front_dirty {
+        let bias = eval_d0_front_vca_log_bias_slot30(t[30]);
+        slab.lite.d0_front.latch_slot30_bias_oct(bias);
     }
 
     if slot31_dirty {
@@ -200,30 +215,11 @@ pub(crate) fn hoist_core_quads_and_readouts_inline<B: GraphBackend>(slab: &mut S
     cold.hoisted_slot31_bits = s31_bits;
 }
 
-/// Hoists latched `ControlBus` targets into hot strip, pooled `Q`, `Phasor`, and `Transport`
-/// registers (`#[inline(never)]`).
+/// Hoists latched `ControlBus` targets into hot strip, front `D_0`, pooled `Q`, `Phasor`, and
+/// `Transport` registers (`#[inline(never)]`).
 #[inline(never)]
 pub fn hoist_core_quads_and_readouts<B: GraphBackend>(slab: &mut SonaHotSlab<'_, B>) {
     hoist_core_quads_and_readouts_inline(slab);
-}
-
-/// Retunes active `L_modal` (`ApModalBank8`) banks at `3 kHz` (`0 FDIV`, `0 FSQRT`, `!libm`).
-#[inline(never)]
-pub(crate) fn retune_l_modal_banks_3khz<B: GraphBackend>(
-    slab: &mut SonaHotSlab<'_, B>,
-    l_oct: f32,
-    l_damp: f32,
-    active_banks: usize,
-    f_s_vm: f64,
-) {
-    slab.cold_mut().l_modal_meta.last_oct_mod = l_oct;
-    slab.cold_mut().l_modal_meta.last_damp_mod = l_damp;
-    let meta = slab.cold().l_modal_meta;
-    for b in 0..active_banks {
-        meta.hydrate_bank(b, f_s_vm, l_oct, l_damp, slab.l_modal_bank_mut(b));
-    }
-    let poles = meta.compute_modal_poles_q8(active_banks, f_s_vm);
-    slab.cold_mut().modal_poles_q8 = poles;
 }
 
 #[inline(always)]
@@ -232,24 +228,7 @@ fn step_control_tick_3khz_inner<B: GraphBackend>(
     immediate_snap: bool,
 ) {
     let t = slab.cold().latched_stage_params;
-    let l_oct = clamp_finite_f32(t[10], -4.0, 4.0, 0.0);
-    let l_damp = clamp_finite_f32(t[11], -0.8, 2.0, 0.0);
     let tank_psi_delta = clamp_finite_f32(t[14], -PI, PI, 0.0);
-
-    let (active_banks, f_s_vm, l_modal_dirty) = {
-        let cold = slab.cold();
-        let dirty = immediate_snap
-            || l_oct.to_bits() != cold.l_modal_meta.last_oct_mod.to_bits()
-            || l_damp.to_bits() != cold.l_modal_meta.last_damp_mod.to_bits();
-        (
-            cold.active_l_modal_banks.min(MAX_L_MODAL_BANKS),
-            cold.zoh.f_s_vm,
-            dirty,
-        )
-    };
-    if l_modal_dirty {
-        retune_l_modal_banks_3khz(slab, l_oct, l_damp, active_banks, f_s_vm);
-    }
 
     let active_q = slab.cold().active_transport_quads.min(TRANSPORT_MAX_QUADS);
     let (bus_lfo_phase, bus_lfo_inc, bus_lfo_skew) =
@@ -301,7 +280,7 @@ pub(crate) fn step_control_tick_3khz_inline<B: GraphBackend>(slab: &mut SonaHotS
     step_control_tick_3khz_inner(slab, false);
 }
 
-/// Executes one `3 kHz` control boundary tick (`L_modal` retune, `Transport` slew, strip hoist).
+/// Executes one `3 kHz` control boundary tick (`Transport` slew, strip hoist, `modal_poles_q8`).
 #[inline(never)]
 pub fn step_control_tick_3khz<B: GraphBackend>(slab: &mut SonaHotSlab<'_, B>) {
     step_control_tick_3khz_inner(slab, false);
