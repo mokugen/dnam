@@ -48,11 +48,11 @@ flowchart TD
 
 Singleton Block-Triangular `STAT` (`chunk_id = 0`) stores the cached `StarCenter` (`s = 0`) `uplo = 'U'` Gram and cross-correlation statistics $(\mathbf{G}_0, \mathbf{C}_0)$ determining static base readout `W_ro_head` in < 0.2 ms ([project_container_format.md §2](../containers/project_container_format.md#2-capture-capsules--compositional-sufficient-statistics)).
 
-Non-center stems retain compact fp32 `STMC` capsules paired with the 81-D `GRAS` Gauss-Newton summary chunk whose solved 81-row control targets (stage_targets, slot31_r, z_stage, z_head, g_edge, op_t_q) factor over the 3 kHz ControlBus v5 GRA basis $\boldsymbol{\psi}_s$.
+Non-center stems retain compact fp32 `STMC` capsules paired with the 81-D `GRAS` Gauss-Newton summary chunk whose solved 81-row control targets (stage_targets, slot31_r, z_stage, z_head, g_strip, op_t_q) factor over the 3 kHz ControlBus v5 GRA basis $\boldsymbol{\psi}_s$.
 
 Kronecker reassembly and `GRAS` Gauss-Newton updates optimize the unified Arena 0 `GRA` table (`D = 16, H = 16, M = 16, R = 8`, `GRA_MAX_XI = 64`, zero tier-delta split) over all 81 targets (`K_ctrl = 16` and 4-frame micro-ramp, zero CEXT chunk) in < 10 ms without touching WAV audio.
 
-Updated `GRA` routing spans slot 16 (`op_t_freeze_mix_delta` and `freeze_ortho_mix`), slot 22 (`op_t_dry_mix_mod`), slot 30 (`sense_vca_gain_delta`), and slot 31 (`readout_gain_mod_l/r`). Because all four tiers nest inside one fixed Block-Triangular `STAT` layout, editing stems updates Lite through Ultra in one pass without resizing (REQ-3.1, REQ-5.3).
+Updated `GRA` routing spans slots 10..11 (highway inter-tier and `v_T` return gains), slot 16 (`op_t_freeze_mix_delta` and `freeze_ortho_mix`), slot 22 (`op_t_refl_gain_mod`), slot 30 (`sense_vca_gain_delta`), and slot 31 (`readout_gain_mod_l/r`). Because all four tiers nest inside one fixed 30, 58, 114, and 226-column Block-Triangular `STAT` layout (<= 256), editing stems updates Lite through Ultra in one pass without resizing (REQ-3.1, REQ-5.3).
 
 #### Stationary Control-Setting Stem Records
 
@@ -78,8 +78,8 @@ Vault mutations execute through either an incremental host fast-path or a full c
 
 | Execution Path | Trigger Condition | Execution Scope & Guarantees |
 | :--- | :--- | :--- |
-| Path 1 — Incremental Fast-Path (< 10 ms `GRAS`, < 0.2 ms `STAT`) | `extracted_physics` and StarCenter (`s = 0`) remain valid across stem addition, removal, replacement, or enablement changes (including corners added from 54-D `NW-PANAMA` prescriptions) | Freezes SONA v5.0 core (`[L -> M -> D -> S] × 4 + L_4` strips, `T_dense`, `L_modal`, `T_sparse_ER`) and Block-Triangular StarCenter `STAT` (0-ULP invariance, REQ-4.2); fits unified Arena 0 `GRA` (`W_in`, SwiGLU, Padé-[1/1], 1.5-Entmax, `W_ro_head`) over all 81 targets via 81-D `GRAS`, 40 B `"TSYN"`, and `lfo_skew_fp16` in host float64 while holding static `W_ro` untouched; runs `O(P+M)` global convex-hull BIBO clamps (< 5 µs) and updates `WGHT` |
-| Path 2 — Full Re-Pool (Zero Raw Audio) | StarCenter is replaced or a new capture invalidates the upstream basis | Re-runs the constructive wire-snapped strip booster, < 5 ms ERB Vector Fitting, Zone/ERB VarPro, and end-to-end `GRA(u)` co-training over embedded `SPCM` stems or compacted 2.5 s (120,000-frame, 2.0–2.5 s contract) 4-regime `INPC` + enabled `STMC` capsules (< 20 MB, REQ-3.3) via 4,096 B `L+M` / 2,064 B `D+S` WebGPU or async WASM Worker Pool without external WAVs, emitting updated `STAT`, `GRAS`, 54-D `NW-PANAMA` prescriptions, and `WGHT` |
+| Path 1 — Incremental Fast-Path (< 10 ms `GRAS`, < 0.2 ms `STAT`) | `extracted_physics` and StarCenter (`s = 0`) remain valid across stem addition, removal, replacement, or enablement changes (including corners added from 54-D `NW-PANAMA` prescriptions) | Freezes SONA v5.0 core (`[L -> M -> D -> S] × 4 + [L_4 -> M_4 -> L_5]` 28-feature strips and unified 1× `T`) and `[30..226]` Block-Triangular StarCenter `STAT` (0-ULP invariance, REQ-4.2); fits unified Arena 0 `GRA` (`W_in`, SwiGLU, Padé-[1/1], 1.5-Entmax, `W_ro_head[8][2][28]`) over all 81 targets via 81-D `GRAS`, 40 B `"TSYN"`, and `lfo_skew_fp16` in host float64 while holding static `W_ro` untouched; runs `O(P+M)` global convex-hull BIBO clamps (< 5 µs) and updates `WGHT` |
+| Path 2 — Full Re-Pool (Zero Raw Audio) | StarCenter is replaced or a new capture invalidates the upstream basis | Re-runs progressive cached `t = 0 -> 1 -> 2 -> 3` `VM_t` strip-highway boosting, < 5 ms ERB Vector Fitting, `[30..226]` Zone/ERB VarPro, and row-partitioned `GRA(u)` co-training over embedded `SPCM` stems or compacted 2.5 s (120,000-frame, 2.0–2.5 s contract) 4-regime `INPC` + enabled `STMC` capsules (< 20 MB, REQ-3.3) via 4,096 B `L+M` / 2,064 B `D+S` WebGPU or async WASM Worker Pool without external WAVs, emitting updated `STAT`, `GRAS`, 54-D `NW-PANAMA` prescriptions, and `WGHT` |
 
 #### Cryptographic Provenance & Dependency Invalidation
 
