@@ -442,10 +442,17 @@ pub fn run_constructive_strip_booster(
     // =========================================================================
     // Stages t = 1..3: Full (+1 strip), Pro (+2 strips), Ultra (+4 strips)
     // =========================================================================
-    let mut cert_gate = FullCoresetCertGate::from_config(cfg, n)?;
-    if let Some(ref mut gate) = cert_gate {
-        gate.record_accepted(&cur_model, Tier::Lite, cfg)?;
-    }
+    let use_acoustic_tier_unlock =
+        pass1_modal_valid && lite_used_unity_g0 && acoustic_spec.is_some();
+    let mut cert_gate = if use_acoustic_tier_unlock {
+        let mut g = FullCoresetCertGate::from_config(cfg, n)?;
+        if let Some(ref mut gate) = g {
+            gate.record_accepted(&cur_model, Tier::Lite, cfg)?;
+        }
+        g
+    } else {
+        None
+    };
     let mut summaries = Vec::with_capacity(4);
     summaries.push(sum_lite);
 
@@ -568,7 +575,9 @@ pub fn run_constructive_strip_booster(
         }
 
         enforce_lower_tier_lock(&mut next_model, &cur_model, tier);
-        if let Some(ref mut gate) = cert_gate {
+        if tier != Tier::Ultra
+            && let Some(ref mut gate) = cert_gate
+        {
             gate.record_accepted(&next_model, tier, cfg)?;
         }
         cur_model = next_model;
