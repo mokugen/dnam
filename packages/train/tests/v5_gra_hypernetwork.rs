@@ -162,6 +162,7 @@ fn test_three_knob_fmv_tone_stack_and_drive_l3_holdout_bibo_and_vm_parity() {
         weight_decay: 1.0e-5,
         optimize_strip_ctrl_weights: true,
         use_audio_only_divergence_weights: true,
+        row_mask: None,
         parallel: ParallelRunnerConfig::with_threads(2),
     };
     let res = train_gra_hypernetwork_end_to_end(&mut trained_model, &train_stems, &train_cfg)
@@ -446,6 +447,7 @@ fn test_sixteen_knob_active_rank_and_lite_stripped_arena0_req_5_6() {
         weight_decay: 1.0e-5,
         optimize_strip_ctrl_weights: true,
         use_audio_only_divergence_weights: true,
+        row_mask: None,
         parallel: ParallelRunnerConfig::with_threads(2),
     };
     let res = train_gra_hypernetwork_end_to_end(&mut trained_model, &stems, &train_cfg)
@@ -647,6 +649,7 @@ fn test_mode_a_sweep_3khz_dynamic_trajectory_and_0ulp_multicore_parity() {
         weight_decay: 1.0e-5,
         optimize_strip_ctrl_weights: true,
         use_audio_only_divergence_weights: true,
+        row_mask: None,
         parallel: ParallelRunnerConfig::with_threads(1),
     };
     let res_1w = train_gra_hypernetwork_end_to_end(&mut m1, &stems, &cfg_1w)

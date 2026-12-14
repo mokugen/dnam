@@ -7,6 +7,7 @@ pub mod anchor;
 pub mod ctrl_latch;
 pub mod forward_bwd;
 mod packing;
+pub mod row_mask;
 pub mod trainer;
 pub mod trajectory;
 pub mod vault_gras;
@@ -39,6 +40,7 @@ pub use forward_bwd::{
     eval_gra_dynamic_reverse_f64, eval_gra_static_forward_f64, eval_gra_static_reverse_f64,
     fill_xi_from_controls_f64,
 };
+pub use row_mask::{GraRowPartitionMask, preserve_full_rank_strip0_latent_basis};
 pub use trainer::{GraTrainConfig, GraTrainResult, train_gra_hypernetwork_end_to_end};
 pub use trajectory::{
     Gra3kTrajectoryOutput, GraStationaryOutput, eval_v5_gra_3khz_trajectory_forward,

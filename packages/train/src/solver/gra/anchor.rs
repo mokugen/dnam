@@ -32,6 +32,7 @@ use super::packing::{
     scale_add_strip_ctrl_grads, scale_add_strip_grads, unpack_gra_static_params,
     unpack_strip_ctrl_params, unpack_strip0_core_params,
 };
+use super::row_mask::{GraRowPartitionMask, preserve_full_rank_strip0_latent_basis};
 use super::trajectory::{
     eval_v5_gra_3khz_trajectory_uatt_and_grads, eval_v5_gra_stationary_uatt_and_grads,
 };
@@ -688,10 +689,15 @@ pub fn run_anchor_co_training(
         pack_gra_static_params(&gra, &mut theta);
     }
 
+    let lite_row_mask = GraRowPartitionMask::for_tier(Tier::Lite);
     let mut final_model = best_model;
+    preserve_full_rank_strip0_latent_basis(&mut final_model.strips[0]);
     let mut final_gra = best_gra;
+    lite_row_mask.restore_frozen_params(&mut final_gra, &GraParamsF64::zeros(xi_dim));
     let bibo_report = final_gra.project_bibo_in_place(&bounds, Some(&final_model.controls));
-    let wire = final_gra.to_wire()?;
+    let mut wire = final_gra.to_wire()?;
+    let wire_snap = wire;
+    lite_row_mask.restore_frozen_wire(&mut wire, &wire_snap);
     *final_model.control_bus = wire;
     for t in [Tier::Full, Tier::Pro, Tier::Ultra] {
         zero_init_additive_tier(&mut final_model, t);

@@ -30,6 +30,7 @@ use super::packing::{
     scale_add_gra_grads, scale_add_strip_ctrl_grads, unpack_gra_static_params,
     unpack_strip_ctrl_params,
 };
+use super::row_mask::{GraRowPartitionMask, preserve_full_rank_strip0_latent_basis};
 use super::trajectory::{
     eval_v5_gra_3khz_trajectory_forward, eval_v5_gra_3khz_trajectory_uatt_and_grads,
     eval_v5_gra_stationary_uatt_and_grads,
@@ -59,6 +60,10 @@ pub struct GraTrainConfig {
     pub use_audio_only_divergence_weights: bool,
     /// Deterministic multi-core parallel runner configuration (`0-ULP` `1`-vs-`N`-thread).
     pub parallel: ParallelRunnerConfig,
+    /// Optional tier-partitioned `81`-row `ControlBusV5Wire` mask (`t = 0` full-rank `z_stage` /
+    /// `z_head` preservation + upper-row zero-lock; `t >= 1` frozen trunk/lower rows + tier-exclusive
+    /// `g_strip` & `op_t_q[4t..4t+4]` fitting).
+    pub row_mask: Option<GraRowPartitionMask>,
 }
 
 impl Default for GraTrainConfig {
@@ -74,6 +79,7 @@ impl Default for GraTrainConfig {
             optimize_strip_ctrl_weights: true,
             use_audio_only_divergence_weights: true,
             parallel: ParallelRunnerConfig::default(),
+            row_mask: None,
         }
     }
 }
@@ -117,13 +123,21 @@ pub fn train_gra_hypernetwork_end_to_end(
         });
     }
     let active_strips = SonaV5ModelF64::tier_strip_count(cfg.tier);
+    let strip_opt_range = cfg.row_mask.map_or(0..active_strips, |m| {
+        m.strip_ctrl_range().start.min(active_strips)..m.strip_ctrl_range().end.min(active_strips)
+    });
     if cfg.optimize_strip_ctrl_weights {
-        for s in 0..active_strips {
+        for s in strip_opt_range.clone() {
             seed_strip_ctrl_modulation_basis(&mut model.strips[s]);
+        }
+        if strip_opt_range.contains(&0) {
+            preserve_full_rank_strip0_latent_basis(&mut model.strips[0]);
         }
     }
 
     let (_, xi_dim) = fill_xi_from_controls_f64(&model.controls, &[]);
+    let frozen_wire_opt =
+        ((model.control_bus.flags & CTRL_BUS_V5_FLAG_ACTIVE) != 0).then_some(*model.control_bus);
     let mut gra = if (model.control_bus.flags & CTRL_BUS_V5_FLAG_ACTIVE) != 0 {
         let mut g = GraParamsF64::from_wire(&model.control_bus)?;
         g.xi_dim = xi_dim;
@@ -134,6 +148,11 @@ pub fn train_gra_hypernetwork_end_to_end(
     };
     gra.has_rat_direct = true;
     gra.enforce_anchor_invariant();
+    let frozen_base_gra = gra.clone();
+    let frozen_base_strips: Vec<_> = (0..active_strips).map(|s| model.strips[s]).collect();
+    if let Some(ref mask) = cfg.row_mask {
+        mask.restore_frozen_params(&mut gra, &frozen_base_gra);
+    }
 
     let star_ref = stems.iter().find(|s| s.is_star_center);
     let active_indices: Vec<usize> = stems
@@ -223,7 +242,11 @@ pub fn train_gra_hypernetwork_end_to_end(
             s.is_sweep && s.target_l.len() >= 16_384
         });
         let total_steps = cfg.steps.max(1);
-        let lite_phase_end = if has_long_sweep && cfg.tier != Tier::Lite && total_steps >= 12 {
+        let lite_phase_end = if has_long_sweep
+            && cfg.tier != Tier::Lite
+            && total_steps >= 12
+            && cfg.row_mask.is_none_or(|m| !m.freeze_shared_trunk)
+        {
             ((total_steps * 2) / 3).clamp(2, total_steps.saturating_sub(4))
         } else {
             1
@@ -360,6 +383,14 @@ pub fn train_gra_hypernetwork_end_to_end(
                 break;
             }
 
+            if let Some(ref mask) = cfg.row_mask {
+                mask.mask_gra_grads(&mut agg_gra);
+                for s in 0..active_strips {
+                    if !strip_opt_range.contains(&s) {
+                        agg_ctrl[s] = StripCtrlGradsF64::zero();
+                    }
+                }
+            }
             grad_buf.clear();
             pack_gra_static_grads(&agg_gra, gra.xi_dim, gra.has_rat_direct, &mut grad_buf);
             if cfg.optimize_strip_ctrl_weights {
@@ -379,8 +410,22 @@ pub fn train_gra_hypernetwork_end_to_end(
                 for s in 0..active_strips {
                     unpack_strip_ctrl_params(&mut model.strips[s], &theta, &mut cursor);
                 }
+                if strip_opt_range.contains(&0) && cfg.row_mask.is_some() {
+                    preserve_full_rank_strip0_latent_basis(&mut model.strips[0]);
+                }
+            }
+            if let Some(ref mask) = cfg.row_mask {
+                mask.restore_frozen_params(&mut gra, &frozen_base_gra);
+                for (s, &frozen_st) in frozen_base_strips.iter().enumerate() {
+                    if !strip_opt_range.contains(&s) {
+                        model.strips[s] = frozen_st;
+                    }
+                }
             }
             let _ = gra.project_bibo_in_place(&bounds, Some(&model.controls));
+            if let Some(ref mask) = cfg.row_mask {
+                mask.restore_frozen_params(&mut gra, &frozen_base_gra);
+            }
 
             theta.clear();
             pack_gra_static_params(&gra, &mut theta);
@@ -397,11 +442,35 @@ pub fn train_gra_hypernetwork_end_to_end(
     // Restore best checkpoint, project onto O(P+M) BIBO bounds, encode & post-fp16 verify wire.
     gra = best_gra;
     for s in 0..active_strips {
-        model.strips[s] = best_strips[s];
+        model.strips[s] = if strip_opt_range.contains(&s) {
+            best_strips[s]
+        } else {
+            frozen_base_strips[s]
+        };
+    }
+    if cfg.optimize_strip_ctrl_weights && strip_opt_range.contains(&0) && cfg.row_mask.is_some() {
+        preserve_full_rank_strip0_latent_basis(&mut model.strips[0]);
+    }
+    if let Some(ref mask) = cfg.row_mask {
+        mask.restore_frozen_params(&mut gra, &frozen_base_gra);
     }
     let _ = gra.project_bibo_in_place(&bounds, Some(&model.controls));
+    if let Some(ref mask) = cfg.row_mask {
+        mask.restore_frozen_params(&mut gra, &frozen_base_gra);
+    }
     let mut wire = gra.to_wire()?;
-    let bibo_report = project_control_bus_v5_wire_bibo(&mut wire, &bounds, Some(&model.controls))?;
+    let mut bibo_report =
+        project_control_bus_v5_wire_bibo(&mut wire, &bounds, Some(&model.controls))?;
+    if let Some(ref mask) = cfg.row_mask {
+        let base_w = frozen_wire_opt.unwrap_or(wire);
+        mask.restore_frozen_wire(&mut wire, &base_w);
+        bibo_report = project_control_bus_v5_wire_bibo(&mut wire, &bounds, Some(&model.controls))?;
+        if mask.freeze_shared_trunk
+            && let Some(ref fw) = frozen_wire_opt
+        {
+            mask.restore_frozen_wire(&mut wire, fw);
+        }
+    }
     gra = GraParamsF64::from_wire(&wire)?;
     *model.control_bus = wire;
 

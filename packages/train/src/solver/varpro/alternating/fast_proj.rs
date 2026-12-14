@@ -8,7 +8,10 @@ use dnam_vm::bin::{DNBN_FLAG_SINGLE_INPUT, DNBN_FLAG_STEREO_OUT};
 
 use crate::error::TrainError;
 use crate::linalg::cholesky::solve_uplo_u_cholesky;
-use crate::solver::eval::{SonaV5EvalConfig, eval_v5_model_forward};
+use crate::solver::eval::{
+    LowerTierStripCache, SonaV5EvalConfig, eval_v5_model_forward_cached,
+    extract_v5_basis_matrix_1x_cached,
+};
 use crate::solver::model::{SonaV5ModelF64, StereoTrainingPairs};
 use crate::solver::pooled::op_t_quad::is_op_t_quad_active;
 use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
@@ -132,8 +135,32 @@ impl PreweightedVarProContext {
         dry_r: &[f64],
         eval_cfg: &SonaV5EvalConfig,
     ) -> Result<ProjectedVarProEval, TrainError> {
+        self.project_readout_exact_cholesky_cached(model, dry_l, dry_r, eval_cfg, None)
+    }
+
+    /// Projects unlocked `[W_ro,t, G_di]` analytically onto the exact `uplo='U'` Cholesky normal
+    /// equations using an optional [`LowerTierStripCache`] (`0-ULP` bit-identical to
+    /// [`Self::project_readout_exact_cholesky`]).
+    pub fn project_readout_exact_cholesky_cached(
+        &self,
+        model: &mut SonaV5ModelF64,
+        dry_l: &[f64],
+        dry_r: &[f64],
+        eval_cfg: &SonaV5EvalConfig,
+        lower_cache: Option<&LowerTierStripCache>,
+    ) -> Result<ProjectedVarProEval, TrainError> {
         let n = self.num_frames.min(dry_l.len()).min(dry_r.len());
-        let phi = extract_v5_basis_matrix_1x(model, &dry_l[..n], &dry_r[..n], eval_cfg)?;
+        let phi = if let Some(cache) = lower_cache {
+            extract_v5_basis_matrix_1x_cached(
+                model,
+                &dry_l[..n],
+                &dry_r[..n],
+                eval_cfg,
+                Some(cache),
+            )?
+        } else {
+            extract_v5_basis_matrix_1x(model, &dry_l[..n], &dry_r[..n], eval_cfg)?
+        };
         let psi = filter_basis_by_t_reflections(&phi, model, eval_cfg);
         let psi_w =
             weight_basis_columns(&psi, &self.sqrt_zone, &self.erb_filter, self.warmup_frames);
@@ -149,6 +176,7 @@ impl PreweightedVarProContext {
             eval_cfg,
             &psi_w,
             (&cur_wl, &cur_wr),
+            lower_cache,
         )?;
 
         let single_input = (model.header_flags & DNBN_FLAG_SINGLE_INPUT) != 0;
@@ -167,7 +195,13 @@ impl PreweightedVarProContext {
         apply_unclamped_readout_weights(model, eval_cfg.tier, &w_l, &w_r, start_col);
 
         let (out_l, out_r) = if nl_post || slot31_non_unit(eval_cfg) {
-            let fwd = eval_v5_model_forward(model, &dry_l[..n], &dry_r[..n], eval_cfg)?;
+            let fwd = eval_v5_model_forward_cached(
+                model,
+                &dry_l[..n],
+                &dry_r[..n],
+                eval_cfg,
+                lower_cache,
+            )?;
             (fwd.out_l, fwd.out_r)
         } else {
             let (mut ol, mut or) = psi.contract_weights(&w_l, &w_r);
@@ -198,6 +232,7 @@ impl PreweightedVarProContext {
         eval_cfg: &SonaV5EvalConfig,
         psi_w: &SonaV5BasisMatrix,
         cur_w_lr: (&[f64], &[f64]),
+        lower_cache: Option<&LowerTierStripCache>,
     ) -> Result<(Vec<f64>, Vec<f64>), TrainError> {
         let (dry_l, dry_r) = dry_lr;
         let (cur_wl, cur_wr) = cur_w_lr;
@@ -217,7 +252,8 @@ impl PreweightedVarProContext {
                 &vec![0.0; dim],
                 start_col,
             );
-            let fwd_base = eval_v5_model_forward(&zero_m, dry_l, dry_r, eval_cfg)?;
+            let fwd_base =
+                eval_v5_model_forward_cached(&zero_m, dry_l, dry_r, eval_cfg, lower_cache)?;
             let mut bw_l = vec![0.0_f64; n];
             let mut bw_r = vec![0.0_f64; n];
             self.erb_filter

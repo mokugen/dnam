@@ -11,7 +11,7 @@ use dnam_vm::Tier;
 use crate::error::TrainError;
 use crate::perceptual::uatt::{UattEvaluator, UattTierSummary, is_uatt_pair_monotone};
 use crate::runner::parallel::{ParallelRunnerConfig, deterministic_map_ordered};
-use crate::solver::eval::{SonaV5EvalConfig, eval_v5_model_forward};
+use crate::solver::eval::{LowerTierStripCache, SonaV5EvalConfig, eval_v5_model_forward_cached};
 use crate::solver::model::{SonaV5ModelF64, StereoTrainingPairs, StripDStageF64};
 use crate::solver::varpro::{PreweightedVarProContext, VarProConfig, tier_basis_dim};
 
@@ -29,6 +29,7 @@ use reduced_opt::{refresh_closed_form_readouts, run_reduced_manifold_candidate_o
 #[derive(Clone, Copy)]
 pub(super) struct TierCandidateCtx<'a> {
     pub locked_base: &'a SonaV5ModelF64,
+    pub lower_cache: Option<&'a LowerTierStripCache>,
     pub dry_guide: &'a [f64],
     pub dry_l: &'a [f64],
     pub dry_r: &'a [f64],
@@ -154,7 +155,8 @@ pub(super) fn optimize_single_tier_candidate(
 
     let mut candidates = Vec::with_capacity(raw_models.len());
     for m in raw_models {
-        let fwd = eval_v5_model_forward(&m, ctx.dry_l, ctx.dry_r, &ctx.eval_cfg)?;
+        let fwd =
+            eval_v5_model_forward_cached(&m, ctx.dry_l, ctx.dry_r, &ctx.eval_cfg, ctx.lower_cache)?;
         let s_live = uatt_eval.evaluate(tier, &fwd.out_l, &fwd.out_r, false)?;
         let s_m4 = eval_master4x_aligned_uatt(
             &m,
@@ -220,7 +222,13 @@ pub(super) fn optimize_single_tier_candidate(
             }
             enforce_lower_tier_lock(&mut damped, ctx.locked_base, tier);
             snap_tier_to_exact_wire(&mut damped, tier)?;
-            let fd = eval_v5_model_forward(&damped, ctx.dry_l, ctx.dry_r, &ctx.eval_cfg)?;
+            let fd = eval_v5_model_forward_cached(
+                &damped,
+                ctx.dry_l,
+                ctx.dry_r,
+                &ctx.eval_cfg,
+                ctx.lower_cache,
+            )?;
             let sd = uatt_eval.evaluate(tier, &fd.out_l, &fd.out_r, false)?;
             if is_uatt_pair_monotone(prev, &sd) {
                 return Ok((damped, sd));
@@ -265,7 +273,13 @@ pub(super) fn run_incremental_tier_stage(
     let mut zero_fallback = locked_base.clone();
     zero_init_additive_tier(&mut zero_fallback, tier);
     snap_tier_to_exact_wire(&mut zero_fallback, tier)?;
-    let fwd_zero = eval_v5_model_forward(&zero_fallback, ctx.dry_l, ctx.dry_r, &ctx.eval_cfg)?;
+    let fwd_zero = eval_v5_model_forward_cached(
+        &zero_fallback,
+        ctx.dry_l,
+        ctx.dry_r,
+        &ctx.eval_cfg,
+        ctx.lower_cache,
+    )?;
     let sum_zero = uatt_eval.evaluate(tier, &fwd_zero.out_l, &fwd_zero.out_r, false)?;
     let m4_zero = eval_master4x_aligned_uatt(
         &zero_fallback,
@@ -395,7 +409,7 @@ mod tests {
         UattLossConfig, UattLossEvaluator, UattLossWeights, build_dry_guide_signal,
     };
     use crate::solver::booster::params::{pack_tier_grads, pack_tier_params, unpack_tier_params};
-    use crate::solver::eval::eval_v5_model_chunked_bptt;
+    use crate::solver::eval::{eval_v5_model_chunked_bptt, eval_v5_model_forward};
 
     use super::*;
 

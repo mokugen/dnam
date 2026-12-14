@@ -26,14 +26,15 @@ pub use booster::{
 };
 pub use eval::{
     CORE_PDC_BYPASS_1X, CORE_PDC_LIVE_2X, D0FrontGradsF64, D0FrontParamsF64, D0FrontStateF64,
-    Hb31DownStateF64, Hb31UpStateF64, PooledPGradsF64, PooledPParamsF64, PooledPStateF64,
-    SONA_V5_CHUNK_BPTT_FRAMES, SONA_V5_CHUNK_BPTT_FRAMES_WASM, Sharp3StateF64, SonaV5BpttOutput,
-    SonaV5EvalConfig, SonaV5EvalGrads, SonaV5EvalState, SonaV5ForwardOutput,
+    Hb31DownStateF64, Hb31UpStateF64, LowerTierStripCache, PooledPGradsF64, PooledPParamsF64,
+    PooledPStateF64, SONA_V5_CHUNK_BPTT_FRAMES, SONA_V5_CHUNK_BPTT_FRAMES_WASM, Sharp3StateF64,
+    SonaV5BpttOutput, SonaV5EvalConfig, SonaV5EvalGrads, SonaV5EvalState, SonaV5ForwardOutput,
     SonaV5ParallelStemResult, SonaV5StripGradsF64, SparseErTapGradsF64, StereoAdjointStem,
     StripFwdStepOutF64, StripHighwayInF64, StripRevStepOutF64, StripStateF64, StripStepTapeF64,
     TReflStateF64, TransportReflectionTapGradsF64, eval_v5_model_chunked_bptt,
-    eval_v5_model_forward, eval_v5_model_forward_and_bptt, eval_v5_model_uatt_trajectory,
-    eval_v5_stems_parallel_0ulp, step_strip_forward_f64, step_strip_reverse_f64,
+    eval_v5_model_chunked_bptt_cached, eval_v5_model_forward, eval_v5_model_forward_and_bptt,
+    eval_v5_model_forward_cached, eval_v5_model_uatt_trajectory, eval_v5_stems_parallel_0ulp,
+    extract_v5_basis_matrix_1x_cached, step_strip_forward_f64, step_strip_reverse_f64,
 };
 
 pub use gra::{
@@ -42,17 +43,17 @@ pub use gra::{
     GRAS_HEADER_BYTES, GRAS_HESS_UPLO_BYTES, GRAS_KNOWN_FLAGS_MASK, GRAS_PAD64_BYTES,
     GRAS_UPLO_U_81_LEN, GRAS_VEC81_F64_BYTES, GRAS_WIRE_BYTES, GRAS_WIRE_VERSION, GRAS_XI_BYTES,
     Gra3kTrajectoryOutput, GraControlStem, GraDynGateParamsF64, GraDynamicTapeF64, GraGradsF64,
-    GraParamsF64, GraParamsStorageF64, GraStaticTapeF64, GraStationaryOutput, GraTrainConfig,
-    GraTrainResult, GrasResolveConfig, GrasResolveResult, GrasVaultSummaryWire,
+    GraParamsF64, GraParamsStorageF64, GraRowPartitionMask, GraStaticTapeF64, GraStationaryOutput,
+    GraTrainConfig, GraTrainResult, GrasResolveConfig, GrasResolveResult, GrasVaultSummaryWire,
     STEM_DIV_WEIGHT_BASE, STEM_DIV_WEIGHT_KAPPA, StripCtrlGradsF64, apply_gra_81_ctrl_latch_into,
     build_3khz_microchunk_schedule_81, build_panama_rows_from_gra_81,
     capture_gras_vault_summary_for_stem, compute_audio_only_stem_uatt_weights,
     decode_sweep_knots_to_3khz_ticks, eval_gra_dynamic_forward_f64, eval_gra_dynamic_reverse_f64,
     eval_gra_static_forward_f64, eval_gra_static_reverse_f64, eval_v5_gra_3khz_trajectory_forward,
     eval_v5_gra_3khz_trajectory_uatt_and_grads, eval_v5_gra_stationary_uatt_and_grads,
-    fill_xi_from_controls_f64, pullback_gra_81_ctrl_latch, resolve_gra_from_vault_gras_zero_wav,
-    run_anchor_co_training, seed_strip_ctrl_modulation_basis, select_max_divergence_anchor_stems,
-    train_gra_hypernetwork_end_to_end,
+    fill_xi_from_controls_f64, preserve_full_rank_strip0_latent_basis, pullback_gra_81_ctrl_latch,
+    resolve_gra_from_vault_gras_zero_wav, run_anchor_co_training, seed_strip_ctrl_modulation_basis,
+    select_max_divergence_anchor_stems, train_gra_hypernetwork_end_to_end,
 };
 pub use model::{
     DEFAULT_LOG2_FC_1KHZ, MAX_LOG2_FC_HZ, MIN_LOG2_FC_HZ, NUM_SPARSE_ER_TAPS_ULTRA,

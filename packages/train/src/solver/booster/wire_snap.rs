@@ -94,6 +94,8 @@ pub fn zero_init_additive_tier(model: &mut SonaV5ModelF64, tier: Tier) {
         return;
     }
     for s in tier_new_strip_range(tier) {
+        model.strips[s].w_vt_mid = [0.0; 4];
+        model.strips[s].w_vt_side = [0.0; 4];
         model.strips[s].w_ro_lr = [[0.0; SONA_V5_FEATURES_PER_STRIP]; 2];
     }
     for r in tier_new_t_refl_range(tier) {

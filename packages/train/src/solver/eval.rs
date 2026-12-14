@@ -9,6 +9,7 @@
 pub mod chunked;
 pub mod d0_front_bptt;
 pub mod hb31;
+pub mod lower_cache;
 pub mod pooled_p_bptt;
 pub mod strip_bptt;
 pub mod t_refl_bptt;
@@ -30,6 +31,10 @@ pub use chunked::{
 pub use d0_front_bptt::{D0FrontGradsF64, D0FrontParamsF64, D0FrontStateF64};
 pub use hb31::{
     CORE_PDC_BYPASS_1X, CORE_PDC_LIVE_2X, Hb31DownStateF64, Hb31UpStateF64, Sharp3StateF64,
+};
+pub use lower_cache::{
+    LowerTierStripCache, eval_v5_model_chunked_bptt_cached, eval_v5_model_forward_cached,
+    extract_v5_basis_matrix_1x_cached,
 };
 pub use pooled_p_bptt::{PooledPGradsF64, PooledPParamsF64, PooledPStateF64};
 pub use strip_bptt::{

@@ -11,11 +11,13 @@
 
 use crate::error::TrainError;
 use crate::perceptual::loss::{UattLossConfig, UattLossEvaluator, UattLossWeights};
-use crate::solver::eval::{eval_v5_model_chunked_bptt, eval_v5_model_forward};
+use crate::solver::eval::{
+    eval_v5_model_chunked_bptt_cached, eval_v5_model_forward_cached,
+    extract_v5_basis_matrix_1x_cached,
+};
 use crate::solver::model::{SonaV5ModelF64, StereoTrainingPairs};
 use crate::solver::varpro::{
-    PreweightedVarProContext, ProjectedVarProEval, VarProConfig, extract_v5_basis_matrix_1x,
-    solve_alternating_monic_varpro,
+    PreweightedVarProContext, ProjectedVarProEval, VarProConfig, solve_alternating_monic_varpro,
 };
 
 use super::super::params::{
@@ -263,7 +265,13 @@ pub(super) fn refresh_closed_form_readouts(
     vp_cfg: &VarProConfig,
 ) -> Result<(), TrainError> {
     let tier = ctx.eval_cfg.tier;
-    let phi = extract_v5_basis_matrix_1x(cand, ctx.dry_l, ctx.dry_r, &ctx.eval_cfg)?;
+    let phi = extract_v5_basis_matrix_1x_cached(
+        cand,
+        ctx.dry_l,
+        ctx.dry_r,
+        &ctx.eval_cfg,
+        ctx.lower_cache,
+    )?;
     let _ = solve_alternating_monic_varpro(
         cand,
         &phi,
@@ -306,8 +314,13 @@ fn eval_vp_trial(
     let mut m_tmp = template.clone();
     unpack_tier_params(&mut m_tmp, mask, x_vec);
     enforce_lower_tier_lock(&mut m_tmp, ctx.locked_base, ctx.eval_cfg.tier);
-    let proj =
-        vp_ctx.project_readout_exact_cholesky(&mut m_tmp, ctx.dry_l, ctx.dry_r, &ctx.eval_cfg)?;
+    let proj = vp_ctx.project_readout_exact_cholesky_cached(
+        &mut m_tmp,
+        ctx.dry_l,
+        ctx.dry_r,
+        &ctx.eval_cfg,
+        ctx.lower_cache,
+    )?;
     Ok((m_tmp, proj))
 }
 
@@ -321,7 +334,15 @@ fn eval_vp_grad(
     gr: &mut [f64],
 ) -> Result<Vec<f64>, TrainError> {
     vp_ctx.compute_vp_output_adjoints(&proj.out_l, &proj.out_r, gl, gr);
-    let bptt = eval_v5_model_chunked_bptt(m_tmp, ctx.dry_l, ctx.dry_r, gl, gr, &ctx.eval_cfg)?;
+    let bptt = eval_v5_model_chunked_bptt_cached(
+        m_tmp,
+        ctx.dry_l,
+        ctx.dry_r,
+        gl,
+        gr,
+        &ctx.eval_cfg,
+        ctx.lower_cache,
+    )?;
     Ok(pack_tier_grads(m_tmp, &bptt.grads, mask))
 }
 
@@ -343,7 +364,13 @@ fn eval_uatt_fwd(
     } else {
         m_tmp.clone()
     };
-    let fwd = eval_v5_model_forward(&eval_m, ctx.dry_l, ctx.dry_r, &ctx.eval_cfg)?;
+    let fwd = eval_v5_model_forward_cached(
+        &eval_m,
+        ctx.dry_l,
+        ctx.dry_r,
+        &ctx.eval_cfg,
+        ctx.lower_cache,
+    )?;
     Ok((m_tmp, fwd.out_l, fwd.out_r))
 }
 
@@ -359,7 +386,15 @@ fn eval_uatt_grad(
     let (out_l, out_r) = out_lr;
     let (gl, gr) = g_lr;
     let bd = loss_ev.eval_and_adjoint(out_l, out_r, w_cur, Some(gl), Some(gr))?;
-    let bptt = eval_v5_model_chunked_bptt(m_tmp, ctx.dry_l, ctx.dry_r, gl, gr, &ctx.eval_cfg)?;
+    let bptt = eval_v5_model_chunked_bptt_cached(
+        m_tmp,
+        ctx.dry_l,
+        ctx.dry_r,
+        gl,
+        gr,
+        &ctx.eval_cfg,
+        ctx.lower_cache,
+    )?;
     let grad = pack_tier_grads(m_tmp, &bptt.grads, mask);
     Ok((bd.total, grad))
 }
@@ -391,7 +426,7 @@ mod tests {
 
     use crate::perceptual::loss::build_dry_guide_signal;
     use crate::solver::booster::seeding::seed_broadband_modulatable_strip;
-    use crate::solver::eval::SonaV5EvalConfig;
+    use crate::solver::eval::{SonaV5EvalConfig, eval_v5_model_forward};
     use crate::solver::model::SparseErTapF64;
 
     use super::*;
@@ -443,6 +478,7 @@ mod tests {
         seed_broadband_modulatable_strip(&mut cand.strips[0], sr);
         let ctx = TierCandidateCtx {
             locked_base: &base,
+            lower_cache: None,
             dry_guide: &dry_guide,
             dry_l: &dry,
             dry_r: &dry,

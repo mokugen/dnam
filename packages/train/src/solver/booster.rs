@@ -23,7 +23,8 @@ use crate::perceptual::uatt::{UattEvaluator, UattTierSummary, check_uatt_adjacen
 use crate::runner::TrainRunner;
 use crate::runner::parallel::{ParallelRunnerConfig, deterministic_map_ordered};
 use crate::solver::eval::{
-    CORE_PDC_BYPASS_1X, CORE_PDC_LIVE_2X, SonaV5EvalConfig, eval_v5_model_forward,
+    CORE_PDC_BYPASS_1X, CORE_PDC_LIVE_2X, LowerTierStripCache, SonaV5EvalConfig,
+    eval_v5_model_forward, eval_v5_model_forward_cached,
 };
 use crate::solver::model::{
     NUM_SPARSE_ER_TAPS_ULTRA, SonaV5ModelF64, SparseErTapF64, StereoTrainingPairs,
@@ -334,6 +335,7 @@ pub fn run_constructive_strip_booster(
         let lite_peaks = find_top_erb_residual_peaks(tl, tr, cfg.sample_rate_hz, cfg.warmup_frames);
         let lite_ctx = TierCandidateCtx {
             locked_base: &model,
+            lower_cache: None,
             dry_guide: &dry_guide,
             dry_l: dl,
             dry_r: dr,
@@ -476,8 +478,14 @@ pub fn run_constructive_strip_booster(
             oversample_factor: cfg.oversample_factor,
             ..SonaV5EvalConfig::default()
         };
+        let lower_cache = if pass1_is_pure_lti {
+            None
+        } else {
+            LowerTierStripCache::build(&cur_model, dl, dr, &eval_tier_cfg)?
+        };
         let tier_ctx = TierCandidateCtx {
             locked_base: &cur_model,
+            lower_cache: lower_cache.as_ref(),
             dry_guide: &dry_guide,
             dry_l: dl,
             dry_r: dr,
@@ -514,7 +522,8 @@ pub fn run_constructive_strip_booster(
             let mut z = cur_model.clone();
             zero_init_additive_tier(&mut z, tier);
             snap_tier_to_exact_wire(&mut z, tier)?;
-            let fwd_z = eval_v5_model_forward(&z, dl, dr, &eval_tier_cfg)?;
+            let fwd_z =
+                eval_v5_model_forward_cached(&z, dl, dr, &eval_tier_cfg, lower_cache.as_ref())?;
             let sum_z = uatt_eval.evaluate(tier, &fwd_z.out_l, &fwd_z.out_r, false)?;
             (z, sum_z)
         } else {
