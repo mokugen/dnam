@@ -123,8 +123,9 @@ pub fn zero_init_additive_tier(model: &mut SonaV5ModelF64, tier: Tier) {
 /// (`fp16` RNE on wire-`fp16` fields, `f32` on wire-`f32` fields) via canonical encode/decode,
 /// leaving lower-tier arenas (`Arena 0..t-1`) strictly untouched (`0` mutated bytes).
 pub fn snap_tier_to_exact_wire(model: &mut SonaV5ModelF64, tier: Tier) -> Result<(), TrainError> {
-    model.clamp_stability_bounds();
-    let bin = encode_v5_model_to_dnam_bin(model, Tier::Ultra)?;
+    let mut tmp = model.clone();
+    tmp.clamp_stability_bounds();
+    let bin = encode_v5_model_to_dnam_bin(&tmp, Tier::Ultra)?;
     let snapped = decode_dnam_bin_to_v5_model(&bin)?;
 
     for s in tier_new_strip_range(tier) {
@@ -193,6 +194,12 @@ mod tests {
         let mut model = SonaV5ModelF64::new(sr);
         model.oversample_factor = 1;
         model.strips[0].w_in_mid = [0.7, 0.5, 0.3, 0.2];
+        model.strips[0].stages_m[0].cols = [
+            [0.80, 0.60, 0.0, 0.0],
+            [-0.60, 0.80, 0.0, 0.0],
+            [0.0, 0.0, 0.96, 0.28],
+            [0.0, 0.0, -0.28, 0.96],
+        ];
         model.strips[0].stages_s[0].drive = [1.5; 4];
         model.strips[0].w_ro_lr[0][12] = 0.6;
         model.strips[0].w_ro_lr[1][12] = 0.55;
@@ -217,6 +224,7 @@ mod tests {
         model.strips[1].w_in_mid = [0.8, -0.5, 0.4, 0.3];
         model.strips[1].stages_s[0].drive = [2.5; 4];
         zero_init_additive_tier(&mut model, Tier::Full);
+        snap_tier_to_exact_wire(&mut model, Tier::Full).unwrap();
         let cfg_full = SonaV5EvalConfig {
             tier: Tier::Full,
             ..cfg_lite

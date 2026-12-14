@@ -3,38 +3,35 @@
 //! UATT evaluation helpers for the Constructive Strip Booster (`ADR-0030`,
 //! `ref[train.pipeline.joint-qat-monotone-and-stat]`).
 
+mod dual_mode;
 mod stagger_d;
 
 use core::f64::consts::{PI, TAU};
 
+pub(super) use dual_mode::{
+    dual_mode_score, eval_master4x_aligned_uatt, solve_dual_mode_varpro_readout,
+    solve_master4x_varpro_readout,
+};
 pub use stagger_d::{
     SEEDED_M_INTERIOR_DIAG, STAGGERED_D_DEFAULT_KNEE, STAGGERED_D_DEFAULT_L_SCALE,
     STAGGERED_D_DEFAULT_THETA_LIN, STAGGERED_D_TAU_INV_HZ, STAGGERED_D_TAU_SECONDS,
     seed_staggered_dynamic_stage, seed_strip_staggered_m_and_d,
 };
 
-use dnam_kernels::{OS_RATE_THRESH_192K_352K8_HZ, SONA_V5_MASTER_4X_PDC};
-use dnam_vm::bin::{DNBN_FLAG_SINGLE_INPUT, DNBN_FLAG_STEREO_OUT, DnamBinView};
-use dnam_vm::{SonaVm, Tier};
+use dnam_kernels::OS_RATE_THRESH_192K_352K8_HZ;
+use dnam_vm::Tier;
+use dnam_vm::bin::{DNBN_FLAG_SINGLE_INPUT, DNBN_FLAG_STEREO_OUT};
 
 use crate::error::TrainError;
 use crate::losses::fft::Radix2FftPlan;
-use crate::math::DefaultMathBackend;
 use crate::perceptual::erblet::{N_ERB_BANDS, erb_to_hz};
-use crate::perceptual::uatt::{UattEvaluator, UattTierSummary};
 use crate::solver::eval::hb31::{CORE_PDC_BYPASS_1X, CORE_PDC_LIVE_2X};
 use crate::solver::eval::{SonaV5EvalConfig, eval_v5_model_forward};
-use crate::solver::model::{
-    SonaV5ModelF64, SonaV5StripF64, StereoTrainingPairs, encode_v5_model_to_dnam_bin,
-};
-use crate::solver::varpro::{
-    VarProConfig, extract_v5_basis_matrix_master4x, solve_alternating_monic_varpro,
-};
+use crate::solver::model::{SonaV5ModelF64, SonaV5StripF64, StereoTrainingPairs};
 use crate::solver::vector_fit::{ErbSpectrum2048, ErbVectorFitResult, hz_to_erb};
 
 use super::wire_snap::{
-    enforce_lower_tier_lock, set_strip_unity_passthrough, set_strip_unity_passthrough_with_gain,
-    snap_tier_to_exact_wire,
+    set_strip_unity_passthrough, set_strip_unity_passthrough_with_gain, snap_tier_to_exact_wire,
 };
 
 /// Finds the top `4` ERB-band spectral peak frequencies (Hz) of the exact wire residual
@@ -386,124 +383,6 @@ pub(super) fn seed_linear_svf_strip_from_spectrum(
         strip.stages_l[4].k[l] = k0;
     }
     strip.w_ro_lr = [[0.0; 24]; 2];
-}
-
-/// Evaluates a wire-snapped `SonaV5ModelF64` at `tier` through `SonaVm` in `Master 4x`
-/// (`offline_bounce = true`, `REQ-5.5`), aligned to the unpadded physical target window
-/// (`[pdc_master..n]` vs `target[CORE_PDC_LIVE_2X..CORE_PDC_LIVE_2X + (n - pdc_master)]`) when
-/// `uatt_master` is provided, avoiding both pre-PDC ringing and trailing zero-padding edge bias.
-pub(super) fn eval_master4x_aligned_uatt(
-    model: &SonaV5ModelF64,
-    tier: Tier,
-    dry_l: &[f64],
-    dry_r: &[f64],
-    sample_rate_hz: f64,
-    oversample_factor: u16,
-    uatt_master: Option<&UattEvaluator>,
-) -> Option<UattTierSummary> {
-    if oversample_factor < 2 {
-        return None;
-    }
-    let uatt = uatt_master?;
-    let bin = encode_v5_model_to_dnam_bin(model, tier).ok()?;
-    let view = DnamBinView::parse(&bin).ok()?;
-    let mut vm =
-        SonaVm::<DefaultMathBackend>::from_view_owned(&view, tier, sample_rate_hz as f32, true)
-            .ok()?;
-    let pdc_master = vm.get_latency_samples();
-    let n = dry_l.len().min(dry_r.len());
-    if pdc_master < CORE_PDC_LIVE_2X || n <= pdc_master {
-        return None;
-    }
-    let n_m4 = n - pdc_master;
-    let in_l: Vec<f32> = dry_l[..n].iter().map(|&v| v as f32).collect();
-    let in_r: Vec<f32> = dry_r[..n].iter().map(|&v| v as f32).collect();
-    let mut out_l = vec![0.0_f32; n];
-    let mut out_r = vec![0.0_f32; n];
-    vm.process_block(&in_l, &in_r, &mut out_l, &mut out_r)
-        .ok()?;
-    let yl: Vec<f64> = out_l[pdc_master..pdc_master + n_m4]
-        .iter()
-        .map(|&v| f64::from(v))
-        .collect();
-    let yr: Vec<f64> = out_r[pdc_master..pdc_master + n_m4]
-        .iter()
-        .map(|&v| f64::from(v))
-        .collect();
-    uatt.evaluate(tier, &yl, &yr, false).ok()
-}
-
-/// Projects `model`'s newly unlocked linear readouts (`unlock_from_col..`) onto the exact
-/// `Master 4x` (`DECIM63_MASTER + z^-1@2x + HB23 + Box2`, `PDC = 38`) basis via `VarPro`,
-/// time-aligned to `Live 2x`-PDC training targets (`delta_pdc = 38 - 20 = 18`), then enforces
-/// lower-tier lock and exact wire-snapping (`REQ-5.5`, `REQ-5.6`).
-#[allow(clippy::too_many_arguments)]
-pub(super) fn solve_master4x_varpro_readout(
-    src: &SonaV5ModelF64,
-    locked_base: &SonaV5ModelF64,
-    dry_l: &[f64],
-    dry_r: &[f64],
-    target_l: &[f64],
-    target_r: &[f64],
-    eval_cfg: &SonaV5EvalConfig,
-    vp_cfg: &VarProConfig,
-) -> Result<Option<SonaV5ModelF64>, TrainError> {
-    if eval_cfg.oversample_factor < 2 || eval_cfg.sample_rate_hz > 100_000.0 {
-        return Ok(None);
-    }
-    let delta_pdc = SONA_V5_MASTER_4X_PDC.saturating_sub(CORE_PDC_LIVE_2X);
-    let n = dry_l
-        .len()
-        .min(dry_r.len())
-        .min(target_l.len())
-        .min(target_r.len());
-    if n <= delta_pdc + vp_cfg.warmup_frames + 64 {
-        return Ok(None);
-    }
-    let mut tl_shift = vec![0.0_f64; n];
-    let mut tr_shift = vec![0.0_f64; n];
-    tl_shift[delta_pdc..n].copy_from_slice(&target_l[..n - delta_pdc]);
-    tr_shift[delta_pdc..n].copy_from_slice(&target_r[..n - delta_pdc]);
-
-    let mut out = src.clone();
-    enforce_lower_tier_lock(&mut out, locked_base, eval_cfg.tier);
-    snap_tier_to_exact_wire(&mut out, eval_cfg.tier)?;
-    let phi_m4 = extract_v5_basis_matrix_master4x(&out, &dry_l[..n], &dry_r[..n], eval_cfg)?;
-    let mut vp_m4 = *vp_cfg;
-    vp_m4.warmup_frames = vp_cfg.warmup_frames + delta_pdc;
-    let _ = solve_alternating_monic_varpro(
-        &mut out,
-        &phi_m4,
-        StereoTrainingPairs {
-            in_l: &dry_l[..n],
-            in_r: &dry_r[..n],
-            target_l: &tl_shift,
-            target_r: &tr_shift,
-        },
-        eval_cfg,
-        &vp_m4,
-        false,
-    )?;
-    enforce_lower_tier_lock(&mut out, locked_base, eval_cfg.tier);
-    snap_tier_to_exact_wire(&mut out, eval_cfg.tier)?;
-    Ok(Some(out))
-}
-
-/// Combined dual-mode (`Live 2x` + `Master 4x`, `REQ-5.5`) UATT composite score preventing
-/// upper tiers from overfitting `Live 2x` half-band/ADAA1 droop at the expense of `Master 4x`.
-#[inline]
-pub(super) fn dual_mode_score(
-    live: &UattTierSummary,
-    master: Option<&UattTierSummary>,
-    is_stereo: bool,
-) -> f64 {
-    let s_live = live.composite_score(is_stereo, false);
-    if let Some(m) = master {
-        let s_master = m.composite_score(is_stereo, false);
-        0.25 * s_live + 0.75 * s_master
-    } else {
-        s_live
-    }
 }
 
 /// Applies a factorizable Pass-1 [`ErbVectorFitResult`] onto `model`'s `Node 2` acoustic arrays

@@ -12,13 +12,13 @@ use crate::error::TrainError;
 use crate::perceptual::uatt::{UattEvaluator, UattTierSummary, is_uatt_pair_monotone};
 use crate::runner::parallel::{ParallelRunnerConfig, deterministic_map_ordered};
 use crate::solver::eval::{SonaV5EvalConfig, eval_v5_model_forward};
-use crate::solver::model::{SonaV5ModelF64, StereoTrainingPairs};
+use crate::solver::model::{SonaV5ModelF64, StereoTrainingPairs, StripDStageF64};
 use crate::solver::varpro::{PreweightedVarProContext, VarProConfig, tier_basis_dim};
 
 use super::params::TierParamMask;
 use super::seeding::{
     dual_mode_score, eval_master4x_aligned_uatt, find_top_erb_residual_peaks,
-    seed_strip_at_erb_peak, solve_master4x_varpro_readout,
+    seed_strip_at_erb_peak, solve_dual_mode_varpro_readout, solve_master4x_varpro_readout,
 };
 use super::wire_snap::{
     enforce_lower_tier_lock, snap_tier_to_exact_wire, tier_new_strip_range, zero_init_additive_tier,
@@ -62,6 +62,12 @@ pub(super) fn optimize_single_tier_candidate(
             }
         }
     }
+    let sr = ctx.eval_cfg.sample_rate_hz;
+    if should_suppress_unsettled_short_window_dynamics(ctx.dry_guide, ctx.warmup, sr) {
+        for s in tier_new_strip_range(tier) {
+            cand.strips[s].stages_d = [StripDStageF64::identity(); 4];
+        }
+    }
     let unlock_col = match tier {
         Tier::Lite => 0,
         Tier::Full => tier_basis_dim(Tier::Lite),
@@ -70,13 +76,14 @@ pub(super) fn optimize_single_tier_candidate(
     };
 
     // 1. Pre-weight Zone+ERB operator once and run immediate closed-form VarPro readout projection.
+    let pairs = StereoTrainingPairs {
+        in_l: ctx.dry_l,
+        in_r: ctx.dry_r,
+        target_l: ctx.target_l,
+        target_r: ctx.target_r,
+    };
     let vp_ctx = PreweightedVarProContext::build(
-        StereoTrainingPairs {
-            in_l: ctx.dry_l,
-            in_r: ctx.dry_r,
-            target_l: ctx.target_l,
-            target_r: ctx.target_r,
-        },
+        pairs,
         ctx.eval_cfg.sample_rate_hz,
         ctx.warmup,
         ctx.ridge_rel.max(1.0e-6),
@@ -92,16 +99,10 @@ pub(super) fn optimize_single_tier_candidate(
         unlock_from_col: unlock_col,
     };
     refresh_closed_form_readouts(&mut cand, ctx, &vp_ctx, &vp_cfg)?;
-    let cand_init_m4 = solve_master4x_varpro_readout(
-        &cand,
-        ctx.locked_base,
-        ctx.dry_l,
-        ctx.dry_r,
-        ctx.target_l,
-        ctx.target_r,
-        &ctx.eval_cfg,
-        &vp_cfg,
-    )?;
+    let cand_init_dual =
+        solve_dual_mode_varpro_readout(&cand, ctx.locked_base, pairs, &ctx.eval_cfg, &vp_cfg)?;
+    let cand_init_m4 =
+        solve_master4x_varpro_readout(&cand, ctx.locked_base, pairs, &ctx.eval_cfg, &vp_cfg)?;
 
     // 2. Reduced-manifold Envelope-Theorem VarPro + 8-Domain UATT L-BFGS + STE wire polish.
     let mask = TierParamMask {
@@ -113,16 +114,20 @@ pub(super) fn optimize_single_tier_candidate(
 
     // 3. Snap nonlinear/mixer/dynamic strip fields (`fp16` + `MixMParams::from_cols_contractive`)
     //    to exact wire precision FIRST, then lock final closed-form `f32` VarPro readouts across
-    //    BOTH Live 2x and mode-matched Master 4x bases (`REQ-5.5`, `REQ-5.6`).
+    //    Live 2x, Master 4x, and joint dual-mode (`0.5 * Live 2x + 0.5 * Master 4x`, `REQ-5.5`).
     let mut cand_wire_pre = cand.clone();
     snap_tier_to_exact_wire(&mut cand_wire_pre, tier)?;
+    let cand_fin_dual = solve_dual_mode_varpro_readout(
+        &cand_wire_pre,
+        ctx.locked_base,
+        pairs,
+        &ctx.eval_cfg,
+        &vp_cfg,
+    )?;
     let cand_fin_m4 = solve_master4x_varpro_readout(
         &cand_wire_pre,
         ctx.locked_base,
-        ctx.dry_l,
-        ctx.dry_r,
-        ctx.target_l,
-        ctx.target_r,
+        pairs,
         &ctx.eval_cfg,
         &vp_cfg,
     )?;
@@ -132,7 +137,13 @@ pub(super) fn optimize_single_tier_candidate(
     snap_tier_to_exact_wire(&mut cand_vp, tier)?;
 
     let mut raw_models = vec![cand.clone(), cand_vp];
+    if let Some(m) = cand_fin_dual {
+        raw_models.push(m);
+    }
     if let Some(m) = cand_fin_m4 {
+        raw_models.push(m);
+    }
+    if let Some(m) = cand_init_dual {
         raw_models.push(m);
     }
     if let Some(m) = cand_init_m4 {
@@ -328,6 +339,51 @@ pub(super) fn run_incremental_tier_stage(
     Ok((best_model, best_summary))
 }
 
+/// Minimum active training horizon (`0.25 s`, equal to the slowest `250 ms` staggered `D_c` pole)
+/// above which staggered `D_0..D_3` ballistics settle within the fit window regardless of excursion.
+const SHORT_DYNAMIC_HORIZON_SECONDS: f64 = 0.25;
+
+/// Minimum post-warmup short-time block-power ratio (`4.0`, i.e. `>= 6.02 dB` RMS excursion across
+/// `~5.33 ms` overlapping frames) required for dynamic VCA ballistics to carry non-degenerate
+/// Fisher information distinct from static waveshaping on short `< 250 ms` windows.
+const MIN_DYNAMIC_ENVELOPE_POWER_RATIO: f64 = 4.0;
+
+fn should_suppress_unsettled_short_window_dynamics(
+    dry_guide: &[f64],
+    warmup: usize,
+    sample_rate_hz: f64,
+) -> bool {
+    let active_frames = dry_guide.len().saturating_sub(warmup);
+    let min_settled_frames = (SHORT_DYNAMIC_HORIZON_SECONDS * sample_rate_hz).round() as usize;
+    active_frames < min_settled_frames
+        && !has_identifiable_dynamic_envelope_spread(dry_guide, warmup, sample_rate_hz)
+}
+
+fn has_identifiable_dynamic_envelope_spread(
+    dry_guide: &[f64],
+    warmup: usize,
+    sample_rate_hz: f64,
+) -> bool {
+    let start = warmup.min(dry_guide.len());
+    let active = &dry_guide[start..];
+    let block = ((0.005_333 * sample_rate_hz).round() as usize).clamp(64, 512);
+    if active.len() < block * 2 {
+        return false;
+    }
+    let hop = (block / 2).max(1);
+    let inv_b = 1.0 / (block as f64);
+    let mut min_ms = f64::INFINITY;
+    let mut max_ms = 0.0_f64;
+    let mut pos = 0_usize;
+    while pos + block <= active.len() {
+        let ms = active[pos..pos + block].iter().map(|&x| x * x).sum::<f64>() * inv_b;
+        min_ms = min_ms.min(ms);
+        max_ms = max_ms.max(ms);
+        pos += hop;
+    }
+    max_ms > 1.0e-18 && max_ms >= MIN_DYNAMIC_ENVELOPE_POWER_RATIO * min_ms.max(1.0e-18 * max_ms)
+}
+
 #[cfg(test)]
 mod tests {
     use core::f64::consts::TAU;
@@ -474,5 +530,61 @@ mod tests {
                 worst_pair.1
             );
         }
+    }
+
+    #[test]
+    fn test_dynamic_envelope_spread_distinguishes_stationary_multisine_from_bursts() {
+        let sr = 48_000.0;
+        let stationary: Vec<f64> = (0..1_024)
+            .map(|i| {
+                let t = i as f64;
+                0.12 * (t * 0.017).sin()
+                    + 0.11 * (t * 0.053).sin()
+                    + 0.10 * (t * 0.137).sin()
+                    + 0.09 * (t * 0.331).sin()
+                    + 0.08 * (t * 0.719).sin()
+            })
+            .collect();
+        assert!(!has_identifiable_dynamic_envelope_spread(
+            &stationary,
+            64,
+            sr
+        ));
+        assert!(should_suppress_unsettled_short_window_dynamics(
+            &stationary,
+            64,
+            sr
+        ));
+
+        let bursty: Vec<f64> = (0..1_024)
+            .map(|i| {
+                let env = if (i / 320) % 2 == 0 { 0.85 } else { 0.05 };
+                env * (TAU * 310.0 * (i as f64) / sr).sin()
+            })
+            .collect();
+        assert!(has_identifiable_dynamic_envelope_spread(&bursty, 64, sr));
+        assert!(!should_suppress_unsettled_short_window_dynamics(
+            &bursty, 64, sr
+        ));
+
+        // Windows with `active_frames >= 0.25 * f_s` (>= 12,000 active frames at 48 kHz) always
+        // retain staggered D_0..D_3 even when envelope modulation is gentle (< 6 dB).
+        let long_gentle: Vec<f64> = (0..12_128)
+            .map(|i| {
+                let t = i as f64;
+                (1.0 + 0.15 * (TAU * 3.0 * t / sr).sin())
+                    * (0.14 * (t * 0.031).sin() + 0.12 * (t * 0.173).cos())
+            })
+            .collect();
+        assert!(!has_identifiable_dynamic_envelope_spread(
+            &long_gentle,
+            64,
+            sr
+        ));
+        assert!(!should_suppress_unsettled_short_window_dynamics(
+            &long_gentle,
+            64,
+            sr
+        ));
     }
 }
