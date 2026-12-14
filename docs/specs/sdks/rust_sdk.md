@@ -223,9 +223,9 @@ The bus runs four Q0.192 skewed LFOs with `LOG_INERTIA_ALPHA_3K_LUT` (`const_eva
 | 0..=15 | Base stage & Strip-Highway targets (`svf_g_oct`..`crossbar_wet_mod`) | Strip `L_0..L_5` `TPT-SVF`, `AlgADAA1(4096)`, `ParaLRU`, Strip-Highway inter-tier / `v_T` return gain mods (slots `10..=11`), `Transport`, and crossbar wet blend |
 | 16 | `op_t_freeze_mix_delta` | Uniformly 4-frame micro-ramped passive recirculation (`mu_freeze` in `[0.0, 1.0]`, pinned 1.0 by `QUAD_FLAG_HOST_WRITE_LOCK`) + `freeze_ortho_mix` |
 | 17..=21 | `op_t_delay_scale_oct`, `op_t_ramp_rate_hz_delta`, `op_t_lfo_rate_hz_delta`, `op_t_lfo_depth_scale`, `op_t_damp_pole_delta` | `TransportQuad` delay scale, ±64 Hz crossfade ramp speed, LFO speed/depth, and damping pole |
-| 22..=25 | `op_t_refl_gain_mod`, `op_t_input_gain_mod`, `op_t_window_depth_delta`, `op_t_allpass_g_delta` | Unified 1× `T` continuous-lag reflection gain modulation (`[-2.0, 2.0]`), quad input drive, pitch window depth, and Schroeder allpass feedback |
+| 22..=25 | `op_t_refl_gain_mod`, `op_t_input_gain_mod`, `op_t_window_depth_delta`, `op_t_allpass_g_delta` | Unified 1× `T` continuous-lag reflection gain modulation (`[-1.0, +1.0]`, `clamp(1.0 + t[22], 0.0, 2.0)`), quad input drive, pitch window depth, and Schroeder allpass feedback |
 | 26..=28 | `op_n_pre_{gamma_bc,zoh_hold,beta_q}_delta` | Pre-core `Q` bitcrusher wet blend, raised-cosine hold depth, and log2 Fourier staircase bit-depth |
-| 29..=31 | `op_p_phasor_rate_oct`, `sense_vca_gain_delta`, `readout_gain_mod_l/r` | Crossbar quadrature carrier octave offset, `D_0` Log-Knee VCA gain delta (`[-1.0, +1.0]`), and active `slot 31` L/R readout gain modulation |
+| 29..=31 | `op_p_phasor_rate_oct`, `sense_vca_log_bias_delta`, `readout_gain_mod_l/r` | Crossbar quadrature carrier octave offset, `D_0` Log-Knee VCA threshold/makeup bias delta (`[-5.0, +4.0]` octaves), and active `slot 31` L/R readout gain modulation |
 
 ControlBus v5 GRA updates execute deterministically on every `K_ctrl` tick (16 samples at both 44.1 kHz and 48 kHz) with 4-frame micro-ramp smoothing whenever controls, `subdivision_override` tempo entries, modulators, or dirty state are active, and `Master` mode routes `delta_D_up` through a cold microchunk delay ring.
 

@@ -52,7 +52,7 @@ Non-center stems retain compact fp32 `STMC` capsules paired with the 81-D `GRAS`
 
 Kronecker reassembly and `GRAS` Gauss-Newton updates optimize the unified Arena 0 `GRA` table (`D = 16, H = 16, M = 16, R = 8`, `GRA_MAX_XI = 64`, zero tier-delta split) over all 81 targets (`K_ctrl = 16` and 4-frame micro-ramp, zero CEXT chunk) in < 10 ms without touching WAV audio.
 
-Updated `GRA` routing spans slots 10..11 (highway inter-tier and `v_T` return gains), slot 16 (`op_t_freeze_mix_delta` and `freeze_ortho_mix`), slot 22 (`op_t_refl_gain_mod`), slot 30 (`sense_vca_gain_delta`), and slot 31 (`readout_gain_mod_l/r`). Because all four tiers nest inside one fixed 30, 58, 114, and 226-column Block-Triangular `STAT` layout (<= 256), editing stems updates Lite through Ultra in one pass without resizing (REQ-3.1, REQ-5.3).
+Updated `GRA` routing spans slots 10..11 (highway inter-tier and `v_T` return gains), slot 16 (`op_t_freeze_mix_delta` and `freeze_ortho_mix`), slot 22 (`op_t_refl_gain_mod`), slot 30 (`sense_vca_log_bias_delta`), and slot 31 (`readout_gain_mod_l/r`). Because all four tiers nest inside one fixed 30, 58, 114, and 226-column Block-Triangular `STAT` layout (<= 256), editing stems updates Lite through Ultra in one pass without resizing (REQ-3.1, REQ-5.3).
 
 #### Stationary Control-Setting Stem Records
 

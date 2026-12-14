@@ -268,7 +268,7 @@ Preset and batch updates validate all affected controls atomically to keep delay
 
 `r[dsp.ctrl.accum.anova-fm]`
 
-$$\mathbf{h}_0 = \mathbf{W}_{\text{in}}\boldsymbol{\xi} \in \mathbb{R}^{16}, \qquad \big[\mathbf{z}_{\text{head}}^{(0..7)},\ \mathbf{z}_{\text{stage}}^{(0..15)},\ \mathbf{g}_{\text{edge}}^{(0..7)},\ \mathbf{q}_{\text{op-t}}^{(0..15)},\ \Delta\boldsymbol{\theta}_{\text{stage}}\big] = \mathcal{G}_{\text{GRA}}\big(\mathbf{h}_0\big)$$
+$$\mathbf{h}_0 = \mathbf{W}_{\text{in}}\boldsymbol{\xi} \in \mathbb{R}^{16}, \qquad \big[\mathbf{z}_{\text{head}}^{(0..7)},\ \mathbf{z}_{\text{stage}}^{(0..15)},\ \mathbf{g}_{\text{strip}}^{(0..7)},\ \mathbf{q}_{\text{op-t}}^{(0..15)},\ \Delta\boldsymbol{\theta}_{\text{stage}}\big] = \mathcal{G}_{\text{GRA}}\big(\mathbf{h}_0\big)$$
 
 All 81 targets—including `z_head[0..8]`, `z_stage[0..16]`, `g_strip[0..8]`, `op_t_q[0..16]`, `slot31_r`, and `stage_targets[0..32]`—evaluate through the unified Arena 0 SwiGLU + Padé-[1/1] + Anchored 1.5-Entmax pipeline, with `z_head` contracting against cold fp16 `W_ro_head[8][2][28]`.
 

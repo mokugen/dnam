@@ -77,8 +77,8 @@ Layer 2 post-S_3 `[L_4 -> M_4 -> L_5]` modal pole-angle phase coding perturbs hy
 
 | Step | Formula / Wire Mapping | Guard-Band & Extraction Invariant |
 | :--- | :--- | :--- |
-| **1. Carrier Bit Derivation** | `digest = SHA-256("DNAM-WM-PHASE-V1:" \|\| buyer_seed[32] \|\| u8(tier))` | Across `tier in 0..max_tiers`, `blk in 0..CONVOLVER_KAUTZ_BLOCKS_PER_TIER[tier]` (`[2, 1, 3, 2]`), and `lane in 0..4`: `chip_idx = blk * 4 + lane`, bit `(digest[(chip_idx / 8) & 31] >> (chip_idx & 7)) & 1` maps 1 to +1.0 and 0 to -1.0. |
-| **2. Guard-Band Snap (`[0.2, 0.8]`)** | `cell = theta / 0.01`, `base = floor(cell)`, `frac = cell - base` | Before perturbing `theta` (at `Kautz block offset(tier, blk) + (8 + lane) * 4` in `[1e-3, pi - 1e-3]`), snap `frac < 0.2` up to `(base + 0.2) * 0.01` and `frac > 0.8` down to `(base + 0.8) * 0.01`, clamped inside `[1e-3, pi - 1e-3]`. |
+| **1. Carrier Bit Derivation** | `digest = SHA-256("DNAM-WM-PHASE-V1:" \|\| buyer_seed[32] \|\| u8(tier))` | Across `tier in 0..max_tiers`, `blk in 0..POST_S3_MODAL_BLOCKS_PER_TIER[tier]` (`[2, 2, 4, 8]` 4-lane post-`S_3` `[L_4, L_5]` blocks across `[1, 1, 2, 4]` added strips = `[8, 8, 16, 32]` added / `[8, 16, 32, 64]` cumulative modal biquads), and `lane in 0..4`: `chip_idx = blk * 4 + lane`, bit `(digest[(chip_idx / 8) & 31] >> (chip_idx & 7)) & 1` maps 1 to +1.0 and 0 to -1.0. |
+| **2. Guard-Band Snap (`[0.2, 0.8]`)** | `cell = theta / 0.01`, `base = floor(cell)`, `frac = cell - base` | Before perturbing hydrated post-`S_3` modal pole angle `theta` (at block `(tier, blk, lane)` inside `[1e-3, pi - 1e-3]`), snap `frac < 0.2` up to `(base + 0.2) * 0.01` and `frac > 0.8` down to `(base + 0.8) * 0.01`, clamped inside `[1e-3, pi - 1e-3]`. |
 | **3. Phase Perturbation** | `theta' = carrier_m + sign_bit * step_rad` (`0 <= step_rad <= 8.726646e-4 rad`, <= 0.05 deg) | Because `step_rad / 0.01 <= 0.0873 < 0.11`, marked angles stay in `[0.11, 0.89]` within the same 0.01 rad cell so `floor_1e2` stays 100% invariant with 0.00 dB pole-radius change. |
 | **4. Forensic Extraction** | `carrier_m = guard-band-snapped theta_m`, `diff = theta_s - carrier_m` | During arena and black-box phase-coding extraction, skip unmodified masters where `\|theta_s - theta_m\| <= 1e-6` (`y = 0`, keeping `score == 0.0`); else emit `y = sign(diff)` if `\|diff\| > 1e-6`, otherwise 0. |
 
@@ -211,22 +211,22 @@ For each retained tier, tier-local fingerprint extraction collects the increment
 | Ultra | +16 damped taps (64 cum.) | 32 (64 cum.) | 120 `f64` (top-8 invariants) | 480 |
 
 ```text
-[b_early_L[0..K_fir-1], b_early_R[0..K_fir-1], (r_low, f64(onset_delay_samp_u16), floor_1e2(theta), b_gamma*c_re_l, b_gamma*c_im_l, b_gamma*c_re_r, b_gamma*c_im_r) x M_tier]
+[(tau_refl_48k, refl_damp_pole, refl_gain_L, refl_gain_R) x 16, (r_pole, k_damp, floor_1e2(theta), b_modal*c_lp_l, b_modal*c_bp_l, b_modal*c_lp_r, b_modal*c_bp_r) x 8]
 ```
 
-Here `floor_1e2(theta) = floor(theta * 100.0) * 0.01`.
+Here `floor_1e2(theta) = floor(theta * 100.0) * 0.01`, yielding `16 * 4 + 8 * 7 = 120` binary64 invariants per tier (`480` cumulative across Lite..Ultra).
 
-The 224-D structural hash extractor emits a fixed 224-D (`56 * 4`) vector across tier slices `[56 * t .. 56 * (t + 1)]` for `t` in 0..4, zero-filling 0.0 for stripped tiers above `maximum_tier` and reading only the populated `[8, 4, 12, 8]` Kautz slots per tier:
+The 224-D structural hash extractor emits a fixed 224-D (`56 * 4`) vector across tier slices `[56 * t .. 56 * (t + 1)]` for `t` in 0..4, zero-filling 0.0 for stripped tiers above `maximum_tier` and reading the top-16 Q-ranked populated post-S_3 `[L_4, L_5]` modal biquad slots per tier (`[8, 8, 16, 32]` added across Lite, Full, Pro, and Ultra, zero-padded to 16 on Lite and Full):
 
 | Slice Range (`56 * t + ...`) | Width | Extracted Formula & Wire Invariant |
 | :--- | :---: | :--- |
-| `[0..16]` | 16 | `r_low_{t,m} + 0.1 * floor_1e2(theta_{0,t,m})` across tier `t` Kautz pairs, zero-padded to 16 (with `r_base_48k[m] = clamp(r_low[m], 0.0, 0.9995)` and bytes 16..32 storing `onset_delay_samp` + `c_cross_fp16`) |
-| `[16..32]` | 16 | `b_gamma_{t,m} * (c_re_L_{t,m} + c_re_R_{t,m})` across tier `t` Kautz pairs, zero-padded to 16 |
-| `[32..48]` | 16 | `b_gamma_{t,m} * (c_im_L_{t,m} + c_im_R_{t,m})` across tier `t` Kautz pairs, zero-padded to 16 |
+| `[0..16]` | 16 | `r_pole_{t,m} + 0.1 * floor_1e2(theta_{0,t,m})` across tier `t` hydrated post-`S_3` `[L_4, L_5]` modal poles, zero-padded to 16 (`r_pole` in `(0.0, 1.0)` from passive `svf_g`/`svf_k`) |
+| `[16..32]` | 16 | `b_modal_{t,m} * (c_lp_L_{t,m} + c_lp_R_{t,m})` across tier `t` post-`S_3` modal readout channels, zero-padded to 16 |
+| `[32..48]` | 16 | `b_modal_{t,m} * (c_bp_L_{t,m} + c_bp_R_{t,m})` across tier `t` post-`S_3` modal readout channels, zero-padded to 16 |
 | `[48..52]` | 4 | `TransportQuad` `delay_samples[0..4]` invariants (bytes 0..16 of each quad header at `TRANSPORT_DELAY_BASES[t]`), read as finite IEEE-754 binary32 `f32le` floats widened to binary64 (0.0 if non-finite) |
-| `[52..56]` | 4 | `LinearReadout` `fp16` `W_readout` segment squared norms (`sum(v^2)` over 4 equal segments of `[48, 72, 96, 120]` `u16` weights spanning `[192, 288, 384, 480]` `W_ro,0` entries of tier `t`) |
+| `[52..56]` | 4 | Incremental strip binary32 `W_ro[28]` segment squared norms (`sum(v^2)` over 4 equal segments of `[14, 14, 28, 56]` `f32le` weights spanning the `[56, 56, 112, 224]` stereo `W_ro` entries added in tier `t`) |
 
-Because `b_gamma * c_re` and `b_gamma * c_im` cancel the Mechanism A1 multiplier $\kappa_m$ in exact arithmetic—and the 224-D structural hash quantizes each Kautz pole angle $\theta_m$ onto a $10^{-2}\text{ rad}$ grid via `floor_1e2` inside the `[0.2, 0.8]` guard band—this 224-D vector stays invariant under reciprocal gauge watermarking, 40-lane sign flips, `SO(4)` rotations, Layer 2 phase coding, and black-box re-capture solver jitter.
+Because `b_modal * c_lp` and `b_modal * c_bp` cancel the Mechanism A1 multiplier $\kappa_m$ in exact arithmetic—and the 224-D structural hash quantizes each post-S_3 modal pole angle $\theta_m$ onto a $10^{-2}\text{ rad}$ grid via `floor_1e2` inside the `[0.2, 0.8]` guard band—this 224-D vector stays invariant under intra-tier `SO(k)` and reciprocal gauges, signed-permutation strip-lane flips, `SO(4)`/`SO(8)` rotations, Layer 2 phase coding, and black-box re-capture solver jitter.
 
 ---
 

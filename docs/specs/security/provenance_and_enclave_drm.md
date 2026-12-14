@@ -121,7 +121,7 @@ The table below partitions every top-level JSON header region between the signed
 | `version`, `container_kind`, `architecture`, `sample_rate_train_hz` | **Yes (Signed)** | Locks v5.0 `"sona"` core architecture (`"5.0.0"`, `"sona"`) and reference sample rate (48000 Hz) |
 | `metadata.{name, author, description, license, created_at, input_reference_dbfs, provenance}` | **Yes (Signed)** | Locks creator attribution, license terms, and PCM dataset provenance |
 | `metadata.distribution_policy` (`allowed_protection_profiles`, `allowed_oem_vendors`) | **Yes (Signed)** | Locks permitted protection profiles and OEM hardware vendors or models |
-| `io_config`, `controls_schema`, `control_bus`, `modal_convolver`, `transport`, `linear_readout`, `delay_histories`, `tensor_directory`, `slimmable_tiers` | **Yes (Signed)** | Locks safety clamps, delay capacities, constant tier offsets, and calibration |
+| `io_config`, `controls_schema`, `control_bus`, `transport`, `linear_readout`, `delay_histories`, `tensor_directory`, `slimmable_tiers` | **Yes (Signed)** | Locks safety clamps, delay capacities, constant tier offsets, and calibration |
 | `presets`, `user_metadata`, `control_user_metadata`, `stem_user_metadata` | **No (Mutable Suffix)** | Stored in the growable `DMU1` (`.dnam`) or `DME1` (`.dnam-seal`) + `DMUE` suffix |
 | `metadata.signatures` | **No (Auth Metadata / Envelopes)** | Excluded from `immutable_header_sha256`; serialized in Region 3 JSON on `DCRC`-backed `.dnam` files (Open and `DeviceAllowlisted`) and decrypted `DNPL` logical headers inside `.dnam-seal`, alongside binary `DAU2` / `DSA2` + `DAI2` envelopes |
 

@@ -256,7 +256,7 @@ In compact transport quads, the End-of-Frame write `ring[wr] = sat_write(w_ring)
 
 Standalone delay positions store an integer sample lag $D_{\mathrm{int}}$ plus an unsigned `Q0.32` fractional word rather than a single `f32` total delay, preventing sub-sample quantization drift on multi-second lines. Converting only the fractional part via $\mu = \mathtt{f32}(\mathrm{frac}) \cdot 2^{-32} \in [0.0, 1.0)$ carries any rounding overflow 1.0 to $(D_{\mathrm{int}} + 1, 0.0)$ and clamps total lag strictly inside `[4.0, L - 2.0]` for standalone rings.
 
-For transport quads executed in 4-frame causal micro-chunks, clamping the ring lag `delay_int >= 5` (`tau_min = 5.0` on self-feedback rings and `tau_ring_cb = tau_eff - D_os >= 5.0` with `tau_eff >= 42.0` on Top-of-Frame crossbar reads) keeps `i_m1 = write_idx + 1 - delay_int <= write_idx - 4` on every step, preserving exact 0-ULP equivalence between 1-frame and 4-frame micro-chunk stepping.
+For transport quads executed in 4-frame causal micro-chunks, clamping self-feedback ring lag to `delay_int >= 5` (`tau_min = 5.0` keeping `i_m1 = write_idx + 1 - delay_int <= write_idx - 4`) and Top-of-Frame `v_T` Strip-Highway return lag to `tau_ring_cb = tau_eff - D_os >= 4.0` (`tau_eff >= 42.0` under Master `D_os = 38`, read prior to end-of-frame ring writes across tier-causal quads `q <= t(s)`) preserves exact 0-ULP equivalence between 1-frame and 4-frame micro-chunk stepping.
 
 #### 1.1.6 `fp16` Write Saturation Telemetry
 
@@ -447,7 +447,7 @@ Evaluating the branchless 32-bit triangle fold yields $u_A = 1 - |2\phi_A - 1| \
 
 $$H(\phi_A) = u_A^2\big(3 - 2u_A\big), \qquad H(\phi_B) = 1.0 - H(\phi_A), \qquad H(\phi_A) + H(\phi_B) \equiv 1.000000000000$$
 
-For a 100 ms grain at 48 kHz with $G = 4{,}800$ and +24 semitones where $\nu = -3$, half-span $|\nu|G/2 = 7{,}200$ samples requires $D_c \ge 7{,}205$ for the 5-sample self-feedback ring floor (reaching $14{,}405$ samples) or $D_{c,\mathrm{eff}} \ge 7{,}242$ for the crossbar `tau_eff >= 42.0` (`tau_ring_cb >= 5.0` at `D_os = 37`), both needing ring capacity $\ge 14{,}445$ (power-of-two `cap >= 16,384` in transport quads).
+For a 100 ms grain at 48 kHz with $G = 4{,}800$ and +24 semitones where $\nu = -3$, half-span $|\nu|G/2 = 7{,}200$ samples requires $D_c \ge 7{,}205$ for the 5-sample self-feedback ring floor (reaching $14{,}405$ samples) or $D_{c,\mathrm{eff}} \ge 7{,}242$ for Top-of-Frame `tau_eff >= 42.0` (`tau_ring_cb = tau_eff - D_os >= 4.0` at Master `D_os = 38`, reaching $14{,}404$ ring samples), both needing ring capacity $\ge 14{,}408$ (power-of-two `cap >= 16,384` in transport quads).
 
 ### 2.3 Continuous Barberpole Frequency Sweep (`Family 6`)
 

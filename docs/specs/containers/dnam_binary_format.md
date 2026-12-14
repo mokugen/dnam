@@ -510,6 +510,7 @@ At runtime, mutable suffix entries from `DMU1` or `DME1` (§1.3) overlay these s
 | `header.controls_schema` | `ControlDescriptorJson[]` | Optional (default `[]`; max 16) | Ordered `range`/`switch` control descriptors (`deg <= 3`, `GRA_MAX_XI = 64`) |
 | `header.presets` | `PresetDef[]` | Optional (default `[]`; JCS-stripped) | Creator factory presets (0–64) overlaid from `DMU1`/`DME1` |
 | `header.control_bus` | `ControlBusConfig` | Optional (defaults populated) | Unified Arena 0 `D = 16` `ControlBus` `GRA` dimensions (81 targets, `K_ctrl = 16..128`) |
+| `header.linear_readout` | `LinearReadoutConfig` | Optional (defaults populated) | Learned 48 kHz linear readout tilt/leak pole (`ro_pole_48k`) and 28-feature strip readout head configuration |
 | `header.transport` | `TransportConfig` | Optional (defaults populated) | Unified 1× pooled `T` continuous-lag damped reflections (`[16, 32, 48, 64]`), delay quads (`[1, 2, 3, 4]`), Schroeder FDN (`[0, 8, 12, 16]`), stability ceilings, and hold-ramp invariants |
 | `header.delay_histories` | `DelayHistoryEntry[]` | Optional (omitted when empty; default `[]`) | Cold/inline delay history allocations (`owner: "transport"`) |
 | `header.tensor_directory` | `map<string, TensorSliceEntry>` | Optional (default `{}`) | Canonical 64 B-aligned slice directory (`§2.3`) |
