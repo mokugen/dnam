@@ -119,10 +119,7 @@ function collectNonSpecDocCleanlinessViolations(filePath: string, violations: st
       violations.push(`${rel}:${idx + 1}: planning/legacy label '${leakMatch[0]}'`);
     }
     const retiredMatch = RETIRED_SPEC_TOKEN_RE.exec(rawLine);
-    if (
-      retiredMatch &&
-      !(rel === "packages/kernels/README.md" && retiredMatch[0] === "ApModalBank8")
-    ) {
+    if (retiredMatch) {
       violations.push(`${rel}:${idx + 1}: retired token '${retiredMatch[0]}'`);
     }
     const migrationMatch = SPEC_MIGRATION_DELTA_RE.exec(rawLine);
