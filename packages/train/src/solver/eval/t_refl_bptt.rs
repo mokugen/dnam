@@ -3,11 +3,15 @@
 //! delay ring) forward evaluator and exact reverse-mode BPTT adjoint (`ADR-0030`,
 //! `ref[dsp.op-t.ring.declaration]`, `ref[train.pipeline.isomorphism-parity]`).
 
+mod column_filter;
+
 use core::f64::consts::{LN_2, TAU};
 
 use dnam_kernels::MAX_PARALRU_R_F32;
 
 use crate::solver::model::{NUM_SPARSE_ER_TAPS_ULTRA, SparseErTapF64};
+
+pub use column_filter::{ColumnReflFilterSpec, filter_column_by_hydrated_t_refl_f64};
 
 /// Power-of-two `u_1x` dry bypass ring capacity (`64 >= SONA_V5_MASTER_4X_PDC = 38`).
 pub const U1X_RING_CAP: usize = 64;
@@ -86,7 +90,7 @@ impl Default for TReflStateF64 {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct HydratedReflTapF64 {
     idx: usize,
     d_int: usize,
@@ -100,95 +104,116 @@ struct HydratedReflTapF64 {
     dp_dlog2: f64,
 }
 
-fn hydrate_active_taps(
-    taps: &[SparseErTapF64],
-    n_refl: usize,
-    sample_rate_hz: f64,
-) -> Vec<HydratedReflTapF64> {
-    let sr = if sample_rate_hz.is_finite() && sample_rate_hz > 0.0 {
-        sample_rate_hz
-    } else {
-        48_000.0
-    };
-    let rate_scale = sr / 48_000.0;
-    let max_p = f64::from(MAX_PARALRU_R_F32);
-    let lim = n_refl.min(taps.len()).min(NUM_SPARSE_ER_TAPS_ULTRA);
-    let mut out = Vec::with_capacity(lim);
-
-    for (idx, tap) in taps.iter().enumerate().take(lim) {
-        if !tap.delay_samples_48k.is_finite()
-            || tap.delay_samples_48k <= 0.0
-            || (tap.gain_l == 0.0 && tap.gain_r == 0.0)
-        {
-            continue;
-        }
-        let d48_open = tap.delay_samples_48k > 1.0 && tap.delay_samples_48k < T_REFL_MAX_DELAY_48K;
-        let d48 = tap.delay_samples_48k.clamp(1.0, T_REFL_MAX_DELAY_48K);
-        let tau_raw = d48 * rate_scale;
-        let tau_open = d48_open && tau_raw > 1.0 && tau_raw < T_REFL_MAX_TAU_HOST;
-        let tau_host = tau_raw.clamp(1.0, T_REFL_MAX_TAU_HOST);
-        let d_int = (tau_host.floor() as usize).max(1);
-        let mu = tau_host - (d_int as f64);
-        let mu2 = mu * mu;
-        let mu3 = mu2 * mu;
-        let w = [
-            -0.5 * mu + mu2 - 0.5 * mu3,
-            1.0 - 2.5 * mu2 + 1.5 * mu3,
-            0.5 * mu + 2.0 * mu2 - 1.5 * mu3,
-            -0.5 * mu2 + 0.5 * mu3,
-        ];
-        let dw_dmu = [
-            -0.5 + 2.0 * mu - 1.5 * mu2,
-            -5.0 * mu + 4.5 * mu2,
-            0.5 + 4.0 * mu - 4.5 * mu2,
-            -mu + 1.5 * mu2,
-        ];
-        let dtau_dd48 = if tau_open { rate_scale } else { 0.0 };
-
-        let (damped, p, dp_dlog2) = if tap.damp_log2_fc_hz.is_finite() && tap.damp_log2_fc_hz > 0.0
-        {
-            let log2_open =
-                tap.damp_log2_fc_hz > MIN_DAMP_LOG2_FC && tap.damp_log2_fc_hz < MAX_DAMP_LOG2_FC;
-            let log2_fc = tap
-                .damp_log2_fc_hz
-                .clamp(MIN_DAMP_LOG2_FC, MAX_DAMP_LOG2_FC);
-            let fc_hz = 2.0_f64.powf(log2_fc);
-            let arg = -TAU * fc_hz / sr;
-            let p_raw = arg.exp();
-            let p_clamped = p_raw.clamp(0.0, max_p);
-            let dp = if log2_open && p_raw > 0.0 && p_raw < max_p {
-                p_raw * arg * LN_2
-            } else {
-                0.0
-            };
-            (true, p_clamped, dp)
-        } else {
-            (false, 0.0, 0.0)
-        };
-
-        out.push(HydratedReflTapF64 {
-            idx,
-            d_int,
-            w,
-            dw_dmu,
-            dtau_dd48,
-            gain_l: tap.gain_l,
-            gain_r: tap.gain_r,
-            damped,
-            p,
-            dp_dlog2,
-        });
-    }
-    out
+/// Pre-hydrated, zero-heap stack bank of active `[16..64]` `1x` `T` reflection taps for hot
+/// frame and `VarPro` column loops (`0-ULP` identical to per-frame tap hydration).
+#[derive(Clone, Copy, Debug)]
+pub struct HydratedReflBankF64 {
+    taps: [HydratedReflTapF64; NUM_SPARSE_ER_TAPS_ULTRA],
+    len: usize,
 }
 
-/// Steps one `1x` host frame through `u_pdc` dry alignment and `[16..64]` `1x` `T` reflections,
-/// returning `(u_pdc_lr, refl_acc_lr)` (`0-ULP` parity with `dnam_vm::graph::t_reflections`).
+impl HydratedReflBankF64 {
+    /// Hydrates all active non-zero taps in `taps[..n_refl]` at `sample_rate_hz` onto the stack.
+    #[must_use]
+    pub fn hydrate(taps: &[SparseErTapF64], n_refl: usize, sample_rate_hz: f64) -> Self {
+        let sr = if sample_rate_hz.is_finite() && sample_rate_hz > 0.0 {
+            sample_rate_hz
+        } else {
+            48_000.0
+        };
+        let rate_scale = sr / 48_000.0;
+        let max_p = f64::from(MAX_PARALRU_R_F32);
+        let lim = n_refl.min(taps.len()).min(NUM_SPARSE_ER_TAPS_ULTRA);
+        let mut out = [HydratedReflTapF64::default(); NUM_SPARSE_ER_TAPS_ULTRA];
+        let mut len = 0_usize;
+
+        for (idx, tap) in taps.iter().enumerate().take(lim) {
+            if !tap.delay_samples_48k.is_finite()
+                || tap.delay_samples_48k <= 0.0
+                || (tap.gain_l == 0.0 && tap.gain_r == 0.0)
+            {
+                continue;
+            }
+            let d48_open =
+                tap.delay_samples_48k > 1.0 && tap.delay_samples_48k < T_REFL_MAX_DELAY_48K;
+            let d48 = tap.delay_samples_48k.clamp(1.0, T_REFL_MAX_DELAY_48K);
+            let tau_raw = d48 * rate_scale;
+            let tau_open = d48_open && tau_raw > 1.0 && tau_raw < T_REFL_MAX_TAU_HOST;
+            let tau_host = tau_raw.clamp(1.0, T_REFL_MAX_TAU_HOST);
+            let d_int = (tau_host.floor() as usize).max(1);
+            let mu = tau_host - (d_int as f64);
+            let mu2 = mu * mu;
+            let mu3 = mu2 * mu;
+            let w = [
+                -0.5 * mu + mu2 - 0.5 * mu3,
+                1.0 - 2.5 * mu2 + 1.5 * mu3,
+                0.5 * mu + 2.0 * mu2 - 1.5 * mu3,
+                -0.5 * mu2 + 0.5 * mu3,
+            ];
+            let dw_dmu = [
+                -0.5 + 2.0 * mu - 1.5 * mu2,
+                -5.0 * mu + 4.5 * mu2,
+                0.5 + 4.0 * mu - 4.5 * mu2,
+                -mu + 1.5 * mu2,
+            ];
+            let dtau_dd48 = if tau_open { rate_scale } else { 0.0 };
+
+            let (damped, p, dp_dlog2) =
+                if tap.damp_log2_fc_hz.is_finite() && tap.damp_log2_fc_hz > 0.0 {
+                    let log2_open = tap.damp_log2_fc_hz > MIN_DAMP_LOG2_FC
+                        && tap.damp_log2_fc_hz < MAX_DAMP_LOG2_FC;
+                    let log2_fc = tap
+                        .damp_log2_fc_hz
+                        .clamp(MIN_DAMP_LOG2_FC, MAX_DAMP_LOG2_FC);
+                    let fc_hz = 2.0_f64.powf(log2_fc);
+                    let arg = -TAU * fc_hz / sr;
+                    let p_raw = arg.exp();
+                    let p_clamped = p_raw.clamp(0.0, max_p);
+                    let dp = if log2_open && p_raw > 0.0 && p_raw < max_p {
+                        p_raw * arg * LN_2
+                    } else {
+                        0.0
+                    };
+                    (true, p_clamped, dp)
+                } else {
+                    (false, 0.0, 0.0)
+                };
+
+            out[len] = HydratedReflTapF64 {
+                idx,
+                d_int,
+                w,
+                dw_dmu,
+                dtau_dd48,
+                gain_l: tap.gain_l,
+                gain_r: tap.gain_r,
+                damped,
+                p,
+                dp_dlog2,
+            };
+            len += 1;
+        }
+        Self { taps: out, len }
+    }
+
+    /// Returns `true` when zero active non-zero reflection taps are present.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[HydratedReflTapF64] {
+        &self.taps[..self.len]
+    }
+}
+
+/// Steps one `1x` host frame through `u_pdc` dry alignment and a pre-hydrated [`HydratedReflBankF64`],
+/// avoiding per-frame heap allocation and `exp`/`powf` transcendentals (`0-ULP` identical).
 #[inline]
-pub fn step_t_refl_forward_f64(
-    taps: &[SparseErTapF64],
-    n_refl: usize,
-    sample_rate_hz: f64,
+pub fn step_t_refl_hydrated_forward_f64(
+    bank: &HydratedReflBankF64,
     u_1x_lr: [f64; 2],
     pdc_samples: usize,
     y_strips_lr: [f64; 2],
@@ -206,9 +231,8 @@ pub fn step_t_refl_forward_f64(
     state.y_strips_ring_l[pos] = y_strips_lr[0];
     state.y_strips_ring_r[pos] = y_strips_lr[1];
 
-    let active = hydrate_active_taps(taps, n_refl, sample_rate_hz);
     let mut refl_acc = [0.0_f64; 2];
-    for ht in &active {
+    for ht in bank.as_slice() {
         let i_m1 = (pos + Y_STRIPS_RING_CAP - (ht.d_int - 1)) & Y_STRIPS_RING_MASK;
         let i_0 = (pos + Y_STRIPS_RING_CAP - ht.d_int) & Y_STRIPS_RING_MASK;
         let i_1 = (pos + Y_STRIPS_RING_CAP - (ht.d_int + 1)) & Y_STRIPS_RING_MASK;
@@ -240,6 +264,22 @@ pub fn step_t_refl_forward_f64(
     (u_pdc_lr, refl_acc)
 }
 
+/// Steps one `1x` host frame through `u_pdc` dry alignment and `[16..64]` `1x` `T` reflections,
+/// returning `(u_pdc_lr, refl_acc_lr)` (`0-ULP` parity with `dnam_vm::graph::t_reflections`).
+#[inline]
+pub fn step_t_refl_forward_f64(
+    taps: &[SparseErTapF64],
+    n_refl: usize,
+    sample_rate_hz: f64,
+    u_1x_lr: [f64; 2],
+    pdc_samples: usize,
+    y_strips_lr: [f64; 2],
+    state: &mut TReflStateF64,
+) -> ([f64; 2], [f64; 2]) {
+    let bank = HydratedReflBankF64::hydrate(taps, n_refl, sample_rate_hz);
+    step_t_refl_hydrated_forward_f64(&bank, u_1x_lr, pdc_samples, y_strips_lr, state)
+}
+
 /// Chunk-level snapshot before stepping `chunk_len` frames through `TReflStateF64`, enabling
 /// exact `O(active_taps * chunk_len)` reverse-mode BPTT with minimal memory footprint.
 #[derive(Clone, Debug)]
@@ -264,8 +304,8 @@ impl TReflChunkTapeF64 {
         state: &TReflStateF64,
         chunk_len: usize,
     ) -> Self {
-        let active = hydrate_active_taps(taps, n_refl, sample_rate_hz);
-        let max_d_int = active.iter().map(|t| t.d_int).max().unwrap_or(0);
+        let bank = HydratedReflBankF64::hydrate(taps, n_refl, sample_rate_hz);
+        let max_d_int = bank.as_slice().iter().map(|t| t.d_int).max().unwrap_or(0);
         let hist_len = if max_d_int == 0 {
             0
         } else {
@@ -361,29 +401,31 @@ pub fn pullback_t_refl_chunk_f64(
         next_tail_r[rem] = carry.adj_y_strips_tail_r[k];
     }
 
-    let active = hydrate_active_taps(taps, tape.n_refl, tape.sample_rate_hz);
-    let mut raw_l_buf = if active.iter().any(|t| t.damped) {
+    let bank = HydratedReflBankF64::hydrate(taps, tape.n_refl, tape.sample_rate_hz);
+    let active = bank.as_slice();
+    let any_damped = active.iter().any(|t| t.damped);
+    let mut raw_l_buf = if any_damped {
         vec![0.0_f64; chunk_len]
     } else {
         Vec::new()
     };
-    let mut raw_r_buf = if active.iter().any(|t| t.damped) {
+    let mut raw_r_buf = if any_damped {
         vec![0.0_f64; chunk_len]
     } else {
         Vec::new()
     };
-    let mut damp_hist_l = if active.iter().any(|t| t.damped) {
+    let mut damp_hist_l = if any_damped {
         vec![0.0_f64; chunk_len + 1]
     } else {
         Vec::new()
     };
-    let mut damp_hist_r = if active.iter().any(|t| t.damped) {
+    let mut damp_hist_r = if any_damped {
         vec![0.0_f64; chunk_len + 1]
     } else {
         Vec::new()
     };
 
-    for ht in &active {
+    for ht in active {
         let tg = &mut tap_grads[ht.idx];
         if ht.damped {
             let one_m_p = 1.0 - ht.p;

@@ -7,7 +7,10 @@ use dnam_vm::bin::{DNBN_FLAG_SINGLE_INPUT, DNBN_FLAG_STEREO_OUT, DNBN_FLAG_WET_P
 use crate::error::TrainError;
 use crate::solver::booster::tier_new_t_refl_range;
 use crate::solver::eval::SonaV5EvalConfig;
-use crate::solver::eval::t_refl_bptt::{TReflStateF64, step_t_refl_forward_f64};
+use crate::solver::eval::t_refl_bptt::{
+    ColumnReflFilterSpec, HydratedReflBankF64, TReflStateF64, filter_column_by_hydrated_t_refl_f64,
+    step_t_refl_hydrated_forward_f64,
+};
 use crate::solver::model::{NUM_SPARSE_ER_TAPS_ULTRA, SonaV5ModelF64, SparseErTapF64};
 
 use super::super::basis::{
@@ -160,12 +163,11 @@ fn extract_t_refl_tap_basis(
     let mut base_r = vec![0.0_f64; n];
     let mut locked_st = TReflStateF64::default();
     let n_locked = er_range.start.min(NUM_SPARSE_ER_TAPS_ULTRA);
+    let locked_bank = HydratedReflBankF64::hydrate(&model.t_reflections[..], n_locked, sr);
     for t in 0..n {
-        let locked_acc = if n_locked > 0 {
-            step_t_refl_forward_f64(
-                &model.t_reflections[..],
-                n_locked,
-                sr,
+        let locked_acc = if !locked_bank.is_empty() {
+            step_t_refl_hydrated_forward_f64(
+                &locked_bank,
                 [0.0, 0.0],
                 0,
                 y_strips[t],
@@ -185,31 +187,26 @@ fn extract_t_refl_tap_basis(
     let m_er = active_indices.len();
     let mut cols_l = vec![0.0_f64; m_er * n];
     let mut cols_r = vec![0.0_f64; m_er * n];
-    let mut unit_taps = [SparseErTapF64::default(); NUM_SPARSE_ER_TAPS_ULTRA];
-    let mut tap_st = TReflStateF64::default();
+    let ys_l: Vec<f64> = y_strips.iter().take(n).map(|lr| lr[0]).collect();
+    let ys_r: Vec<f64> = y_strips.iter().take(n).map(|lr| lr[1]).collect();
 
     for (k, &r) in active_indices.iter().enumerate() {
-        unit_taps[0] = SparseErTapF64 {
+        let unit_tap = [SparseErTapF64 {
             delay_samples_48k: model.t_reflections[r].delay_samples_48k,
             gain_l: 1.0,
             gain_r: 1.0,
             damp_log2_fc_hz: model.t_reflections[r].damp_log2_fc_hz,
-        };
-        tap_st.y_strips_ring_l.fill(0.0);
-        tap_st.y_strips_ring_r.fill(0.0);
-        tap_st.y_strips_pos = 0;
-        tap_st.damp_state_l[0] = 0.0;
-        tap_st.damp_state_r[0] = 0.0;
-
+        }];
+        let unit_bank = HydratedReflBankF64::hydrate(&unit_tap, 1, sr);
         let cl = &mut cols_l[k * n..(k + 1) * n];
         let cr = &mut cols_r[k * n..(k + 1) * n];
-        let eff = scale * g_refl;
-        for (t, &ys) in y_strips.iter().enumerate().take(n) {
-            let (_, acc) =
-                step_t_refl_forward_f64(&unit_taps, 1, sr, [0.0, 0.0], 0, ys, &mut tap_st);
-            cl[t] = eff * acc[0];
-            cr[t] = eff * acc[1];
-        }
+        let col_spec = ColumnReflFilterSpec {
+            mono_4lane: false,
+            include_direct: false,
+            scale: scale * g_refl,
+            g_refl: 1.0,
+        };
+        filter_column_by_hydrated_t_refl_f64(&unit_bank, &ys_l, &ys_r, col_spec, cl, cr);
     }
 
     (

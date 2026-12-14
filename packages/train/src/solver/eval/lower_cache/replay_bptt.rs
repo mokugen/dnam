@@ -23,7 +23,7 @@ use super::super::strip_bptt::{
 };
 use super::super::t_refl_bptt::{
     TReflChunkTapeF64, TReflReverseCarryF64, pullback_t_refl_chunk_f64, pullback_u_pdc_frame_rev,
-    step_t_refl_forward_f64,
+    step_t_refl_hydrated_forward_f64,
 };
 use super::super::{SonaV5EvalConfig, SonaV5EvalGrads, SonaV5EvalState};
 use super::LowerTierStripCache;
@@ -164,10 +164,8 @@ fn step_cached_frame_forward(
         }
     }
 
-    let (u_pdc, refl_acc) = step_t_refl_forward_f64(
-        &model.t_reflections[..],
-        plan.n_refl,
-        cache.sample_rate_hz,
+    let (u_pdc, refl_acc) = step_t_refl_hydrated_forward_f64(
+        &plan.hydrated_t_refl,
         u_in_1x,
         plan.pdc_samples,
         y_strips,

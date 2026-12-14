@@ -18,7 +18,9 @@ use crate::solver::eval::hb31::{Hb31DownStateF64, Hb31UpStateF64, Sharp3StateF64
 use crate::solver::eval::strip_bptt::{
     StripHighwayInF64, StripStateF64, StripStepTapeF64, step_strip_forward_f64,
 };
-use crate::solver::eval::t_refl_bptt::{TReflStateF64, U1X_RING_CAP, step_t_refl_forward_f64};
+use crate::solver::eval::t_refl_bptt::{
+    ColumnReflFilterSpec, HydratedReflBankF64, U1X_RING_CAP, filter_column_by_hydrated_t_refl_f64,
+};
 use crate::solver::model::SonaV5ModelF64;
 use crate::solver::pooled::op_t_quad::bank::step_op_t_bank_highway_frame_fwd;
 use crate::solver::pooled::op_t_quad::forward::{OpTQuadStepState, OpTTopRead};
@@ -474,16 +476,11 @@ pub fn filter_basis_by_t_reflections(
     };
     let scale = polarity_sign * model.tier_gain_trim[cfg.tier.index()].clamp(0.0625, 16.0);
     let g_refl = cfg.t_refl_gain;
-    let any_refl = g_refl != 0.0
-        && model.t_reflections[..n_refl].iter().any(|tap| {
-            tap.delay_samples_48k.is_finite()
-                && tap.delay_samples_48k > 0.0
-                && (tap.gain_l != 0.0 || tap.gain_r != 0.0)
-        });
+    let bank = HydratedReflBankF64::hydrate(&model.t_reflections[..], n_refl, sr);
+    let any_refl = g_refl != 0.0 && !bank.is_empty();
 
     let mut psi_l = vec![0.0_f64; dim * n];
     let mut psi_r = vec![0.0_f64; dim * n];
-    let mut refl_state = TReflStateF64::default();
 
     for col in 0..dim {
         if col == SONA_V5_AUX_COL {
@@ -510,25 +507,13 @@ pub fn filter_basis_by_t_reflections(
             continue;
         }
 
-        reset_t_refl_state(&mut refl_state);
-        for t in 0..n {
-            let y_col = [src_l[t], if phi.mono_4lane { src_l[t] } else { src_r[t] }];
-            let (_, refl_acc) = step_t_refl_forward_f64(
-                &model.t_reflections[..],
-                n_refl,
-                sr,
-                [0.0, 0.0],
-                0,
-                y_col,
-                &mut refl_state,
-            );
-            dst_l[t] = scale * (y_col[0] + g_refl * refl_acc[0]);
-            dst_r[t] = if phi.mono_4lane {
-                dst_l[t]
-            } else {
-                scale * (y_col[1] + g_refl * refl_acc[1])
-            };
-        }
+        let col_spec = ColumnReflFilterSpec {
+            mono_4lane: phi.mono_4lane,
+            include_direct: true,
+            scale,
+            g_refl,
+        };
+        filter_column_by_hydrated_t_refl_f64(&bank, src_l, src_r, col_spec, dst_l, dst_r);
     }
 
     SonaV5BasisMatrix {
@@ -539,17 +524,6 @@ pub fn filter_basis_by_t_reflections(
         cols_l: psi_l,
         cols_r: psi_r,
     }
-}
-
-fn reset_t_refl_state(st: &mut TReflStateF64) {
-    st.u_1x_ring_l.fill(0.0);
-    st.u_1x_ring_r.fill(0.0);
-    st.u_1x_pos = 0;
-    st.y_strips_ring_l.fill(0.0);
-    st.y_strips_ring_r.fill(0.0);
-    st.y_strips_pos = 0;
-    st.damp_state_l.fill(0.0);
-    st.damp_state_r.fill(0.0);
 }
 
 #[cfg(test)]

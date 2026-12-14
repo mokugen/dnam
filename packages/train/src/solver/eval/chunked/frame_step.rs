@@ -19,7 +19,7 @@ use super::super::strip_bptt::{
     StripHighwayInF64, StripStepTapeF64, step_strip_forward_f64, step_strip_reverse_f64,
 };
 use super::super::t_refl_bptt::{
-    TReflReverseCarryF64, pullback_u_pdc_frame_rev, step_t_refl_forward_f64,
+    TReflReverseCarryF64, pullback_u_pdc_frame_rev, step_t_refl_hydrated_forward_f64,
 };
 use super::super::{SonaV5EvalConfig, SonaV5EvalGrads, SonaV5EvalState};
 use super::{ResolvedEvalPlan, tier_strip_range_by_idx};
@@ -228,10 +228,8 @@ pub(crate) fn step_host_frame_forward(
     }
 
     // 4. Unified `1x` `T`: `u_pdc` dry alignment + `[16..64]` continuous-lag reflections + `TransportQuad`s.
-    let (u_pdc, refl_acc) = step_t_refl_forward_f64(
-        &model.t_reflections[..],
-        plan.n_refl,
-        cfg.sample_rate_hz.max(44_100.0),
+    let (u_pdc, refl_acc) = step_t_refl_hydrated_forward_f64(
+        &plan.hydrated_t_refl,
         u_in_1x,
         plan.pdc_samples,
         y_strips,

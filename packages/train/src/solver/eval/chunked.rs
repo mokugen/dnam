@@ -29,7 +29,9 @@ use crate::wide_gram::Wide192Accum;
 use super::d0_front_bptt::D0FrontParamsF64;
 use super::hb31::{CORE_PDC_BYPASS_1X, CORE_PDC_LIVE_2X};
 use super::pooled_p_bptt::PooledPParamsF64;
-use super::t_refl_bptt::{TReflChunkTapeF64, TReflReverseCarryF64, pullback_t_refl_chunk_f64};
+use super::t_refl_bptt::{
+    HydratedReflBankF64, TReflChunkTapeF64, TReflReverseCarryF64, pullback_t_refl_chunk_f64,
+};
 use super::{SonaV5EvalConfig, SonaV5EvalGrads, SonaV5EvalState};
 pub(crate) use frame_step::{
     ChunkFrameTape, step_host_frame_forward, step_host_frame_reverse_core_and_front,
@@ -120,6 +122,7 @@ pub(crate) struct ResolvedEvalPlan {
     pub(crate) max_vt_q: usize,
     pub(crate) quad_vt_causal_mask: u8,
     pub(crate) prefix_decim_mask: u8,
+    pub(crate) hydrated_t_refl: HydratedReflBankF64,
 }
 
 impl ResolvedEvalPlan {
@@ -269,6 +272,8 @@ impl ResolvedEvalPlan {
             && vt_tier_active_mask == 0
             && !any_quad_active;
 
+        let hydrated_t_refl = HydratedReflBankF64::hydrate(&model.t_reflections[..], n_refl, sr);
+
         let _ = Tier::Lite;
         Self {
             max_tier_idx,
@@ -303,6 +308,7 @@ impl ResolvedEvalPlan {
             max_vt_q,
             quad_vt_causal_mask,
             prefix_decim_mask,
+            hydrated_t_refl,
         }
     }
 
