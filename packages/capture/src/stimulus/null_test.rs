@@ -485,8 +485,8 @@ mod tests {
         model.header_flags &= !dnam_vm::bin::DNBN_FLAG_STEREO_OUT;
         model.header_flags |= dnam_vm::bin::DNBN_FLAG_SINGLE_INPUT;
         model.g_di_lr = [0.0, 0.0];
-        model.strips[0].w_ro_lr[0][12] = initial_gain;
-        model.strips[0].w_ro_lr[1][12] = initial_gain;
+        model.strips[0].w_ro_lr[0][16] = initial_gain;
+        model.strips[0].w_ro_lr[1][16] = initial_gain;
         encode_v5_model_to_dnam_bin(&model, Tier::Ultra).unwrap()
     }
 

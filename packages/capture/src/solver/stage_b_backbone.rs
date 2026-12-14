@@ -21,7 +21,7 @@ use dnam_train::perceptual::UattRepeatabilityBaseline;
 use dnam_train::{
     AnchorCoTrainConfig, BlaStimulusFraming, GraControlStem, SonaV5EvalConfig,
     apply_block_triangular_stat_to_model, contract_v5_stat_from_basis, decode_dnam_bin_to_v5_model,
-    extract_v5_basis_matrix_1x, filter_basis_by_node2_acoustic, run_anchor_co_training,
+    extract_v5_basis_matrix_1x, filter_basis_by_t_reflections, run_anchor_co_training,
     run_constructive_strip_booster, uplo_u_packed_len,
 };
 use dnam_vm::SonaVm;
@@ -428,7 +428,7 @@ pub fn solve_stage_b_backbone_with_pass1(
         };
         let phi = extract_v5_basis_matrix_1x(&existing, &in_l, &in_r, &eval_cfg)
             .map_err(map_stage_err)?;
-        let psi = filter_basis_by_node2_acoustic(&phi, &existing, &eval_cfg);
+        let psi = filter_basis_by_t_reflections(&phi, &existing, &eval_cfg);
         let payload = contract_v5_stat_from_basis(
             &psi,
             &tgt_l_ex,

@@ -134,19 +134,11 @@ pub fn has_populated_v3_backbone(dnam_bin: &[u8]) -> bool {
         || a0.strip_0.stages_l.iter().any(|l| {
             l.c_lp_fp16.iter().any(|w| w.get() != 0) || l.c_bp_fp16.iter().any(|w| w.get() != 0)
         });
-    let fir_active = a0.t_dense_lite.fir_l.iter().any(|w| w.get().abs() > 1.0e-6)
-        || a0.t_dense_lite.fir_r.iter().any(|w| w.get().abs() > 1.0e-6);
-    let modal_active = a0.l_modal_lite.iter().any(|q| {
-        q.w_lp_l.iter().any(|w| w.get().abs() > 1.0e-6)
-            || q.w_lp_r.iter().any(|w| w.get().abs() > 1.0e-6)
-            || q.w_bp_l.iter().any(|w| w.get().abs() > 1.0e-6)
-            || q.w_bp_r.iter().any(|w| w.get().abs() > 1.0e-6)
-    });
-    let sparse_active = a0
-        .t_sparse_er_lite
+    let refl_active = a0
+        .reflections_lite
         .gain_l_f32
         .iter()
-        .chain(&a0.t_sparse_er_lite.gain_r_f32)
+        .chain(&a0.reflections_lite.gain_r_f32)
         .any(|w| w.get().abs() > 1.0e-6);
     let transport_active = a0.transport_lite.g_loop.get().abs() > 1.0e-6
         || a0
@@ -160,7 +152,7 @@ pub fn has_populated_v3_backbone(dnam_bin: &[u8]) -> bool {
         .g_di_lr
         .iter()
         .any(|w| w.get().abs() > 1.0e-6);
-    strip_active || fir_active || modal_active || sparse_active || transport_active || g_di_active
+    strip_active || refl_active || transport_active || g_di_active
 }
 
 fn estimate_crossover_hz(spectral_summary_4096: Option<&[u8; 4_096]>) -> f32 {
@@ -396,17 +388,28 @@ pub fn pass1_hint_from_manifest(manifest: &DnamProjManifest) -> Pass1PhysicsHint
     hint
 }
 
-fn count_active_l_modal(model: &SonaV5ModelF64) -> usize {
+fn count_active_post_modal_biquads(model: &SonaV5ModelF64) -> usize {
+    let s0 = &model.strips[0];
+    let mut cnt = 0_usize;
+    for b in 0..8 {
+        let off = if b < 4 { 8 + (b & 3) } else { 16 + (b & 3) };
+        let ro_e = s0.w_ro_lr[0][off].abs()
+            + s0.w_ro_lr[1][off].abs()
+            + s0.w_ro_lr[0][off + 4].abs()
+            + s0.w_ro_lr[1][off + 4].abs();
+        if ro_e > 1.0e-7 {
+            cnt += 1;
+        }
+    }
+    cnt
+}
+
+fn reflection_tap_energy(model: &SonaV5ModelF64) -> f64 {
     model
-        .l_modal
+        .t_reflections
         .iter()
-        .filter(|b| {
-            b.w_lp_l.abs() > 1.0e-7
-                || b.w_lp_r.abs() > 1.0e-7
-                || b.w_bp_l.abs() > 1.0e-7
-                || b.w_bp_r.abs() > 1.0e-7
-        })
-        .count()
+        .map(|t| t.gain_l * t.gain_l + t.gain_r * t.gain_r)
+        .sum()
 }
 
 /// Runs Stage A (`Physics Probe` & Anchor Seeding) on `SONA v5.0` `.dnam-bin`, returning both
@@ -428,8 +431,8 @@ pub fn run_stage_a_physics_probe_with_result(
     if config.preserve_existing_backbone && has_populated_v3_backbone(dnam_bin) {
         let model =
             decode_dnam_bin_to_v5_model(dnam_bin).unwrap_or_else(|_| SonaV5ModelF64::new(48_000.0));
-        let fir_e: f64 = model.t_dense_l.iter().map(|&v| v * v).sum();
-        let active_l_modal = count_active_l_modal(&model);
+        let fir_e = reflection_tap_energy(&model);
+        let active_l_modal = count_active_post_modal_biquads(&model);
         let warn = check_rail_warning(dnam_bin, "preserved backbone");
         return (
             StageAReport {
@@ -470,7 +473,7 @@ pub fn run_stage_a_physics_probe_with_result(
         )
         .is_ok()
         {
-            active_l_modal = count_active_l_modal(&model);
+            active_l_modal = count_active_post_modal_biquads(&model);
         }
         let op_p = run_cpu_op_p_probe(&in_l, &tgt_l, 48_000.0);
         if op_p.recommend_op_p
@@ -495,9 +498,9 @@ pub fn run_stage_a_physics_probe_with_result(
         *dnam_bin = encoded;
     }
     let _ = verify_dnam_bin_zero_dc(dnam_bin);
-    let fir_e: f64 = model.t_dense_l.iter().map(|&v| v * v).sum();
+    let fir_e = reflection_tap_energy(&model);
     if active_l_modal == 0 {
-        active_l_modal = count_active_l_modal(&model);
+        active_l_modal = count_active_post_modal_biquads(&model);
     }
     let warn = check_rail_warning(dnam_bin, "Stage A probe");
 

@@ -18,8 +18,8 @@ use dnam_capture::proj::{
 use dnam_capture::solver::Wide192Accum;
 use dnam_engine::container::{build_dnam_container_from_dnam_bin, strip_container_to_tier};
 use dnam_engine::provenance::{
-    apply_isometric_gauge_watermark, apply_sona_sign_gauge_watermark, extract_structural_hash_224d,
-    structural_cosine_similarity,
+    KAUTZ_TOTAL_CHANNELS, apply_isometric_gauge_watermark, apply_sona_sign_gauge_watermark,
+    extract_structural_hash_224d, structural_cosine_similarity,
 };
 use dnam_engine::schema::{ControlSchemaDef, DnamJsonHeader};
 use dnam_engine::{DnamEngine, Tier};
@@ -37,10 +37,8 @@ use zerocopy::FromBytes;
 pub(super) fn clear_output_readout_weights(m: &mut SonaV5ModelF64) {
     m.g_di_lr = [0.0; 2];
     for strip in m.strips.iter_mut() {
-        strip.w_ro_lr = [[0.0; 24]; 2];
+        strip.w_ro_lr = [[0.0; 28]; 2];
     }
-    *m.t_dense_l = [0.0; 128];
-    *m.t_dense_r = [0.0; 128];
 }
 
 pub(super) fn pack_dnam_from_dbin(hdr: &DnamJsonHeader, dbin: &[u8]) -> Vec<u8> {
@@ -236,9 +234,9 @@ pub(super) fn build_oracle01_teacher_dbin() -> Vec<u8> {
             let phase = (((s_idx * 7 + lane * 3 + 1) % 11) as f64 - 5.0) / 5.0;
             strip.w_in_mid[lane] = 0.40 + 0.08 * phase;
             strip.w_in_side[lane] = 0.14 * (-phase);
-            for st in 0..5 {
+            for st in 0..6 {
                 strip.stages_l[st].log2_fc_hz[lane] =
-                    8.0 + 0.7 * (lane as f64) + 0.35 * (st as f64);
+                    8.0 + 0.7 * (lane as f64) + 0.30 * (st as f64);
                 strip.stages_l[st].k[lane] = 0.75 + 0.12 * (lane as f64);
             }
             for c in 0..4 {
@@ -247,33 +245,24 @@ pub(super) fn build_oracle01_teacher_dbin() -> Vec<u8> {
                 strip.stages_d[c].b_dyn[lane] = 0.05 * phase;
             }
         }
-        for f in 0..24 {
+        for f in 0..28 {
             let p = (((s_idx * 5 + f * 3 + t_idx) % 7) as f64 - 3.0) / 3.0;
             strip.w_ro_lr[0][f] = sc * 0.15 * p;
             strip.w_ro_lr[1][f] = sc * 0.14 * (-p);
         }
     }
 
-    for (m, lm) in model.l_modal.iter_mut().enumerate() {
-        let t_idx = m / 8;
-        let sc = tier_scales[t_idx];
-        let sign = if m % 2 == 0 { 1.0 } else { -0.8 };
-        lm.log2_fc_hz = 7.0 + 0.22 * (m as f64);
-        lm.k = 0.55 + 0.04 * (m as f64);
-        lm.b_gamma = 1.0;
-        lm.w_lp_l = sc * 0.12 * sign;
-        lm.w_bp_l = -sc * 0.09 * sign;
-        lm.w_lp_r = sc * 0.10 * sign;
-        lm.w_bp_r = sc * 0.08 * sign;
-    }
-
-    let fir_ranges = [0..32_usize, 32..48, 48..96, 96..128];
+    let refl_ranges = [0..16_usize, 16..32, 32..48, 48..64];
     for (t_idx, &sc) in tier_scales.iter().enumerate() {
-        for idx in fir_ranges[t_idx].clone() {
-            let vl = sc * 0.35 * ((((idx * 11 + t_idx * 5 + 3) % 13) as f64) - 6.0) / 6.0;
-            let vr = sc * 0.35 * ((((idx * 7 + t_idx * 9 + 2) % 13) as f64) - 6.0) / 6.0;
-            model.t_dense_l[idx] = vl;
-            model.t_dense_r[idx] = vr;
+        for idx in refl_ranges[t_idx].clone() {
+            let vl = sc * 0.18 * ((((idx * 11 + t_idx * 5 + 3) % 13) as f64) - 6.0) / 6.0;
+            let vr = sc * 0.18 * ((((idx * 7 + t_idx * 9 + 2) % 13) as f64) - 6.0) / 6.0;
+            model.t_reflections[idx] = dnam_train::SparseErTapF64 {
+                delay_samples_48k: 12.0 + 3.5 * (idx as f64),
+                gain_l: vl,
+                gain_r: vr,
+                damp_log2_fc_hz: if (idx & 1) == 0 { 11.5 } else { 0.0 },
+            };
         }
     }
 
@@ -351,7 +340,7 @@ fn test_oracle_01_prefix_strip_and_gauge_invariance_fast_contract() {
         .header
         .arena0_offset
         .get() as usize;
-    let mut kappa = [1.0_f32; 32];
+    let mut kappa = [1.0_f32; KAUTZ_TOTAL_CHANNELS];
     for (i, k) in kappa.iter_mut().enumerate() {
         *k = [0.5_f32, 2.0, 1.0][i % 3];
     }

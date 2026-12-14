@@ -35,7 +35,7 @@ use dnam_vm::SonaVm;
 use dnam_vm::bin::{
     ARENA_TIER_BYTES, Arena0LiteWire, Arena1FullDeltaWire, Arena2ProDeltaWire,
     Arena3UltraDeltaWire, DNBN_FLAG_WET_POLARITY_INV, DnamBinBuildInput, DnamBinView,
-    LModalSvfQuadWire, encode_dnam_bin,
+    StripLStageWire, encode_dnam_bin,
 };
 use dnam_vm::math::DefaultMathBackend;
 use zerocopy::byteorder::little_endian::{F32, F64};
@@ -265,7 +265,7 @@ pub fn extract_arena_pole_angles_32(arena_or_dbin: &[u8]) -> Vec<f32> {
         let blocks = STAGE3_KAUTZ_BLOCKS_PER_TIER[t];
         for blk in 0..blocks {
             let base = kautz_soa_byte_offset(t, blk);
-            if let Ok((mw, _)) = LModalSvfQuadWire::ref_from_prefix(&arena[base..]) {
+            if let Ok((mw, _)) = StripLStageWire::ref_from_prefix(&arena[base..]) {
                 for fc in &mw.log2_fc_hz {
                     freqs.push(fc.get());
                 }
@@ -330,6 +330,11 @@ pub fn export_runtime_dnam_watermarked(
     let mut arena = master_arena.clone();
 
     let phase_seed = derive_buyer_phase_seed(cfg);
+    // Apply Layer-2 pole-frequency phase coding in canonical master pole order BEFORE the 0-ULP
+    // lane-pair permutation gauge so black-box audio pole identification matches each physical
+    // resonator to its canonical master chip index across swapped and unswapped strips alike.
+    apply_phase_coding_watermark(&mut arena, &phase_seed, PHASE_CODING_MAX_RAD)?;
+
     let signs_128 = derive_sona_sign_gauge_128(&phase_seed);
     let pair_perms_8 = derive_sona_strip_pair_perm_8(&phase_seed);
     apply_sona_signed_permutation_gauge(&mut arena, &signs_128, Some(&pair_perms_8))?;
@@ -339,8 +344,6 @@ pub fn export_runtime_dnam_watermarked(
 
     let (kappa, q_buyer_8x8) = derive_buyer_so8_gauge(cfg);
     apply_so8_buyer_gauge_watermark(&mut arena, &kappa, &q_buyer_8x8)?;
-
-    apply_phase_coding_watermark(&mut arena, &phase_seed, PHASE_CODING_MAX_RAD)?;
 
     let mut codebook = derive_buyer_tardos_codebook(cfg);
     let gram_diag_256 = extract_gram_diag_256(proj_view.chunk_slice(ProjChunkKind::Stat, 0));
@@ -513,7 +516,7 @@ pub fn identify_pole_angles_blackbox_from_audio(
             let snapped = snap_modal_log2_fc_guard_band(fc);
             carrier_freqs[m] = snapped;
             let base = kautz_soa_byte_offset(t, blk);
-            if let Ok((mw, _)) = LModalSvfQuadWire::mut_from_prefix(&mut carrier_arena[base..]) {
+            if let Ok((mw, _)) = StripLStageWire::mut_from_prefix(&mut carrier_arena[base..]) {
                 mw.log2_fc_hz[lane] = F32::new(snapped);
             }
         }
@@ -534,13 +537,13 @@ pub fn identify_pole_angles_blackbox_from_audio(
         let base = kautz_soa_byte_offset(t, blk);
 
         let mut pert_p = carrier_arena.clone();
-        if let Ok((mw, _)) = LModalSvfQuadWire::mut_from_prefix(&mut pert_p[base..]) {
+        if let Ok((mw, _)) = StripLStageWire::mut_from_prefix(&mut pert_p[base..]) {
             mw.log2_fc_hz[lane] = F32::new(fc_p);
         }
         let y_p = render_probe_with_dbin(&bin_view, &pert_p, &probe_x, host_pol_sign)?;
 
         let mut pert_n = carrier_arena.clone();
-        if let Ok((mw, _)) = LModalSvfQuadWire::mut_from_prefix(&mut pert_n[base..]) {
+        if let Ok((mw, _)) = StripLStageWire::mut_from_prefix(&mut pert_n[base..]) {
             mw.log2_fc_hz[lane] = F32::new(fc_n);
         }
         let y_n = render_probe_with_dbin(&bin_view, &pert_n, &probe_x, host_pol_sign)?;
@@ -620,17 +623,24 @@ mod tests {
     fn build_modal_populated_v5_bin() -> Vec<u8> {
         let mut model = SonaV5ModelF64::new(48_000.0);
         model.g_di_lr = [0.25, 0.25];
-        model.strips[0].w_in_mid = [1.0, 0.0, 0.0, 0.0];
-        model.strips[0].w_ro_lr[0][12] = 0.5;
-        model.strips[0].w_ro_lr[1][12] = 0.5;
-        for m in 0..32 {
-            model.l_modal[m].log2_fc_hz = 5.5 + 0.25 * (m as f64);
-            model.l_modal[m].k = 0.22;
-            model.l_modal[m].b_gamma = 1.0;
-            model.l_modal[m].w_lp_l = 0.16;
-            model.l_modal[m].w_bp_l = 0.08;
-            model.l_modal[m].w_lp_r = 0.16;
-            model.l_modal[m].w_bp_r = 0.08;
+        for (s_idx, strip) in model.strips.iter_mut().enumerate() {
+            strip.w_in_mid = [0.60, 0.52, 0.45, 0.38];
+            for (blk, &stage_idx) in [4_usize, 5_usize].iter().enumerate() {
+                let ro_base = if blk == 0 { 8 } else { 16 };
+                for lane in 0..4 {
+                    let m = s_idx * 8 + blk * 4 + lane;
+                    strip.stages_l[stage_idx].log2_fc_hz[lane] = 5.2 + 0.125 * (m as f64);
+                    strip.stages_l[stage_idx].k[lane] = 0.22;
+                    strip.stages_l[stage_idx].c_u[lane] = 0.35;
+                    strip.stages_l[stage_idx].c_lp[lane] = 0.45;
+                    strip.stages_l[stage_idx].c_bp[lane] = 0.30;
+                    strip.post_s3_b_modal[blk * 4 + lane] = 1.0;
+                    strip.w_ro_lr[0][ro_base + lane] = 0.16;
+                    strip.w_ro_lr[1][ro_base + lane] = 0.16;
+                    strip.w_ro_lr[0][ro_base + 4 + lane] = 0.09;
+                    strip.w_ro_lr[1][ro_base + 4 + lane] = 0.09;
+                }
+            }
         }
         encode_v5_model_to_dnam_bin(&model, Tier::Ultra).expect("encode v5")
     }
@@ -741,7 +751,7 @@ mod tests {
         assert_eq!(non_zero_16(&[0; 16])[0], 1);
         let zero_cfg = BuyerWatermarkConfig::new([0; 32], "m_z", "l_z", [0; 16]);
         let (kappa, q) = derive_buyer_gauge_params(&zero_cfg);
-        assert_eq!(kappa.len(), 32);
+        assert_eq!(kappa.len(), KAUTZ_TOTAL_CHANNELS);
         assert!(q[0].iter().map(|v| v * v).sum::<f32>() > 0.99);
         let (_, q8) = derive_buyer_so8_gauge(&zero_cfg);
         assert!(q8[0].iter().map(|v| v * v).sum::<f32>() > 0.99);

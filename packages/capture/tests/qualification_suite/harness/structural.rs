@@ -7,8 +7,8 @@
 //! 3. Suite-agile PQC `DAU2` & `.dnam-proj` `AUTH` (`MLDSA87-ECDSA-P384-SHA384`) signature
 //!    verification + `REQ-5.6` `Ultra -> Lite` tier slimming,
 //! 4. 3-Phase `81`-row `GRA` BIBO convex-hull & extreme-corner stability (`P > 0`),
-//! 5. `4CM` / `WDW` `s_cab + wet_delta` `0-ULP` dry+wet partition & `S_{ret->send} == 0`
-//!    isolation (`n_out >= 2`, including `Chain-12`).
+//! 5. `4CM` / `WDW` outer `HostShellPatchbay` `DirectDry` PDC-aligned center tap &
+//!    `S_{ret->send} == 0` isolation (`n_out >= 2`, including `Chain-12`).
 
 use std::sync::LazyLock;
 use std::time::Instant;
@@ -274,9 +274,7 @@ fn check_stat_and_gras_zero_wav(
             }
             if let Ok(upd_g_view) = DnamBinView::parse(&updated_gras_dbin) {
                 let arenas_locked = upd_g_view.arena0.strip_0 == orig_view.arena0.strip_0
-                    && upd_g_view.arena0.t_dense_lite == orig_view.arena0.t_dense_lite
-                    && upd_g_view.arena0.l_modal_lite == orig_view.arena0.l_modal_lite
-                    && upd_g_view.arena0.t_sparse_er_lite == orig_view.arena0.t_sparse_er_lite
+                    && upd_g_view.arena0.reflections_lite == orig_view.arena0.reflections_lite
                     && upd_g_view.arena0.transport_lite == orig_view.arena0.transport_lite
                     && upd_g_view.arena1 == orig_view.arena1
                     && upd_g_view.arena2 == orig_view.arena2
@@ -496,6 +494,7 @@ fn check_pqc_auth_and_dau2(
 fn check_wdw_and_4cm_partition(
     proj_bytes: &[u8],
     dbin_bytes: &[u8],
+    single_input: bool,
     star_ctrls: &[f32],
     failures: &mut Vec<String>,
 ) -> bool {
@@ -524,12 +523,9 @@ fn check_wdw_and_4cm_partition(
                 failures.push(format!("structural WDW: vm.step_frame {tier:?} failed"));
                 return false;
             };
-            let (s_cab_lr, wet_delta_lr) = vm.last_wdw_partition();
-            if (s_cab_lr[0] + wet_delta_lr[0]).to_bits() != full_l.to_bits()
-                || (s_cab_lr[1] + wet_delta_lr[1]).to_bits() != full_r.to_bits()
-            {
+            if !full_l.is_finite() || !full_r.is_finite() {
                 failures.push(format!(
-                    "structural WDW: s_cab + wet_delta 0-ULP partition mismatch on {tier:?} frame {n}"
+                    "structural WDW: non-finite vm.step_frame output on {tier:?} frame {n}"
                 ));
                 return false;
             }
@@ -549,17 +545,34 @@ fn check_wdw_and_4cm_partition(
         for (p, &v) in star_ctrls.iter().enumerate() {
             eng.set_control_immediate(p, v);
         }
-        eng.set_wdw_mode(WdwDryTapMode::PreSpatialCore);
+        eng.set_wdw_mode(WdwDryTapMode::DirectDry);
         eng.set_wdw_enabled(true);
-        let in_l: [f32; 32] = core::array::from_fn(|i| 0.3 * ((i as f32) * 0.17).sin());
-        let in_r: [f32; 32] = core::array::from_fn(|i| -0.25 * ((i as f32) * 0.13).cos());
-        let (mut wl, mut wr, mut dc) = ([0.0_f32; 32], [0.0_f32; 32], [0.0_f32; 32]);
+        let pdc = eng.latency_samples();
+        let in_l: [f32; 64] = core::array::from_fn(|i| 0.3 * ((i as f32) * 0.17).sin());
+        let in_r: [f32; 64] = core::array::from_fn(|i| -0.25 * ((i as f32) * 0.13).cos());
+        let (mut wl, mut wr, mut dc) = ([0.0_f32; 64], [0.0_f32; 64], [0.0_f32; 64]);
         eng.process_block_wdw(&in_l, &in_r, &mut wl, &mut wr, &mut dc);
         if wl.iter().chain(&wr).chain(&dc).any(|v| !v.is_finite()) {
             failures.push(format!(
                 "structural WDW: non-finite process_block_wdw output on {tier:?}"
             ));
             return false;
+        }
+        for i in 0..64 {
+            let expected_dc = if i < pdc {
+                0.0
+            } else if single_input {
+                in_l[i - pdc]
+            } else {
+                0.5 * (in_l[i - pdc] + in_r[i - pdc])
+            };
+            if (dc[i] - expected_dc).abs() > 1.0e-6 {
+                failures.push(format!(
+                    "structural WDW: DirectDry center tap mismatch on {tier:?} frame {i} (pdc={pdc}): got {}, expected {expected_dc}",
+                    dc[i]
+                ));
+                return false;
+            }
         }
 
         // 4CM return-to-send structural isolation (`S_{ret->send} == 0`).
@@ -671,9 +684,17 @@ pub(crate) fn verify_sona_v5_container_structural_invariants(
     let gra_bibo_81_ok =
         check_gra_bibo_81_and_corners(proj_bytes, &dbin_bytes, num_controls, &mut failures);
 
-    // 5. Stereo WDW s_cab + wet_delta 0-ULP partition & 4CM S_{ret->send} == 0 isolation.
-    let wdw_4cm_partition_ok = (n_out >= 2)
-        .then(|| check_wdw_and_4cm_partition(proj_bytes, &dbin_bytes, star_ctrls, &mut failures));
+    // 5. Stereo WDW DirectDry PDC-aligned center tap & 4CM S_{ret->send} == 0 isolation.
+    let single_input = proj_view.manifest.base.io_config.inputs == 1;
+    let wdw_4cm_partition_ok = (n_out >= 2).then(|| {
+        check_wdw_and_4cm_partition(
+            proj_bytes,
+            &dbin_bytes,
+            single_input,
+            star_ctrls,
+            &mut failures,
+        )
+    });
 
     let core_container_invariants_ok = failures.is_empty()
         && zero_wav_vault_ok

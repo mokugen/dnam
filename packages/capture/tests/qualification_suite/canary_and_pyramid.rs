@@ -334,10 +334,12 @@ fn test_capture_attention_and_qualification_bridge_contract() {
     active_m.g_di_lr = [0.0, 0.0];
     dnam_train::set_strip_unity_passthrough(&mut active_m.strips[0]);
     for ch in 0..2 {
-        for k in 0..12 {
-            let half_w = 0.5 * active_m.strips[0].w_ro_lr[ch][k];
-            active_m.strips[0].w_ro_lr[ch][k] = half_w;
-            active_m.strips[0].w_ro_lr[ch][12 + k] = half_w;
+        for k in 0..8 {
+            active_m.strips[0].w_ro_lr[ch][k] = 0.08;
+            active_m.strips[0].w_ro_lr[ch][8 + k] = 0.08;
+        }
+        for k in 16..28 {
+            active_m.strips[0].w_ro_lr[ch][k] *= 0.5;
         }
     }
     let active_dbin = encode_v5_model_to_dnam_bin(&active_m, Tier::Ultra).unwrap();

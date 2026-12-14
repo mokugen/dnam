@@ -46,15 +46,15 @@ const fn tier_for_stat_dim(stat_dim: usize) -> Option<Tier> {
 
 const fn stat_dim_for_active_dim(active_dim: usize) -> Option<(Tier, usize, usize)> {
     match active_dim {
-        26 => Some((Tier::Lite, 64, PROJ_STAT_BYTES_LITE)),
-        50 => Some((Tier::Full, 128, PROJ_STAT_BYTES_FULL)),
-        98 => Some((Tier::Pro, 192, PROJ_STAT_BYTES_PRO)),
-        194 => Some((Tier::Ultra, 256, PROJ_STAT_BYTES_ULTRA)),
+        30 => Some((Tier::Lite, 64, PROJ_STAT_BYTES_LITE)),
+        58 => Some((Tier::Full, 128, PROJ_STAT_BYTES_FULL)),
+        114 => Some((Tier::Pro, 192, PROJ_STAT_BYTES_PRO)),
+        226 => Some((Tier::Ultra, 256, PROJ_STAT_BYTES_ULTRA)),
         _ => None,
     }
 }
 
-/// Packs a [`BlockTriangularStatPayload`] (`dim in {26, 50, 98, 194}`) into the canonical
+/// Packs a [`BlockTriangularStatPayload`] (`dim in {30, 58, 114, 226}`) into the canonical
 /// `64 B`-aligned `uplo='U'` `STAT` chunk byte format (`PROJ_STAT_BYTES_{LITE,FULL,PRO,ULTRA}`).
 ///
 /// Active columns `0..payload.dim` populate the contiguous leading `uplo='U'` prefix of `G_0` and
@@ -66,7 +66,7 @@ pub fn pack_block_triangular_stat_uplo_u(
     payload.validate().map_err(map_train_err)?;
     let (_, stat_dim, total_bytes) = stat_dim_for_active_dim(payload.dim).ok_or_else(|| {
         DnamError::SchemaValidationError(format!(
-            "unsupported BlockTriangularStatPayload active dim {} (expected 26, 50, 98, or 194)",
+            "unsupported BlockTriangularStatPayload active dim {} (expected 30, 58, 114, or 226)",
             payload.dim
         ))
     })?;
@@ -102,7 +102,7 @@ pub fn pack_block_triangular_stat_uplo_u(
 }
 
 /// Unpacks a validated `STAT` `uplo='U'` chunk (`17,664..267,264 B`) into a
-/// [`BlockTriangularStatPayload`] over the canonical SONA v5.0 nested blocks (`[26, 24, 48, 96]`).
+/// [`BlockTriangularStatPayload`] over the canonical SONA v5.0 nested blocks (`[30, 28, 56, 112]`).
 pub fn unpack_block_triangular_stat_uplo_u(
     stat_bytes: &[u8],
 ) -> Result<(Tier, BlockTriangularStatPayload), DnamError> {
@@ -304,7 +304,7 @@ const _: () = assert!(
         + STAT_SONA_V5_BLOCK_DIMS[1]
         + STAT_SONA_V5_BLOCK_DIMS[2]
         + STAT_SONA_V5_BLOCK_DIMS[3]
-        == 194
+        == 226
 );
 
 #[cfg(test)]
@@ -351,15 +351,15 @@ mod tests {
         let dbin = encode_v5_model_to_dnam_bin(&model, Tier::Ultra).unwrap();
         let orig_view = DnamBinView::parse(&dbin).unwrap();
 
-        let stat_a = make_synthetic_stat(194, vec![26, 24, 48, 96], 1.0);
-        let stat_b = make_synthetic_stat(194, vec![26, 24, 48, 96], 0.5);
+        let stat_a = make_synthetic_stat(226, vec![30, 28, 56, 112], 1.0);
+        let stat_b = make_synthetic_stat(226, vec![30, 28, 56, 112], 0.5);
         let bytes_a = pack_block_triangular_stat_uplo_u(&stat_a).unwrap();
         let bytes_b = pack_block_triangular_stat_uplo_u(&stat_b).unwrap();
         assert_eq!(bytes_a.len(), PROJ_STAT_BYTES_ULTRA);
 
         let (tier, unpacked) = unpack_block_triangular_stat_uplo_u(&bytes_a).unwrap();
         assert_eq!(tier, Tier::Ultra);
-        assert_eq!(unpacked.dim, 194);
+        assert_eq!(unpacked.dim, 226);
         assert_eq!(unpacked.rhs_l, stat_a.rhs_l);
         assert_eq!(unpacked.rhs_r, stat_a.rhs_r);
 
@@ -463,16 +463,8 @@ mod tests {
         // 0-ULP bit-exact invariance on every non-ControlBus field across Arena 0..3.
         assert_eq!(view_toggled.arena0.strip_0, orig_view.arena0.strip_0);
         assert_eq!(
-            view_toggled.arena0.t_dense_lite,
-            orig_view.arena0.t_dense_lite
-        );
-        assert_eq!(
-            view_toggled.arena0.l_modal_lite,
-            orig_view.arena0.l_modal_lite
-        );
-        assert_eq!(
-            view_toggled.arena0.t_sparse_er_lite,
-            orig_view.arena0.t_sparse_er_lite
+            view_toggled.arena0.reflections_lite,
+            orig_view.arena0.reflections_lite
         );
         assert_eq!(
             view_toggled.arena0.transport_lite,

@@ -56,24 +56,23 @@ fn populate_sona_teacher_model() -> SonaV5ModelF64 {
             strip.w_in_mid[lane] = 0.35 + 0.05 * phase;
             strip.stages_s[0].drive[lane] = 0.85 + 0.15 * phase;
             strip.stages_s[0].lin_mix[lane] = 0.4;
+            strip.stages_l[4].log2_fc_hz[lane] = 7.0 + 0.35 * ((s_idx + lane) as f64);
+            strip.stages_l[4].k[lane] = 0.65;
+            strip.stages_l[5].log2_fc_hz[lane] = 8.5 + 0.30 * ((s_idx + lane) as f64);
+            strip.stages_l[5].k[lane] = 0.65;
         }
-        for f in 0..24 {
+        for f in 0..28 {
             let p = (((s_idx * 5 + f * 3 + t_idx) % 7) as f64 - 3.0) / 3.0;
             strip.w_ro_lr[0][f] = sc * 0.12 * p;
             strip.w_ro_lr[1][f] = sc * 0.12 * p;
         }
     }
-    for (m, lm) in model.l_modal.iter_mut().enumerate() {
-        let sc = scales[m / 8];
-        let sign = if m % 2 == 0 { 1.0 } else { -0.8 };
-        lm.log2_fc_hz = 7.0 + 0.2 * (m as f64);
-        lm.k = 0.65;
-        lm.b_gamma = 1.0;
-        lm.w_lp_l = sc * 0.14 * sign;
-        lm.w_lp_r = sc * 0.14 * sign;
-    }
-    model.t_dense_l[0] = 0.35;
-    model.t_dense_r[0] = 0.35;
+    model.t_reflections[0] = dnam_train::SparseErTapF64 {
+        delay_samples_48k: 18.0,
+        gain_l: 0.35,
+        gain_r: 0.35,
+        damp_log2_fc_hz: 0.0,
+    };
     model
 }
 

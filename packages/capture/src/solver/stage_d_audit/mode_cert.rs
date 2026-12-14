@@ -414,15 +414,19 @@ mod tests {
                     s_stage.drive = [1.0; 4];
                     s_stage.lin_mix = [lin_mix; 4];
                 }
-                if use_l4 {
+                if !use_l4 {
                     for ch in 0..2 {
-                        let l2_ro = model.strips[0].w_ro_lr[ch];
-                        model.strips[0].w_ro_lr[ch] = [0.0; 24];
-                        model.strips[0].w_ro_lr[ch][12..24].copy_from_slice(&l2_ro[0..12]);
+                        for l in 0..4 {
+                            model.strips[0].w_ro_lr[ch][l] = 0.08;
+                            model.strips[0].w_ro_lr[ch][8 + l] = 0.08;
+                        }
                     }
-                } else {
-                    model.t_dense_l[0] = 0.18;
-                    model.t_dense_r[0] = 0.15;
+                    model.t_reflections[0] = dnam_train::SparseErTapF64 {
+                        delay_samples_48k: 24.0,
+                        gain_l: 0.18,
+                        gain_r: 0.15,
+                        damp_log2_fc_hz: 0.0,
+                    };
                 }
                 let dbin = encode_v5_model_to_dnam_bin(&model, Tier::Ultra).expect("encode strip");
                 let parity_db = measure_live_master_passband_parity_db(
@@ -469,11 +473,6 @@ mod tests {
         for s in &mut m_drv.strips[0].stages_s {
             s.drive = [8.0; 4];
             s.lin_mix = [0.0; 4];
-        }
-        for ch in 0..2 {
-            let l2 = m_drv.strips[0].w_ro_lr[ch];
-            m_drv.strips[0].w_ro_lr[ch] = [0.0; 24];
-            m_drv.strips[0].w_ro_lr[ch][12..24].copy_from_slice(&l2[0..12]);
         }
         let db_drv = eval(&m_drv, &dry_1e6);
 

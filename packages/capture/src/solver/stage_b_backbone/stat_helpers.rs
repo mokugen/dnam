@@ -12,7 +12,7 @@ use dnam_train::solver::vector_fit::{
 use dnam_train::{
     BlaStimulusFraming, BlockTriangularStatPayload, CORE_PDC_LIVE_2X, ConstructiveBoosterConfig,
     SonaV5EvalConfig, SonaV5ModelF64, TrainRunner, contract_v5_stat_from_basis,
-    decode_dnam_bin_to_v5_model, extract_v5_basis_matrix_1x, filter_basis_by_node2_acoustic,
+    decode_dnam_bin_to_v5_model, extract_v5_basis_matrix_1x, filter_basis_by_t_reflections,
     uplo_u_packed_len,
 };
 use dnam_vm::Tier;
@@ -416,7 +416,7 @@ pub fn serialize_v3_stat_chunk_ultra(
 /// Packed `Ultra` `STAT` serialization triple: `(stat_bytes, packed_gram_256, cross_256)`.
 pub(super) type UltraStatTriple = (Vec<u8>, Vec<f64>, [[f64; 2]; 256]);
 
-/// Expands a [`BlockTriangularStatPayload`] (`dim <= 194`) into the `256`-column `(packed_gram_256,
+/// Expands a [`BlockTriangularStatPayload`] (`dim <= 226`) into the `256`-column `(packed_gram_256,
 /// cross_256)` representation alongside canonical `267,264 B` `STAT` bytes.
 pub(super) fn payload_to_ultra_stat_triple(
     payload: &BlockTriangularStatPayload,
@@ -470,7 +470,7 @@ pub fn compute_v3_stat_chunk_bytes(
         ..SonaV5EvalConfig::default()
     };
     let phi = extract_v5_basis_matrix_1x(&model, &in_l, &in_r, &eval_cfg).map_err(map_stage_err)?;
-    let psi = filter_basis_by_node2_acoustic(&phi, &model, &eval_cfg);
+    let psi = filter_basis_by_t_reflections(&phi, &model, &eval_cfg);
     let runner = TrainRunner::cpu();
     let payload = contract_v5_stat_from_basis(
         &psi,

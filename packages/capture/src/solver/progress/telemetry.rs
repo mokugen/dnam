@@ -96,30 +96,41 @@ impl VisualProbeAnchor {
     }
 }
 
-/// Projects `SonaV5ModelF64`'s top-16 `L_modal` biquad poles (ranked by readout energy) into
-/// normalized `(r_u8, f_u8)` bytes for `DNPR` `256 B` seqlock words `56..64`
-/// (`modal_poles_q8[16]`, `ref[container.proj.preamble-and-directory]`).
+/// Projects `SonaV5ModelF64`'s top-16 post-`S_3` `[L_4, L_5]` modal biquad poles across `strips`
+/// (ranked by readout energy) into normalized `(r_u8, f_u8)` bytes for `DNPR` `256 B` seqlock
+/// words `56..64` (`modal_poles_q8[16]`, `ref[container.proj.preamble-and-directory]`).
 #[must_use]
 pub fn encode_l_modal_poles_q8(model: &SonaV5ModelF64, sr_hz: f64) -> [(u8, u8); 16] {
     let sr = sr_hz.max(8_000.0);
-    let mut ranked: Vec<(f64, usize, (u8, u8))> = Vec::with_capacity(model.l_modal.len());
-    for (idx, b) in model.l_modal.iter().enumerate() {
-        let energy =
-            b.w_lp_l * b.w_lp_l + b.w_lp_r * b.w_lp_r + b.w_bp_l * b.w_bp_l + b.w_bp_r * b.w_bp_r;
-        if energy <= 1.0e-18 || !energy.is_finite() {
-            continue;
+    let mut ranked: Vec<(f64, usize, (u8, u8))> = Vec::with_capacity(64);
+    for (s_idx, strip) in model.strips.iter().enumerate() {
+        for (blk, &stage_idx) in [4_usize, 5_usize].iter().enumerate() {
+            let st = &strip.stages_l[stage_idx];
+            let ro_base = if blk == 0 { 8 } else { 16 };
+            for lane in 0..4 {
+                let bg = strip.post_s3_b_modal[blk * 4 + lane];
+                let w_lp_l = bg * strip.w_ro_lr[0][ro_base + lane];
+                let w_lp_r = bg * strip.w_ro_lr[1][ro_base + lane];
+                let w_bp_l = bg * strip.w_ro_lr[0][ro_base + 4 + lane];
+                let w_bp_r = bg * strip.w_ro_lr[1][ro_base + 4 + lane];
+                let energy = w_lp_l * w_lp_l + w_lp_r * w_lp_r + w_bp_l * w_bp_l + w_bp_r * w_bp_r;
+                if energy <= 1.0e-18 || !energy.is_finite() {
+                    continue;
+                }
+                let fc_hz = 2.0_f64
+                    .powf(st.log2_fc_hz[lane].clamp(core::f64::consts::LOG2_10, 14.3))
+                    .clamp(20.0, 0.48 * sr);
+                let g = (PI * fc_hz / sr).tan();
+                let k = st.k[lane].clamp(0.01, 8.0);
+                let num = (1.0 - g * k + g * g).max(0.0);
+                let den = (1.0 + g * k + g * g).max(1.0e-12);
+                let r = (num / den).sqrt().clamp(0.5, 0.9999);
+                let theta = TAU * fc_hz / sr;
+                let [rq, fq] = quantize_kautz_pole_q8(r, theta, sr);
+                let idx = s_idx * 8 + blk * 4 + lane;
+                ranked.push((energy, idx, (rq, fq)));
+            }
         }
-        let fc_hz = 2.0_f64
-            .powf(b.log2_fc_hz.clamp(core::f64::consts::LOG2_10, 14.3))
-            .clamp(20.0, 0.48 * sr);
-        let g = (PI * fc_hz / sr).tan();
-        let k = b.k.clamp(0.01, 8.0);
-        let num = (1.0 - g * k + g * g).max(0.0);
-        let den = (1.0 + g * k + g * g).max(1.0e-12);
-        let r = (num / den).sqrt().clamp(0.5, 0.9999);
-        let theta = TAU * fc_hz / sr;
-        let [rq, fq] = quantize_kautz_pole_q8(r, theta, sr);
-        ranked.push((energy, idx, (rq, fq)));
     }
     ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let mut out = [(0_u8, 0_u8); 16];
@@ -312,11 +323,11 @@ mod tests {
         model.g_di_lr = [0.5, 0.5];
         for i in 0..4 {
             let f = 120.0 + (i as f64) * 240.0;
-            model.l_modal[i].log2_fc_hz = f.log2();
-            model.l_modal[i].k = 0.08;
-            model.l_modal[i].b_gamma = 1.0;
-            model.l_modal[i].w_bp_l = 0.25;
-            model.l_modal[i].w_bp_r = 0.25;
+            model.strips[0].stages_l[4].log2_fc_hz[i] = f.log2();
+            model.strips[0].stages_l[4].k[i] = 0.08;
+            model.strips[0].post_s3_b_modal[i] = 1.0;
+            model.strips[0].w_ro_lr[0][12 + i] = 0.25;
+            model.strips[0].w_ro_lr[1][12 + i] = 0.25;
         }
         let raw = encode_v5_model_to_dnam_bin(&model, Tier::Ultra).expect("encode");
         let view = DnamBinView::parse(&raw).expect("parse");

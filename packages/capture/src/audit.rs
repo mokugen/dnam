@@ -13,14 +13,14 @@ use std::collections::BTreeSet;
 
 use dnam_kernels::{f32_to_fp16, fp16_to_f32};
 use dnam_train::control::{
-    MAX_RO_POLE_48K_F32, Phase3AuditInput, audit_phase3_dynamic_and_head_gain,
+    Phase3AuditInput, audit_phase3_dynamic_and_head_gain,
     enforce_all_v5_arenas_stability_invariants, evaluate_readout_spectral_magnitudes,
     run_phase2_rail_burst,
 };
 use dnam_vm::Tier;
 use dnam_vm::bin::{
     Arena0LiteWire, Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire,
-    DnamBinBuildInput, DnamBinView, LModalSvfQuadWire, SonaV5AtomicStripWire, encode_dnam_bin,
+    DnamBinBuildInput, DnamBinView, SonaV5AtomicStripWire, encode_dnam_bin,
 };
 use zerocopy::byteorder::little_endian::{F32, U16};
 
@@ -267,25 +267,6 @@ fn push_unique_tag(tags: &mut Vec<String>, tag: &str) {
     }
 }
 
-fn inspect_l_modal_stability(quads: &[LModalSvfQuadWire]) -> bool {
-    for q in quads {
-        for i in 0..4 {
-            let log2_fc = q.log2_fc_hz[i].get();
-            let k = fp16_to_f32(q.k_fp16[i].get());
-            let cross = fp16_to_f32(q.c_cross_fp16[i].get());
-            if !log2_fc.is_finite()
-                || !k.is_finite()
-                || !(0.01..=8.0).contains(&k)
-                || !cross.is_finite()
-                || cross.abs() > 1.0
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 fn inspect_strip_stability(strip: &SonaV5AtomicStripWire) -> bool {
     for st in &strip.stages_l {
         for i in 0..4 {
@@ -309,19 +290,15 @@ fn inspect_strip_stability(strip: &SonaV5AtomicStripWire) -> bool {
 }
 
 fn inspect_pre_clamp_stability(view: &DnamBinView<'_>) -> (bool, bool) {
-    let mut stab_viol = inspect_l_modal_stability(&view.arena0.l_modal_lite)
-        || inspect_strip_stability(&view.arena0.strip_0);
+    let mut stab_viol = inspect_strip_stability(&view.arena0.strip_0);
     if let Some(a1) = view.arena1 {
-        stab_viol |=
-            inspect_l_modal_stability(&a1.l_modal_full) || inspect_strip_stability(&a1.strip_1);
+        stab_viol |= inspect_strip_stability(&a1.strip_1);
     }
     if let Some(a2) = view.arena2 {
-        stab_viol |= inspect_l_modal_stability(&a2.l_modal_pro)
-            || a2.strips_pro.iter().any(inspect_strip_stability);
+        stab_viol |= a2.strips_pro.iter().any(inspect_strip_stability);
     }
     if let Some(a3) = view.arena3 {
-        stab_viol |= inspect_l_modal_stability(&a3.l_modal_ultra)
-            || a3.strips_ultra.iter().any(inspect_strip_stability);
+        stab_viol |= a3.strips_ultra.iter().any(inspect_strip_stability);
     }
 
     let mut dyn_viol = false;
@@ -367,15 +344,6 @@ fn scale_f32_slice(words: &mut [F32], scale: f32) {
     }
 }
 
-fn scale_l_modal_readouts(quads: &mut [LModalSvfQuadWire], scale: f32) {
-    for q in quads {
-        scale_f32_slice(&mut q.w_lp_l, scale);
-        scale_f32_slice(&mut q.w_lp_r, scale);
-        scale_f32_slice(&mut q.w_bp_l, scale);
-        scale_f32_slice(&mut q.w_bp_r, scale);
-    }
-}
-
 fn scale_strip_readout(strip: &mut SonaV5AtomicStripWire, scale: f32) {
     scale_f32_slice(&mut strip.w_ro_lr_f32[0], scale);
     scale_f32_slice(&mut strip.w_ro_lr_f32[1], scale);
@@ -394,38 +362,18 @@ fn scale_v5_output_readouts(
         return;
     }
     scale_strip_readout(&mut a0.strip_0, scale);
-    scale_f32_slice(&mut a0.t_dense_lite.fir_l, scale);
-    scale_f32_slice(&mut a0.t_dense_lite.fir_r, scale);
-    scale_l_modal_readouts(&mut a0.l_modal_lite, scale);
-    scale_f32_slice(&mut a0.t_sparse_er_lite.gain_l_f32, scale);
-    scale_f32_slice(&mut a0.t_sparse_er_lite.gain_r_f32, scale);
     if let Some(w) = a1 {
         scale_strip_readout(&mut w.strip_1, scale);
-        scale_f32_slice(&mut w.t_dense_full.fir_l, scale);
-        scale_f32_slice(&mut w.t_dense_full.fir_r, scale);
-        scale_l_modal_readouts(&mut w.l_modal_full, scale);
-        scale_f32_slice(&mut w.t_sparse_er_full.gain_l_f32, scale);
-        scale_f32_slice(&mut w.t_sparse_er_full.gain_r_f32, scale);
     }
     if let Some(w) = a2 {
         for s in &mut w.strips_pro {
             scale_strip_readout(s, scale);
         }
-        scale_f32_slice(&mut w.t_dense_pro.fir_l, scale);
-        scale_f32_slice(&mut w.t_dense_pro.fir_r, scale);
-        scale_l_modal_readouts(&mut w.l_modal_pro, scale);
-        scale_f32_slice(&mut w.t_sparse_er_pro.gain_l_f32, scale);
-        scale_f32_slice(&mut w.t_sparse_er_pro.gain_r_f32, scale);
     }
     if let Some(w) = a3 {
         for s in &mut w.strips_ultra {
             scale_strip_readout(s, scale);
         }
-        scale_f32_slice(&mut w.t_dense_ultra.fir_l, scale);
-        scale_f32_slice(&mut w.t_dense_ultra.fir_r, scale);
-        scale_l_modal_readouts(&mut w.l_modal_ultra, scale);
-        scale_f32_slice(&mut w.t_sparse_er_ultra.gain_l_f32, scale);
-        scale_f32_slice(&mut w.t_sparse_er_ultra.gain_r_f32, scale);
     }
 }
 
@@ -479,8 +427,8 @@ fn run_3phase_audit_inner(
     let g_di_r = f64::from(a0.meta_and_pooled_pq.g_di_lr[1].get());
     let gains_l = vec![g_di_l];
     let gains_r = vec![g_di_r];
-    let mags_l = evaluate_readout_spectral_magnitudes(&gains_l, 0.0, sr_hz, 32);
-    let mags_r = evaluate_readout_spectral_magnitudes(&gains_r, 0.0, sr_hz, 32);
+    let mags_l = evaluate_readout_spectral_magnitudes(&gains_l, sr_hz, 32);
+    let mags_r = evaluate_readout_spectral_magnitudes(&gains_r, sr_hz, 32);
 
     let min_delay_samples = a0
         .transport_lite
@@ -504,7 +452,6 @@ fn run_3phase_audit_inner(
         max_paralru_r_excursion: 0.0,
         max_tank_g_excursion,
         crossbar_coupled: true,
-        ro_pole_48k: 0.0_f32.min(MAX_RO_POLE_48K_F32),
         readout_gains_l: gains_l,
         readout_gains_r: gains_r,
         freq_mag_l: mags_l,
@@ -659,7 +606,7 @@ mod tests {
         // Trigger full 3-phase .dnam-bin audit clamping on out-of-bounds L_modal, transport, and g_di
         let view = DnamBinView::parse(&dnam_bin).unwrap();
         let mut a0 = *view.arena0;
-        a0.l_modal_lite[0].k_fp16[0] = U16::new(f32_to_fp16(0.001));
+        a0.strip_0.stages_l[4].k_fp16[0] = U16::new(f32_to_fp16(0.001));
         a0.transport_lite.delay_samples[0] = F32::new(2.0);
         a0.transport_lite.g_loop = F32::new(1.05);
         a0.transport_lite.input_gains_fp16[0] = U16::new(f32_to_fp16(0.5));
@@ -687,7 +634,7 @@ mod tests {
         let mut manifest = DnamProjManifest::default_reference();
         run_full_3phase_arena_audit(&mut manifest, &mut dnam_bin);
         let audited = DnamBinView::parse(&dnam_bin).unwrap();
-        assert!(fp16_to_f32(audited.arena0.l_modal_lite[0].k_fp16[0].get()) >= 0.01);
+        assert!(fp16_to_f32(audited.arena0.strip_0.stages_l[4].k_fp16[0].get()) >= 0.01);
         assert!(audited.arena0.transport_lite.delay_samples[0].get() >= 5.0);
         assert!(audited.arena0.transport_lite.g_loop.get() <= 0.9990);
         assert!(audited.arena0.meta_and_pooled_pq.g_di_lr[0].get() < 12.0);

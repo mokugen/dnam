@@ -558,20 +558,26 @@ fn test_oracles_01_02_03_and_cases_08_09_19_engine_trainer_harnesses() {
     let mut header = DnamJsonHeader::default_reference();
     let mut model = SonaV5ModelF64::new(48_000.0);
     model.g_di_lr = [0.5, 0.5];
-    for (idx, bm) in model.l_modal.iter_mut().enumerate() {
-        bm.log2_fc_hz = 5.5 + 0.25 * (idx as f64);
-        bm.k = 0.22;
-        bm.b_gamma = 0.35;
-        bm.w_lp_l = 0.25;
-        bm.w_bp_l = 0.12;
-        bm.w_lp_r = 0.20;
-        bm.w_bp_r = -0.08;
+    for (s_idx, strip) in model.strips.iter_mut().enumerate() {
+        strip.w_in_mid = [0.25, 0.25, 0.25, 0.25];
+        for (st_off, stage_idx) in [4usize, 5usize].into_iter().enumerate() {
+            for lane in 0..4 {
+                let idx = (s_idx * 2 + st_off) * 4 + lane;
+                strip.stages_l[stage_idx].log2_fc_hz[lane] = 5.5 + 0.125 * (idx as f64);
+                strip.stages_l[stage_idx].k[lane] = 0.22;
+                strip.post_s3_b_modal[st_off * 4 + lane] = 0.35;
+                let base_feat = 8 + st_off * 8;
+                strip.w_ro_lr[0][base_feat + lane] = 0.25;
+                strip.w_ro_lr[0][base_feat + 4 + lane] = 0.12;
+                strip.w_ro_lr[1][base_feat + lane] = 0.20;
+                strip.w_ro_lr[1][base_feat + 4 + lane] = -0.08;
+            }
+        }
     }
     for l in 0..4 {
         model.strips[0].stages_s[0].drive[l] = 0.75;
-        model.strips[0].w_in_mid[l] = 0.25;
-        model.strips[0].w_ro_lr[0][12 + l] = 0.15;
-        model.strips[0].w_ro_lr[1][12 + l] = 0.15;
+        model.strips[0].w_ro_lr[0][4 + l] = 0.15;
+        model.strips[0].w_ro_lr[1][4 + l] = 0.15;
     }
     let master_dbin = encode_v5_model_to_dnam_bin(&model, Tier::Ultra).unwrap();
     let master_arena = extract_arena_from_dbin(&master_dbin);
@@ -579,7 +585,7 @@ fn test_oracles_01_02_03_and_cases_08_09_19_engine_trainer_harnesses() {
 
     // Apply dyadic Layer 1 gauge + SONA sign-flip gauge (Oracle-01: 0-ULP audio & fingerprint invariance)
     let mut gauged_arena = master_arena.clone();
-    let kappa_dyadic = [2.0_f32; 32];
+    let kappa_dyadic = [2.0_f32; 64];
     let q_ident = [
         [1.0_f32, 0.0, 0.0, 0.0],
         [0.0, 1.0, 0.0, 0.0],

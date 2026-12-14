@@ -8,7 +8,7 @@ use dnam_engine::{DnamEngine, Tier};
 use dnam_train::{
     BlockTriangularStatPayload, SonaV5EvalConfig, SonaV5ModelF64, StatStemSufficientStats,
     contract_v5_stat_from_basis, encode_v5_model_to_dnam_bin, extract_v5_basis_matrix_1x,
-    filter_basis_by_node2_acoustic, merge_stat_stems_and_solve, unpack_readout_weights_into_model,
+    filter_basis_by_t_reflections, merge_stat_stems_and_solve, unpack_readout_weights_into_model,
 };
 use dnam_vm::SonaVm;
 use dnam_vm::bin::{DnamBinView, strip_dnam_bin_to_tier};
@@ -270,7 +270,7 @@ fn contract_stem_stat(
     };
     let basis =
         extract_v5_basis_matrix_1x(model, &dry_l, &dry_r, &eval_cfg).map_err(map_train_err)?;
-    let filt = filter_basis_by_node2_acoustic(&basis, model, &eval_cfg);
+    let filt = filter_basis_by_t_reflections(&basis, model, &eval_cfg);
     contract_v5_stat_from_basis(
         &filt,
         &wet_l,

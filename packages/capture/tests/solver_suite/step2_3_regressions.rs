@@ -388,8 +388,8 @@ fn test_vault_path1_stride_autodetect_w_ctrl_preservation_and_with_options_apis(
         vp2.arena0.strip_0.w_ro_lr_f32.as_bytes()
     );
     assert_eq!(
-        vp1.arena0.t_dense_lite.as_bytes(),
-        vp2.arena0.t_dense_lite.as_bytes()
+        vp1.arena0.reflections_lite.as_bytes(),
+        vp2.arena0.reflections_lite.as_bytes()
     );
 
     let proj_dis =
