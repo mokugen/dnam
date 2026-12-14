@@ -288,7 +288,7 @@ mod tests {
         let model = SonaV5ModelF64::new(48_000.0);
         let dbin = encode_v5_model_to_dnam_bin(&model, Tier::Lite).expect("encode dnam-bin");
 
-        let dim = 26usize;
+        let dim = 30usize;
         let uplo_len = dim * (dim + 1) / 2;
         let mut gram = vec![0.0_f64; uplo_len];
         let mut rhs_l = vec![0.0_f64; dim];

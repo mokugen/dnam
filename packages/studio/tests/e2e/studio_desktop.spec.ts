@@ -82,7 +82,10 @@ test.describe("DNAM Desktop Studio End-to-End (Playwright E2E)", () => {
     // 5. Interactive SONA v5.0 Visualizers workflow (including 256 B DNPR ERBlet + modal_poles_q8[16])
     await page.getByRole("tab", { name: "SONA v5.0 Visualizers" }).click();
     await expect(page.getByTestId("visualizer-trainer-telemetry")).toBeVisible();
-    await expect(page.getByText("modal_poles_q8[16] L_modal Distribution")).toBeVisible();
+    await expect(page.getByText("modal_poles_q8[16] Active Strip L Resonance")).toBeVisible();
+    await expect(page.getByTestId("sona-v5-tier-caps")).toContainText(
+      "4 strips · L 96 (32 post-S_3) · 1x T 48 refl · 12 lines",
+    );
     await expect(page.getByRole("slider", { name: "AlgADAA1 Drive" })).toBeVisible();
     await expect(page.getByRole("slider", { name: "ParaLRU Blend" })).toBeVisible();
     await expect(page.getByTestId("visualizer-clamp-audit")).toBeVisible();
