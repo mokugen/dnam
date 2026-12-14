@@ -10,11 +10,11 @@ import type { WasmMemoryArena } from "./arena.js";
 export function wasmApplyIsometricGaugeWatermark(
   mem: WasmMemoryArena,
   arenaBytes: Uint8Array,
-  kappa32: Float32Array,
+  kappa64: Float32Array,
   qBuyerFlat16: Float32Array,
 ): Uint8Array {
   return mem.withBytes(arenaBytes, (aPtr, aLen) =>
-    mem.withF32Slice(kappa32, (kPtr, kLen) =>
+    mem.withF32Slice(kappa64, (kPtr, kLen) =>
       mem.withF32Slice(qBuyerFlat16, (qPtr, qLen) => {
         mem.checkStatus(
           mem.exports.dnam_wasm_apply_isometric_gauge_watermark(aPtr, aLen, kPtr, kLen, qPtr, qLen),
@@ -189,7 +189,7 @@ export function wasmExtractCabinetFingerprint(
 ): Float64Array {
   return mem.withBytes(earlyFirBytes, (fPtr, fLen) =>
     mem.withBytes(kautzModalBytes, (kPtr, kLen) => {
-      const cap = 256;
+      const cap = 512;
       const { result: len, out } = mem.withF64Out(cap, (oPtr) =>
         mem.checkStatus(
           mem.exports.dnam_wasm_extract_cabinet_fingerprint(

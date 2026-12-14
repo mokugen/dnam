@@ -126,11 +126,11 @@ describe("Provenance, Sealing, Envelopes & Watermarking", () => {
         );
 
         // 2. Dual-mechanism buyer watermarking + structural hash
-        const kappa32 = new Float32Array(32).fill(1.0);
+        const kappa64 = new Float32Array(64).fill(1.0);
         const qIdentity4x4 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
         const gaugeArena = applyGaugeWatermark({
           arenaBytes: baseModel.arenaBytes,
-          kappa32,
+          kappa64,
           qBuyer4x4: qIdentity4x4,
         });
         const tardosCode = generateTardosCode({
@@ -158,7 +158,7 @@ describe("Provenance, Sealing, Envelopes & Watermarking", () => {
 
         const cabinetFp = extractCabinetFingerprint({
           earlyFirBytes: new Uint8Array(256),
-          kautzModalBytes: new Uint8Array(256),
+          kautzModalBytes: new Uint8Array(2_624),
           addedModes: 8,
         });
         expect(cabinetFp.length).toBe(120);

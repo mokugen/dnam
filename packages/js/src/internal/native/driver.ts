@@ -338,7 +338,7 @@ export interface NativeDriver {
   validateRoyaltySplits(licenseTier: string, royaltySplitsJson: string): void;
   applyIsometricGaugeWatermark(
     arenaBytes: Uint8Array,
-    kappa32: Float32Array,
+    kappa64: Float32Array,
     qBuyerFlat16: Float32Array,
   ): Uint8Array;
   generateTardosCode(

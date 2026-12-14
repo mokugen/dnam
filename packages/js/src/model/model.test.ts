@@ -33,9 +33,9 @@ describe("Model & GramMatrix", () => {
         expect(model.parameters.length).toBe(3);
         expect(model.presets.has("warm_slapback")).toBe(true);
         expect(model.tierArenas.lite.byteLength).toBe(15_552);
-        expect(model.tierArenas.full?.byteLength).toBe(18_496);
-        expect(model.tierArenas.pro?.byteLength).toBe(23_936);
-        expect(model.tierArenas.ultra?.byteLength).toBe(33_728);
+        expect(model.tierArenas.full?.byteLength).toBe(18_624);
+        expect(model.tierArenas.pro?.byteLength).toBe(24_320);
+        expect(model.tierArenas.ultra?.byteLength).toBe(35_264);
 
         const renamed = model.withHeader((hdr) => ({
           ...hdr,

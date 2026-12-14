@@ -66,18 +66,17 @@ export interface IoConfig {
 }
 
 /**
- * Metadata and prefix checksum for a slimmable tier (`lite`, `full`, `pro`, `ultra`).
+ * Metadata, topological capacity, and prefix checksum for a slimmable `SONA v5.0` tier
+ * (`lite`, `full`, `pro`, `ultra`).
  */
 export interface TierProfile {
-  readonly featureBusDim: number;
-  readonly channels: number;
-  readonly tiles: number;
+  readonly strips: number;
+  readonly stereoLanes: number;
+  readonly varproCols: number;
   readonly oversampleFactor: number;
-  readonly earlyFirTaps: number;
-  readonly erSparseTaps: number;
-  readonly kautzModes: number;
-  readonly tankLines: number;
-  readonly headSvdRank: number;
+  readonly coupledBiquadsPerCh: number;
+  readonly tReflectionTaps: number;
+  readonly transportLines: number;
   readonly loudnessLufs: number;
   readonly outputTrimDb: number;
   readonly arenaEndByteOffset: number;

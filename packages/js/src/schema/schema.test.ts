@@ -40,6 +40,23 @@ describe("schema & error parity", () => {
       expect(Object.isFrozen(header.metadata)).toBe(true);
       expect(Object.isFrozen(header.ioConfig)).toBe(true);
 
+      expect(header.slimmableTiers.lite.strips).toBe(1);
+      expect(header.slimmableTiers.lite.stereoLanes).toBe(8);
+      expect(header.slimmableTiers.lite.varproCols).toBe(30);
+      expect(header.slimmableTiers.lite.coupledBiquadsPerCh).toBe(24);
+      expect(header.slimmableTiers.lite.tReflectionTaps).toBe(16);
+      expect(header.slimmableTiers.lite.transportLines).toBe(4);
+      expect(header.slimmableTiers.lite.arenaEndByteOffset).toBe(15_552);
+      expect(header.slimmableTiers.full.varproCols).toBe(58);
+      expect(header.slimmableTiers.full.arenaEndByteOffset).toBe(18_624);
+      expect(header.slimmableTiers.pro.varproCols).toBe(114);
+      expect(header.slimmableTiers.pro.arenaEndByteOffset).toBe(24_320);
+      expect(header.slimmableTiers.ultra.varproCols).toBe(226);
+      expect(header.slimmableTiers.ultra.coupledBiquadsPerCh).toBe(192);
+      expect(header.slimmableTiers.ultra.tReflectionTaps).toBe(64);
+      expect(header.slimmableTiers.ultra.transportLines).toBe(16);
+      expect(header.slimmableTiers.ultra.arenaEndByteOffset).toBe(35_264);
+
       const reencodedJson = encodeHeader(header);
       const rustJcs = canonicalJson(rustJson);
       const tsJcs = headerToJcs(header);
@@ -124,13 +141,29 @@ describe("schema & error parity", () => {
 
         expect(() => decodeHeader("{bad json")).toThrow(DnamError);
         expect(() => decodeHeader({ unknownField: 123 })).toThrow(DnamError);
-        const legacyRef = JSON.parse(
-          getTestingBindings().testingReferenceHeaderJson("default"),
-        ) as {
-          slimmable_tiers: { lite: Record<string, unknown> };
-        };
-        legacyRef.slimmable_tiers.lite["validation_esr_db"] = -42.0;
-        expect(() => decodeHeader(legacyRef)).toThrow(DnamError);
+        const legacyRefJson = getTestingBindings().testingReferenceHeaderJson("default");
+        for (const retiredTierField of [
+          "validation_esr_db",
+          "early_fir_taps",
+          "er_sparse_taps",
+          "kautz_modes",
+          "feature_bus_dim",
+          "tiles",
+          "channels",
+          "tank_lines",
+          "head_svd_rank",
+        ]) {
+          const legacyRef = JSON.parse(legacyRefJson) as {
+            slimmable_tiers: { lite: Record<string, unknown> };
+          };
+          legacyRef.slimmable_tiers.lite[retiredTierField] = 8;
+          expect(() => decodeHeader(legacyRef)).toThrow(DnamError);
+        }
+        for (const retiredRootField of ["modal_convolver", "linear_readout"]) {
+          const legacyRoot = JSON.parse(legacyRefJson) as Record<string, unknown>;
+          legacyRoot[retiredRootField] = {};
+          expect(() => decodeHeader(legacyRoot)).toThrow(DnamError);
+        }
 
         // Canonical JCS edge cases & DEFAULT_ALLPASS_DELAYS
         expect(canonicalJson({ b: -0, a: [true, false, null] })).toBe(

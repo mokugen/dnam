@@ -33,16 +33,16 @@ function toBytes(v: Uint8Array | string): Uint8Array {
 }
 
 /**
- * Applies Mechanism A (32-channel modal/Kautz reciprocal scaling + SO(4) SVD head rotation)
- * to `arenaBytes` (`ref[sec.watermark.reciprocal-gauge]`).
+ * Applies Mechanism A (64-channel post-`S_3` modal reciprocal gauge scaling + `SO(4)` head
+ * rotation) to `arenaBytes` (`ref[sec.watermark.reciprocal-gauge]`).
  */
 export function applyGaugeWatermark(options: {
   readonly arenaBytes: Uint8Array | ArrayBuffer | ArrayBufferView;
-  readonly kappa32: Float32Array | readonly number[];
+  readonly kappa64: Float32Array | readonly number[];
   readonly qBuyer4x4: Float32Array | readonly number[];
 }): Uint8Array {
   const kappa =
-    options.kappa32 instanceof Float32Array ? options.kappa32 : new Float32Array(options.kappa32);
+    options.kappa64 instanceof Float32Array ? options.kappa64 : new Float32Array(options.kappa64);
   const q =
     options.qBuyer4x4 instanceof Float32Array
       ? options.qBuyer4x4
@@ -142,7 +142,8 @@ export function deriveWatermarkSeed(spec: WatermarkSeedSpec): string {
 
 /**
  * Extracts the Cabinet tier-local fingerprint component from `earlyFirBytes`
- * (`earlyFirBytes.byteLength === addedModes * 32`) and `kautzModalBytes`.
+ * (`256 B` `TransportReflectionBank16Wire` or empty) and `kautzModalBytes`
+ * (`(addedModes / 8) * 2_624 B` Strip-Highway `SonaV5AtomicStripWire` slice).
  */
 export function extractCabinetFingerprint(options: {
   readonly earlyFirBytes: Uint8Array | ArrayBuffer | ArrayBufferView;

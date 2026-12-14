@@ -313,7 +313,6 @@ pub fn build_reference_container_core(inputs: u8, output_mode: &str) -> Result<V
     header.io_config.output_mode = output_mode.to_string();
     populate_reference_controls_and_header(&mut header);
 
-    let unity_fp16 = U16::new(dnam_vm::math::f32_to_fp16(1.0));
     let mut a0 = DnamBinBuildInput::default_arena0_lite();
     a0.meta_and_pooled_pq.cell_desc.tier_flags = U16::new(0x000F);
     a0.meta_and_pooled_pq.g_di_lr = [F32::new(0.5), F32::new(0.5)];
@@ -327,12 +326,12 @@ pub fn build_reference_container_core(inputs: u8, output_mode: &str) -> Result<V
     a0.strip_0.w_ro_lr_f32[1][0] = F32::new(0.35);
     a0.strip_0.w_ro_lr_f32[0][16] = F32::new(0.45);
     a0.strip_0.w_ro_lr_f32[1][16] = F32::new(0.45);
-    a0.t_dense_lite.fir_l[0] = F32::new(0.8);
-    a0.t_dense_lite.fir_r[0] = F32::new(0.8);
-    a0.l_modal_lite[0].b_gamma[0] = F32::new(0.25);
-    a0.l_modal_lite[0].w_lp_l[0] = F32::new(1.0);
-    a0.l_modal_lite[0].w_lp_r[0] = F32::new(1.0);
-    a0.control_bus.tank_dry_mix_fp16 = unity_fp16;
+    a0.strip_0.w_ro_lr_f32[0][20] = F32::new(0.20);
+    a0.strip_0.w_ro_lr_f32[1][20] = F32::new(0.20);
+    a0.reflections_lite.delay_samples_48k[0] = F32::new(2.0);
+    a0.reflections_lite.damp_log2_fc_hz[0] = F32::new(12.0);
+    a0.reflections_lite.gain_l_f32[0] = F32::new(0.25);
+    a0.reflections_lite.gain_r_f32[0] = F32::new(0.25);
 
     let mut a1 = Arena1FullDeltaWire::default_v5();
     a1.strip_1.w_in_mid_fp16[0] = U16::new(dnam_vm::math::f32_to_fp16(0.5));

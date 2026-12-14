@@ -43,7 +43,7 @@ const creatorHdr = signCreatorHeader({
 // 2. Dual-mechanism buyer watermark (Isometric Gauge + Coupled Tardos-7680)
 const gaugeArena = applyGaugeWatermark({
   arenaBytes: baseModel.arenaBytes,
-  kappa32: new Float32Array(32).fill(1.0),
+  kappa64: new Float32Array(64).fill(1.0),
   qBuyer4x4: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]),
 });
 const tardosCode = generateTardosCode({

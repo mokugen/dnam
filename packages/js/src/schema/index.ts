@@ -78,8 +78,6 @@ export {
   type ControlBusConfig,
   DEFAULT_ALLPASS_DELAYS,
   type DelayHistoryEntry,
-  type LinearReadoutConfig,
-  type ModalConvolverConfig,
   type TensorSliceEntry,
   type TransportConfig,
 } from "./stages.js";

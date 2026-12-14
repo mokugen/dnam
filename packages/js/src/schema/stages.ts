@@ -1,6 +1,6 @@
 /**
- * SONA v5.0 Control-Bus, Modal Convolver, Linear Readout, Transport, Delay History, and Tensor
- * Directory interfaces (`ref[sdk.ts.schema.camel-case-codec-parity]`).
+ * SONA v5.0 Control-Bus, Transport, Delay History, and Tensor Directory interfaces
+ * (`ref[sdk.ts.schema.camel-case-codec-parity]`).
  *
  * Zero runtime JS dependencies; validated by native Rust `serde` (`dnam_engine::schema`).
  *
@@ -20,24 +20,6 @@ export interface ControlBusConfig {
   readonly kCtrl44k148k: number;
   readonly microRampFrames: number;
   readonly headTrustRegionRadius: number;
-}
-
-/**
- * Early FIR + Orthonormal Kautz Modal Bank convolver configuration (`header.modalConvolver`).
- */
-export interface ModalConvolverConfig {
-  readonly firTaps: number;
-  readonly erSparseTaps: number;
-  readonly voicingMorphBases: number;
-  readonly kautzModals: number;
-  readonly perBankKautzOnset: boolean;
-}
-
-/**
- * Learned 48 kHz linear readout leak pole configuration (`header.linearReadout`).
- */
-export interface LinearReadoutConfig {
-  readonly roPole48k: number;
 }
 
 /**

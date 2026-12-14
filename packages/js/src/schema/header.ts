@@ -19,8 +19,6 @@ import type { ModelMetadata } from "./signatures.js";
 import type {
   ControlBusConfig,
   DelayHistoryEntry,
-  LinearReadoutConfig,
-  ModalConvolverConfig,
   TensorSliceEntry,
   TransportConfig,
 } from "./stages.js";
@@ -67,8 +65,6 @@ export interface ModelHeader {
   readonly controlsSchema: readonly ParameterDescriptor[];
   readonly presets: readonly Preset[];
   readonly controlBus: ControlBusConfig;
-  readonly modalConvolver: ModalConvolverConfig;
-  readonly linearReadout: LinearReadoutConfig;
   readonly transport: TransportConfig;
   readonly delayHistories: readonly DelayHistoryEntry[];
   readonly tensorDirectory: Readonly<Record<string, TensorSliceEntry>>;
