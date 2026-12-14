@@ -103,7 +103,7 @@ const STANDALONE_SPEC_RULE_LINE_RE = /^\s*`r\[[a-z0-9.-]+\]`\s*$/;
 const SPEC_PLANNING_LEAK_RE =
   /\b(?:Stages?\s+(?:I{1,3}|IV|[A-E])(?:\b|[–-](?:IV|[A-E])\b)|Gate\s+0[a-z]|Refinement\s+\d+|(?:Issue|PR)\s+#\d+)\b/;
 const RETIRED_SPEC_TOKEN_RE =
-  /\b(?:rate_1x_cal|V3_META_[A-Z0-9_]+|V3_TANK_[A-Z0-9_]+|stage2_gru|V3PostStageConditioner|Stage[0-4][A-Za-z0-9_]+|stage[0-4]_[A-Za-z0-9_]*|s(?:0_router|1_pre|2_gru|3_cab|4_tank)[a-z0-9_]*|eval_stage[0-4]_[A-Za-z0-9_]*|STAGE[0-4]_[A-Z0-9_]+|PIPE_FLAG_STAGE[0-4]_[A-Z0-9_]+|HB_STAGE[12]_TAPS|V3Stage[0-9A-Za-z_]*|Op[MNT]Backend|fir_rev_history|specialty\.rs|src\/stages\b|DNAM-GRAM-INPUT-v2|Windowed-BPTT|Live16Tap|IntegerDelayOnly|ModalConvolver|ErSparse|SensoryQuad|KautzStereoBank4|Arena3ControlBusWire|PrefixOverride|HB15|Perceiver IO|Contrastive FiLM|PCGrad|ExactIntMainAccumulator|SE-Bus|hp_lp_pole|Pred-Corr PHS|Pass 2D|ControlBus v4|Op-T v4|Op-P v4|Op-N\[Pre\] v4|Ed25519|X25519|DAU1|DAI1|L_modal|ApModalBank8(?:Wire)?|T_dense|T_sparse_ER|SparseErTapWire|s_cab|PreSpatialCore|last_wdw_partition|Node [012]|node1_bridge|StageTemporalNodeRouteWire|ConvolverFir[A-Za-z0-9_]*|ConvolverHighSrFirExt)\b/;
+  /\b(?:rate_1x_cal|V3_META_[A-Z0-9_]+|V3_TANK_[A-Z0-9_]+|stage2_gru|V3PostStageConditioner|Stage[0-4][A-Za-z0-9_]+|stage[0-4]_[A-Za-z0-9_]*|s(?:0_router|1_pre|2_gru|3_cab|4_tank)[a-z0-9_]*|eval_stage[0-4]_[A-Za-z0-9_]*|STAGE[0-4]_[A-Z0-9_]+|PIPE_FLAG_STAGE[0-4]_[A-Z0-9_]+|HB_STAGE[12]_TAPS|V3Stage[0-9A-Za-z_]*|Op[MNT]Backend|fir_rev_history|specialty\.rs|src\/stages\b|DNAM-GRAM-INPUT-v2|Windowed-BPTT|Live16Tap|IntegerDelayOnly|ModalConvolver(?:Config)?|modal_convolver|CONVOLVER_KAUTZ_BLOCKS_PER_TIER|ErSparse|SensoryQuad|KautzStereoBank4|Arena3ControlBusWire|PrefixOverride|HB15|Perceiver IO|Contrastive FiLM|PCGrad|ExactIntMainAccumulator|SE-Bus|hp_lp_pole|Pred-Corr PHS|Pass 2D|ControlBus v4|Op-T v4|Op-P v4|Op-N\[Pre\] v4|Ed25519|X25519|DAU1|DAI1|L_modal|ApModalBank8(?:Wire)?|T_dense|T_sparse(?:_ER)?|SparseErTapWire|s_cab|PreSpatialCore|last_wdw_partition|Node [012]|node1_bridge|StageTemporalNodeRouteWire|ConvolverFir[A-Za-z0-9_]*|ConvolverHighSrFirExt|b_early_[LR]|onset_delay_samp(?:_u16)?|W_readout)\b/;
 const SPEC_MIGRATION_DELTA_RE =
   /\b(?:upgrading\b.{0,40}\bto\b|upgraded?\s+from\b|eliminat(?:es?|ing|ed)\s+(?:standalone|legacy|duplicate|v[1-4])\b|previously\s+(?:used|computed|stored|hosted|modeled)\b|formerly\s+(?:known|used|named|called)\b|migrat(?:ed?|ing)\s+from\b|replac(?:es?|ing|ed)\s+(?:legacy|standalone|the\s+v[1-4]|v[1-4])\b|retir(?:es?|ing|ed)\s+(?:legacy|standalone|the\s+v[1-4]|v[1-4])\b)/i;
 const SPEC_CHAIN_ID_RE = /\bChain-\d+\b/;
@@ -118,8 +118,11 @@ function collectNonSpecDocCleanlinessViolations(filePath: string, violations: st
     if (leakMatch) {
       violations.push(`${rel}:${idx + 1}: planning/legacy label '${leakMatch[0]}'`);
     }
-    const retiredMatch = rel.startsWith("packages/") ? null : RETIRED_SPEC_TOKEN_RE.exec(rawLine);
-    if (retiredMatch) {
+    const retiredMatch = RETIRED_SPEC_TOKEN_RE.exec(rawLine);
+    if (
+      retiredMatch &&
+      !(rel === "packages/kernels/README.md" && retiredMatch[0] === "ApModalBank8")
+    ) {
       violations.push(`${rel}:${idx + 1}: retired token '${retiredMatch[0]}'`);
     }
     const migrationMatch = SPEC_MIGRATION_DELTA_RE.exec(rawLine);
@@ -150,7 +153,7 @@ function collectSpecCleanlinessViolations(specPath: string, violations: string[]
     if (leakMatch) {
       violations.push(`${rel}:${idx + 1}: planning/legacy label '${leakMatch[0]}'`);
     }
-    const retiredMatch = rel.startsWith("packages/") ? null : RETIRED_SPEC_TOKEN_RE.exec(rawLine);
+    const retiredMatch = RETIRED_SPEC_TOKEN_RE.exec(rawLine);
     if (retiredMatch) {
       violations.push(`${rel}:${idx + 1}: retired token '${retiredMatch[0]}'`);
     }
@@ -733,6 +736,7 @@ describe("DNAM Documentation Registry, Rules, ADRs & Traceability Guardrails", (
       "ControlBus v4|Op-T v4|Op-P v4|Op-N[Pre] v4|Ed25519|X25519|DAU1|DAI1",
       "L_modal|ApModalBank8|T_dense|s_cab|PreSpatialCore|last_wdw_partition|Node 0|Node 1|Node 2",
       "node1_bridge|StageTemporalNodeRouteWire|ConvolverFirWire|ConvolverHighSrFirExt|T_sparse_ER",
+      "T_sparse|modal_convolver|CONVOLVER_KAUTZ_BLOCKS_PER_TIER|b_early_L|onset_delay_samp",
     ].flatMap((group) => group.split("|"));
     for (const bad of retiredSamples) {
       expect(RETIRED_SPEC_TOKEN_RE.test(bad), `Missed retired token '${bad}'`).toBe(true);
