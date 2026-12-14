@@ -67,7 +67,7 @@ export function DnamPluginRack({ model }: DnamPluginRackProps) {
                     type="button"
                     disabled={isDisabled}
                     aria-pressed={isSelected}
-                    title={`${DNAM_MODEL_TIER_LABELS[tier]}: ${caps.strips} strip${caps.strips === 1 ? "" : "s"}, ${caps.tDenseTaps} early FIR taps, ${caps.lModalBiquads} modal biquads`}
+                    title={`${DNAM_MODEL_TIER_LABELS[tier]}: ${caps.strips} strip${caps.strips === 1 ? "" : "s"}, ${caps.coupledBiquadsPerCh} strip L biquads (${caps.postS3ModalBiquadsPerCh} post-S_3), ${caps.tReflectionTaps} 1x T reflections`}
                     onClick={() => {
                       setTier(tier);
                     }}

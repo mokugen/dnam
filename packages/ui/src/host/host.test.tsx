@@ -51,10 +51,42 @@ describe("WebAudioWorkletHost and DnamAudioHostProvider", () => {
     expect(host.getRenderMode()).toBe("live");
     expect(host.getTelemetry().latencySamples).toBe(20);
     expect(host.getMaximizeTierOnBounce()).toBe(true);
-    expect(SONA_V5_TIER_CAPABILITIES.lite.strips).toBe(1);
-    expect(SONA_V5_TIER_CAPABILITIES.full.strips).toBe(2);
-    expect(SONA_V5_TIER_CAPABILITIES.pro.strips).toBe(4);
-    expect(SONA_V5_TIER_CAPABILITIES.ultra.strips).toBe(8);
+    expect(SONA_V5_TIER_CAPABILITIES.lite).toMatchObject({
+      strips: 1,
+      stereoLanes: 8,
+      varproCols: 30,
+      coupledBiquadsPerCh: 24,
+      postS3ModalBiquadsPerCh: 8,
+      tReflectionTaps: 16,
+      transportLines: 4,
+    });
+    expect(SONA_V5_TIER_CAPABILITIES.full).toMatchObject({
+      strips: 2,
+      stereoLanes: 16,
+      varproCols: 58,
+      coupledBiquadsPerCh: 48,
+      postS3ModalBiquadsPerCh: 16,
+      tReflectionTaps: 32,
+      transportLines: 8,
+    });
+    expect(SONA_V5_TIER_CAPABILITIES.pro).toMatchObject({
+      strips: 4,
+      stereoLanes: 32,
+      varproCols: 114,
+      coupledBiquadsPerCh: 96,
+      postS3ModalBiquadsPerCh: 32,
+      tReflectionTaps: 48,
+      transportLines: 12,
+    });
+    expect(SONA_V5_TIER_CAPABILITIES.ultra).toMatchObject({
+      strips: 8,
+      stereoLanes: 64,
+      varproCols: 226,
+      coupledBiquadsPerCh: 192,
+      postS3ModalBiquadsPerCh: 64,
+      tReflectionTaps: 64,
+      transportLines: 16,
+    });
     expect(computeSonaV5PdcSamples(48_000, "live")).toBe(20);
     expect(computeSonaV5PdcSamples(48_000, "master")).toBe(38);
     expect(computeSonaV5PdcSamples(192_000, "live")).toBe(20);

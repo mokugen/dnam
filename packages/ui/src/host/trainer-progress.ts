@@ -31,7 +31,7 @@ export const WORD_LTAS_ERR_WORDS = 32 / 4;
 export const WORD_LTAS_ERR = WORD_MODEL_WAVE + WORD_MODEL_WAVE_WORDS;
 export const WORD_KAUTZ_POLES_WORDS = 16 / 2;
 export const WORD_KAUTZ_POLES = WORD_LTAS_ERR + WORD_LTAS_ERR_WORDS;
-/** Word offset (`56..63`) for `modal_poles_q8[16]` (`L_modal` 16-pole distribution, 2 poles/word). */
+/** Word offset (`56..63`) for `modal_poles_q8[16]` (active strip `L` 16-pole resonance distribution, 2 poles/word). */
 export const WORD_MODAL_POLES_WORDS = WORD_KAUTZ_POLES_WORDS;
 export const WORD_MODAL_POLES = WORD_KAUTZ_POLES;
 
@@ -94,7 +94,7 @@ export interface TrainerProgressFrame {
   readonly ltasErrorQ20: readonly number[];
   /** `32`-slot ERBlet spectral deviation in decibels (`ltasErrorQ20 * 0.05`). */
   readonly ltasErrorDb: readonly number[];
-  /** `16` SONA v5.0 `L_modal` pole positions decoded from `modal_poles_q8[16]`. */
+  /** `16` SONA v5.0 active strip `L` pole positions decoded from `modal_poles_q8[16]`. */
   readonly modalPolesQ8?: readonly ModalPolePoint[] | undefined;
   /** Backwards-compatible alias for `modalPolesQ8`. */
   readonly kautzPoles: readonly KautzPolePoint[];
@@ -105,7 +105,7 @@ export const DNPR_TELEMETRY_LABELS = {
   phaseLockDb: "Phase Lock",
   ltasMaxDb: "Spectral Balance",
   erbletResidual32: "32-Band Q20 i8 ERBlet Residual",
-  modalPolesQ8: "L_modal 16-Pole Resonance Map",
+  modalPolesQ8: "Active Strip L 16-Pole Resonance Map",
 } as const;
 
 /** Reads per-tier `phaseLockDb` (`Dyn_env` fallback when incoherent) from `WORD_TIER_PHASE_LOCK`. */

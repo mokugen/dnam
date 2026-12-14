@@ -46,17 +46,19 @@ describe("TrainerTelemetryVisualizer", () => {
     await expect.element(page.getByText(/Phase Lock:/).first()).toBeVisible();
     await expect.element(page.getByText(/Dyn Env:/).first()).toBeVisible();
 
-    await expect.element(page.getByText(/modal_poles_q8\[16\]/).first()).toBeVisible();
+    await expect
+      .element(page.getByText("modal_poles_q8[16] Active Strip L Resonance").first())
+      .toBeVisible();
     await expect.element(page.getByText(/32-Band Q20 i8 ERBlet/).first()).toBeVisible();
     await expect
       .element(page.getByTestId("sona-v5-tier-caps").first())
-      .toHaveTextContent("4 strips · T_dense 96 · L_modal 24 · T_ER 24 · Tank 12");
+      .toHaveTextContent("4 strips · L 96 (32 post-S_3) · 1x T 48 refl · 12 lines");
 
     const ultraButtons = page.getByRole("button", { name: /Ultra/ });
     await userEvent.click(ultraButtons.nth(1));
     await expect
       .element(page.getByTestId("sona-v5-tier-caps").nth(1))
-      .toHaveTextContent("8 strips · T_dense 128 · L_modal 32 · T_ER 32 · Tank 16");
+      .toHaveTextContent("8 strips · L 192 (64 post-S_3) · 1x T 64 refl · 16 lines");
     await expect.element(page.getByText("--").first()).toBeVisible();
 
     await expectZeroAxeViolations(screen.container);

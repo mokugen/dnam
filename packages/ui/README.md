@@ -11,5 +11,5 @@ Shared React 19, Tailwind CSS v4 (`@tailwindcss/vite`), `shadcn/ui`, and `lucide
 - `@dnam-project/ui/controls/*` — `RotaryKnob`, `DiscreteSwitch`, `StatusBadges` (`AccelerationBadge`, `FidelityModeBadge` with `PDC = 20 / 38`, `StabilityAuditBadge`), and SVG `geometry`.
 - `@dnam-project/ui/rack/*` — `DnamPluginRack` (`[1, 2, 4, 8]` strip tiers & `Live 2x` / `Master 4x` mode switcher), `SonaRealtimeTelemetry` (`SONA v5.0`), and rack model types.
 - `@dnam-project/ui/workflows/*` — `CapturePlanPanel`, `TrainingTimelinePanel`, and musician-facing `TrainingFitVisualizer`.
-- `@dnam-project/ui/visualizers/*` — Interactive `SONA v5.0` DSP and `TrainerTelemetryVisualizer` (`256 B` `DNPR` `32`-band `Q20 i8` ERBlet + `modal_poles_q8[16]` `L_modal` poles) components.
+- `@dnam-project/ui/visualizers/*` — Interactive `SONA v5.0` DSP and `TrainerTelemetryVisualizer` (`256 B` `DNPR` `32`-band `Q20 i8` ERBlet + `modal_poles_q8[16]` active strip `L` 16-pole resonance) components.
 - `@dnam-project/ui/host/*` — `DnamAudioHost` (`types`, `SONA_V5_TIER_CAPABILITIES`, `computeSonaV5PdcSamples`), `DnamAudioHostProvider` (`context`), `WebAudioWorkletHost` (`web_worklet_host`), and `256 B` seqlock reader (`trainer-progress`).

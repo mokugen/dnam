@@ -119,7 +119,7 @@ export function TrainerTelemetryVisualizer({ frame }: TrainerTelemetryVisualizer
           </div>
           <CardDescription>
             256 B DNPR Seqlock Telemetry (Phase Lock, 32-Band Q20 i8 ERBlet Deviation, Dyn Env,
-            L_modal 16-Pole Map)
+            Active Strip L 16-Pole Resonance Map)
           </CardDescription>
         </div>
         <Badge variant="control">
@@ -153,11 +153,11 @@ export function TrainerTelemetryVisualizer({ frame }: TrainerTelemetryVisualizer
 
           <div className="rounded border border-slate-800 bg-slate-950/70 p-2.5">
             <div className="mb-1 flex items-center justify-between font-mono text-xs text-slate-300">
-              <span>modal_poles_q8[16] L_modal Distribution</span>
+              <span>modal_poles_q8[16] Active Strip L Resonance</span>
               <span className="text-amber-300">r ∈ [0.50, 1.00]</span>
             </div>
             <svg aria-labelledby={poleTitleId} className="h-24 w-full" viewBox="0 0 260 96">
-              <title id={poleTitleId}>L_modal 16-Pole Log-Frequency Stability Map</title>
+              <title id={poleTitleId}>Active Strip L 16-Pole Log-Frequency Resonance Map</title>
               <line
                 stroke="#10b981"
                 strokeDasharray="3 3"
@@ -210,9 +210,9 @@ export function TrainerTelemetryVisualizer({ frame }: TrainerTelemetryVisualizer
             data-testid="sona-v5-tier-caps"
             className="rounded border border-slate-800 bg-slate-950/70 px-2.5 py-1 font-mono text-xs text-slate-300"
           >
-            {selectedCaps.strips} {selectedCaps.strips === 1 ? "strip" : "strips"} · T_dense{" "}
-            {selectedCaps.tDenseTaps} · L_modal {selectedCaps.lModalBiquads} · T_ER{" "}
-            {selectedCaps.tSparseErTaps} · Tank {selectedCaps.tankLines}
+            {selectedCaps.strips} {selectedCaps.strips === 1 ? "strip" : "strips"} · L{" "}
+            {selectedCaps.coupledBiquadsPerCh} ({selectedCaps.postS3ModalBiquadsPerCh} post-S_3) ·
+            1x T {selectedCaps.tReflectionTaps} refl · {selectedCaps.transportLines} lines
           </div>
 
           <div className="grid grid-cols-2 gap-2 font-mono text-xs sm:grid-cols-4">

@@ -19,10 +19,12 @@ export interface DnamTierCapabilities {
   readonly tier: DnamModelTier;
   readonly label: string;
   readonly strips: 1 | 2 | 4 | 8;
-  readonly tDenseTaps: 32 | 48 | 96 | 128;
-  readonly lModalBiquads: 8 | 16 | 24 | 32;
-  readonly tSparseErTaps: 8 | 16 | 24 | 32;
-  readonly tankLines: 4 | 8 | 12 | 16;
+  readonly stereoLanes: 8 | 16 | 32 | 64;
+  readonly varproCols: 30 | 58 | 114 | 226;
+  readonly coupledBiquadsPerCh: 24 | 48 | 96 | 192;
+  readonly postS3ModalBiquadsPerCh: 8 | 16 | 32 | 64;
+  readonly tReflectionTaps: 16 | 32 | 48 | 64;
+  readonly transportLines: 4 | 8 | 12 | 16;
 }
 
 export type DnamTrainerBackendLabel =
@@ -60,37 +62,45 @@ export const SONA_V5_TIER_CAPABILITIES: Readonly<Record<DnamModelTier, DnamTierC
     tier: "lite",
     label: "Lite",
     strips: 1,
-    tDenseTaps: 32,
-    lModalBiquads: 8,
-    tSparseErTaps: 8,
-    tankLines: 4,
+    stereoLanes: 8,
+    varproCols: 30,
+    coupledBiquadsPerCh: 24,
+    postS3ModalBiquadsPerCh: 8,
+    tReflectionTaps: 16,
+    transportLines: 4,
   },
   full: {
     tier: "full",
     label: "Full",
     strips: 2,
-    tDenseTaps: 48,
-    lModalBiquads: 16,
-    tSparseErTaps: 16,
-    tankLines: 8,
+    stereoLanes: 16,
+    varproCols: 58,
+    coupledBiquadsPerCh: 48,
+    postS3ModalBiquadsPerCh: 16,
+    tReflectionTaps: 32,
+    transportLines: 8,
   },
   pro: {
     tier: "pro",
     label: "Pro",
     strips: 4,
-    tDenseTaps: 96,
-    lModalBiquads: 24,
-    tSparseErTaps: 24,
-    tankLines: 12,
+    stereoLanes: 32,
+    varproCols: 114,
+    coupledBiquadsPerCh: 96,
+    postS3ModalBiquadsPerCh: 32,
+    tReflectionTaps: 48,
+    transportLines: 12,
   },
   ultra: {
     tier: "ultra",
     label: "Ultra",
     strips: 8,
-    tDenseTaps: 128,
-    lModalBiquads: 32,
-    tSparseErTaps: 32,
-    tankLines: 16,
+    stereoLanes: 64,
+    varproCols: 226,
+    coupledBiquadsPerCh: 192,
+    postS3ModalBiquadsPerCh: 64,
+    tReflectionTaps: 64,
+    transportLines: 16,
   },
 } as const;
 
