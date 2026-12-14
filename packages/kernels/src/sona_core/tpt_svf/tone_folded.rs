@@ -56,6 +56,18 @@ impl<V: KernelVec4> SonaToneFolded3<V> {
         }
     }
 
+    /// Selects unitary second-order Kautz all-pass output `u - 2 * k * BP`
+    /// (`c_lp = 0.0`, `c_bp = -2 * k`, `c_u = 1.0`; `ref[dsp.op-m.kautz.coupled-form]`).
+    #[inline(always)]
+    #[must_use]
+    pub fn allpass_from_k(k: V) -> Self {
+        Self {
+            c_lp: V::zero(),
+            c_bp: V::zero().sub(k.add(k)),
+            c_u: V::splat(1.0),
+        }
+    }
+
     /// Evaluates `c_lp * LP + c_bp * BP + c_u * u` across 4 `KernelVec4` lanes.
     #[inline(always)]
     #[must_use]

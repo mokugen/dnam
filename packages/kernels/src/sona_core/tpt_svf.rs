@@ -4,15 +4,10 @@
 
 use crate::simd::{KernelVec4, StereoVec8, const_taylor_inv_fact_f32};
 
-pub mod ap_modal;
 pub mod ltv;
 pub mod scans;
 pub mod tone_folded;
 
-pub use ap_modal::{
-    AP_MODAL_BANK_BIQUADS, ApModalBank8, L_MODAL_MAX_K, L_MODAL_MIN_K,
-    step_tpt_svf_ap_chain_stereo8, step_tpt_svf_ap_chain_vec4,
-};
 pub use ltv::{
     MAX_LTV_MOD_INPUT, MAX_LTV_OCT_WEIGHT, MAX_LTV_TPT_G, MAX_LTV_TPT_K_BASE, MAX_LTV_TPT_K_EFF,
     MAX_LTV_TPT_W_K, TptSvfLtvOutAdjoint, TptSvfLtvParams4, TptSvfLtvStepAdjoint,

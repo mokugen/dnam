@@ -96,8 +96,11 @@ pub fn compute_op_p_and_phasor_pair(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::simd::{GpuVec4, KernelVec4};
-    use crate::sona_core::ApModalBank8;
+    use crate::simd::{GpuVec4, InterleavedStereo8, KernelVec4, StereoVec8};
+    use crate::sona_core::{
+        StripCoreMode, StripHighwayInStereo, StripHotStateStereo8, StripParamsV5,
+        step_strip_v5_stereo8,
+    };
     use proptest::prelude::*;
 
     /// verify[dsp.crossbar.top-of-frame]
@@ -105,7 +108,7 @@ mod tests {
     /// verify[dsp.op-t.window.m2-pitch]
     /// verify[dsp.op-t.window.m3-barberpole]
     #[test]
-    fn test_compute_op_p_and_phasor_pair_with_op_t_and_ap_modal_pipeline() {
+    fn test_compute_op_p_and_phasor_pair_with_op_t_and_strip_highway_pipeline() {
         let mut dc_blocker = T1DcBlockerKernel::new();
         let mut hilbert = HilbertH1Kernel::new();
         let mut tracker = T1SubHarmonicKernel::new();
@@ -113,7 +116,9 @@ mod tests {
 
         let mut ring_l = [0.0_f32; 64];
         let mut ring_ap = [0.0_f32; 32];
-        let mut modal = ApModalBank8::new();
+        let mut strip_st = StripHotStateStereo8::<InterleavedStereo8<GpuVec4>>::zero();
+        let mut strip_p = StripParamsV5::<GpuVec4>::identity_bypass();
+        strip_p.w_vt_mid = GpuVec4::from_array([0.35, 0.0, 0.0, 0.0]);
 
         let mut freeze_snapshot = [0.0_f32; 64];
         for n in 0..256 {
@@ -165,10 +170,19 @@ mod tests {
                 assert_eq!(ring_l.map(f32::to_bits), freeze_snapshot.map(f32::to_bits));
             }
 
-            let (yl, yr) = modal.step_stereo([op_p.features[0], diffused]);
-            assert!(
-                yl[0].is_finite() && yl[1].is_finite() && yr[0].is_finite() && yr[1].is_finite()
+            let step = step_strip_v5_stereo8(
+                StripHighwayInStereo {
+                    u_in: [x, x],
+                    s_core_lt: [0.0, 0.0],
+                    v_t: [diffused, diffused],
+                },
+                InterleavedStereo8::splat(op_p.features[0]),
+                StripCoreMode::Bypass1x,
+                &mut strip_st,
+                None,
+                &strip_p,
             );
+            assert!(step.s_core_out[0].is_finite() && step.s_core_out[1].is_finite());
         }
     }
 

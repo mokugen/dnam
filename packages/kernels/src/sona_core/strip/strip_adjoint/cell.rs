@@ -61,7 +61,7 @@ pub(super) fn backprop_cell_stereo8(
     adj_ys_r: [f32; 4],
     adj_e_out_l: [f32; 4],
     adj_e_out_r: [f32; 4],
-    adj_l_extra_lr: Option<&[[f32; 12]; 2]>,
+    adj_l_extra_lr: Option<&[[f32; 8]; 2]>,
 ) -> CellPullbackOut {
     let p_l = tape.p_carrier.left.to_array();
     let p_r = tape.p_carrier.right.to_array();
@@ -202,21 +202,14 @@ pub(super) fn backprop_cell_stereo8(
     let mut adj_l_w_g = [0.0_f32; 4];
     let mut l = 0_usize;
     while l < 4 {
-        let (ex_lp_l, ex_bp_l, ex_hp_l, ex_lp_r, ex_bp_r, ex_hp_r) = match adj_l_extra_lr {
-            Some(ex) => (
-                ex[0][l],
-                ex[0][4 + l],
-                ex[0][8 + l],
-                ex[1][l],
-                ex[1][4 + l],
-                ex[1][8 + l],
-            ),
-            None => (0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        let (ex_lp_l, ex_bp_l, ex_lp_r, ex_bp_r) = match adj_l_extra_lr {
+            Some(ex) => (ex[0][l], ex[0][4 + l], ex[1][l], ex[1][4 + l]),
+            None => (0.0, 0.0, 0.0, 0.0),
         };
         let out_l = TptSvfLtvOutAdjoint {
             adj_lp: gm.adj_x_l[l] * c_lp[l] + ex_lp_l,
             adj_bp: gm.adj_x_l[l] * c_bp[l] + ex_bp_l,
-            adj_hp: ex_hp_l,
+            adj_hp: 0.0,
             adj_s1_next: 0.0,
             adj_s2_next: 0.0,
         };
@@ -237,7 +230,7 @@ pub(super) fn backprop_cell_stereo8(
         let out_r = TptSvfLtvOutAdjoint {
             adj_lp: gm.adj_x_r[l] * c_lp[l] + ex_lp_r,
             adj_bp: gm.adj_x_r[l] * c_bp[l] + ex_bp_r,
-            adj_hp: ex_hp_r,
+            adj_hp: 0.0,
             adj_s1_next: 0.0,
             adj_s2_next: 0.0,
         };

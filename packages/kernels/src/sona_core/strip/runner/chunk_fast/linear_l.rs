@@ -1,14 +1,30 @@
-//! Stage-Major Atom `L_0..L_4` (`TPT-SVF` LTI-hoisted + LTV) and preloaded `W_ro` readout
-//! helpers for [`super::run_strip_v5_chunk_stereo8_inner`] (`0-ULP` parity with
+//! Stage-Major Atom `L_0..L_5` (`TPT-SVF` LTI-hoisted + LTV) and preloaded `28`-feature `W_ro`
+//! readout helpers for [`super::run_strip_v5_chunk_stereo8_inner`] (`0-ULP` parity with
 //! `step_strip_v5_stereo8`, `#![no_std]`, `#![forbid(unsafe_code)]`, `spirv-unknown-naga-wgsl`-clean).
 
-use crate::simd::{KernelVec4, StereoVec8, canonicalize_zero_f32_bits};
-use crate::sona_core::tpt_svf::TptSvfCoeffs4;
+use crate::simd::{
+    KernelVec4, SONA_V5_FEATURES_PER_STRIP, SONA_V5_L5_READOUT_OFFSET, StereoVec8,
+    canonicalize_zero_f32_bits,
+};
 use crate::sona_core::tpt_svf::ltv::eval_tpt_svf_ltv_coeffs_preclamped_vec4;
+use crate::sona_core::tpt_svf::{SonaToneFolded3, TptSvfCoeffs4, TptSvfLtvParams4};
 
 use super::super::types::{
     StripCoreMode, StripHotStateStereo8, StripMasterBox2StateStereo8, StripParamsV5,
 };
+
+#[inline(always)]
+fn dot8_stereo_preloaded<V: KernelVec4>(
+    taps_l: [V; 2],
+    taps_r: [V; 2],
+    w_l: [V; 2],
+    w_r: [V; 2],
+) -> [f32; 2] {
+    let acc_l = taps_l[0].mul(w_l[0]).fma(taps_l[1], w_l[1]);
+    let acc_r = taps_r[0].mul(w_r[0]).fma(taps_r[1], w_r[1]);
+    let (l, r) = acc_l.horizontal_sum_pair(acc_r);
+    [l, r]
+}
 
 #[inline(always)]
 fn dot12_stereo_preloaded<V: KernelVec4>(
@@ -30,7 +46,46 @@ fn dot12_stereo_preloaded<V: KernelVec4>(
 }
 
 #[inline(always)]
-fn load_w_ro_pair<V: KernelVec4>(w_ro: &[[f32; 24]; 2], base: usize) -> ([V; 3], [V; 3]) {
+fn load_w_ro_pair8<V: KernelVec4>(
+    w_ro: &[[f32; SONA_V5_FEATURES_PER_STRIP]; 2],
+    base: usize,
+) -> ([V; 2], [V; 2]) {
+    let wl = [
+        V::from_array([
+            w_ro[0][base],
+            w_ro[0][base + 1],
+            w_ro[0][base + 2],
+            w_ro[0][base + 3],
+        ]),
+        V::from_array([
+            w_ro[0][base + 4],
+            w_ro[0][base + 5],
+            w_ro[0][base + 6],
+            w_ro[0][base + 7],
+        ]),
+    ];
+    let wr = [
+        V::from_array([
+            w_ro[1][base],
+            w_ro[1][base + 1],
+            w_ro[1][base + 2],
+            w_ro[1][base + 3],
+        ]),
+        V::from_array([
+            w_ro[1][base + 4],
+            w_ro[1][base + 5],
+            w_ro[1][base + 6],
+            w_ro[1][base + 7],
+        ]),
+    ];
+    (wl, wr)
+}
+
+#[inline(always)]
+fn load_w_ro_pair12<V: KernelVec4>(
+    w_ro: &[[f32; SONA_V5_FEATURES_PER_STRIP]; 2],
+    base: usize,
+) -> ([V; 3], [V; 3]) {
     let wl = [
         V::from_array([
             w_ro[0][base],
@@ -74,32 +129,34 @@ fn load_w_ro_pair<V: KernelVec4>(w_ro: &[[f32; 24]; 2], base: usize) -> ([V; 3],
     (wl, wr)
 }
 
+/// Evaluates one folded `L` stage (`L_0..L_4`) across `M` subsamples, optionally contracting
+/// `8` `[LP, BP]` taps at `RO_OFFSET` (`0` for `L_2`, `8` for `L_4`).
 #[inline(always)]
-pub(super) fn run_cell_l_folded_stereo8<
+pub(super) fn run_folded_l_stage_stereo8<
     S: StereoVec8,
     const M: usize,
-    const CELL: usize,
-    const CAPTURE_L2: bool,
+    const STAGE: usize,
+    const CAPTURE_LP_BP: bool,
+    const RO_OFFSET: usize,
 >(
     x_buf: &mut [S; M],
     e_prev: &[S; M],
     p_carrier: &[S; M],
+    (l_params, tone): (&TptSvfLtvParams4<S::Half>, &SonaToneFolded3<S::Half>),
     state: &mut StripHotStateStereo8<S>,
-    params: &StripParamsV5<S::Half>,
-    l2_ro: &mut [[f32; 2]; M],
+    w_ro: &[[f32; SONA_V5_FEATURES_PER_STRIP]; 2],
+    ro_out: &mut [[f32; 2]; M],
 ) {
-    let cell = &params.cells[CELL];
-    let p_l = cell.l.clamped();
-    let tone = &cell.l_tone;
-    let zero_env = CELL == 0;
+    let p_l = l_params.clamped();
+    let zero_env = STAGE == 0;
     let zero_h = S::Half::zero();
     let is_lti = (zero_env || (p_l.w_g.abs().all_le(zero_h) && p_l.w_k.abs().all_le(zero_h)))
         && p_l.w_p.abs().all_le(zero_h);
 
-    let (w_l, w_r) = if CAPTURE_L2 {
-        load_w_ro_pair::<S::Half>(&params.w_ro, 0)
+    let (w_l, w_r) = if CAPTURE_LP_BP {
+        load_w_ro_pair8::<S::Half>(w_ro, RO_OFFSET)
     } else {
-        ([zero_h; 3], [zero_h; 3])
+        ([zero_h; 2], [zero_h; 2])
     };
 
     let c_lp = S::broadcast_half(tone.c_lp);
@@ -111,9 +168,8 @@ pub(super) fn run_cell_l_folded_stereo8<
         let a1 = S::broadcast_half(coeffs.a1);
         let a2 = S::broadcast_half(coeffs.a2);
         let a3 = S::broadcast_half(coeffs.a3);
-        let k = S::broadcast_half(coeffs.k);
-        let mut s1 = state.l_s1[CELL];
-        let mut s2 = state.l_s2[CELL];
+        let mut s1 = state.l_s1[STAGE];
+        let mut s2 = state.l_s2[STAGE];
         let mut m = 0_usize;
         while m < M {
             let u_c = x_buf[m].flush_recursive_state();
@@ -122,12 +178,10 @@ pub(super) fn run_cell_l_folded_stereo8<
             let v2 = s2.fma(a2, s1).fma(a3, v3);
             s1 = v1.add(v1).sub(s1).flush_recursive_state();
             s2 = v2.add(v2).sub(s2).flush_recursive_state();
-            if CAPTURE_L2 {
-                let hp = u_c.fms(k, v1).sub(v2);
+            if CAPTURE_LP_BP {
                 let (lp_l, lp_r) = v2.into_lr();
                 let (bp_l, bp_r) = v1.into_lr();
-                let (hp_l, hp_r) = hp.into_lr();
-                l2_ro[m] = dot12_stereo_preloaded([lp_l, bp_l, hp_l], [lp_r, bp_r, hp_r], w_l, w_r);
+                ro_out[m] = dot8_stereo_preloaded([lp_l, bp_l], [lp_r, bp_r], w_l, w_r);
             }
             x_buf[m] = c_u
                 .mul(u_c)
@@ -136,11 +190,11 @@ pub(super) fn run_cell_l_folded_stereo8<
                 .flush_recursive_state();
             m += 1;
         }
-        state.l_s1[CELL] = s1;
-        state.l_s2[CELL] = s2;
+        state.l_s1[STAGE] = s1;
+        state.l_s2[STAGE] = s2;
     } else {
-        let (mut s1_l, mut s1_r) = state.l_s1[CELL].into_lr();
-        let (mut s2_l, mut s2_r) = state.l_s2[CELL].into_lr();
+        let (mut s1_l, mut s1_r) = state.l_s1[STAGE].into_lr();
+        let (mut s2_l, mut s2_r) = state.l_s2[STAGE].into_lr();
         let mut m = 0_usize;
         while m < M {
             let (u_l_raw, u_r_raw) = x_buf[m].into_lr();
@@ -168,10 +222,8 @@ pub(super) fn run_cell_l_folded_stereo8<
             s1_r = v1_r.add(v1_r).sub(s1_r).flush_recursive_state();
             s2_r = v2_r.add(v2_r).sub(s2_r).flush_recursive_state();
 
-            if CAPTURE_L2 {
-                let hp_l = u_l.fms(cl.k, v1_l).sub(v2_l);
-                let hp_r = u_r.fms(cr.k, v1_r).sub(v2_r);
-                l2_ro[m] = dot12_stereo_preloaded([v2_l, v1_l, hp_l], [v2_r, v1_r, hp_r], w_l, w_r);
+            if CAPTURE_LP_BP {
+                ro_out[m] = dot8_stereo_preloaded([v2_l, v1_l], [v2_r, v1_r], w_l, w_r);
             }
             let y_l = tone
                 .c_u
@@ -188,21 +240,22 @@ pub(super) fn run_cell_l_folded_stereo8<
             x_buf[m] = S::from_lr(y_l, y_r);
             m += 1;
         }
-        state.l_s1[CELL] = S::from_lr(s1_l, s1_r);
-        state.l_s2[CELL] = S::from_lr(s2_l, s2_r);
+        state.l_s1[STAGE] = S::from_lr(s1_l, s1_r);
+        state.l_s2[STAGE] = S::from_lr(s2_l, s2_r);
     }
 }
 
-pub(super) struct L4ReadoutInputs<'a, S: StereoVec8, const M: usize> {
+pub(super) struct L5ReadoutInputs<'a, S: StereoVec8, const M: usize> {
     pub(super) x_buf: &'a [S; M],
     pub(super) e_prev: &'a [S; M],
     pub(super) p_carrier: &'a [S; M],
     pub(super) l2_ro: &'a [[f32; 2]; M],
+    pub(super) l4_ro: &'a [[f32; 2]; M],
 }
 
 #[inline(always)]
-pub(super) fn run_l4_readout_stereo8<S: StereoVec8, const M: usize>(
-    inputs: &L4ReadoutInputs<'_, S, M>,
+pub(super) fn run_l5_readout_stereo8<S: StereoVec8, const M: usize>(
+    inputs: &L5ReadoutInputs<'_, S, M>,
     mode: StripCoreMode,
     state: &mut StripHotStateStereo8<S>,
     master_box2: Option<&mut StripMasterBox2StateStereo8<S>>,
@@ -212,12 +265,13 @@ pub(super) fn run_l4_readout_stereo8<S: StereoVec8, const M: usize>(
     let e_prev = inputs.e_prev;
     let p_carrier = inputs.p_carrier;
     let l2_ro = inputs.l2_ro;
-    let p_l4 = params.l4.clamped();
+    let l4_ro = inputs.l4_ro;
+    let p_l5 = params.l5.clamped();
     let zero_h = S::Half::zero();
-    let is_lti = p_l4.w_g.abs().all_le(zero_h)
-        && p_l4.w_p.abs().all_le(zero_h)
-        && p_l4.w_k.abs().all_le(zero_h);
-    let (w_l, w_r) = load_w_ro_pair::<S::Half>(&params.w_ro, 12);
+    let is_lti = p_l5.w_g.abs().all_le(zero_h)
+        && p_l5.w_p.abs().all_le(zero_h)
+        && p_l5.w_k.abs().all_le(zero_h);
+    let (w_l, w_r) = load_w_ro_pair12::<S::Half>(&params.w_ro, SONA_V5_L5_READOUT_OFFSET);
     let g = canonicalize_zero_f32_bits(params.g_strip);
     let is_master4x = matches!(mode, StripCoreMode::Master4x) && master_box2.is_some();
     let mut l2_d0 = state.l2_ro_delay[0];
@@ -230,13 +284,13 @@ pub(super) fn run_l4_readout_stereo8<S: StereoVec8, const M: usize>(
     let mut out = [[0.0_f32; 2]; M];
 
     if is_lti {
-        let coeffs = TptSvfCoeffs4::from_gk(p_l4.g_base, p_l4.k_base);
+        let coeffs = TptSvfCoeffs4::from_gk(p_l5.g_base, p_l5.k_base);
         let a1 = S::broadcast_half(coeffs.a1);
         let a2 = S::broadcast_half(coeffs.a2);
         let a3 = S::broadcast_half(coeffs.a3);
         let k = S::broadcast_half(coeffs.k);
-        let mut s1 = state.l_s1[4];
-        let mut s2 = state.l_s2[4];
+        let mut s1 = state.l_s1[5];
+        let mut s2 = state.l_s2[5];
         let mut m = 0_usize;
         while m < M {
             let u_c = x_buf[m].flush_recursive_state();
@@ -249,8 +303,9 @@ pub(super) fn run_l4_readout_stereo8<S: StereoVec8, const M: usize>(
             let (lp_l, lp_r) = v2.into_lr();
             let (bp_l, bp_r) = v1.into_lr();
             let (hp_l, hp_r) = hp.into_lr();
-            let l4_ro = dot12_stereo_preloaded([lp_l, bp_l, hp_l], [lp_r, bp_r, hp_r], w_l, w_r);
+            let l5_ro = dot12_stereo_preloaded([lp_l, bp_l, hp_l], [lp_r, bp_r, hp_r], w_l, w_r);
             let l2_curr = l2_ro[m];
+            let l4_curr = l4_ro[m];
             let l2_aligned = if is_master4x {
                 let y = [
                     0.0625
@@ -270,16 +325,16 @@ pub(super) fn run_l4_readout_stereo8<S: StereoVec8, const M: usize>(
             l2_d1 = l2_d0;
             l2_d0 = l2_curr;
             out[m] = [
-                canonicalize_zero_f32_bits(g * (l2_aligned[0] + l4_ro[0])),
-                canonicalize_zero_f32_bits(g * (l2_aligned[1] + l4_ro[1])),
+                canonicalize_zero_f32_bits(g * ((l2_aligned[0] + l4_curr[0]) + l5_ro[0])),
+                canonicalize_zero_f32_bits(g * ((l2_aligned[1] + l4_curr[1]) + l5_ro[1])),
             ];
             m += 1;
         }
-        state.l_s1[4] = s1;
-        state.l_s2[4] = s2;
+        state.l_s1[5] = s1;
+        state.l_s2[5] = s2;
     } else {
-        let (mut s1_l, mut s1_r) = state.l_s1[4].into_lr();
-        let (mut s2_l, mut s2_r) = state.l_s2[4].into_lr();
+        let (mut s1_l, mut s1_r) = state.l_s1[5].into_lr();
+        let (mut s2_l, mut s2_r) = state.l_s2[5].into_lr();
         let mut m = 0_usize;
         while m < M {
             let (u_l_raw, u_r_raw) = x_buf[m].into_lr();
@@ -287,8 +342,8 @@ pub(super) fn run_l4_readout_stereo8<S: StereoVec8, const M: usize>(
             let u_r = u_r_raw.flush_recursive_state();
             let (e_l, e_r) = e_prev[m].into_lr();
             let (p_l_car, p_r_car) = p_carrier[m].into_lr();
-            let cl = eval_tpt_svf_ltv_coeffs_preclamped_vec4(&p_l4, e_l, p_l_car);
-            let cr = eval_tpt_svf_ltv_coeffs_preclamped_vec4(&p_l4, e_r, p_r_car);
+            let cl = eval_tpt_svf_ltv_coeffs_preclamped_vec4(&p_l5, e_l, p_l_car);
+            let cr = eval_tpt_svf_ltv_coeffs_preclamped_vec4(&p_l5, e_r, p_r_car);
 
             let v3_l = u_l.sub(s2_l);
             let v1_l = cl.a1.mul(s1_l).fma(cl.a2, v3_l);
@@ -304,8 +359,9 @@ pub(super) fn run_l4_readout_stereo8<S: StereoVec8, const M: usize>(
             s2_r = v2_r.add(v2_r).sub(s2_r).flush_recursive_state();
             let hp_r = u_r.fms(cr.k, v1_r).sub(v2_r);
 
-            let l4_ro = dot12_stereo_preloaded([v2_l, v1_l, hp_l], [v2_r, v1_r, hp_r], w_l, w_r);
+            let l5_ro = dot12_stereo_preloaded([v2_l, v1_l, hp_l], [v2_r, v1_r, hp_r], w_l, w_r);
             let l2_curr = l2_ro[m];
+            let l4_curr = l4_ro[m];
             let l2_aligned = if is_master4x {
                 let y = [
                     0.0625
@@ -325,13 +381,13 @@ pub(super) fn run_l4_readout_stereo8<S: StereoVec8, const M: usize>(
             l2_d1 = l2_d0;
             l2_d0 = l2_curr;
             out[m] = [
-                canonicalize_zero_f32_bits(g * (l2_aligned[0] + l4_ro[0])),
-                canonicalize_zero_f32_bits(g * (l2_aligned[1] + l4_ro[1])),
+                canonicalize_zero_f32_bits(g * ((l2_aligned[0] + l4_curr[0]) + l5_ro[0])),
+                canonicalize_zero_f32_bits(g * ((l2_aligned[1] + l4_curr[1]) + l5_ro[1])),
             ];
             m += 1;
         }
-        state.l_s1[4] = S::from_lr(s1_l, s1_r);
-        state.l_s2[4] = S::from_lr(s2_l, s2_r);
+        state.l_s1[5] = S::from_lr(s1_l, s1_r);
+        state.l_s2[5] = S::from_lr(s2_l, s2_r);
     }
 
     state.l2_ro_delay = [l2_d0, l2_d1];

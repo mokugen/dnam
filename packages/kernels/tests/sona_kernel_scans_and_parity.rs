@@ -7,18 +7,19 @@
 //! verify[train.pipeline.webgpu-scans-and-ozaki]
 
 use dnam_kernels::{
-    ApModalBank8, FULL_V5_SPEC, GpuVec4, HbFir31Downsampler2Ch, HbFir31UpsamplerStereo,
-    HilbertH1Kernel, InterleavedStereo8, KernelVec4, LITE_V5_SPEC, OpNPreHoisted, OpNPreHotState,
-    OpTFeedbackParams, OpTFeedbackState, PRO_V5_SPEC, ParaLruDuhemAdjointTrace, ParaLruDuhemParams,
-    ParaLruParams, SonaParaLruDuhemCoeffs4, SonaToneFolded3, SonaToneWeights4, StereoVec8,
-    StripCoreMode, StripHotStateStereo8, StripParamsV5, T1DcBlockerKernel, T1SubHarmonicKernel,
-    TptScanElem, TptSvfCoeffs4, ULTRA_V5_SPEC, accum_ozaki_chunk_i32, apply_tpt_init,
-    clamp_transport_delay_f32, compose_tpt_scan, eval_alg_adaa1_stereo8, eval_alg_adaa1_vec4,
-    pow2_ceil_fp32, prewarp_tan_pi_f_over_fs_f32, reconstruct_ozaki_dot_f64,
-    run_paralru_adjoint_scan_tile, run_paralru_duhem_adjoint_scan_tile,
-    run_paralru_duhem_forward_tile, run_paralru_forward_tile, step_op_t_feedback_vec4,
-    step_paralru_duhem_stereo8, step_paralru_vec4, step_strip_v5_stereo8,
-    step_tpt_svf_folded3_stereo8, step_tpt_svf_folded3_vec4, step_tpt_svf_vec4,
+    FULL_V5_SPEC, GpuVec4, HbFir31Downsampler2Ch, HbFir31UpsamplerStereo, HilbertH1Kernel,
+    InterleavedStereo8, KernelVec4, LITE_V5_SPEC, OpNPreHoisted, OpNPreHotState, OpTFeedbackParams,
+    OpTFeedbackState, PRO_V5_SPEC, ParaLruDuhemAdjointTrace, ParaLruDuhemParams, ParaLruParams,
+    SonaParaLruDuhemCoeffs4, SonaToneFolded3, SonaToneWeights4, StereoVec8, StripCoreMode,
+    StripHighwayInMono, StripHighwayInStereo, StripHotStateMono4, StripHotStateStereo8,
+    StripParamsV5, T1DcBlockerKernel, T1SubHarmonicKernel, TptScanElem, TptSvfCoeffs4,
+    ULTRA_V5_SPEC, accum_ozaki_chunk_i32, apply_tpt_init, clamp_transport_delay_f32,
+    compose_tpt_scan, eval_alg_adaa1_stereo8, eval_alg_adaa1_vec4, pow2_ceil_fp32,
+    prewarp_tan_pi_f_over_fs_f32, reconstruct_ozaki_dot_f64, run_paralru_adjoint_scan_tile,
+    run_paralru_duhem_adjoint_scan_tile, run_paralru_duhem_forward_tile, run_paralru_forward_tile,
+    step_op_t_feedback_vec4, step_paralru_duhem_stereo8, step_paralru_vec4, step_strip_v5_mono4,
+    step_strip_v5_stereo8, step_tpt_svf_folded3_stereo8, step_tpt_svf_folded3_vec4,
+    step_tpt_svf_vec4,
 };
 use proptest::prelude::*;
 
@@ -49,16 +50,15 @@ fn test_sona_kernels_zero_dc_and_0ulp_stereo_and_watermark_invariance() {
     let mut strip_state = StripHotStateStereo8::<InterleavedStereo8<GpuVec4>>::zero();
     for _ in 0..256 {
         let out = step_strip_v5_stereo8(
-            [0.0, 0.0],
-            InterleavedStereo8::zero(),
+            StripHighwayInStereo::zero(),
             InterleavedStereo8::zero(),
             StripCoreMode::Live2x,
             &mut strip_state,
             None,
             &strip_params,
         );
-        assert_eq!(out.out[0].to_bits(), 0);
-        assert_eq!(out.out[1].to_bits(), 0);
+        assert_eq!(out.s_core_out[0].to_bits(), 0);
+        assert_eq!(out.s_core_out[1].to_bits(), 0);
     }
 
     // Separate Vec4 left/right paths vs StereoVec8 across folded SVF + AlgADAA1 match 0 ULP,
@@ -112,25 +112,54 @@ fn test_sona_kernels_zero_dc_and_0ulp_stereo_and_watermark_invariance() {
         assert_eq!(e8_r.to_array(), even_r.to_array());
 
         let dm_out = step_strip_v5_stereo8(
-            [xl, xl],
-            InterleavedStereo8::zero(),
+            StripHighwayInStereo::from_u_in([xl, xl]),
             InterleavedStereo8::zero(),
             StripCoreMode::Live2x,
             &mut st_mono,
             None,
             &strip_params,
         );
-        assert_eq!(dm_out.out[0].to_bits(), dm_out.out[1].to_bits());
+        assert_eq!(
+            dm_out.s_core_out[0].to_bits(),
+            dm_out.s_core_out[1].to_bits()
+        );
     }
 
-    // ApModalBank8 dual-mono 0-ULP parity + HB31 live oversampling zero-DC equilibrium.
-    let mut modal = ApModalBank8::new();
+    // Coupled [L_4 -> M_4 -> L_5] mono vs centered stereo 0-ULP parity + HB31 zero-DC equilibrium.
+    let mut modal_st = StripHotStateStereo8::<InterleavedStereo8<GpuVec4>>::zero();
+    let mut modal_mo = StripHotStateMono4::<GpuVec4>::zero();
     let mut hb_up = HbFir31UpsamplerStereo::new();
     let mut hb_dn = HbFir31Downsampler2Ch::new();
     for t in 0..64 {
         let x = (t as f32) * 0.02 - 0.5;
-        let (ym, _) = modal.step_stereo([x, x]);
-        assert_eq!(ym[0].to_bits(), ym[1].to_bits());
+        let ys = step_strip_v5_stereo8(
+            StripHighwayInStereo {
+                u_in: [x, x],
+                s_core_lt: [0.5 * x, 0.5 * x],
+                v_t: [-0.25 * x, -0.25 * x],
+            },
+            InterleavedStereo8::zero(),
+            StripCoreMode::Live2x,
+            &mut modal_st,
+            None,
+            &strip_params,
+        )
+        .s_core_out;
+        let ym = step_strip_v5_mono4(
+            StripHighwayInMono {
+                u_in: x,
+                s_core_lt: 0.5 * x,
+                v_t: -0.25 * x,
+            },
+            GpuVec4::zero(),
+            StripCoreMode::Live2x,
+            &mut modal_mo,
+            None,
+            &strip_params,
+        )
+        .s_core_out;
+        assert_eq!(ys[0].to_bits(), ys[1].to_bits());
+        assert_eq!(ys[0].to_bits(), ym.to_bits());
         let sub = hb_up.step([0.0, 0.0]);
         let dn = hb_dn.step(sub[0], sub[1]);
         assert_eq!(dn[0].to_bits(), 0);
@@ -362,15 +391,18 @@ fn test_cross_kernel_continuity_parity_and_invariants() {
     strip_params.cells[0].s.wf_mix = GpuVec4::splat(0.3);
     let mut strip_state = StripHotStateStereo8::<InterleavedStereo8<GpuVec4>>::zero();
     let strip_out = step_strip_v5_stereo8(
-        [0.5, -0.25],
-        InterleavedStereo8::zero(),
+        StripHighwayInStereo {
+            u_in: [0.5, -0.25],
+            s_core_lt: [0.1, -0.15],
+            v_t: [-0.05, 0.2],
+        },
         InterleavedStereo8::zero(),
         StripCoreMode::Live2x,
         &mut strip_state,
         None,
         &strip_params,
     );
-    assert!(strip_out.out[0].is_finite() && strip_out.out[1].is_finite());
+    assert!(strip_out.s_core_out[0].is_finite() && strip_out.s_core_out[1].is_finite());
 
     // 4. Op-T unified sigma_sat limiter + continuous mu_freeze writeback.
     let fb_params = OpTFeedbackParams {

@@ -8,7 +8,7 @@
 
 mod linear_l;
 
-use crate::simd::KernelVec4;
+use crate::simd::{KernelVec4, SONA_V5_L2_READOUT_OFFSET, SONA_V5_L4_READOUT_OFFSET};
 use crate::sona_core::poly_adaa::{
     eval_alg_adaa1_with_wavefolder_cached_vec4, prepare_alg_adaa1_endpoint_vec4,
     scrub_clamped_alg_endpoint_vec4,
@@ -22,10 +22,10 @@ use crate::sona_core::strip::shape_s::{
 };
 
 use super::types::{
-    StripCoreMode, StripHotStateMono4, StripMasterBox2StateMono4, StripParamsV5,
-    project_mono_strip_input_vec4,
+    StripCoreMode, StripHighwayChunkMono, StripHighwayInMono, StripHotStateMono4,
+    StripMasterBox2StateMono4, StripParamsV5, project_mono_strip_highway_vec4,
 };
-use linear_l::{L4ReadoutInputsMono, run_cell_l_folded_mono4, run_l4_readout_mono4};
+use linear_l::{L5ReadoutInputsMono, run_folded_l_stage_mono4, run_l5_readout_mono4};
 
 #[inline(always)]
 fn run_cell_m_mono4<V: KernelVec4, const M: usize>(x_buf: &mut [V; M], cols: &[[f32; 4]; 4]) {
@@ -218,14 +218,13 @@ fn run_cell_s_mono4<V: KernelVec4, const M: usize>(
     }
 }
 
-/// Stage-Major register-pinned mono strip chunk runner returning `(out, last_d0, sum_d0)` with
-/// exact `0-ULP` bit-identity against `M` sequential calls to [`super::step_strip_v5_mono4`].
+/// Stage-Major register-pinned mono strip chunk runner returning `(s_core_out, last_d0, sum_d0)`
+/// with exact `0-ULP` bit-identity against `M` sequential calls to [`super::step_strip_v5_mono4`].
 #[inline]
 #[must_use]
 pub(super) fn run_strip_v5_chunk_mono4_inner<V: KernelVec4, const M: usize>(
-    u: &[f32; M],
+    highway: StripHighwayChunkMono<'_, M>,
     p_carrier: &[V; M],
-    node1_inject: &[V; M],
     mode: StripCoreMode,
     state: &mut StripHotStateMono4<V>,
     mut master_box2: Option<&mut StripMasterBox2StateMono4<V>>,
@@ -234,19 +233,34 @@ pub(super) fn run_strip_v5_chunk_mono4_inner<V: KernelVec4, const M: usize>(
     let mut x_buf = [V::zero(); M];
     let mut e_buf = [V::zero(); M];
     let mut l2_ro = [0.0_f32; M];
+    let mut l4_ro = [0.0_f32; M];
+    let hwy_w = params.highway_weights();
 
     let mut m = 0_usize;
     while m < M {
-        x_buf[m] = project_mono_strip_input_vec4(u[m], params.w_in_mid);
+        x_buf[m] = project_mono_strip_highway_vec4(
+            StripHighwayInMono {
+                u_in: highway.u_in[m],
+                s_core_lt: highway.s_core_lt[m],
+                v_t: highway.v_t[m],
+            },
+            &hwy_w,
+        );
         m += 1;
     }
 
     let (d0_last, d0_sum);
     {
-        run_cell_l_folded_mono4::<V, M, 0, false>(
-            &mut x_buf, &e_buf, p_carrier, state, params, &mut l2_ro,
-        );
         let cell = &params.cells[0];
+        run_folded_l_stage_mono4::<V, M, 0, false, 0>(
+            &mut x_buf,
+            &e_buf,
+            p_carrier,
+            (&cell.l, &cell.l_tone),
+            state,
+            &params.w_ro[0],
+            &mut l2_ro,
+        );
         run_cell_m_mono4(&mut x_buf, &cell.m.cols);
         (d0_last, d0_sum) = run_cell_d_mono4::<V, M, true>(
             &mut x_buf,
@@ -266,10 +280,16 @@ pub(super) fn run_strip_v5_chunk_mono4_inner<V: KernelVec4, const M: usize>(
     }
 
     {
-        run_cell_l_folded_mono4::<V, M, 1, false>(
-            &mut x_buf, &e_buf, p_carrier, state, params, &mut l2_ro,
-        );
         let cell = &params.cells[1];
+        run_folded_l_stage_mono4::<V, M, 1, false, 0>(
+            &mut x_buf,
+            &e_buf,
+            p_carrier,
+            (&cell.l, &cell.l_tone),
+            state,
+            &params.w_ro[0],
+            &mut l2_ro,
+        );
         run_cell_m_mono4(&mut x_buf, &cell.m.cols);
         let _ = run_cell_d_mono4::<V, M, false>(
             &mut x_buf,
@@ -289,15 +309,16 @@ pub(super) fn run_strip_v5_chunk_mono4_inner<V: KernelVec4, const M: usize>(
     }
 
     {
-        let mut k = 0_usize;
-        while k < M {
-            x_buf[k] = x_buf[k].add(node1_inject[k]);
-            k += 1;
-        }
-        run_cell_l_folded_mono4::<V, M, 2, true>(
-            &mut x_buf, &e_buf, p_carrier, state, params, &mut l2_ro,
-        );
         let cell = &params.cells[2];
+        run_folded_l_stage_mono4::<V, M, 2, true, SONA_V5_L2_READOUT_OFFSET>(
+            &mut x_buf,
+            &e_buf,
+            p_carrier,
+            (&cell.l, &cell.l_tone),
+            state,
+            &params.w_ro[0],
+            &mut l2_ro,
+        );
         run_cell_m_mono4(&mut x_buf, &cell.m.cols);
         let _ = run_cell_d_mono4::<V, M, false>(
             &mut x_buf,
@@ -317,10 +338,16 @@ pub(super) fn run_strip_v5_chunk_mono4_inner<V: KernelVec4, const M: usize>(
     }
 
     {
-        run_cell_l_folded_mono4::<V, M, 3, false>(
-            &mut x_buf, &e_buf, p_carrier, state, params, &mut l2_ro,
-        );
         let cell = &params.cells[3];
+        run_folded_l_stage_mono4::<V, M, 3, false, 0>(
+            &mut x_buf,
+            &e_buf,
+            p_carrier,
+            (&cell.l, &cell.l_tone),
+            state,
+            &params.w_ro[0],
+            &mut l2_ro,
+        );
         run_cell_m_mono4(&mut x_buf, &cell.m.cols);
         let _ = run_cell_d_mono4::<V, M, false>(
             &mut x_buf,
@@ -339,12 +366,25 @@ pub(super) fn run_strip_v5_chunk_mono4_inner<V: KernelVec4, const M: usize>(
         );
     }
 
-    let out = run_l4_readout_mono4(
-        &L4ReadoutInputsMono {
+    // Coupled post-S_3 modal tail: L_4 -> M_4 -> L_5.
+    run_folded_l_stage_mono4::<V, M, 4, true, SONA_V5_L4_READOUT_OFFSET>(
+        &mut x_buf,
+        &e_buf,
+        p_carrier,
+        (&params.l4, &params.l4_tone),
+        state,
+        &params.w_ro[0],
+        &mut l4_ro,
+    );
+    run_cell_m_mono4(&mut x_buf, &params.m4.cols);
+
+    let out = run_l5_readout_mono4(
+        &L5ReadoutInputsMono {
             x_buf: &x_buf,
             e_prev: &e_buf,
             p_carrier,
             l2_ro: &l2_ro,
+            l4_ro: &l4_ro,
         },
         mode,
         state,
@@ -359,7 +399,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
-    use crate::simd::{GpuVec4, UnifiedLogKneeVcaParams};
+    use crate::simd::{GpuVec4, SONA_V5_FEATURES_PER_STRIP, UnifiedLogKneeVcaParams};
     use crate::sona_core::strip::dyn_d::UnifiedLogKneeVcaParamsVec4;
     use crate::sona_core::strip::mix_m::MixMParams;
     use crate::sona_core::strip::runner::step_strip_v5_mono4;
@@ -368,6 +408,8 @@ mod tests {
     fn make_mono_params(ltv: bool, vca: bool, wf_mix: f32, lin_mix: f32) -> StripParamsV5<GpuVec4> {
         let mut p = StripParamsV5::<GpuVec4>::identity_bypass();
         p.w_in_mid = GpuVec4::from_array([0.85, -0.35, 0.55, 0.25]);
+        p.w_hwy_mid = GpuVec4::from_array([0.35, 0.25, -0.45, 0.15]);
+        p.w_vt_mid = GpuVec4::from_array([-0.25, 0.45, 0.20, -0.35]);
         for c in 0..4 {
             p.cells[c].l.g_base = GpuVec4::from_array([0.08, 0.16, 0.32, 0.64]);
             p.cells[c].l.k_base = GpuVec4::from_array([0.4, 0.7, 1.1, 1.5]);
@@ -420,12 +462,29 @@ mod tests {
                 lin_mix: GpuVec4::splat(lin_mix),
             };
         }
+        p.l4.g_base = GpuVec4::from_array([0.12, 0.28, 0.52, 0.88]);
+        p.l4.k_base = GpuVec4::from_array([0.35, 0.65, 0.95, 1.25]);
+        p.l4_tone = SonaToneFolded3::allpass_from_k(p.l4.k_base);
+        p.m4 = MixMParams::from_delta_contractive(
+            [
+                [-0.15, 0.05, -0.03, 0.02],
+                [0.04, -0.12, 0.02, -0.01],
+                [-0.02, 0.03, -0.14, 0.04],
+                [0.01, -0.02, 0.03, -0.10],
+            ],
+            0.0,
+        );
+        p.l5.g_base = GpuVec4::from_array([0.18, 0.36, 0.68, 1.1]);
+        p.l5.k_base = GpuVec4::from_array([0.45, 0.75, 1.05, 1.35]);
         if ltv {
             p.l4.w_g = GpuVec4::splat(0.3);
             p.l4.w_p = GpuVec4::splat(-0.2);
             p.l4.w_k = GpuVec4::splat(0.4);
+            p.l5.w_g = GpuVec4::splat(-0.25);
+            p.l5.w_p = GpuVec4::splat(0.15);
+            p.l5.w_k = GpuVec4::splat(0.35);
         }
-        for f in 0..24 {
+        for f in 0..SONA_V5_FEATURES_PER_STRIP {
             let v = 0.04 * ((f % 5) as f32 - 1.5);
             p.w_ro[0][f] = v;
             p.w_ro[1][f] = v;
@@ -437,8 +496,14 @@ mod tests {
     #[test]
     fn test_stage_major_mono4_0ulp_parity_all_regimes() {
         let u8: [f32; 8] = core::array::from_fn(|i| 0.45 * ((i as f32) * 0.7 - 1.2));
+        let s8: [f32; 8] = core::array::from_fn(|i| -0.22 * ((i as f32) * 0.4 - 0.8));
+        let v8: [f32; 8] = core::array::from_fn(|i| 0.14 * ((i as f32) * 0.3 - 0.5));
         let p8: [GpuVec4; 8] = core::array::from_fn(|i| GpuVec4::splat(0.2 * (i as f32 - 3.5)));
-        let n8 = [GpuVec4::splat(0.03); 8];
+        let hwy8 = StripHighwayChunkMono {
+            u_in: &u8,
+            s_core_lt: &s8,
+            v_t: &v8,
+        };
 
         for &mode in &[
             StripCoreMode::Bypass1x,
@@ -457,9 +522,12 @@ mod tests {
                             let mut d0_sum_ref = GpuVec4::zero();
                             for m in 0..8 {
                                 let step = step_strip_v5_mono4(
-                                    u8[m],
+                                    StripHighwayInMono {
+                                        u_in: u8[m],
+                                        s_core_lt: s8[m],
+                                        v_t: v8[m],
+                                    },
                                     p8[m],
-                                    n8[m],
                                     mode,
                                     &mut st_ref,
                                     if matches!(mode, StripCoreMode::Master4x) {
@@ -469,7 +537,7 @@ mod tests {
                                     },
                                     &p,
                                 );
-                                out_ref[m] = step.out;
+                                out_ref[m] = step.s_core_out;
                                 d0_last_ref = step.d0_env;
                                 d0_sum_ref = d0_sum_ref.add(step.d0_env);
                             }
@@ -478,9 +546,8 @@ mod tests {
                             let mut b2_fast = StripMasterBox2StateMono4::<GpuVec4>::zero();
                             let (out_fast, d0_last_fast, d0_sum_fast) =
                                 run_strip_v5_chunk_mono4_inner(
-                                    &u8,
+                                    hwy8,
                                     &p8,
-                                    &n8,
                                     mode,
                                     &mut st_fast,
                                     if matches!(mode, StripCoreMode::Master4x) {
@@ -514,6 +581,8 @@ mod tests {
         #[test]
         fn prop_stage_major_mono4_0ulp_extreme_rails(
             u in prop::array::uniform8(-1.0e9_f32..1.0e9_f32),
+            s in prop::array::uniform8(-1.0e9_f32..1.0e9_f32),
+            v in prop::array::uniform8(-1.0e9_f32..1.0e9_f32),
             ltv in any::<bool>(),
             vca in any::<bool>(),
             wf_mix in 0.0_f32..=1.0_f32,
@@ -521,14 +590,31 @@ mod tests {
         ) {
             let p = make_mono_params(ltv, vca, wf_mix, lin_mix);
             let pc = [GpuVec4::splat(0.12); 8];
-            let n1 = [GpuVec4::zero(); 8];
             let mut st_ref = StripHotStateMono4::<GpuVec4>::zero();
             let mut out_ref = [0.0_f32; 8];
             for m in 0..8 {
-                out_ref[m] = step_strip_v5_mono4(u[m], pc[m], n1[m], StripCoreMode::Live2x, &mut st_ref, None, &p).out;
+                out_ref[m] = step_strip_v5_mono4(
+                    StripHighwayInMono {
+                        u_in: u[m],
+                        s_core_lt: s[m],
+                        v_t: v[m],
+                    },
+                    pc[m],
+                    StripCoreMode::Live2x,
+                    &mut st_ref,
+                    None,
+                    &p,
+                )
+                .s_core_out;
             }
             let mut st_fast = StripHotStateMono4::<GpuVec4>::zero();
-            let (out_fast, _, _) = run_strip_v5_chunk_mono4_inner(&u, &pc, &n1, StripCoreMode::Live2x, &mut st_fast, None, &p);
+            let hwy = StripHighwayChunkMono {
+                u_in: &u,
+                s_core_lt: &s,
+                v_t: &v,
+            };
+            let (out_fast, _, _) =
+                run_strip_v5_chunk_mono4_inner(hwy, &pc, StripCoreMode::Live2x, &mut st_fast, None, &p);
             for m in 0..8 {
                 prop_assert_eq!(out_fast[m].to_bits(), out_ref[m].to_bits());
             }

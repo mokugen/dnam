@@ -1,9 +1,10 @@
 //! Stage-Major register-pinned `StereoVec8` (`4L + 4R`) `SONA v5.0` strip micro-chunk runner
 //! (`0-ULP` bit-identical to `M` sequential [`super::step_strip_v5_stereo8`] calls; `ADR-0030`,
-//! `ref[dsp.op-n.core.stereo-simd]`, `ref[dsp.op-n.core.interblock-tiles]`).
+//! `ref[dsp.op-n.core.stereo-simd]`, `ref[dsp.op-n.core.interblock-tiles]`,
+//! `ref[dsp.op-m.kautz.coupled-form]`).
 //!
-//! Because `[L_0 -> M_0 -> D_0 -> S_0] -> ... -> [L_3 -> M_3 -> D_3 -> S_3] -> L_4` has zero
-//! inter-cell feedback across `M` subsamples, executing each atom stage-major across `0..M`:
+//! Because `[L_0 -> M_0 -> D_0 -> S_0] -> ... -> [L_3 -> M_3 -> D_3 -> S_3] -> [L_4 -> M_4 -> L_5]`
+//! has zero inter-cell feedback across `M` subsamples, executing each atom stage-major across `0..M`:
 //! - pins each stage's state and hoisted parameters in vector registers without stack spilling,
 //! - pre-clamps cell parameters once per chunk and hoists LTI `TPT-SVF` coefficients `(a1, a2, a3)`,
 //! - skips idle `UnifiedLogKneeVca` (`slope == 0 && b_makeup == 0`) and linear-bypass `AlgADAA1`,
@@ -14,7 +15,7 @@
 
 mod linear_l;
 
-use crate::simd::{KernelVec4, StereoVec8};
+use crate::simd::{KernelVec4, SONA_V5_L2_READOUT_OFFSET, SONA_V5_L4_READOUT_OFFSET, StereoVec8};
 use crate::sona_core::poly_adaa::{
     eval_alg_adaa1_with_wavefolder_from_eps_stereo8,
     eval_alg_adaa1_with_wavefolder_pair_from_eps_stereo8, prepare_alg_adaa1_endpoint_pair_stereo8,
@@ -30,10 +31,10 @@ use crate::sona_core::strip::shape_s::{
 };
 
 use super::types::{
-    StripCoreMode, StripHotStateStereo8, StripMasterBox2StateStereo8, StripParamsV5,
-    project_ms_strip_input_stereo8,
+    StripCoreMode, StripHighwayChunkStereo, StripHighwayInStereo, StripHotStateStereo8,
+    StripMasterBox2StateStereo8, StripParamsV5, project_ms_strip_highway_stereo8,
 };
-use linear_l::{L4ReadoutInputs, run_cell_l_folded_stereo8, run_l4_readout_stereo8};
+use linear_l::{L5ReadoutInputs, run_folded_l_stage_stereo8, run_l5_readout_stereo8};
 
 #[inline(always)]
 fn run_cell_m_stereo8<S: StereoVec8, const M: usize>(x_buf: &mut [S; M], params: &MixMParams) {
@@ -378,14 +379,13 @@ fn run_cell_s_stereo8<S: StereoVec8, const M: usize>(
     }
 }
 
-/// Stage-Major register-pinned stereo strip chunk runner returning `(out, last_d0, sum_d0)` with
-/// exact `0-ULP` bit-identity against `M` sequential calls to [`super::step_strip_v5_stereo8`].
+/// Stage-Major register-pinned stereo strip chunk runner returning `(s_core_out, last_d0, sum_d0)`
+/// with exact `0-ULP` bit-identity against `M` sequential calls to [`super::step_strip_v5_stereo8`].
 #[inline]
 #[must_use]
 pub(super) fn run_strip_v5_chunk_stereo8_inner<S: StereoVec8, const M: usize>(
-    u_lr: &[[f32; 2]; M],
+    highway: StripHighwayChunkStereo<'_, M>,
     p_carrier: &[S; M],
-    node1_inject: &[S; M],
     mode: StripCoreMode,
     state: &mut StripHotStateStereo8<S>,
     mut master_box2: Option<&mut StripMasterBox2StateStereo8<S>>,
@@ -394,10 +394,19 @@ pub(super) fn run_strip_v5_chunk_stereo8_inner<S: StereoVec8, const M: usize>(
     let mut x_buf = [S::zero(); M];
     let mut e_buf = [S::zero(); M];
     let mut l2_ro = [[0.0_f32; 2]; M];
+    let mut l4_ro = [[0.0_f32; 2]; M];
+    let hwy_w = params.highway_weights();
 
     let mut m = 0_usize;
     while m < M {
-        x_buf[m] = project_ms_strip_input_stereo8::<S>(u_lr[m], params.w_in_mid, params.w_in_side);
+        x_buf[m] = project_ms_strip_highway_stereo8::<S>(
+            StripHighwayInStereo {
+                u_in: highway.u_in[m],
+                s_core_lt: highway.s_core_lt[m],
+                v_t: highway.v_t[m],
+            },
+            &hwy_w,
+        );
         m += 1;
     }
 
@@ -405,10 +414,16 @@ pub(super) fn run_strip_v5_chunk_stereo8_inner<S: StereoVec8, const M: usize>(
 
     // Cell 0
     {
-        run_cell_l_folded_stereo8::<S, M, 0, false>(
-            &mut x_buf, &e_buf, p_carrier, state, params, &mut l2_ro,
-        );
         let cell = &params.cells[0];
+        run_folded_l_stage_stereo8::<S, M, 0, false, 0>(
+            &mut x_buf,
+            &e_buf,
+            p_carrier,
+            (&cell.l, &cell.l_tone),
+            state,
+            &params.w_ro,
+            &mut l2_ro,
+        );
         run_cell_m_stereo8(&mut x_buf, &cell.m);
         (d0_last, d0_sum) = run_cell_d_stereo8::<S, M, true>(
             &mut x_buf,
@@ -429,10 +444,16 @@ pub(super) fn run_strip_v5_chunk_stereo8_inner<S: StereoVec8, const M: usize>(
 
     // Cell 1
     {
-        run_cell_l_folded_stereo8::<S, M, 1, false>(
-            &mut x_buf, &e_buf, p_carrier, state, params, &mut l2_ro,
-        );
         let cell = &params.cells[1];
+        run_folded_l_stage_stereo8::<S, M, 1, false, 0>(
+            &mut x_buf,
+            &e_buf,
+            p_carrier,
+            (&cell.l, &cell.l_tone),
+            state,
+            &params.w_ro,
+            &mut l2_ro,
+        );
         run_cell_m_stereo8(&mut x_buf, &cell.m);
         let _ = run_cell_d_stereo8::<S, M, false>(
             &mut x_buf,
@@ -451,17 +472,18 @@ pub(super) fn run_strip_v5_chunk_stereo8_inner<S: StereoVec8, const M: usize>(
         );
     }
 
-    // Cell 2 (with Node 1 injection and L_2 readout capture)
+    // Cell 2 (with 8-tap L_2 [LP, BP] readout capture)
     {
-        let mut k = 0_usize;
-        while k < M {
-            x_buf[k] = x_buf[k].add(node1_inject[k]);
-            k += 1;
-        }
-        run_cell_l_folded_stereo8::<S, M, 2, true>(
-            &mut x_buf, &e_buf, p_carrier, state, params, &mut l2_ro,
-        );
         let cell = &params.cells[2];
+        run_folded_l_stage_stereo8::<S, M, 2, true, SONA_V5_L2_READOUT_OFFSET>(
+            &mut x_buf,
+            &e_buf,
+            p_carrier,
+            (&cell.l, &cell.l_tone),
+            state,
+            &params.w_ro,
+            &mut l2_ro,
+        );
         run_cell_m_stereo8(&mut x_buf, &cell.m);
         let _ = run_cell_d_stereo8::<S, M, false>(
             &mut x_buf,
@@ -482,10 +504,16 @@ pub(super) fn run_strip_v5_chunk_stereo8_inner<S: StereoVec8, const M: usize>(
 
     // Cell 3
     {
-        run_cell_l_folded_stereo8::<S, M, 3, false>(
-            &mut x_buf, &e_buf, p_carrier, state, params, &mut l2_ro,
-        );
         let cell = &params.cells[3];
+        run_folded_l_stage_stereo8::<S, M, 3, false, 0>(
+            &mut x_buf,
+            &e_buf,
+            p_carrier,
+            (&cell.l, &cell.l_tone),
+            state,
+            &params.w_ro,
+            &mut l2_ro,
+        );
         run_cell_m_stereo8(&mut x_buf, &cell.m);
         let _ = run_cell_d_stereo8::<S, M, false>(
             &mut x_buf,
@@ -504,12 +532,25 @@ pub(super) fn run_strip_v5_chunk_stereo8_inner<S: StereoVec8, const M: usize>(
         );
     }
 
-    let out = run_l4_readout_stereo8(
-        &L4ReadoutInputs {
+    // Coupled post-S_3 modal tail: L_4 -> M_4 -> L_5.
+    run_folded_l_stage_stereo8::<S, M, 4, true, SONA_V5_L4_READOUT_OFFSET>(
+        &mut x_buf,
+        &e_buf,
+        p_carrier,
+        (&params.l4, &params.l4_tone),
+        state,
+        &params.w_ro,
+        &mut l4_ro,
+    );
+    run_cell_m_stereo8(&mut x_buf, &params.m4);
+
+    let out = run_l5_readout_stereo8(
+        &L5ReadoutInputs {
             x_buf: &x_buf,
             e_prev: &e_buf,
             p_carrier,
             l2_ro: &l2_ro,
+            l4_ro: &l4_ro,
         },
         mode,
         state,
@@ -524,7 +565,9 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
-    use crate::simd::{GpuVec4, InterleavedStereo8, UnifiedLogKneeVcaParams};
+    use crate::simd::{
+        GpuVec4, InterleavedStereo8, SONA_V5_FEATURES_PER_STRIP, UnifiedLogKneeVcaParams,
+    };
     use crate::sona_core::strip::dyn_d::UnifiedLogKneeVcaParamsVec4;
     use crate::sona_core::strip::runner::step_strip_v5_stereo8;
     use crate::sona_core::tpt_svf::SonaToneFolded3;
@@ -540,6 +583,10 @@ mod tests {
         let mut p = StripParamsV5::<GpuVec4>::identity_bypass();
         p.w_in_mid = GpuVec4::from_array([0.85, -0.35, 0.55, 0.25]);
         p.w_in_side = GpuVec4::from_array([0.45, 0.25, -0.60, 0.30]);
+        p.w_hwy_mid = GpuVec4::from_array([0.35, 0.25, -0.45, 0.15]);
+        p.w_hwy_side = GpuVec4::from_array([-0.20, 0.40, 0.30, -0.25]);
+        p.w_vt_mid = GpuVec4::from_array([-0.25, 0.45, 0.20, -0.35]);
+        p.w_vt_side = GpuVec4::from_array([0.30, -0.20, 0.35, 0.25]);
         for c in 0..4 {
             p.cells[c].l.g_base = GpuVec4::from_array([0.08, 0.16, 0.32, 0.64]);
             p.cells[c].l.k_base = GpuVec4::from_array([0.4, 0.7, 1.1, 1.5]);
@@ -593,13 +640,30 @@ mod tests {
                 lin_mix: GpuVec4::splat(lin_mix),
             };
         }
+        p.l4.g_base = GpuVec4::from_array([0.12, 0.28, 0.52, 0.88]);
+        p.l4.k_base = GpuVec4::from_array([0.35, 0.65, 0.95, 1.25]);
+        p.l4_tone = SonaToneFolded3::allpass_from_k(p.l4.k_base);
+        p.m4 = MixMParams::from_delta_contractive(
+            [
+                [-0.15, 0.05, -0.03, 0.02],
+                [0.04, -0.12, 0.02, -0.01],
+                [-0.02, 0.03, -0.14, 0.04],
+                [0.01, -0.02, 0.03, -0.10],
+            ],
+            ms_couple,
+        );
+        p.l5.g_base = GpuVec4::from_array([0.18, 0.36, 0.68, 1.1]);
+        p.l5.k_base = GpuVec4::from_array([0.45, 0.75, 1.05, 1.35]);
         if ltv {
             p.l4.w_g = GpuVec4::splat(0.3);
             p.l4.w_p = GpuVec4::splat(-0.2);
             p.l4.w_k = GpuVec4::splat(0.4);
+            p.l5.w_g = GpuVec4::splat(-0.25);
+            p.l5.w_p = GpuVec4::splat(0.15);
+            p.l5.w_k = GpuVec4::splat(0.35);
         }
         for ch in 0..2 {
-            for f in 0..24 {
+            for f in 0..SONA_V5_FEATURES_PER_STRIP {
                 p.w_ro[ch][f] = 0.04 * (((f + ch) % 5) as f32 - 1.5);
             }
         }
@@ -610,9 +674,8 @@ mod tests {
     fn assert_chunk_matches_step_0ulp<const M: usize>(
         mode: StripCoreMode,
         p: &StripParamsV5<GpuVec4>,
-        u: &[[f32; 2]; M],
+        hwy: StripHighwayChunkStereo<'_, M>,
         pc: &[InterleavedStereo8<GpuVec4>; M],
-        n1: &[InterleavedStereo8<GpuVec4>; M],
     ) {
         let mut st_ref = StripHotStateStereo8::<InterleavedStereo8<GpuVec4>>::zero();
         let mut b2_ref = StripMasterBox2StateStereo8::<InterleavedStereo8<GpuVec4>>::zero();
@@ -621,9 +684,12 @@ mod tests {
         let mut d0_sum_ref = GpuVec4::zero();
         for m in 0..M {
             let step = step_strip_v5_stereo8(
-                u[m],
+                StripHighwayInStereo {
+                    u_in: hwy.u_in[m],
+                    s_core_lt: hwy.s_core_lt[m],
+                    v_t: hwy.v_t[m],
+                },
                 pc[m],
-                n1[m],
                 mode,
                 &mut st_ref,
                 if matches!(mode, StripCoreMode::Master4x) {
@@ -633,7 +699,7 @@ mod tests {
                 },
                 p,
             );
-            out_ref[m] = step.out;
+            out_ref[m] = step.s_core_out;
             d0_last_ref = step.d0_sym_env;
             d0_sum_ref = d0_sum_ref.add(step.d0_sym_env);
         }
@@ -641,9 +707,8 @@ mod tests {
         let mut st_fast = StripHotStateStereo8::<InterleavedStereo8<GpuVec4>>::zero();
         let mut b2_fast = StripMasterBox2StateStereo8::<InterleavedStereo8<GpuVec4>>::zero();
         let (out_fast, d0_last_fast, d0_sum_fast) = run_strip_v5_chunk_stereo8_inner(
-            u,
+            hwy,
             pc,
-            n1,
             mode,
             &mut st_fast,
             if matches!(mode, StripCoreMode::Master4x) {
@@ -676,12 +741,31 @@ mod tests {
             let t = i as f32;
             [0.45 * (t * 0.7 - 1.2), -0.38 * (t * 0.5 - 0.9)]
         });
+        let s8: [[f32; 2]; 8] = core::array::from_fn(|i| {
+            let t = i as f32;
+            [-0.22 * (t * 0.4 - 0.8), 0.19 * (t * 0.6 - 1.1)]
+        });
+        let v8: [[f32; 2]; 8] = core::array::from_fn(|i| {
+            let t = i as f32;
+            [0.14 * (t * 0.3 - 0.5), -0.11 * (t * 0.8 - 1.4)]
+        });
         let p8: [InterleavedStereo8<GpuVec4>; 8] = core::array::from_fn(|i| {
             let v = 0.2 * (i as f32 - 3.5);
             InterleavedStereo8::from_lr(GpuVec4::splat(v), GpuVec4::splat(-v * 0.7))
         });
-        let n8: [InterleavedStereo8<GpuVec4>; 8] =
-            core::array::from_fn(|i| InterleavedStereo8::splat(0.05 * ((i as f32) - 2.0)));
+        let hwy8 = StripHighwayChunkStereo {
+            u_in: &u8,
+            s_core_lt: &s8,
+            v_t: &v8,
+        };
+        let u1 = [u8[0]];
+        let s1 = [s8[0]];
+        let v1 = [v8[0]];
+        let hwy1 = StripHighwayChunkStereo {
+            u_in: &u1,
+            s_core_lt: &s1,
+            v_t: &v1,
+        };
 
         for &ltv in &[false, true] {
             for &vca in &[false, true] {
@@ -700,23 +784,20 @@ mod tests {
                                 assert_chunk_matches_step_0ulp::<8>(
                                     StripCoreMode::Live2x,
                                     &p,
-                                    &u8,
+                                    hwy8,
                                     &p8,
-                                    &n8,
                                 );
                                 assert_chunk_matches_step_0ulp::<1>(
                                     StripCoreMode::Bypass1x,
                                     &p,
-                                    &[u8[0]],
+                                    hwy1,
                                     &[p8[0]],
-                                    &[n8[0]],
                                 );
                                 assert_chunk_matches_step_0ulp::<8>(
                                     StripCoreMode::Master4x,
                                     &p,
-                                    &u8,
+                                    hwy8,
                                     &p8,
-                                    &n8,
                                 );
                             }
                         }
@@ -731,6 +812,8 @@ mod tests {
         fn prop_stage_major_stereo8_0ulp_extreme_rails(
             u_l in prop::array::uniform8(-1.0e9_f32..1.0e9_f32),
             u_r in prop::array::uniform8(-1.0e9_f32..1.0e9_f32),
+            s_l in prop::array::uniform8(-1.0e9_f32..1.0e9_f32),
+            v_r in prop::array::uniform8(-1.0e9_f32..1.0e9_f32),
             ltv in any::<bool>(),
             vca in any::<bool>(),
             wf_mix in 0.0_f32..=1.0_f32,
@@ -739,9 +822,15 @@ mod tests {
         ) {
             let p = make_active_params(ltv, vca, wf_mix, lin_mix, 0.15, stereo_link);
             let u: [[f32; 2]; 8] = core::array::from_fn(|i| [u_l[i], u_r[i]]);
+            let s: [[f32; 2]; 8] = core::array::from_fn(|i| [s_l[i], -s_l[i]]);
+            let v: [[f32; 2]; 8] = core::array::from_fn(|i| [v_r[i], v_r[i]]);
             let pc = [InterleavedStereo8::splat(0.12); 8];
-            let n1 = [InterleavedStereo8::zero(); 8];
-            assert_chunk_matches_step_0ulp::<8>(StripCoreMode::Live2x, &p, &u, &pc, &n1);
+            let hwy = StripHighwayChunkStereo {
+                u_in: &u,
+                s_core_lt: &s,
+                v_t: &v,
+            };
+            assert_chunk_matches_step_0ulp::<8>(StripCoreMode::Live2x, &p, hwy, &pc);
         }
     }
 }
