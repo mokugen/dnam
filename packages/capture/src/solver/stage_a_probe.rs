@@ -1,18 +1,25 @@
 #![forbid(unsafe_code)]
 //! Stage A (`Physics Probe` & Universal Anchor-Stem Lifting, `solver::stage_a_probe`).
 //!
-//! Delegates `< 0.5 ms` `Op-P` quadrature probing, `< 5 ms` ERB Vector Fitting (`L_modal` +
-//! `T_dense` + `T_sparse_ER`), and `Op-T` comb delay / Quad-LFO seeding onto `dnam_train`,
-//! encoding a validated `SONA v5.0` `.dnam-bin` payload (`ref[train.pipeline.physics-probe]`).
+//! Delegates `< 0.5 ms` `{T, P, Q}` audio-driven probing (`PooledBusP`, `PooledBusQ`, `Op-T`
+//! `transport_quads[0]`) and `< 5 ms` ERB Vector Fitting (`Strip 0` post-clip `[L_4 -> M_4 -> L_5]`
+//! and `[16..64]` continuous-lag `1x` `T` reflections) onto `dnam_train`, encoding a validated
+//! `SONA v5.0` `.dnam-bin` payload (`ref[train.pipeline.physics-probe]`).
+
+pub mod pooled_q;
+pub mod tpq_seed;
 
 use dnam_engine::schema::DnamError;
 use dnam_train::{
     ErbVectorFitConfig, SonaV5ModelF64, decode_dnam_bin_to_v5_model, encode_v5_model_to_dnam_bin,
-    run_cpu_op_p_probe, run_phase2_rail_burst, seed_ssm_lfo_and_shimmer,
-    seed_v5_acoustic_and_temporal_from_audio,
+    run_phase2_rail_burst, seed_v5_acoustic_and_temporal_from_audio,
 };
 use dnam_vm::Tier;
 use dnam_vm::bin::{DNBN_FLAG_SINGLE_INPUT, DNBN_FLAG_STEREO_OUT, DnamBinView};
+pub use pooled_q::{
+    PooledBusQProbeSummary, apply_pooled_q_probe_to_quantizer, probe_pooled_bus_q_from_audio,
+};
+pub use tpq_seed::{StageATpqSeedReport, seed_stage_a_tpq_from_audio};
 use zerocopy::FromBytes;
 use zerocopy::byteorder::little_endian::F32;
 
@@ -46,11 +53,11 @@ pub struct Pass1PhysicsHint {
 /// Stage A precomputed physics seed handed directly to Stage B without repeating Pass-1 probing.
 #[derive(Debug, Clone)]
 pub struct StageAPhysicsSeed {
-    /// Seeded `SONA v5.0` model (`L_modal`, `T_dense`, `T_sparse_ER`, `pooled_p`, `Op-T`).
+    /// Seeded `SONA v5.0` model (`Strip 0` `[L_4 -> M_4 -> L_5]`, `t_reflections`, `{T, P, Q}`).
     pub model: SonaV5ModelF64,
     /// Extracted data-driven scalar physics hint.
     pub hint: Pass1PhysicsHint,
-    /// Count of active `L_modal` biquad resonators seeded (`0..=32`).
+    /// Count of active `Strip 0` post-clip `[L_4 -> M_4 -> L_5]` modal biquads seeded (`0..=8`).
     pub active_l_modal_count: usize,
 }
 
@@ -82,9 +89,9 @@ pub struct StageAReport {
     pub preserved_backbone: bool,
     /// Spectral low/mid energy transition balance estimate in Hz (`80..260 Hz`).
     pub crossover_hz: f32,
-    /// Energy of the lifted `T_dense` early FIR impulse response.
+    /// Energy of the lifted `[16..64]` `1x` `T` continuous-lag reflection tap gains.
     pub early_fir_energy: f64,
-    /// Number of lifted active `L_modal` biquad resonators (`0..=32`).
+    /// Number of lifted active `Strip 0` post-clip `[L_4 -> M_4 -> L_5]` modal biquads (`0..=8`).
     pub kautz_poles_lifted: usize,
     /// Optional Phase-2 `[CLAMP-RAIL]` prescription emitted if corner drive saturated.
     pub phase2_rail_warning: Option<String>,
@@ -427,10 +434,15 @@ pub fn run_stage_a_physics_probe_with_result(
     let mono_out = manifest.base.io_config.output_mode == "mono";
     let dual_in = manifest.base.io_config.inputs >= 2;
     let crossover_hz = estimate_crossover_hz(spectral_summary_4096);
+    let sr_hz = if manifest.base.sample_rate_train_hz >= 8_000 {
+        f64::from(manifest.base.sample_rate_train_hz)
+    } else {
+        48_000.0
+    };
 
     if config.preserve_existing_backbone && has_populated_v3_backbone(dnam_bin) {
         let model =
-            decode_dnam_bin_to_v5_model(dnam_bin).unwrap_or_else(|_| SonaV5ModelF64::new(48_000.0));
+            decode_dnam_bin_to_v5_model(dnam_bin).unwrap_or_else(|_| SonaV5ModelF64::new(sr_hz));
         let fir_e = reflection_tap_energy(&model);
         let active_l_modal = count_active_post_modal_biquads(&model);
         let warn = check_rail_warning(dnam_bin, "preserved backbone");
@@ -449,7 +461,7 @@ pub fn run_stage_a_physics_probe_with_result(
 
     let hint = pass1_hint_from_manifest(manifest);
     let n_fit = dry_lr.len().min(wet_lr.len());
-    let mut model = SonaV5ModelF64::new(48_000.0);
+    let mut model = SonaV5ModelF64::new(sr_hz);
     let mut active_l_modal = 0_usize;
 
     if n_fit >= 64 {
@@ -468,27 +480,20 @@ pub fn run_stage_a_physics_probe_with_result(
             core_os_delay_samples: 0.0,
             ..ErbVectorFitConfig::default()
         };
-        if seed_v5_acoustic_and_temporal_from_audio(
+        let vf_fit = seed_v5_acoustic_and_temporal_from_audio(
             &mut model, &in_l, &in_r, &tgt_l, &tgt_r, &vf_cfg,
         )
-        .is_ok()
-        {
+        .ok();
+        if vf_fit.is_some() {
             active_l_modal = count_active_post_modal_biquads(&model);
         }
-        let op_p = run_cpu_op_p_probe(&in_l, &tgt_l, 48_000.0);
-        if op_p.recommend_op_p
-            && op_p.estimated_f0_hz.is_finite()
-            && op_p.estimated_f0_hz > 1.0
-            && !hint.confirmed_time_invariant
-        {
-            model.pooled_p.phasor_freq_hz[0] = op_p.estimated_f0_hz.clamp(0.0, 20_000.0);
-        }
-        if !hint.confirmed_time_invariant {
-            let lfo_seed = seed_ssm_lfo_and_shimmer(&in_l, &tgt_l, 48_000.0);
-            if lfo_seed.lfo_freqs_hz[0] > 0.05 && model.pooled_p.phasor_freq_hz[0] == 0.0 {
-                model.pooled_p.phasor_freq_hz[0] = lfo_seed.lfo_freqs_hz[0];
-            }
-        }
+        let _tpq_rep = seed_stage_a_tpq_from_audio(
+            &mut model,
+            (&in_l, &in_r, &tgt_l, &tgt_r),
+            sr_hz,
+            &hint,
+            vf_fit.as_ref(),
+        );
     } else {
         model.g_di_lr = [1.0, 1.0];
     }

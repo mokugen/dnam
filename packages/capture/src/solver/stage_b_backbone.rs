@@ -13,6 +13,7 @@
 
 pub mod contrastive_stems;
 pub(crate) mod eval_cert;
+mod seed_handoff;
 mod stat_helpers;
 
 pub use contrastive_stems::ContrastiveStemAudio;
@@ -32,14 +33,15 @@ use eval_cert::{
     eval_all_four_tier_fast_cert_at_rate, eval_all_four_tier_phase_lock_db_at_rate,
     is_master_certification_tier, resolve_mean_phase_coherence,
 };
+use seed_handoff::{StageBHandoffAudio, populate_stage_b_seed_and_wh_handoff};
 pub(crate) use stat_helpers::{
     TRAIN_CORE_PDC_LIVE_2X as V5_TRAIN_PDC_2X, build_bla_stimulus_framing_from_manifest,
     shift_target_right_by_pdc as shift_v5_target_by_pdc,
 };
 use stat_helpers::{
-    TRAIN_CORE_PDC_LIVE_2X, build_precomputed_bla_spectrum, build_stereo_buffers, elapsed_ms_since,
-    emit_stage_b_milestone, map_stage_err, now_ms_token, payload_to_ultra_stat_triple,
-    select_booster_config, shift_target_right_by_pdc, validate_ultra_dnam_bin,
+    TRAIN_CORE_PDC_LIVE_2X, build_stereo_buffers, elapsed_ms_since, emit_stage_b_milestone,
+    map_stage_err, now_ms_token, payload_to_ultra_stat_triple, select_booster_config,
+    shift_target_right_by_pdc, validate_ultra_dnam_bin,
 };
 pub use stat_helpers::{compute_v3_stat_chunk_bytes, serialize_v3_stat_chunk_ultra};
 
@@ -460,11 +462,20 @@ pub fn solve_stage_b_backbone_with_pass1(
         {
             booster_cfg.controls = descs.iter().map(|d| d.to_wire()).collect();
         }
-        if let Some(ref framing) = bla_framing {
-            booster_cfg.precomputed_bla_spec =
-                build_precomputed_bla_spectrum(manifest, dry_lr, wet_lr, active_samples, framing);
-            booster_cfg.bla_framing = Some(framing.clone());
-        }
+        populate_stage_b_seed_and_wh_handoff(
+            &mut booster_cfg,
+            manifest,
+            &StageBHandoffAudio {
+                dry_lr,
+                wet_lr,
+                active_samples,
+                fit_start,
+                fit_samples,
+            },
+            precomputed_pass1.as_ref(),
+            &contrastive_stems,
+            bla_framing.as_ref(),
+        );
         if !zero_polish_stop && eval_len >= 512 {
             let (cl, cr, ctl_phys, ctr_phys) =
                 build_stereo_buffers(dry_lr, wet_lr, mono_out, dual_in, eval_len);
