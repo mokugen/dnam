@@ -32,12 +32,11 @@ pub use panama::{
     compute_stems_key_sha256, recommend_panama_corners,
 };
 pub use stability::{
-    CORNER_BARRIER_FLOOR, MAX_RO_POLE_48K_F32, MAX_RO_POLE_48K_F64, MIN_DELAY_CROSSBAR_SAMP,
-    MIN_DELAY_STANDALONE_SAMP, RAIL_BURST_FRAMES, RailBurstReport, SAT_OCCUPANCY_LIMIT,
-    SonaCoreStabilityParams, StageTargetBounds, check_preact_occupancy,
-    enforce_all_v5_arenas_stability_invariants, enforce_arena0_stability_invariants,
-    eval_corner_barrier_loss_and_grad, eval_stop_grad_corner_and_phys_barrier,
-    run_phase2_rail_burst, run_phase2_rail_burst_reuse,
+    CORNER_BARRIER_FLOOR, MIN_DELAY_CROSSBAR_SAMP, MIN_DELAY_STANDALONE_SAMP, RAIL_BURST_FRAMES,
+    RailBurstReport, SAT_OCCUPANCY_LIMIT, SonaCoreStabilityParams, StageTargetBounds,
+    check_preact_occupancy, enforce_all_v5_arenas_stability_invariants,
+    enforce_arena0_stability_invariants, eval_corner_barrier_loss_and_grad,
+    eval_stop_grad_corner_and_phys_barrier, run_phase2_rail_burst, run_phase2_rail_burst_reuse,
 };
 
 #[cfg(test)]
@@ -99,14 +98,13 @@ mod tests {
         assert!(!rail.flagged);
 
         let gains = vec![2.3];
-        let mags = evaluate_readout_spectral_magnitudes(&gains, 0.0, 48_000.0, 32);
+        let mags = evaluate_readout_spectral_magnitudes(&gains, 48_000.0, 32);
         let mut p3 = Phase3AuditInput {
             min_delay_samples: 6.0,
             max_delay_excursion: 0.5,
             max_paralru_r_excursion: 0.95,
             max_tank_g_excursion: 0.8,
             crossbar_coupled: true,
-            ro_pole_48k: 0.85,
             readout_gains_l: gains,
             readout_gains_r: vec![1.0],
             freq_mag_l: mags,

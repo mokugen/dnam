@@ -137,9 +137,7 @@ pub struct Phase3AuditInput {
     pub max_tank_g_excursion: f64,
     /// Whether `Op-T` runs inside the crossbar (`>= 5.0` samples) vs standalone (`>= 4.0`).
     pub crossbar_coupled: bool,
-    /// Active tier's `LinearReadout` `48 kHz` leak pole (`<= 0x3F7F_FFAC`).
-    pub ro_pole_48k: f32,
-    /// Left channel direct readout coefficients `[pre_u, pre_hp, dir_u, dir_hp]` + `W_ro` DC-free row gains.
+    /// Left channel direct readout coefficients (`g_di` + `W_ro` DC-free row gains).
     pub readout_gains_l: Vec<f64>,
     /// Right channel direct readout coefficients.
     pub readout_gains_r: Vec<f64>,
@@ -158,8 +156,6 @@ pub struct Phase3AuditReport {
     pub tightened_min_delay: f64,
     /// Clamped LFO/envelope excursion depth.
     pub clamped_delay_excursion: f64,
-    /// Clamped `ro_pole_48k` in `[0.0, 0x3F7F_FFAC]`.
-    pub ro_pole_48k: f32,
     /// Applied linear head-gain scale (`1.0` when already `<= MAX_GAIN_6DB_LIN` for 0-ULP idempotence).
     pub head_gain_scale: f64,
     /// Peak observed linear spectral gain before scaling.

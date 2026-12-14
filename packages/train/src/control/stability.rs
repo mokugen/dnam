@@ -20,11 +20,6 @@ use dnam_kernels::{
 };
 use dnam_vm::control::STAGE_TARGET_SLOTS;
 
-/// Canonical maximum `48 kHz` `LinearReadout` leak pole (`0x3F7F_FFAC`, `ref[train.audit.phase3.clamp-head-gain]`).
-pub const MAX_RO_POLE_48K_F32: f32 = MAX_PARALRU_R_F32;
-const _: () = assert!(MAX_RO_POLE_48K_F32.to_bits() == 0x3F7F_FFAC);
-/// `binary64` representation of [`MAX_RO_POLE_48K_F32`].
-pub const MAX_RO_POLE_48K_F64: f64 = MAX_RO_POLE_48K_F32 as f64;
 /// Minimum causal delay in samples inside top-of-frame crossbar blocks (`ref[dsp.op-t.ring.declaration]`).
 pub const MIN_DELAY_CROSSBAR_SAMP: f64 = 5.0;
 /// Minimum `SONA v4.0` `Op-T` base delay when `opt_to_lr` crossbar feedback is active so
@@ -62,7 +57,6 @@ pub const CORNER_BARRIER_FLOOR: f64 = 1.0e-7;
 pub(super) const RAIL_STIM_OMEGA_A: f64 = 0.065_449_85;
 pub(super) const RAIL_STIM_OMEGA_B: f64 = 0.219_911_49;
 
-const _: () = assert!(MAX_RO_POLE_48K_F32 < 1.0);
 const _: () = assert!(MIN_DELAY_CROSSBAR_SAMP >= MIN_DELAY_STANDALONE_SAMP);
 const _: () = assert!(RAIL_BURST_FRAMES == 2_048);
 
@@ -201,10 +195,8 @@ pub struct SonaCoreStabilityParams {
     pub sense_g_in: f32,
     /// `SensoryQuad` VCA bias weight `sense_vca_w`.
     pub sense_vca_w: f32,
-    /// `SensoryQuad` tone modulation weight `sense_tone_w`.
+    /// Front-end sensory detector tone modulation weight.
     pub sense_tone_w: f32,
-    /// Learned `48 kHz` `LinearReadout` leak pole.
-    pub ro_pole_48k: f32,
     /// Head DC offset `[STAB-ZERO-DC]` (clamped strictly to `0.0`).
     pub b_head: f64,
 }
@@ -310,12 +302,6 @@ impl SonaCoreStabilityParams {
             &mut self.sense_tone_w,
             -MAX_SENSE_TONE_W as f32,
             MAX_SENSE_TONE_W as f32,
-            &mut modified,
-        );
-        clamp_f32(
-            &mut self.ro_pole_48k,
-            0.0,
-            MAX_RO_POLE_48K_F32,
             &mut modified,
         );
 
@@ -497,14 +483,12 @@ mod tests {
             sense_g_in: 5.0,
             sense_vca_w: -900.0,
             sense_tone_w: 32.0,
-            ro_pole_48k: 1.0,
             b_head: 0.25,
         };
         assert!(p.clamp_in_place(true));
         assert!(p.paralru_r <= MAX_PARALRU_R_F32);
         assert_eq!(p.delay_samples, 5.0);
         assert_eq!(p.b_head, 0.0);
-        assert_eq!(p.ro_pole_48k, MAX_RO_POLE_48K_F32);
 
         let bounds = StageTargetBounds::canonical(true, 5.0);
         let mut st: [f64; STAGE_TARGET_SLOTS] =

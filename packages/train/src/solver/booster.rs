@@ -508,11 +508,11 @@ pub fn run_constructive_strip_booster(
         let prev_sum = summaries.last().expect("previous tier summary exists");
 
         // Evaluate both strip-residual candidates AND optional Pass-1 acoustic delta unlock
-        // (for LTI cabinet/room targets where extra L_modal/T_dense/T_sparse_ER slots reside in
-        // Full/Pro/Ultra) — accepting ONLY if JND-guarded monotonicity holds!
+        // (for LTI cabinet/room targets where extra [16..64] T reflection taps and additive modal
+        // strips reside in Full/Pro/Ultra) — accepting ONLY if JND-guarded monotonicity holds!
         // When Pass-1 already identified a pure LTI acoustic system (`<= -30 dB` complex fit),
-        // constructively boost Node 2 directly against `spec` so Live-2x ADAA1 droop never
-        // induces spurious droop-compensating nonlinear strips that would over-boost Master 4x.
+        // constructively boost reflections and post-modal strips directly against `spec` so
+        // Live-2x ADAA1 droop never induces spurious droop-compensating nonlinear strips.
         let prev_master_sum = eval_master4x_aligned_uatt(
             &cur_model,
             prev_tier,
