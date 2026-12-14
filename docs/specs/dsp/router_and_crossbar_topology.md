@@ -178,9 +178,9 @@ All `D_0` sensing wire fields decode unconditionally even when zeroed, because z
 
 $$\mathbf{z}_{\mathrm{in}}[k] = \big[\mathbf{z}_{\mathrm{ctl}}^\top,\ \mathbf{q}_1^\top,\ \mathbf{q}_2^\top,\ \mathbf{q}_3^\top,\ \mathbf{c}_{\mathrm{user}}^\top\big]^\top \in \mathbb{R}^{20}$$
 
-In SONA v5.0, unified Arena 0 `ControlBus` v5 (GRA, D = 16, H = 16, M = 16, R = 8, `GRA_MAX_XI = 64`) evaluates gated rational activation (SwiGLU + Padé-[1/1] + anchored 1.5-Entmax convex hull over 16 user prototypes), producing all 81 targets padded to 84 SIMD floats (`stage_targets`, `slot31_r`, `z_stage`, `z_head`, `g_edge`, `op_t_q`; [parametric_control_bus.md §3.1](parametric_control_bus.md#31-operator-parameter-dispatch-matrix--sensitivity-laws)).
+In SONA v5.0, unified Arena 0 `ControlBus` v5 (GRA, D = 16, H = 16, M = 16, R = 8, `GRA_MAX_XI = 64`) evaluates gated rational activation (SwiGLU + Padé-[1/1] + anchored 1.5-Entmax convex hull over 16 user prototypes), producing all 81 targets padded to 84 SIMD floats (`stage_targets`, `slot31_r`, `z_stage`, `z_head`, `g_strip`, `op_t_q`; [parametric_control_bus.md §3.1](parametric_control_bus.md#31-operator-parameter-dispatch-matrix--sensitivity-laws)).
 
-Deterministic `ControlBus` v5 routes slot-31 L/R differential AM modulation (`slot 31 L/R`), 8 edge-tile weights `g_edge[0..8]`, and 16 per-quad Op-T slots `op_t_q[0..16]` alongside core targets 0..31 at 4-frame micro-ramp boundaries (zero `Live↔Master` divergence).
+Deterministic `ControlBus` v5 routes slot-31 L/R differential AM modulation (`slot 31 L/R`), 8 strip-highway gates `g_strip[0..8]`, and 16 per-quad Op-T slots `op_t_q[0..16]` alongside core targets 0..31 at 4-frame micro-ramp boundaries (zero `Live↔Master` divergence).
 
 Autonomous modulators supply learned 2nd-harmonic skewed quadrature oscillators `q_lfo[0..8]` paired with CIC-16 `D_0` envelopes `env_states[0..4]` in `q3`.
 
@@ -298,13 +298,13 @@ Cold init and reset clear deterministic dynamic modulator state (`lfo_phases_q19
 
 ```text
 Init/Reset: lfo_phases_q192 = [[0; 3]; 4], lfo_phasors = [[1.0, 0.0]; 4], rate_delta_state = [0.0; 4], env_states = [0.0; 4], delta_D_up_ring = [0.0; 4]
-Dispatch:   q2 = [1.0 + beta_0, 0.0, ..., 1.0 + beta_3, 0.0] (8-D q_lfo), q3 = [0.0; 4] -> GRA -> stage_targets[0..32], slot31_r, z_stage[0..16], z_head[0..8], g_edge[0..8], op_t_q[0..16]
+Dispatch:   q2 = [1.0 + beta_0, 0.0, ..., 1.0 + beta_3, 0.0] (8-D q_lfo), q3 = [0.0; 4] -> GRA -> stage_targets[0..32], slot31_r, z_stage[0..16], z_head[0..8], g_strip[0..8], op_t_q[0..16]
 Activity:   has_internal_modulators = any_{j in 0..4} ((lfo_active_mask & (1 << j)) != 0 && (((lfo_angle_bits[j] & 0x7FFF_FFFF) != 0) || (rate_delta_state[j] != 0.0))) || any_nonzero_gra_q2_q3_path
 ```
 
 At frame 0 and every `K_ctrl` (`4 * max(2, round(f_{s,vm} / 12_000.0))`, giving 16 at 44.1/48 kHz) VM frames (`ctrl_sub_counter == 0`), `ControlBus` v5 runs unified Arena 0 GRA when active (skipping with 0 static MACs when idle). Because `gcd(K_ctrl, 4) == 4` at every sample rate, 4-frame microchunk boundaries synchronize cleanly.
 
-Every 4-frame micro-ramp steps `current_stage_params` via `param += (target - param) * alpha_chunk` (`alpha_chunk = 4.0 / K_ctrl = 0.25` at 44.1/48 kHz), scaling inter-stage routing directly with scalar `g_edge[0..8]` and updating split `W_ro_head` gains cleanly without tile rewrites. Recursive slew states (`prev_oct` and `current_psi` capped at 0.25 rad/tick) update strictly at `ctrl_sub_counter == 0`.
+Every 4-frame micro-ramp steps `current_stage_params` via `param += (target - param) * alpha_chunk` (`alpha_chunk = 4.0 / K_ctrl = 0.25` at 44.1/48 kHz), scaling strip readout and highway routing directly with scalar `g_strip[0..8]` and updating split `W_ro_head` gains cleanly without tile rewrites. Recursive slew states (`prev_oct` and `current_psi` capped at 0.25 rad/tick) update strictly at `ctrl_sub_counter == 0`.
 
 All strip, crossbar, `Q`, and `Op-T` hot registers latch `current_stage_params` strictly when `(sample_tick & 3) == 0 || ctrl_sub_counter == 0`, skipped when unchanged. The callback enters a 4-frame micro-chunk strictly when `(sample_tick & 3) == 0 && rem_frames >= 4 && rem_tick >= 4`, executing strip-major `4 * M_core`-subsample blocks under `CoreOversampler` (`M_core * K_ctrl` sub-frames per control tick across Live 2× / Master 4× / 1× bypass).
 
