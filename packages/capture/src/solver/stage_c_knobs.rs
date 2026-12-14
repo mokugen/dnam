@@ -10,6 +10,7 @@
 
 mod bus_helpers;
 mod panama_rows;
+mod progressive_fit;
 mod sweep_windows;
 
 use std::collections::BTreeMap;
@@ -22,8 +23,8 @@ use dnam_train::solver::gra::{
     capture_gras_vault_summary_for_trajectory,
 };
 use dnam_train::{
-    GraControlStem, GraTrainConfig, SonaV5EvalConfig, decode_dnam_bin_to_v5_model,
-    encode_v5_model_to_dnam_bin, train_gra_hypernetwork_end_to_end,
+    DEFAULT_MAX_MACRO_WINDOW_FRAMES, GraControlStem, SonaV5EvalConfig, decode_dnam_bin_to_v5_model,
+    encode_v5_model_to_dnam_bin,
 };
 use dnam_vm::Tier;
 use dnam_vm::control::bus::dispatch::control_stride_for_rate;
@@ -36,7 +37,8 @@ pub(crate) use self::bus_helpers::{
 pub use self::bus_helpers::{decode_coreset_lr, star_center_control_values};
 
 use self::panama_rows::build_panama_sample_rows_from_fitted_bus;
-use self::sweep_windows::{build_mode_a_sweep_schedule, eval_sweep_schedule_at_frame};
+use self::progressive_fit::{ProgressiveStageCFitInput, run_progressive_stage_c_gra_fit};
+pub(crate) use self::sweep_windows::decode_sweep_windows_to_3khz_ticks;
 use crate::metrics::TargetRepeatabilityProfile;
 use crate::proj::bundle::compile_tsyn_entries_from_schema;
 use crate::proj::capsules::verify_proj_stmc_capsule;
@@ -61,6 +63,7 @@ pub(crate) struct StageCKnobsOptions {
     pub active_frames_hint: usize,
     pub clear_dynamic_w_ctrl: bool,
     pub fast_mode: bool,
+    pub arena0_locked_by_stage_b: bool,
     pub rep_profiles: Option<[TargetRepeatabilityProfile; 2]>,
 }
 
@@ -117,6 +120,7 @@ pub fn solve_stage_c_knobs(
             active_frames_hint,
             clear_dynamic_w_ctrl,
             fast_mode: false,
+            arena0_locked_by_stage_b: false,
             rep_profiles: None,
         },
     )
@@ -171,9 +175,9 @@ pub(crate) fn solve_stage_c_knobs_with_options(
         options.active_frames_hint.min(avail)
     };
     let stationary_fit_len = if options.fast_mode {
-        active_len.min(1_536)
+        active_len.min(2_048)
     } else {
-        active_len.min(4_096)
+        active_len.min(DEFAULT_MAX_MACRO_WINDOW_FRAMES)
     };
     if stationary_fit_len < 64 {
         *dnam_bin = encode_v5_model_to_dnam_bin(&model, Tier::Ultra).map_err(map_stage_err)?;
@@ -263,18 +267,12 @@ pub(crate) fn solve_stage_c_knobs_with_options(
         let phys_f32 = parse_stem_control_values(manifest, &stem.controls_meta, &base_ctrls);
         let phys_controls: Vec<f64> = phys_f32.iter().copied().map(f64::from).collect();
         let sweep_ticks = if is_sweep {
-            let sched = build_mode_a_sweep_schedule(&sv.windows, &phys_f32);
-            let n_ticks = n_s.div_ceil(tick_stride).max(1);
-            let ticks: Vec<Vec<f64>> = (0..n_ticks)
-                .map(|tk| {
-                    let frame = (tk * tick_stride).min(n_s.saturating_sub(1));
-                    eval_sweep_schedule_at_frame(&sched, frame, n_s)
-                        .into_iter()
-                        .map(f64::from)
-                        .collect()
-                })
-                .collect();
-            Some(ticks)
+            Some(decode_sweep_windows_to_3khz_ticks(
+                &sv.windows,
+                &phys_f32,
+                n_s,
+                tick_stride,
+            ))
         } else {
             None
         };
@@ -353,30 +351,26 @@ pub(crate) fn solve_stage_c_knobs_with_options(
             })
             .collect();
 
-        let gra_cfg = GraTrainConfig {
-            tier: if options.fast_mode {
-                Tier::Lite
-            } else {
-                active_tier_for_gra
+        let fitted_gra = run_progressive_stage_c_gra_fit(
+            &mut model,
+            ProgressiveStageCFitInput {
+                active_tier_for_gra,
+                sr_hz,
+                mono_out,
+                fast_mode: options.fast_mode,
+                arena0_locked_by_stage_b: options.arena0_locked_by_stage_b,
+                gra_stems: &gra_stems,
             },
-            sample_rate_hz: sr_hz,
-            oversample_factor: 2,
-            is_stereo: !mono_out,
-            steps: if options.fast_mode { 8 } else { 88 },
-            lr: 3.5e-2,
-            optimize_strip_ctrl_weights: true,
-            use_audio_only_divergence_weights: true,
-            ..GraTrainConfig::default()
-        };
-
-        let train_res = train_gra_hypernetwork_end_to_end(&mut model, &gra_stems, &gra_cfg)
-            .map_err(map_stage_err)?;
-        *model.control_bus = train_res.control_bus_wire;
+        )?;
         let _ = apply_extracted_lfo_physics_to_control_bus(manifest, &mut model.control_bus);
 
         // Capture per-stem `15,808 B` `"GRAS"` Gauss-Newton vault summaries for `< 10 ms` zero-WAV resume.
         let dep_digest = sha256_digest(dnam_bin);
-        let stationary_gras_len = stationary_fit_len.min(1_024);
+        let stationary_gras_len = if options.fast_mode {
+            stationary_fit_len.min(1_024)
+        } else {
+            stationary_fit_len.min(2_048)
+        };
         let base_eval_cfg = SonaV5EvalConfig {
             tier: active_tier_for_gra,
             sample_rate_hz: sr_hz,
@@ -388,7 +382,11 @@ pub(crate) fn solve_stage_c_knobs_with_options(
             if stem.is_sweep
                 && let Some(ref sweep_ticks) = stem.sweep_ticks
             {
-                let n_traj = stem.target_l.len().min(in_l.len());
+                let n_traj = if options.fast_mode {
+                    stem.target_l.len().min(in_l.len()).min(8_192)
+                } else {
+                    stem.target_l.len().min(in_l.len())
+                };
                 if n_traj < 64 {
                     continue;
                 }
@@ -398,7 +396,7 @@ pub(crate) fn solve_stage_c_knobs_with_options(
                         stem_weight: 1.0,
                         dependency_digest: dep_digest,
                         base_model: &model,
-                        gra: &train_res.gra,
+                        gra: &fitted_gra,
                         sweep_phys_ticks: sweep_ticks,
                         in_l: &in_l[..n_traj],
                         in_r: &in_r[..n_traj],
@@ -422,7 +420,7 @@ pub(crate) fn solve_stage_c_knobs_with_options(
                     stem_weight: 1.0,
                     dependency_digest: dep_digest,
                     base_model: &model,
-                    gra: &train_res.gra,
+                    gra: &fitted_gra,
                     phys_controls: &stem.phys_controls,
                     in_l: &in_l[..n_g],
                     in_r: &in_r[..n_g],

@@ -13,17 +13,17 @@
 
 pub mod contrastive_stems;
 pub(crate) mod eval_cert;
+mod matryoshka_driver;
 mod seed_handoff;
 mod stat_helpers;
 
-pub use contrastive_stems::ContrastiveStemAudio;
+pub use contrastive_stems::{ContrastiveStemAudio, ModeASweepStemAudio};
 use dnam_engine::schema::DnamError;
 use dnam_train::perceptual::UattRepeatabilityBaseline;
 use dnam_train::{
-    AnchorCoTrainConfig, BlaStimulusFraming, GraControlStem, SonaV5EvalConfig,
+    BlaStimulusFraming, DEFAULT_MAX_MACRO_WINDOW_FRAMES, SonaV5EvalConfig,
     apply_block_triangular_stat_to_model, contract_v5_stat_from_basis, decode_dnam_bin_to_v5_model,
-    extract_v5_basis_matrix_1x, filter_basis_by_t_reflections, run_anchor_co_training,
-    run_constructive_strip_booster, uplo_u_packed_len,
+    extract_v5_basis_matrix_1x, filter_basis_by_t_reflections, uplo_u_packed_len,
 };
 use dnam_vm::SonaVm;
 use dnam_vm::Tier;
@@ -55,9 +55,9 @@ use crate::solver::progress::{
 use crate::solver::stage_a_probe::{
     StageAPhysicsSeed, encode_v5_with_preserved_controls, has_populated_v5_backbone,
 };
-use crate::solver::stage_c_knobs::star_center_control_values;
 use crate::solver::stage_d_audit::compute_integrated_lufs;
 use crate::solver::{ComputeBackendPreference, SolverQualityMode, canonical_eval_warmup};
+use matryoshka_driver::{StageBMatryoshkaInput, run_stage_b_matryoshka};
 
 /// Borrowed stereo stem reference and regression weight for fast weighted readout patching.
 #[derive(Debug, Clone, Copy)]
@@ -86,6 +86,9 @@ pub struct StageBOutputs {
     pub cross_256: [[f64; 2]; 256],
     /// Post-warmup `[Lite, Full, Pro, Ultra]` `StarCenter` `PhaseLock_dB` in dB.
     pub prefix_phase_lock_db: [f32; 4],
+    /// `true` when `P >= 1` multi-stem Matryoshka jointly optimized and locked `Arena 0`
+    /// `ControlBusV5Wire` + progressive upper-tier row-partitioned `g_strip` / `op_t_q`.
+    pub co_trained_arena0_control_bus: bool,
 }
 
 /// Configuration for [`solve_stage_b_backbone_with_progress`].
@@ -320,6 +323,21 @@ pub fn solve_stage_b_backbone_with_pass1(
     spec: StageBBackboneSpec,
     progress: &TrainerProgressHandle,
 ) -> Result<StageBOutputs, DnamError> {
+    solve_stage_b_backbone_with_sweeps(manifest, dnam_bin, dry_lr, wet_lr, spec, &[], progress)
+}
+
+/// Variant of [`solve_stage_b_backbone_with_pass1`] accepting dynamic `MODE_A_SWEEP` stems so
+/// Stage B co-trains `Arena 0` and progressive upper tiers across both stationary off-center
+/// anchors and `3 kHz` `MODE_A_SWEEP` trajectories (`0` `85 ms` truncation).
+pub(crate) fn solve_stage_b_backbone_with_sweeps(
+    manifest: &DnamProjManifest,
+    dnam_bin: &mut Vec<u8>,
+    dry_lr: &[[f32; 2]],
+    wet_lr: &[[f32; 2]],
+    spec: StageBBackboneSpec,
+    sweep_stems: &[ModeASweepStemAudio],
+    progress: &TrainerProgressHandle,
+) -> Result<StageBOutputs, DnamError> {
     let StageBBackboneSpec {
         active_frames_hint,
         config,
@@ -356,14 +374,22 @@ pub fn solve_stage_b_backbone_with_pass1(
             max_polish_iters, ..
         } if max_polish_iters <= 1
     );
+    let has_multistem_p = !manifest.base.controls_schema.is_empty()
+        && (!contrastive_stems.is_empty() || !sweep_stems.is_empty());
     let fit_samples = if zero_polish_stop {
         active_samples.min(3_072)
     } else if fast_threshold_stop {
-        active_samples.min(12_288)
+        if has_multistem_p {
+            active_samples.min(4_096)
+        } else {
+            active_samples.min(12_288)
+        }
+    } else if has_multistem_p {
+        active_samples.min(DEFAULT_MAX_MACRO_WINDOW_FRAMES)
     } else {
         active_samples.min(48_000)
     };
-    let fit_start = if contrastive_stems.is_empty() && active_samples > fit_samples {
+    let fit_start = if !has_multistem_p && active_samples > fit_samples {
         select_broadband_fit_window_start(dry_lr, active_samples, fit_samples)
     } else {
         0
@@ -378,6 +404,7 @@ pub fn solve_stage_b_backbone_with_pass1(
             packed_gram_256: vec![0.0_f64; uplo_u_packed_len(256)],
             cross_256: [[0.0_f64; 2]; 256],
             prefix_phase_lock_db: [0.0; 4],
+            co_trained_arena0_control_bus: false,
         });
     }
 
@@ -398,7 +425,9 @@ pub fn solve_stage_b_backbone_with_pass1(
         None
     };
 
-    let stat_payload = if config.preserve_existing_backbone && has_populated_v5_backbone(dnam_bin) {
+    let (stat_payload, co_trained_arena0_control_bus) = if config.preserve_existing_backbone
+        && has_populated_v5_backbone(dnam_bin)
+    {
         let init_certs = eval_all_four_tier_fast_cert_at_rate(
             dnam_bin,
             mono_out,
@@ -447,7 +476,7 @@ pub fn solve_stage_b_backbone_with_pass1(
                 encode_v5_with_preserved_controls(&mut existing, dnam_bin, mono_out, dual_in)?;
             verify_dnam_bin_zero_dc(dnam_bin)?;
         }
-        payload
+        (payload, false)
     } else {
         let mean_gamma = resolve_mean_phase_coherence(config.rep_profiles, mono_out);
         let mut booster_cfg = select_booster_config(
@@ -487,111 +516,26 @@ pub fn solve_stage_b_backbone_with_pass1(
             emit_stage_b_milestone(progress, &seed.model, dry_lr, &mut anchor, 180, 1);
         }
 
-        let mut boosted = run_constructive_strip_booster(
-            &in_l,
-            &in_r,
-            &tgt_l,
-            &tgt_r,
-            &booster_cfg,
-            Some(&runner),
-        )
-        .map_err(map_stage_err)?;
-        emit_stage_b_milestone(progress, &boosted.model, dry_lr, &mut anchor, 680, 2);
-
-        // If `P >= 1` and stationary off-center stems exist, run Anchor Co-Training on
-        // `{StarCenter} U K_anchor` before finalizing Stage B `STAT` (`ADR-0030`).
-        if !manifest.base.controls_schema.is_empty()
-            && !contrastive_stems.is_empty()
-            && let Ok(descs) = manifest.base.compile_clamp_descriptors()
-        {
-            let wire_descs: Vec<_> = descs.iter().map(|d| d.to_wire()).collect();
-            boosted.model.controls = wire_descs;
-            let anchor_len = if fast_threshold_stop {
-                fit_samples.min(2_048)
-            } else {
-                fit_samples.min(4_096)
-            };
-            let off_bufs = contrastive_stems::prepare_contrastive_stem_buffers(
-                &contrastive_stems,
-                mono_out,
-                anchor_len,
-                warmup.min(anchor_len / 4),
-            );
-            if !off_bufs.is_empty() {
-                let shifted_off: Vec<(Vec<f64>, Vec<f64>)> = off_bufs
-                    .iter()
-                    .map(|b| {
-                        let n_b = b.len.min(anchor_len);
-                        (
-                            shift_target_right_by_pdc(&b.target_l[..n_b], TRAIN_CORE_PDC_LIVE_2X),
-                            shift_target_right_by_pdc(&b.target_r[..n_b], TRAIN_CORE_PDC_LIVE_2X),
-                        )
-                    })
-                    .collect();
-                let star_phys: Vec<f64> = star_center_control_values(manifest)
-                    .into_iter()
-                    .map(f64::from)
-                    .collect();
-                let mut stems = Vec::with_capacity(1 + off_bufs.len());
-                stems.push(GraControlStem {
-                    stem_id: "star_center",
-                    is_star_center: true,
-                    is_sweep: false,
-                    dry_l: &in_l[..anchor_len],
-                    dry_r: &in_r[..anchor_len],
-                    target_l: &tgt_l[..anchor_len],
-                    target_r: &tgt_r[..anchor_len],
-                    phys_controls: &star_phys,
-                    sweep_phys_ticks: None,
-                    stem_weight: 1.0,
-                });
-                for (buf, (st_l, st_r)) in off_bufs.iter().zip(&shifted_off) {
-                    let n_b = st_l.len();
-                    stems.push(GraControlStem {
-                        stem_id: &buf.stem_id,
-                        is_star_center: false,
-                        is_sweep: false,
-                        dry_l: &in_l[..n_b],
-                        dry_r: &in_r[..n_b],
-                        target_l: st_l,
-                        target_r: st_r,
-                        phys_controls: &buf.phys_controls,
-                        sweep_phys_ticks: None,
-                        stem_weight: 1.0,
-                    });
-                }
-                let anchor_cfg = AnchorCoTrainConfig {
-                    sample_rate_hz: sr_hz,
-                    oversample_factor: 2,
-                    is_stereo: !mono_out,
-                    steps: if zero_polish_stop {
-                        4
-                    } else if fast_threshold_stop {
-                        12
-                    } else {
-                        20
-                    },
-                    lr: 4.0e-2,
-                    ..AnchorCoTrainConfig::default()
-                };
-                if let Ok(co_res) = run_anchor_co_training(&boosted.model, &stems, &anchor_cfg) {
-                    // Preserve locked Arena 0..3 StarCenter core bit-identically (0-ULP) while
-                    // adopting the co-trained ControlBus and Strip-0 modulation sensitivities
-                    // (which vanish identically at StarCenter where z_stage == 0, z_head == 0).
-                    *boosted.model.control_bus = co_res.control_bus_wire;
-                    boosted.model.strips[0].z_stage_l_g = co_res.model.strips[0].z_stage_l_g;
-                    boosted.model.strips[0].z_stage_l_k = co_res.model.strips[0].z_stage_l_k;
-                    boosted.model.strips[0].z_stage_s_drive =
-                        co_res.model.strips[0].z_stage_s_drive;
-                    boosted.model.strips[0].z_stage_d_bias = co_res.model.strips[0].z_stage_d_bias;
-                    boosted.model.strips[0].w_ro_head = co_res.model.strips[0].w_ro_head;
-                }
-            }
-        }
+        let mut solved = run_stage_b_matryoshka(StageBMatryoshkaInput {
+            manifest,
+            quality_mode: config.quality_mode,
+            mono_out,
+            warmup,
+            fit_samples,
+            in_l: &in_l,
+            in_r: &in_r,
+            tgt_l: &tgt_l,
+            tgt_r: &tgt_r,
+            booster_cfg,
+            contrastive_stems: &contrastive_stems,
+            sweep_stems,
+            runner: &runner,
+        })?;
+        emit_stage_b_milestone(progress, &solved.model, dry_lr, &mut anchor, 680, 2);
 
         let encoded = if config.finalize_pass5 {
             calibrate_inter_tier_lufs_trims_mode_matched(
-                &mut boosted.model,
+                &mut solved.model,
                 dnam_bin,
                 mono_out,
                 dual_in,
@@ -599,12 +543,12 @@ pub fn solve_stage_b_backbone_with_pass1(
                 sr_hz,
             )?
         } else {
-            encode_v5_with_preserved_controls(&mut boosted.model, dnam_bin, mono_out, dual_in)?
+            encode_v5_with_preserved_controls(&mut solved.model, dnam_bin, mono_out, dual_in)?
         };
         *dnam_bin = encoded;
         verify_dnam_bin_zero_dc(dnam_bin)?;
-        emit_stage_b_milestone(progress, &boosted.model, dry_lr, &mut anchor, 920, 3);
-        boosted.stat_payload
+        emit_stage_b_milestone(progress, &solved.model, dry_lr, &mut anchor, 920, 3);
+        (solved.stat_payload, solved.co_trained_arena0_control_bus)
     };
 
     let (stat_bytes, packed_gram_256, cross_256) = payload_to_ultra_stat_triple(&stat_payload)?;
@@ -639,6 +583,7 @@ pub fn solve_stage_b_backbone_with_pass1(
         packed_gram_256,
         cross_256,
         prefix_phase_lock_db,
+        co_trained_arena0_control_bus,
     })
 }
 

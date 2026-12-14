@@ -13,9 +13,10 @@ pub use crate::stimulus::pipeline::{
 };
 pub use dnam_train::{
     BlockTriangularStatPayload, ConstructiveBoosterConfig, ConstructiveBoosterResult, CpuRunner,
-    GraParamsF64, GraTrainConfig, GraTrainResult, SonaV5ModelF64, TrainRunner, Wide192Accum,
-    accumulate_uplo_u_wide192, contract_256d_gram_tiled_wide192, decode_dnam_bin_to_v5_model,
-    encode_v5_model_to_dnam_bin, run_anchor_co_training, run_constructive_strip_booster,
+    GraParamsF64, GraTrainConfig, GraTrainResult, MatryoshkaSolverConfig, MatryoshkaSolverResult,
+    MultiScaleWindowConfig, SonaV5ModelF64, TrainRunner, Wide192Accum, accumulate_uplo_u_wide192,
+    contract_256d_gram_tiled_wide192, decode_dnam_bin_to_v5_model, encode_v5_model_to_dnam_bin,
+    run_anchor_co_training, run_constructive_strip_booster, run_matryoshka_strip_highway_solver,
     solve_uplo_u_cholesky, solve_uplo_u_cholesky_2ch, train_gra_hypernetwork_end_to_end,
     uplo_u_index, uplo_u_packed_len,
 };

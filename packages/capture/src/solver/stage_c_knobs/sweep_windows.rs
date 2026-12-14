@@ -11,19 +11,19 @@ use crate::proj::directory::StmcTrajectoryWindow;
 /// Decoded uniform-knot continuous control schedule for an enabled `MODE_A_SWEEP` stem
 /// (`ref[train.pipeline.dispatch-solve]`, `ref[container.proj.stmc-capsule]`).
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct ModeASweepSchedule {
+pub(crate) struct ModeASweepSchedule {
     /// Maximum positive-weight record count `M_max = max_c M_c >= 1` across controls.
-    pub(super) m_max: usize,
+    pub(crate) m_max: usize,
     /// Ordered positive-weight physical/option knots per schema control (`len == P`).
-    pub(super) per_ctrl_knots: Vec<Vec<f32>>,
+    pub(crate) per_ctrl_knots: Vec<Vec<f32>>,
     /// True iff positive-weight records on control `p` represent discrete switch indices.
-    pub(super) per_ctrl_is_switch: Vec<bool>,
+    pub(crate) per_ctrl_is_switch: Vec<bool>,
 }
 
 /// Decodes positive-weight `STMC` trajectory records per control `c in 0..P`, holding controls
 /// with `<= 1` positive-weight records static at `base_meta_ctrls[c]`.
 #[must_use]
-pub(super) fn build_mode_a_sweep_schedule(
+pub(crate) fn build_mode_a_sweep_schedule(
     windows: &[StmcTrajectoryWindow],
     base_meta_ctrls: &[f32],
 ) -> ModeASweepSchedule {
@@ -69,7 +69,7 @@ pub(super) fn build_mode_a_sweep_schedule(
 /// piecewise-constantly at integer `midpoint = floor((t_j + t_{j+1}) / 2)` (`t < midpoint => j`,
 /// `t >= midpoint => j + 1`) (`ref[container.proj.stmc-capsule]`).
 #[must_use]
-pub(super) fn eval_sweep_schedule_at_frame(
+pub(crate) fn eval_sweep_schedule_at_frame(
     sched: &ModeASweepSchedule,
     frame_idx: usize,
     n_active: usize,
@@ -105,6 +105,29 @@ pub(super) fn eval_sweep_schedule_at_frame(
                         as f32
                 }
             }
+        })
+        .collect()
+}
+
+/// Decodes `STMC` trajectory windows into `3 kHz` (`tick_stride` samples/tick) physical control
+/// vectors across `0..n_active` audio frames.
+#[must_use]
+pub(crate) fn decode_sweep_windows_to_3khz_ticks(
+    windows: &[StmcTrajectoryWindow],
+    base_meta_ctrls: &[f32],
+    n_active: usize,
+    tick_stride: usize,
+) -> Vec<Vec<f64>> {
+    let sched = build_mode_a_sweep_schedule(windows, base_meta_ctrls);
+    let stride = tick_stride.max(4);
+    let n_ticks = n_active.div_ceil(stride).max(1);
+    (0..n_ticks)
+        .map(|tk| {
+            let frame = (tk * stride).min(n_active.saturating_sub(1));
+            eval_sweep_schedule_at_frame(&sched, frame, n_active)
+                .into_iter()
+                .map(f64::from)
+                .collect()
         })
         .collect()
 }

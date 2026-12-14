@@ -23,11 +23,12 @@ use zerocopy::byteorder::little_endian::{U16, U32};
 pub use crate::audit::{
     recompute_vault_phase1_audit_and_clamps, recompute_vault_phase1_audit_and_clamps_with_windows,
 };
+use crate::solver::stage_b_backbone::solve_stage_b_backbone_with_sweeps;
 use crate::solver::{
     SolverOptions, SolverQualityMode, StageBBackboneSpec, StageBSolveConfig, StageDAuditOptions,
     StageDFinalizeInputs, TrainerProgressHandle, TrainerProgressSnapshot, TrainingPhase,
     TrainingStatus, decode_coreset_lr, finalize_stage_d_and_audit_with_panama_rows,
-    run_stage_a_physics_probe_with_result, solve_stage_b_backbone_with_pass1,
+    run_stage_a_physics_probe_with_result,
 };
 
 use super::bundle::{VaultChunkInput, build_dnam_proj_container_from_vault_dbin};
@@ -334,6 +335,7 @@ pub(super) fn rebuild_vault_container_with_progress(
     }
 
     let mut stage_b_certified_pass5 = false;
+    let mut stage_b_locked_arena0_ctrl = false;
     if need_path2 {
         if let Some(ref star_entry) = active_star
             && let Some(star_stmc_bytes) = state.stmc_by_id.get(&star_entry.chunk_id)
@@ -379,20 +381,29 @@ pub(super) fn rebuild_vault_container_with_progress(
                 }
             }
 
-            let (contrastive_stems, star_regime_offsets) = if stage_a_rep.preserved_backbone {
-                (Vec::new(), None)
+            let sr_train_hz = f64::from(state.manifest.base.sample_rate_train_hz.max(8_000));
+            let (contrastive_stems, sweep_stems, star_regime_offsets) = if stage_a_rep
+                .preserved_backbone
+            {
+                (Vec::new(), Vec::new(), None)
             } else {
                 (
-                    crate::solver::stage_b_backbone::contrastive_stems::collect_contrastive_offcenter_stems(
-                        &state.manifest,
-                        &state.stmc_by_id,
-                        active_frames,
-                    ),
-                    crate::solver::stage_b_backbone::contrastive_stems::extract_star_regime_offsets(
-                        &state.manifest,
-                        active_frames,
-                    ),
-                )
+                        crate::solver::stage_b_backbone::contrastive_stems::collect_contrastive_offcenter_stems(
+                            &state.manifest,
+                            &state.stmc_by_id,
+                            active_frames,
+                        ),
+                        crate::solver::stage_b_backbone::contrastive_stems::collect_mode_a_sweep_stems(
+                            &state.manifest,
+                            &state.stmc_by_id,
+                            active_frames,
+                            sr_train_hz,
+                        ),
+                        crate::solver::stage_b_backbone::contrastive_stems::extract_star_regime_offsets(
+                            &state.manifest,
+                            active_frames,
+                        ),
+                    )
             };
 
             let inpc_seed_256: Option<&[u8; 256]> =
@@ -407,8 +418,8 @@ pub(super) fn rebuild_vault_container_with_progress(
                 )
             };
 
-            // Stage B: Constructive Strip Booster, Anchor Co-Training & Block-Triangular STAT
-            let stage_b = solve_stage_b_backbone_with_pass1(
+            // Stage B: Progressive Matryoshka Strip-Highway Solver, Joint Arena 0 Solve & STAT
+            let stage_b = solve_stage_b_backbone_with_sweeps(
                 &state.manifest,
                 &mut dnam_bin,
                 &dry_lr,
@@ -429,9 +440,11 @@ pub(super) fn rebuild_vault_container_with_progress(
                     repeatability_baseline: None,
                     bla_framing,
                 },
+                &sweep_stems,
                 &progress.subrange(120, 760),
             )?;
             stage_b_certified_pass5 = true;
+            stage_b_locked_arena0_ctrl = stage_b.co_trained_arena0_control_bus;
             accum_solve_ms += stage_b.elapsed_ms;
             stat_out = Some((stage_b.stat_bytes, None));
             fallback_phase_lock = Some(stage_b.prefix_phase_lock_db);
@@ -499,8 +512,11 @@ pub(super) fn rebuild_vault_container_with_progress(
             &dry_lr,
             crate::solver::stage_c_knobs::StageCKnobsOptions {
                 active_frames_hint: active_frames,
-                clear_dynamic_w_ctrl: need_path2 && options.clear_dynamic_w_ctrl,
+                clear_dynamic_w_ctrl: need_path2
+                    && options.clear_dynamic_w_ctrl
+                    && !stage_b_locked_arena0_ctrl,
                 fast_mode: fast_stage_c,
+                arena0_locked_by_stage_b: stage_b_locked_arena0_ctrl,
                 rep_profiles: options.rep_profiles,
             },
         )?;
