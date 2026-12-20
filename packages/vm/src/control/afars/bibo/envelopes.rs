@@ -4,19 +4,51 @@
 
 #![forbid(unsafe_code)]
 
+use zerocopy::byteorder::little_endian::U16;
+
 use crate::bin::arena_wire::afars::{
     AFARS_CURVE1D_Z_HEAD_COUNT, AFARS_MAX_CLIQUES, AFARS_MAX_CURVES_1D, AFARS_MAX_KNOTS,
-    AFARS_MAX_SEGS, AFARS_MAX_SW_ROWS, AFARS_MAX_TARGETS, AFARS_MAX_TERMS_1D, AFARS_Z_HEAD_DIM,
+    AFARS_MAX_SW_ROWS, AFARS_MAX_TARGETS, AFARS_MAX_TERMS_1D, AFARS_Z_HEAD_DIM,
     AfarsCliqueHeaderWire, AfarsSpline1DHeaderWire, CONTROL_BUS_AFARS_MAGIC, ControlBusAfarsV5Wire,
     fp16_bits_is_finite,
 };
 use crate::control::descriptor::ControlClampDescriptor;
-use crate::math::fp16_to_f32;
+use crate::math::{DefaultMathBackend, MathBackend, SimdVec4};
+
+/// Platform 4-lane SIMD vector (`NeonVec4` / `X86Vec4` / `WasmVec4` / `ScalarVec4`).
+pub(super) type BiboVec4 = <DefaultMathBackend as MathBackend>::Vec4;
 
 /// Exact compile-time `1 / 3` constant for Hermite-to-Bernstein conversion (`b1 = y0 + m0/3`).
 const ONE_THIRD_F32: f32 = 1.0_f32 / 3.0_f32;
 /// Absolute rounding tolerance guarding Bernstein convex hull endpoints against `binary32` ULP drift.
 const BERNSTEIN_ULP_EPS_F32: f32 = 1.0e-5_f32;
+/// IEEE-754 `fp16` sign bit (`0x8000`) and magnitude mask (`0x7FFF`) for branchless `< 0.0` check.
+const FP16_SIGN_BIT: u16 = 0x8000;
+const FP16_MAG_MASK: u16 = 0x7FFF;
+
+/// Converts 4 little-endian `fp16` wire lanes into a 4-lane hardware SIMD register (`fcvtl`/`vcvtph2ps`).
+#[inline(always)]
+pub(super) fn fp16x4_u16_to_vec4(raw: [u16; 4]) -> BiboVec4 {
+    DefaultMathBackend::fp16x4_to_vec4(&raw)
+}
+
+/// Converts 4 little-endian `fp16` wire lanes into `[f32; 4]` via hardware SIMD (`fcvtl`/`vcvtph2ps`).
+#[inline(always)]
+pub(super) fn fp16x4_u16_to_f32x4(raw: [u16; 4]) -> [f32; 4] {
+    DefaultMathBackend::fp16x4_to_f32x4(&raw)
+}
+
+/// Converts 4 wire `U16` `fp16` entries into a `BiboVec4` register.
+#[inline(always)]
+pub(super) fn wire_fp16x4_to_vec4(src: &[U16]) -> BiboVec4 {
+    fp16x4_u16_to_vec4([src[0].get(), src[1].get(), src[2].get(), src[3].get()])
+}
+
+/// Converts 4 wire `U16` `fp16` entries into `[f32; 4]`.
+#[inline(always)]
+pub(super) fn wire_fp16x4_to_f32x4(src: &[U16]) -> [f32; 4] {
+    fp16x4_u16_to_f32x4([src[0].get(), src[1].get(), src[2].get(), src[3].get()])
+}
 
 /// Borrowed accumulator for `[lo, hi]` target and dense `z_head[0..8]` static envelopes.
 pub(super) struct AfarsEnvAccum<'a> {
@@ -24,28 +56,30 @@ pub(super) struct AfarsEnvAccum<'a> {
     pub hi: &'a mut [f32; AFARS_MAX_TARGETS],
     pub z_lo: &'a mut [f32; AFARS_Z_HEAD_DIM],
     pub z_hi: &'a mut [f32; AFARS_Z_HEAD_DIM],
+    pub all_finite: &'a mut bool,
 }
 
-/// Computes exact cubic-Bernstein segment envelope `[min(b0..b3), max(b0..b3)]` over `t_tilde in [0, 1]`
-/// in 4 scalar ops (`0 FDIV`, `0 FSQRT`, `ref[dsp.ctrl.gra.bibo-convex-hull]`).
+/// Computes exact cubic-Bernstein segment envelopes `[min(b0..b3), max(b0..b3)]` across 4 parallel
+/// lanes (either 4 segments of one target term or 4 `z_head` modes of one segment), returning
+/// `(lo, hi, scale)` where `scale >= 0` propagates any `NaN`/`Inf` monotonically through additions.
 #[inline(always)]
-pub(super) fn bernstein_segment_bounds_f32(
-    y0: f32,
-    s0: f32,
-    y1: f32,
-    s1: f32,
-    m0_third: f32,
-    m1_third: f32,
-) -> (f32, f32) {
-    let b0 = y0;
-    let b1 = y0 + m0_third * s0;
-    let b2 = y1 - m1_third * s1;
-    let b3 = y1;
-    let lo = b0.min(b1).min(b2.min(b3));
-    let hi = b0.max(b1).max(b2.max(b3));
-    let scale = y0.abs() + y1.abs() + (m0_third * s0).abs() + (m1_third * s1).abs();
-    let pad = BERNSTEIN_ULP_EPS_F32 * scale;
-    (lo - pad, hi + pad)
+fn bernstein_segment_bounds_vec4(
+    y0: BiboVec4,
+    s0: BiboVec4,
+    y1: BiboVec4,
+    s1: BiboVec4,
+    m0_third: BiboVec4,
+    m1_third: BiboVec4,
+) -> (BiboVec4, BiboVec4, BiboVec4) {
+    let m0_s0 = m0_third.mul(s0);
+    let m1_s1 = m1_third.mul(s1);
+    let b1 = y0.add(m0_s0);
+    let b2 = y1.sub(m1_s1);
+    let lo = y0.min(b1).min(b2.min(y1));
+    let hi = y0.max(b1).max(b2.max(y1));
+    let scale = y0.abs().add(y1.abs()).add(m0_s0.abs()).add(m1_s1.abs());
+    let pad = scale.mul(BiboVec4::splat(BERNSTEIN_ULP_EPS_F32));
+    (lo.sub(pad), hi.add(pad), scale)
 }
 
 #[inline]
@@ -149,22 +183,33 @@ pub(super) fn clique_reachable_oct_mask(
     allowed
 }
 
-/// Collects active discrete switches and their option lists `(num_switches, ctrl_idx, opts, opt_lens, product)`.
+/// Compact active discrete switch set for exact Cartesian tuple enumeration (`<= 36` tuples).
+pub(super) struct ActiveSwitchSet {
+    pub count: usize,
+    pub ctrls: [u8; 16],
+    pub opts: [[u8; 16]; 16],
+    pub lens: [u8; 16],
+    pub product: usize,
+}
+
+/// Collects active discrete switches and their option lists.
+#[inline]
 pub(super) fn collect_active_switches(
     wire: &ControlBusAfarsV5Wire,
     descriptors: &[ControlClampDescriptor],
-) -> (usize, [usize; 16], [[u8; 16]; 16], [usize; 16], usize) {
-    let mut sw_ctrls = [0_usize; 16];
-    let mut sw_opts = [[0_u8; 16]; 16];
-    let mut sw_lens = [0_usize; 16];
-    let mut sw_count = 0_usize;
-    let mut product = 1_usize;
+) -> ActiveSwitchSet {
+    let mut set = ActiveSwitchSet {
+        count: 0,
+        ctrls: [0; 16],
+        opts: [[0; 16]; 16],
+        lens: [0; 16],
+        product: 1,
+    };
 
-    let sw_mask = wire.hdr.switch_ctrl_mask.get();
-    for p in 0..16_usize {
-        if (sw_mask & (1_u16 << p)) == 0 {
-            continue;
-        }
+    let mut sw_mask = wire.hdr.switch_ctrl_mask.get();
+    while sw_mask != 0 {
+        let p = sw_mask.trailing_zeros() as usize;
+        sw_mask &= sw_mask - 1;
         let mut opt_mask = if let Some(desc) = descriptors.get(p) {
             if desc.ctrl_kind == 1 {
                 desc.active_options_mask
@@ -202,17 +247,17 @@ pub(super) fn collect_active_switches(
         while rem != 0 {
             let opt = rem.trailing_zeros() as u8;
             rem &= rem - 1;
-            sw_opts[sw_count][len] = opt;
+            set.opts[set.count][len] = opt;
             len += 1;
         }
         if len > 0 {
-            sw_ctrls[sw_count] = p;
-            sw_lens[sw_count] = len;
-            sw_count += 1;
-            product = product.saturating_mul(len);
+            set.ctrls[set.count] = p as u8;
+            set.lens[set.count] = len as u8;
+            set.count += 1;
+            set.product = set.product.saturating_mul(len);
         }
     }
-    (sw_count, sw_ctrls, sw_opts, sw_lens, product)
+    set
 }
 
 #[inline]
@@ -230,16 +275,32 @@ pub(super) fn accumulate_curve_1d_env(
         return;
     }
     let n_segs = k_cnt - 1;
-    let mut m0_third = [0.0_f32; AFARS_MAX_SEGS];
-    let mut m1_third = [0.0_f32; AFARS_MAX_SEGS];
-    for j in 0..n_segs {
-        if (seg_mask & (1_u8 << j)) != 0 {
-            let h_j = hdr.knots_norm[j + 1].get() - hdr.knots_norm[j].get();
-            let w_j = fp16_to_f32(hdr.pade_w_fp16[j].get());
-            m0_third[j] = ONE_THIRD_F32 * fp16_to_f32(hdr.h_div_w_fp16[j].get());
-            m1_third[j] = ONE_THIRD_F32 * (h_j * w_j);
-        }
+    let active_mask = seg_mask & ((1_u8 << n_segs) - 1);
+    if active_mask == 0 {
+        return;
     }
+
+    // Batch-decode all 4 segments' `(pade_w, h_div_w)` in 2 hardware `fcvtl`/`vcvtph2ps` ops.
+    let one_third = BiboVec4::splat(ONE_THIRD_F32);
+    let knots = [
+        hdr.knots_norm[0].get(),
+        hdr.knots_norm[1].get(),
+        hdr.knots_norm[2].get(),
+        hdr.knots_norm[3].get(),
+        hdr.knots_norm[4].get(),
+    ];
+    let h_vec = BiboVec4::load(&[
+        knots[1] - knots[0],
+        knots[2] - knots[1],
+        knots[3] - knots[2],
+        knots[4] - knots[3],
+    ]);
+    let w_vec = wire_fp16x4_to_vec4(&hdr.pade_w_fp16);
+    let h_div_w_vec = wire_fp16x4_to_vec4(&hdr.h_div_w_fp16);
+    let vm0 = h_div_w_vec.mul(one_third);
+    let vm1 = h_vec.mul(w_vec).mul(one_third);
+    let m0_arr = vm0.to_array();
+    let m1_arr = vm1.to_array();
 
     let t_start = usize::from(hdr.term_start);
     let t_end = (t_start + usize::from(hdr.term_count)).min(n_terms);
@@ -249,52 +310,120 @@ pub(super) fn accumulate_curve_1d_env(
         if slot >= n_targets {
             continue;
         }
-        let mut t_lo = f32::INFINITY;
-        let mut t_hi = f32::NEG_INFINITY;
-        for j in 0..n_segs {
-            if (seg_mask & (1_u8 << j)) == 0 {
-                continue;
-            }
-            let (slo, shi) = bernstein_segment_bounds_f32(
-                fp16_to_f32(term.y_knots_fp16[j].get()),
-                fp16_to_f32(term.s_knots_fp16[j].get()),
-                fp16_to_f32(term.y_knots_fp16[j + 1].get()),
-                fp16_to_f32(term.s_knots_fp16[j + 1].get()),
-                m0_third[j],
-                m1_third[j],
-            );
-            t_lo = t_lo.min(slo);
-            t_hi = t_hi.max(shi);
+        // Single-load all 5 knots (`y[0..5]`, `s[0..5]`) via 3 hardware `fp16x4` ops, then
+        // evaluate all 4 Bernstein segments in parallel inside one SIMD `Vec4` call.
+        let y03 = wire_fp16x4_to_f32x4(&term.y_knots_fp16[..4]);
+        let s03 = wire_fp16x4_to_f32x4(&term.s_knots_fp16[..4]);
+        let tail =
+            fp16x4_u16_to_f32x4([term.y_knots_fp16[4].get(), term.s_knots_fp16[4].get(), 0, 0]);
+        let (slo_v, shi_v, scale_v) = bernstein_segment_bounds_vec4(
+            BiboVec4::load(&y03),
+            BiboVec4::load(&s03),
+            BiboVec4::load(&[y03[1], y03[2], y03[3], tail[0]]),
+            BiboVec4::load(&[s03[1], s03[2], s03[3], tail[1]]),
+            vm0,
+            vm1,
+        );
+        let slo = slo_v.to_array();
+        let shi = shi_v.to_array();
+        let scl = scale_v.to_array();
+
+        let mut rem = active_mask;
+        let first = rem.trailing_zeros() as usize;
+        rem &= rem - 1;
+        let mut t_lo = slo[first];
+        let mut t_hi = shi[first];
+        let mut scale_sum = scl[first];
+        while rem != 0 {
+            let j = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            t_lo = t_lo.min(slo[j]);
+            t_hi = t_hi.max(shi[j]);
+            scale_sum += scl[j];
         }
-        if t_lo.is_finite() && t_hi.is_finite() {
+        if scale_sum.is_finite() {
             acc.lo[slot] += t_lo;
             acc.hi[slot] += t_hi;
+        } else {
+            *acc.all_finite = false;
+            acc.lo[slot] = f32::NAN;
+            acc.hi[slot] = f32::NAN;
         }
     }
 
     if c < AFARS_CURVE1D_Z_HEAD_COUNT {
+        // Stream all 8 `z_head` modes simultaneously in `2 x Vec4` (`0..4` and `4..8`), loading
+        // each knot row once (`20` `fcvtl` ops per curve vs `128` scalar software conversions).
         let zc = &wire.curve1d_z_head_fp16[c];
-        for m in 0..AFARS_Z_HEAD_DIM {
-            let mut z_lo = f32::INFINITY;
-            let mut z_hi = f32::NEG_INFINITY;
-            for j in 0..n_segs {
-                if (seg_mask & (1_u8 << j)) == 0 {
-                    continue;
-                }
-                let (slo, shi) = bernstein_segment_bounds_f32(
-                    fp16_to_f32(zc[j][m].get()),
-                    fp16_to_f32(zc[AFARS_MAX_KNOTS + j][m].get()),
-                    fp16_to_f32(zc[j + 1][m].get()),
-                    fp16_to_f32(zc[AFARS_MAX_KNOTS + j + 1][m].get()),
-                    m0_third[j],
-                    m1_third[j],
+        let mut y_prev_0 = wire_fp16x4_to_vec4(&zc[0][..4]);
+        let mut y_prev_1 = wire_fp16x4_to_vec4(&zc[0][4..8]);
+        let mut s_prev_0 = wire_fp16x4_to_vec4(&zc[AFARS_MAX_KNOTS][..4]);
+        let mut s_prev_1 = wire_fp16x4_to_vec4(&zc[AFARS_MAX_KNOTS][4..8]);
+
+        let mut z_lo_0 = BiboVec4::splat(0.0);
+        let mut z_hi_0 = BiboVec4::splat(0.0);
+        let mut z_lo_1 = BiboVec4::splat(0.0);
+        let mut z_hi_1 = BiboVec4::splat(0.0);
+        let mut z_scale_0 = BiboVec4::splat(0.0);
+        let mut z_scale_1 = BiboVec4::splat(0.0);
+        let mut has_seg = false;
+
+        for j in 0..n_segs {
+            let y_next_0 = wire_fp16x4_to_vec4(&zc[j + 1][..4]);
+            let y_next_1 = wire_fp16x4_to_vec4(&zc[j + 1][4..8]);
+            let s_next_0 = wire_fp16x4_to_vec4(&zc[AFARS_MAX_KNOTS + j + 1][..4]);
+            let s_next_1 = wire_fp16x4_to_vec4(&zc[AFARS_MAX_KNOTS + j + 1][4..8]);
+            if (active_mask & (1_u8 << j)) != 0 {
+                let m0_s = BiboVec4::splat(m0_arr[j]);
+                let m1_s = BiboVec4::splat(m1_arr[j]);
+                let (lo0, hi0, sc0) = bernstein_segment_bounds_vec4(
+                    y_prev_0, s_prev_0, y_next_0, s_next_0, m0_s, m1_s,
                 );
-                z_lo = z_lo.min(slo);
-                z_hi = z_hi.max(shi);
+                let (lo1, hi1, sc1) = bernstein_segment_bounds_vec4(
+                    y_prev_1, s_prev_1, y_next_1, s_next_1, m0_s, m1_s,
+                );
+                if !has_seg {
+                    z_lo_0 = lo0;
+                    z_hi_0 = hi0;
+                    z_lo_1 = lo1;
+                    z_hi_1 = hi1;
+                    z_scale_0 = sc0;
+                    z_scale_1 = sc1;
+                    has_seg = true;
+                } else {
+                    z_lo_0 = z_lo_0.min(lo0);
+                    z_hi_0 = z_hi_0.max(hi0);
+                    z_lo_1 = z_lo_1.min(lo1);
+                    z_hi_1 = z_hi_1.max(hi1);
+                    z_scale_0 = z_scale_0.add(sc0);
+                    z_scale_1 = z_scale_1.add(sc1);
+                }
             }
-            if z_lo.is_finite() && z_hi.is_finite() {
-                acc.z_lo[m] += z_lo;
-                acc.z_hi[m] += z_hi;
+            y_prev_0 = y_next_0;
+            y_prev_1 = y_next_1;
+            s_prev_0 = s_next_0;
+            s_prev_1 = s_next_1;
+        }
+
+        if has_seg {
+            let sc_ok = z_scale_0.add(z_scale_1).horizontal_sum().is_finite();
+            if sc_ok {
+                let lo0 = z_lo_0.to_array();
+                let hi0 = z_hi_0.to_array();
+                let lo1 = z_lo_1.to_array();
+                let hi1 = z_hi_1.to_array();
+                for m in 0..4 {
+                    acc.z_lo[m] += lo0[m];
+                    acc.z_hi[m] += hi0[m];
+                    acc.z_lo[4 + m] += lo1[m];
+                    acc.z_hi[4 + m] += hi1[m];
+                }
+            } else {
+                *acc.all_finite = false;
+                for m in 0..AFARS_Z_HEAD_DIM {
+                    acc.z_lo[m] = f32::NAN;
+                    acc.z_hi[m] = f32::NAN;
+                }
             }
         }
     }
@@ -315,6 +444,10 @@ pub(super) fn accumulate_clique_env(
         return;
     }
     let n_oct = 1_usize << arity;
+    let active_oct = oct_mask & ((1_u8 << n_oct).wrapping_sub(1));
+    if active_oct == 0 {
+        return;
+    }
     let t_start = usize::from(cl.term_start);
     let t_end = (t_start + usize::from(cl.term_count)).min(n_cterms);
     for t in t_start..t_end {
@@ -323,35 +456,184 @@ pub(super) fn accumulate_clique_env(
         if slot >= n_targets {
             continue;
         }
+        let c0 = wire_fp16x4_to_f32x4(&term.coeffs_fp16[..4]);
+        let c1 = if arity == 3 {
+            wire_fp16x4_to_f32x4(&term.coeffs_fp16[4..8])
+        } else {
+            [0.0; 4]
+        };
         let mut lo = 0.0_f32;
         let mut hi = 0.0_f32;
-        for o in 0..n_oct {
-            if (oct_mask & (1_u8 << o)) != 0 {
-                let w = fp16_to_f32(term.coeffs_fp16[o].get());
-                lo = lo.min(w);
-                hi = hi.max(w);
-            }
+        let mut abs_sum = 0.0_f32;
+        let mut rem = active_oct;
+        while rem != 0 {
+            let o = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            let w = if o < 4 { c0[o] } else { c1[o - 4] };
+            lo = lo.min(w);
+            hi = hi.max(w);
+            abs_sum += w.abs();
         }
-        acc.lo[slot] += lo;
-        acc.hi[slot] += hi;
+        if abs_sum.is_finite() {
+            acc.lo[slot] += lo;
+            acc.hi[slot] += hi;
+        } else {
+            *acc.all_finite = false;
+            acc.lo[slot] = f32::NAN;
+            acc.hi[slot] = f32::NAN;
+        }
     }
-    for m in 0..AFARS_Z_HEAD_DIM {
-        let mut lo = 0.0_f32;
-        let mut hi = 0.0_f32;
-        for o in 0..n_oct {
-            if (oct_mask & (1_u8 << o)) != 0 {
-                let w = fp16_to_f32(wire.clique_z_head_fp16[c][o][m].get());
-                lo = lo.min(w);
-                hi = hi.max(w);
-            }
+
+    let mut z_lo_0 = BiboVec4::splat(0.0);
+    let mut z_hi_0 = BiboVec4::splat(0.0);
+    let mut z_lo_1 = BiboVec4::splat(0.0);
+    let mut z_hi_1 = BiboVec4::splat(0.0);
+    let mut z_abs = BiboVec4::splat(0.0);
+    let mut rem = active_oct;
+    while rem != 0 {
+        let o = rem.trailing_zeros() as usize;
+        rem &= rem - 1;
+        let row = &wire.clique_z_head_fp16[c][o];
+        let w0 = wire_fp16x4_to_vec4(&row[..4]);
+        let w1 = wire_fp16x4_to_vec4(&row[4..8]);
+        z_lo_0 = z_lo_0.min(w0);
+        z_hi_0 = z_hi_0.max(w0);
+        z_lo_1 = z_lo_1.min(w1);
+        z_hi_1 = z_hi_1.max(w1);
+        z_abs = z_abs.add(w0.abs()).add(w1.abs());
+    }
+    if z_abs.horizontal_sum().is_finite() {
+        let lo0 = z_lo_0.to_array();
+        let hi0 = z_hi_0.to_array();
+        let lo1 = z_lo_1.to_array();
+        let hi1 = z_hi_1.to_array();
+        for m in 0..4 {
+            acc.z_lo[m] += lo0[m];
+            acc.z_hi[m] += hi0[m];
+            acc.z_lo[4 + m] += lo1[m];
+            acc.z_hi[4 + m] += hi1[m];
         }
-        acc.z_lo[m] += lo;
-        acc.z_hi[m] += hi;
+    } else {
+        *acc.all_finite = false;
+        for m in 0..AFARS_Z_HEAD_DIM {
+            acc.z_lo[m] = f32::NAN;
+            acc.z_hi[m] = f32::NAN;
+        }
+    }
+}
+
+/// Adds one matched ANOVA switch row `r` across `0..n_targets` and `z_head[0..8]` via hardware
+/// `fp16x4` SIMD, propagating any non-finite `fp16` bit pattern into `acc.all_finite`.
+#[inline]
+pub(super) fn accumulate_switch_row_exact(
+    wire: &ControlBusAfarsV5Wire,
+    r: usize,
+    n_targets: usize,
+    acc: &mut AfarsEnvAccum<'_>,
+) {
+    let row = &wire.sw_rows[r];
+    let mut abs_sum = BiboVec4::splat(0.0);
+    let mut slot = 0_usize;
+    while slot + 4 <= n_targets {
+        let dv = wire_fp16x4_to_vec4(&row.deltas_fp16[slot..slot + 4]);
+        abs_sum = abs_sum.add(dv.abs());
+        let d = dv.to_array();
+        for i in 0..4 {
+            acc.lo[slot + i] += d[i];
+            acc.hi[slot + i] += d[i];
+        }
+        slot += 4;
+    }
+    if slot < n_targets {
+        let rem_t = n_targets - slot;
+        let mut raw = [0_u16; 4];
+        for i in 0..rem_t {
+            raw[i] = row.deltas_fp16[slot + i].get();
+        }
+        let dv = fp16x4_u16_to_vec4(raw);
+        abs_sum = abs_sum.add(dv.abs());
+        let d = dv.to_array();
+        for i in 0..rem_t {
+            acc.lo[slot + i] += d[i];
+            acc.hi[slot + i] += d[i];
+        }
+    }
+    let zd0 = wire_fp16x4_to_vec4(&wire.sw_z_head_fp16[r][..4]);
+    let zd1 = wire_fp16x4_to_vec4(&wire.sw_z_head_fp16[r][4..8]);
+    abs_sum = abs_sum.add(zd0.abs()).add(zd1.abs());
+    let z0 = zd0.to_array();
+    let z1 = zd1.to_array();
+    for m in 0..4 {
+        acc.z_lo[m] += z0[m];
+        acc.z_hi[m] += z0[m];
+        acc.z_lo[4 + m] += z1[m];
+        acc.z_hi[4 + m] += z1[m];
+    }
+    if !abs_sum.horizontal_sum().is_finite() {
+        *acc.all_finite = false;
+    }
+}
+
+/// Conservatively widens `acc` by `[min(d, 0), max(d, 0)]` for switch row `r` when switch tuple
+/// count exceeds `MAX_EXACT_SWITCH_TUPLES` (`36`), via hardware `fp16x4` SIMD.
+#[inline]
+pub(super) fn accumulate_switch_row_conservative(
+    wire: &ControlBusAfarsV5Wire,
+    r: usize,
+    n_targets: usize,
+    acc: &mut AfarsEnvAccum<'_>,
+) {
+    let row = &wire.sw_rows[r];
+    let zero_v = BiboVec4::splat(0.0);
+    let mut abs_sum = BiboVec4::splat(0.0);
+    let mut slot = 0_usize;
+    while slot + 4 <= n_targets {
+        let dv = wire_fp16x4_to_vec4(&row.deltas_fp16[slot..slot + 4]);
+        abs_sum = abs_sum.add(dv.abs());
+        let lo = dv.min(zero_v).to_array();
+        let hi = dv.max(zero_v).to_array();
+        for i in 0..4 {
+            acc.lo[slot + i] += lo[i];
+            acc.hi[slot + i] += hi[i];
+        }
+        slot += 4;
+    }
+    if slot < n_targets {
+        let rem_t = n_targets - slot;
+        let mut raw = [0_u16; 4];
+        for i in 0..rem_t {
+            raw[i] = row.deltas_fp16[slot + i].get();
+        }
+        let dv = fp16x4_u16_to_vec4(raw);
+        abs_sum = abs_sum.add(dv.abs());
+        let lo = dv.min(zero_v).to_array();
+        let hi = dv.max(zero_v).to_array();
+        for i in 0..rem_t {
+            acc.lo[slot + i] += lo[i];
+            acc.hi[slot + i] += hi[i];
+        }
+    }
+    let zd0 = wire_fp16x4_to_vec4(&wire.sw_z_head_fp16[r][..4]);
+    let zd1 = wire_fp16x4_to_vec4(&wire.sw_z_head_fp16[r][4..8]);
+    abs_sum = abs_sum.add(zd0.abs()).add(zd1.abs());
+    let lo0 = zd0.min(zero_v).to_array();
+    let hi0 = zd0.max(zero_v).to_array();
+    let lo1 = zd1.min(zero_v).to_array();
+    let hi1 = zd1.max(zero_v).to_array();
+    for m in 0..4 {
+        acc.z_lo[m] += lo0[m];
+        acc.z_hi[m] += hi0[m];
+        acc.z_lo[4 + m] += lo1[m];
+        acc.z_hi[4 + m] += hi1[m];
+    }
+    if !abs_sum.horizontal_sum().is_finite() {
+        *acc.all_finite = false;
     }
 }
 
 /// Fast active-slice structural sanity & finiteness check executed inside `< 1.5 µs` BIBO
 /// verification without scanning untouched tail padding.
+#[inline(always)]
 pub(super) fn validate_active_bibo_header(wire: &ControlBusAfarsV5Wire) -> bool {
     let h = &wire.hdr;
     if h.magic != CONTROL_BUS_AFARS_MAGIC {
@@ -379,7 +661,10 @@ pub(super) fn validate_active_bibo_header(wire: &ControlBusAfarsV5Wire) -> bool 
         }
     }
     for &u in &h.env_pade_den_fp16 {
-        if !fp16_bits_is_finite(u.get()) || fp16_to_f32(u.get()) < 0.0 {
+        let bits = u.get();
+        if !fp16_bits_is_finite(bits)
+            || ((bits & FP16_SIGN_BIT) != 0 && (bits & FP16_MAG_MASK) != 0)
+        {
             return false;
         }
     }

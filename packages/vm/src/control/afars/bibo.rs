@@ -15,12 +15,12 @@ use crate::bin::arena_wire::afars::{
     AFARS_Z_HEAD_DIM, ControlBusAfarsV5Wire,
 };
 use crate::control::descriptor::ControlClampDescriptor;
-use crate::math::fp16_to_f32;
 use crate::types::Tier;
 
-use certify::{StaticEnvelopeSummary, finalize_and_certify_bibo};
+use certify::finalize_and_certify_bibo_in_place;
 use envelopes::{
-    AfarsEnvAccum, accumulate_clique_env, accumulate_curve_1d_env, clique_reachable_oct_mask,
+    AfarsEnvAccum, accumulate_clique_env, accumulate_curve_1d_env,
+    accumulate_switch_row_conservative, accumulate_switch_row_exact, clique_reachable_oct_mask,
     collect_active_switches, curve_reachable_seg_mask, knob_has_cond_rules,
     normalized_bounds_for_tuple, validate_active_bibo_header,
 };
@@ -161,13 +161,15 @@ pub fn audit_afars_bibo_with_bases_f32(
     let n_cliques = usize::from(wire.hdr.num_cliques);
     let n_cterms = usize::from(wire.hdr.num_clique_terms);
 
-    // Pre-reduce unconditional curves & cliques with zero conditional knob clamps ONCE.
-    let mut base_lo = [0.0_f32; AFARS_MAX_TARGETS];
-    let mut base_hi = [0.0_f32; AFARS_MAX_TARGETS];
+    let mut report = AfarsBiboReportF32::safe_empty();
     let mut base_z_lo = [0.0_f32; AFARS_Z_HEAD_DIM];
     let mut base_z_hi = [0.0_f32; AFARS_Z_HEAD_DIM];
+    let mut all_finite = true;
 
+    // Pre-reduce unconditional curves & cliques directly into `report.stat_min`/`report.stat_max`
+    // so switch-independent topologies perform zero intermediate `[f32; 128]` stack copies.
     let mut curve_needs_per_tuple = [false; AFARS_MAX_CURVES_1D];
+    let mut any_per_tuple = n_sw > 0;
     for c in 0..n_curves {
         let ch = &wire.curves_1d[c];
         if ch.num_knots == 0 {
@@ -175,13 +177,15 @@ pub fn audit_afars_bibo_with_bases_f32(
         }
         if ch.cond_sw_ctrl < 16 || knob_has_cond_rules(descriptors, usize::from(ch.ctrl_idx)) {
             curve_needs_per_tuple[c] = true;
+            any_per_tuple = true;
         } else {
             let all_segs = (1_u8 << (ch.num_knots - 1)).wrapping_sub(1);
             let mut acc = AfarsEnvAccum {
-                lo: &mut base_lo,
-                hi: &mut base_hi,
+                lo: &mut report.stat_min,
+                hi: &mut report.stat_max,
                 z_lo: &mut base_z_lo,
                 z_hi: &mut base_z_hi,
+                all_finite: &mut all_finite,
             };
             accumulate_curve_1d_env(wire, c, all_segs, n_targets, n_terms1d, &mut acc);
         }
@@ -198,39 +202,45 @@ pub fn audit_afars_bibo_with_bases_f32(
             (0..arity).any(|a| knob_has_cond_rules(descriptors, usize::from(cl.ctrl_indices[a])));
         if cl.cond_sw_ctrl < 16 || any_cond_knob {
             clique_needs_per_tuple[c] = true;
+            any_per_tuple = true;
         } else {
             let all_oct = (1_u8 << (1_usize << arity)).wrapping_sub(1);
             let mut acc = AfarsEnvAccum {
-                lo: &mut base_lo,
-                hi: &mut base_hi,
+                lo: &mut report.stat_min,
+                hi: &mut report.stat_max,
                 z_lo: &mut base_z_lo,
                 z_hi: &mut base_z_hi,
+                all_finite: &mut all_finite,
             };
             accumulate_clique_env(wire, c, all_oct, n_targets, n_cterms, &mut acc);
         }
     }
 
-    let (sw_count, sw_ctrls, sw_opts_table, sw_lens, tuple_product) =
-        collect_active_switches(wire, descriptors);
+    let sw = collect_active_switches(wire, descriptors);
+    let exact_enum = sw.count == 0 || sw.product <= MAX_EXACT_SWITCH_TUPLES;
+    let total_tuples = if sw.count == 0 { 1 } else { sw.product };
 
-    let mut stat_min = [f32::INFINITY; AFARS_MAX_TARGETS];
-    let mut stat_max = [f32::NEG_INFINITY; AFARS_MAX_TARGETS];
-    let mut z_stat_min = [f32::INFINITY; AFARS_Z_HEAD_DIM];
-    let mut z_stat_max = [f32::NEG_INFINITY; AFARS_Z_HEAD_DIM];
-    let used_exact_switch_enum;
-    let mut switch_tuples_checked = 0_usize;
+    let mut z_stat_min = base_z_lo;
+    let mut z_stat_max = base_z_hi;
 
-    if sw_count == 0 || tuple_product <= MAX_EXACT_SWITCH_TUPLES {
-        used_exact_switch_enum = true;
-        let total_tuples = if sw_count == 0 { 1 } else { tuple_product };
-        let mut odo = [0_usize; 16];
+    if !any_per_tuple {
+        report.used_exact_switch_enum = exact_enum;
+        report.switch_tuples_checked = if exact_enum { total_tuples } else { 0 };
+    } else if exact_enum {
+        report.used_exact_switch_enum = true;
+        let mut base_lo = [0.0_f32; AFARS_MAX_TARGETS];
+        let mut base_hi = [0.0_f32; AFARS_MAX_TARGETS];
+        base_lo[..n_targets].copy_from_slice(&report.stat_min[..n_targets]);
+        base_hi[..n_targets].copy_from_slice(&report.stat_max[..n_targets]);
+
+        let mut odo = [0_u8; 16];
         let mut tuple_lo = [0.0_f32; AFARS_MAX_TARGETS];
         let mut tuple_hi = [0.0_f32; AFARS_MAX_TARGETS];
 
-        for _ in 0..total_tuples {
+        for t_idx in 0..total_tuples {
             let mut active_opts = wire.hdr.default_switch_opts;
-            for i in 0..sw_count {
-                active_opts[sw_ctrls[i]] = sw_opts_table[i][odo[i]];
+            for i in 0..sw.count {
+                active_opts[usize::from(sw.ctrls[i])] = sw.opts[i][usize::from(odo[i])];
             }
             tuple_lo[..n_targets].copy_from_slice(&base_lo[..n_targets]);
             tuple_hi[..n_targets].copy_from_slice(&base_hi[..n_targets]);
@@ -255,16 +265,14 @@ pub fn audit_afars_bibo_with_bases_f32(
                     }
                 }
                 if matched {
-                    for slot in 0..n_targets {
-                        let d = fp16_to_f32(row.deltas_fp16[slot].get());
-                        tuple_lo[slot] += d;
-                        tuple_hi[slot] += d;
-                    }
-                    for m in 0..AFARS_Z_HEAD_DIM {
-                        let d = fp16_to_f32(wire.sw_z_head_fp16[r][m].get());
-                        tuple_z_lo[m] += d;
-                        tuple_z_hi[m] += d;
-                    }
+                    let mut acc = AfarsEnvAccum {
+                        lo: &mut tuple_lo,
+                        hi: &mut tuple_hi,
+                        z_lo: &mut tuple_z_lo,
+                        z_hi: &mut tuple_z_hi,
+                        all_finite: &mut all_finite,
+                    };
+                    accumulate_switch_row_exact(wire, r, n_targets, &mut acc);
                 }
             }
 
@@ -291,6 +299,7 @@ pub fn audit_afars_bibo_with_bases_f32(
                     hi: &mut tuple_hi,
                     z_lo: &mut tuple_z_lo,
                     z_hi: &mut tuple_z_hi,
+                    all_finite: &mut all_finite,
                 };
                 accumulate_curve_1d_env(wire, c, seg_mask, n_targets, n_terms1d, &mut acc);
             }
@@ -313,24 +322,38 @@ pub fn audit_afars_bibo_with_bases_f32(
                     hi: &mut tuple_hi,
                     z_lo: &mut tuple_z_lo,
                     z_hi: &mut tuple_z_hi,
+                    all_finite: &mut all_finite,
                 };
                 accumulate_clique_env(wire, c, oct_mask, n_targets, n_cterms, &mut acc);
             }
 
-            for slot in 0..n_targets {
-                stat_min[slot] = stat_min[slot].min(tuple_lo[slot]);
-                stat_max[slot] = stat_max[slot].max(tuple_hi[slot]);
+            if t_idx == 0 {
+                report.stat_min[..n_targets].copy_from_slice(&tuple_lo[..n_targets]);
+                report.stat_max[..n_targets].copy_from_slice(&tuple_hi[..n_targets]);
+                z_stat_min = tuple_z_lo;
+                z_stat_max = tuple_z_hi;
+            } else {
+                for slot in 0..n_targets {
+                    if !tuple_lo[slot].is_finite() || !tuple_hi[slot].is_finite() {
+                        all_finite = false;
+                    }
+                    report.stat_min[slot] = report.stat_min[slot].min(tuple_lo[slot]);
+                    report.stat_max[slot] = report.stat_max[slot].max(tuple_hi[slot]);
+                }
+                for m in 0..AFARS_Z_HEAD_DIM {
+                    if !tuple_z_lo[m].is_finite() || !tuple_z_hi[m].is_finite() {
+                        all_finite = false;
+                    }
+                    z_stat_min[m] = z_stat_min[m].min(tuple_z_lo[m]);
+                    z_stat_max[m] = z_stat_max[m].max(tuple_z_hi[m]);
+                }
             }
-            for m in 0..AFARS_Z_HEAD_DIM {
-                z_stat_min[m] = z_stat_min[m].min(tuple_z_lo[m]);
-                z_stat_max[m] = z_stat_max[m].max(tuple_z_hi[m]);
-            }
-            switch_tuples_checked += 1;
+            report.switch_tuples_checked += 1;
 
             // Advance switch odometer.
-            for i in 0..sw_count {
+            for i in 0..sw.count {
                 odo[i] += 1;
-                if odo[i] < sw_lens[i] {
+                if odo[i] < sw.lens[i] {
                     break;
                 }
                 odo[i] = 0;
@@ -338,37 +361,30 @@ pub fn audit_afars_bibo_with_bases_f32(
         }
     } else {
         // Sound conservative outer bound when switch Cartesian product exceeds 36.
-        used_exact_switch_enum = false;
-        stat_min[..n_targets].copy_from_slice(&base_lo[..n_targets]);
-        stat_max[..n_targets].copy_from_slice(&base_hi[..n_targets]);
-        z_stat_min = base_z_lo;
-        z_stat_max = base_z_hi;
-
+        report.used_exact_switch_enum = false;
         for r in 0..n_sw {
-            let row = &wire.sw_rows[r];
-            if row.match_mask.get() == 0 {
+            if wire.sw_rows[r].match_mask.get() == 0 {
                 continue;
             }
-            for slot in 0..n_targets {
-                let d = fp16_to_f32(row.deltas_fp16[slot].get());
-                stat_min[slot] += d.min(0.0);
-                stat_max[slot] += d.max(0.0);
-            }
-            for m in 0..AFARS_Z_HEAD_DIM {
-                let d = fp16_to_f32(wire.sw_z_head_fp16[r][m].get());
-                z_stat_min[m] += d.min(0.0);
-                z_stat_max[m] += d.max(0.0);
-            }
+            let mut acc = AfarsEnvAccum {
+                lo: &mut report.stat_min,
+                hi: &mut report.stat_max,
+                z_lo: &mut z_stat_min,
+                z_hi: &mut z_stat_max,
+                all_finite: &mut all_finite,
+            };
+            accumulate_switch_row_conservative(wire, r, n_targets, &mut acc);
         }
         for c in 0..n_curves {
             if curve_needs_per_tuple[c] {
                 let ch = &wire.curves_1d[c];
                 let all_segs = (1_u8 << (ch.num_knots - 1)).wrapping_sub(1);
                 let mut acc = AfarsEnvAccum {
-                    lo: &mut stat_min,
-                    hi: &mut stat_max,
+                    lo: &mut report.stat_min,
+                    hi: &mut report.stat_max,
                     z_lo: &mut z_stat_min,
                     z_hi: &mut z_stat_max,
+                    all_finite: &mut all_finite,
                 };
                 accumulate_curve_1d_env(wire, c, all_segs, n_targets, n_terms1d, &mut acc);
             }
@@ -378,35 +394,22 @@ pub fn audit_afars_bibo_with_bases_f32(
                 let arity = usize::from(wire.cliques[c].arity);
                 let all_oct = (1_u8 << (1_usize << arity)).wrapping_sub(1);
                 let mut acc = AfarsEnvAccum {
-                    lo: &mut stat_min,
-                    hi: &mut stat_max,
+                    lo: &mut report.stat_min,
+                    hi: &mut report.stat_max,
                     z_lo: &mut z_stat_min,
                     z_hi: &mut z_stat_max,
+                    all_finite: &mut all_finite,
                 };
                 accumulate_clique_env(wire, c, all_oct, n_targets, n_cterms, &mut acc);
             }
         }
     }
 
-    for slot in n_targets..AFARS_MAX_TARGETS {
-        stat_min[slot] = 0.0;
-        stat_max[slot] = 0.0;
-    }
-
-    finalize_and_certify_bibo(
-        wire,
-        StaticEnvelopeSummary {
-            stat_min,
-            stat_max,
-            z_stat_min,
-            z_stat_max,
-            n_targets,
-            switch_tuples_checked,
-            used_exact_switch_enum,
-        },
-        min_tau_samp,
-        bases,
-    )
+    report.active_targets = n_targets;
+    report.z_head_min = z_stat_min;
+    report.z_head_max = z_stat_max;
+    finalize_and_certify_bibo_in_place(wire, &mut report, all_finite, min_tau_samp, bases);
+    report
 }
 
 #[cfg(test)]

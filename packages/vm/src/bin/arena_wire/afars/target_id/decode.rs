@@ -26,6 +26,7 @@ use super::{
 impl AfarsTargetId {
     /// Decodes a packed [`AfarsTargetId`] back into its canonical [`AfarsTargetKind`],
     /// returning `None` for invalid `owner_tier`, `unit`, or `param_lane` combinations.
+    #[inline]
     #[must_use]
     pub const fn decode(self) -> Option<AfarsTargetKind> {
         let tier = self.owner_tier();
@@ -296,18 +297,44 @@ impl AfarsTargetId {
         )
     }
 
+    /// Returns `true` iff this target addresses `LFO_SKEW_DELTA[0..4]` or `DYN_GATE_CH[0..12]`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_lfo_skew_or_dyn_gate(self) -> bool {
+        let pl = self.param_lane();
+        self.owner_tier() == 0
+            && self.unit() == 0
+            && pl >= LANE_GLOBAL_LFO_SKEW_DELTA
+            && pl < LANE_GLOBAL_END
+    }
+
     /// Returns canonical `SONA v5.0` BIBO delta bounds `(min, max)` for this target
     /// (`ref[dsp.ctrl.dispatch.matrix]`, `ref[train.audit.phase1.clamp-stability]`).
+    #[inline]
     #[must_use]
     pub const fn canonical_delta_bounds(self, min_tau_samp: f32) -> (f32, f32) {
+        match self.decode() {
+            Some(kind) => Self::canonical_delta_bounds_for_kind(kind, min_tau_samp),
+            None => (0.0, 0.0),
+        }
+    }
+
+    /// Returns canonical `SONA v5.0` BIBO delta bounds `(min, max)` for an already-decoded
+    /// [`AfarsTargetKind`] without re-decoding the packed target ID.
+    #[inline]
+    #[must_use]
+    pub const fn canonical_delta_bounds_for_kind(
+        kind: AfarsTargetKind,
+        min_tau_samp: f32,
+    ) -> (f32, f32) {
         let floor = if min_tau_samp > 4.0 {
             min_tau_samp
         } else {
             4.0
         };
         let delay_neg = -(240_000.0 - floor);
-        match self.decode() {
-            Some(AfarsTargetKind::StripL { param, .. }) => match param {
+        match kind {
+            AfarsTargetKind::StripL { param, .. } => match param {
                 StripLParam::Log2Fc
                 | StripLParam::EnvWG
                 | StripLParam::EnvWK
@@ -315,12 +342,12 @@ impl AfarsTargetId {
                 StripLParam::K => (-8.0, 8.0),
                 StripLParam::CLp | StripLParam::CBp | StripLParam::CU => (-16.0, 16.0),
             },
-            Some(AfarsTargetKind::StripS { param, .. }) => match param {
+            AfarsTargetKind::StripS { param, .. } => match param {
                 StripSParam::Log2Drive => (-3.0, 3.0),
                 StripSParam::GEven => (-4.0, 4.0),
                 StripSParam::WfMix | StripSParam::LinMix => (-1.0, 1.0),
             },
-            Some(AfarsTargetKind::StripD { param, .. }) => match param {
+            AfarsTargetKind::StripD { param, .. } => match param {
                 StripDParam::VcaSlope
                 | StripDParam::BDyn
                 | StripDParam::BetaSigned
@@ -330,18 +357,16 @@ impl AfarsTargetId {
                 StripDParam::StereoLink => (-1.0, 1.0),
                 StripDParam::Log2TauAtk | StripDParam::Log2TauRel => (-6.0, 6.0),
             },
-            Some(AfarsTargetKind::StripLog2Gain { .. }) => (-6.0, 4.0),
-            Some(
-                AfarsTargetKind::StripHighwayIntertier { .. }
-                | AfarsTargetKind::StripHighwayVtReturn { .. }
-                | AfarsTargetKind::GlobalHighwayIntertier
-                | AfarsTargetKind::GlobalHighwayVtReturn,
-            ) => (-1.5, 1.5),
-            Some(AfarsTargetKind::ReflTap { .. }) => (-4.0, 4.0),
-            Some(AfarsTargetKind::ReflBankGain { .. } | AfarsTargetKind::GlobalReflGainMod) => {
+            AfarsTargetKind::StripLog2Gain { .. } => (-6.0, 4.0),
+            AfarsTargetKind::StripHighwayIntertier { .. }
+            | AfarsTargetKind::StripHighwayVtReturn { .. }
+            | AfarsTargetKind::GlobalHighwayIntertier
+            | AfarsTargetKind::GlobalHighwayVtReturn => (-1.5, 1.5),
+            AfarsTargetKind::ReflTap { .. } => (-4.0, 4.0),
+            AfarsTargetKind::ReflBankGain { .. } | AfarsTargetKind::GlobalReflGainMod => {
                 (-1.0, 1.0)
             }
-            Some(AfarsTargetKind::OpTQuad { param, .. }) => match param {
+            AfarsTargetKind::OpTQuad { param, .. } => match param {
                 OpTQuadParam::DelayOct => (-3.0, 3.0),
                 OpTQuadParam::DelaySamp => {
                     (if delay_neg < -1.0 { delay_neg } else { -1.0 }, 240_000.0)
@@ -359,22 +384,17 @@ impl AfarsTargetId {
                 OpTQuadParam::AllpassG => (-0.75, 0.75),
                 OpTQuadParam::RampSpanOct => (-2.0, 2.0),
             },
-            Some(
-                AfarsTargetKind::GDi { .. }
-                | AfarsTargetKind::LfoRateDelta { .. }
-                | AfarsTargetKind::DynGateCh { .. },
-            ) => (-16.0, 16.0),
-            Some(AfarsTargetKind::Slot31 { .. } | AfarsTargetKind::PooledPPhasorRateOct) => {
-                (-4.0, 4.0)
-            }
-            Some(AfarsTargetKind::D0SenseVcaLogBias) => (-5.0, 4.0),
-            Some(AfarsTargetKind::PooledQ { param }) => match param {
+            AfarsTargetKind::GDi { .. }
+            | AfarsTargetKind::LfoRateDelta { .. }
+            | AfarsTargetKind::DynGateCh { .. } => (-16.0, 16.0),
+            AfarsTargetKind::Slot31 { .. } | AfarsTargetKind::PooledPPhasorRateOct => (-4.0, 4.0),
+            AfarsTargetKind::D0SenseVcaLogBias => (-5.0, 4.0),
+            AfarsTargetKind::PooledQ { param } => match param {
                 PooledQParam::GammaBc => (-1.0, 1.0),
                 PooledQParam::ZohHoldDepth => (-1.0, 0.9999),
                 PooledQParam::BetaQ => (-16.0, 16.0),
             },
-            Some(AfarsTargetKind::LfoSkewDelta { .. }) => (-2.0, 2.0),
-            None => (0.0, 0.0),
+            AfarsTargetKind::LfoSkewDelta { .. } => (-2.0, 2.0),
         }
     }
 }
