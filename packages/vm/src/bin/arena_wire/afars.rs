@@ -15,7 +15,7 @@ use core::mem::{align_of, offset_of, size_of};
 use zerocopy::byteorder::little_endian::{F32, U16};
 use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout, Unaligned};
 
-use crate::math::{f32_to_fp16, fp16_to_f32};
+use crate::math::{LOG_INERTIA_ALPHA_3K_LUT, f32_to_fp16, fp16_to_f32};
 use crate::types::VmError;
 
 pub use target_id::{
@@ -61,6 +61,8 @@ pub const AFARS_MAX_DYN_TERMS: usize = 80;
 pub const AFARS_DYN_CHANNELS: usize = 12;
 /// Dense `SO(8)`-closed readout head basis width (`8`).
 pub const AFARS_Z_HEAD_DIM: usize = 8;
+/// Total SIMD-aligned `AfarsRampBank` lane length (`128` targets + `8` dense `z_head` = `34 x Vec4`).
+pub const AFARS_RAMP_ALIGNED_LEN: usize = AFARS_MAX_TARGETS + AFARS_Z_HEAD_DIM;
 /// Default and allowed bounds for discrete switch toggle micro-ramp duration in host frames.
 pub const AFARS_SWITCH_RAMP_DEFAULT_FRAMES: u8 = 16;
 pub const AFARS_SWITCH_RAMP_MIN_FRAMES: u8 = 16;
@@ -548,6 +550,27 @@ impl ControlBusAfarsV5Wire {
         }
         Ok(hdr)
     }
+}
+
+/// Quantizes a `3 kHz` inertia coefficient `alpha_3k` to the nearest `LOG_INERTIA_ALPHA_3K_LUT` index.
+#[must_use]
+pub fn quantize_log_inertia_v5_q8(alpha_3k: f32) -> u8 {
+    if !alpha_3k.is_finite() || alpha_3k <= LOG_INERTIA_ALPHA_3K_LUT[0] {
+        return 0;
+    }
+    if alpha_3k >= 1.0 {
+        return 255;
+    }
+    let mut best_q = 0_u8;
+    let mut best_err = f32::MAX;
+    for (q, &cand) in LOG_INERTIA_ALPHA_3K_LUT.iter().enumerate() {
+        let err = (cand - alpha_3k).abs();
+        if err < best_err {
+            best_err = err;
+            best_q = q as u8;
+        }
+    }
+    best_q
 }
 
 #[cfg(test)]

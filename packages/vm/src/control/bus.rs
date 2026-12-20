@@ -1,6 +1,7 @@
-//! Deterministic `3 kHz` unified Arena 0 `ControlBus` (`GRA`, `D=16, H=16, M=16, R=8`) state
-//! machine, `TSYN` `Q64`/`Q32` phase locking, `4`-frame micro-ramp bank, and `0`-MAC idle
-//! execution (`#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`, `ADR-0030`).
+//! Deterministic `3 kHz` unified Arena 0 `ControlBus` (`AFARS`, `128` tier-sorted unaliased
+//! physical targets + `8`-D `SO(8)`-closed `z_head`, `Quad-LFO` `Q0.192` + Log-`u8` inertia,
+//! `16..64`-frame switch micro-ramps, `TSYN` `Q64`/`Q32` phase locking, and `0`-MAC idle execution;
+//! `#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`, `ADR-0030`).
 
 #![forbid(unsafe_code)]
 
@@ -11,97 +12,100 @@ pub mod load;
 pub mod state;
 pub mod tick;
 
-use crate::control::gra::{
-    GRA_MAX_D, GRA_MAX_H, GRA_MAX_M, GRA_MAX_R_PADE, GRA_MAX_XI, eval_gra_static_stages,
+use zerocopy::byteorder::little_endian::U16;
+
+use crate::bin::arena_wire::afars::{
+    AFARS_FLAG_LOG_INERTIA, AFARS_FLAG_QUAD_LFO, AFARS_MAX_TARGETS, AFARS_Z_HEAD_DIM,
+    AfarsTargetKind,
 };
+use crate::control::afars::eval_afars_static_into;
 use crate::control::tempo::{
     CANONICAL_SUBDIV_HZ_PER_BPM_F64, TransportJumpPolicy, TsynValueBuffers,
     apply_tsyn_table_with_subdiv, beat_pos_to_mod12_q32, subdivision_phase_q32,
 };
 use crate::math::{
-    DefaultMathBackend, MathBackend, Q0_192Phase, Q32_SCALE_F64, clamp_finite_f32,
-    exp2_signed_oct_f32, hydrate_inertia_alpha_from_3k_f64, q32_phase_to_phasor, rcp_nr6_f64,
-    round_f64,
+    DefaultMathBackend, LOG_INERTIA_ALPHA_3K_LUT, MathBackend, Q0_192Phase, Q32_SCALE_F64,
+    clamp_finite_f32, exp2_signed_oct_f32, fp16_to_f32, hydrate_inertia_alpha_from_3k_f64,
+    q32_phase_to_phasor, rcp_nr6_f64, round_f64,
 };
 use crate::types::{Tier, VmError};
 
-use dispatch::{STAGE_TARGET_SLOTS, control_stride_for_rate, micro_ramp_alpha_chunk};
+use dispatch::{control_stride_for_rate, micro_ramp_alpha_chunk};
 use inline_hot::eval_dispatch_into_ramp_targets;
 pub use state::{
-    ControlBus, ControlBusBacking, ControlTsynBacking, GraRampBank, HostTempoPhaseLock,
+    AFARS_RAMP_OFF_TARGETS, AFARS_RAMP_OFF_Z_HEAD, AFARS_RAMP_VEC_LEN, AfarsRampBank, ControlBus,
+    ControlBusBacking, ControlTsynBacking, HostTempoPhaseLock,
 };
-use tick::{compute_has_internal_modulators, eval_skewed_lfo_q2_quad, fill_unrotated_xi_basis};
+use tick::{compute_has_internal_modulators, eval_skewed_lfo_q2_quad};
 
 /// Alias for the compile-time best [`ControlBus`] backend on the target ISA.
 pub type DefaultControlBus<'a> = ControlBus<'a, DefaultMathBackend>;
 
-#[inline]
-pub(crate) fn any_gra_dyn_weights<
-    const D_CAP: usize,
-    const H_CAP: usize,
-    const M_CAP: usize,
-    const R_CAP: usize,
->(
-    w: &crate::control::gra::GraWeights<D_CAP, H_CAP, M_CAP, R_CAP>,
-) -> bool {
-    if !w.active {
-        return false;
-    }
-    let dg = &w.dyn_gate;
-    let quad_ext = dg.quad_lfo_active
-        && (dg.w_lfo_base_ext.iter().any(|&v| v != 0.0)
-            || dg
-                .w_knob_lfo_ext
-                .iter()
-                .any(|r| r.iter().any(|&v| v != 0.0))
-            || dg
-                .lfo_rate_knobs_ext
-                .iter()
-                .any(|r| r.iter().any(|&v| v != 0.0))
-            || dg.lfo_fm_lt.iter().any(|&v| v != 0.0)
-            || dg
-                .dyn_to_out_lfo_ext
-                .iter()
-                .any(|r| r.iter().any(|&v| v != 0.0)));
-    quad_ext
-        || dg.w_lfo_base.iter().any(|&v| v != 0.0)
-        || dg.w_env_base.iter().any(|&v| v != 0.0)
-        || dg.w_knob_lfo.iter().any(|r| r.iter().any(|&v| v != 0.0))
-        || dg.w_knob_env.iter().any(|r| r.iter().any(|&v| v != 0.0))
-        || dg.lfo_rate_knob.iter().any(|&v| v != 0.0)
-        || dg.dyn_to_out.iter().any(|r| r.iter().any(|&v| v != 0.0))
-}
-
 impl<'a, B: MathBackend> ControlBus<'a, B> {
+    /// Returns the number of active tier-sorted `AFARS` target slots (`0..=128`) for the active
+    /// tier (`REQ-5.6` `0-ULP` prefix isolation).
+    #[inline]
+    #[must_use]
+    pub fn active_target_count(&self) -> usize {
+        if !self.afars.is_active() {
+            return 0;
+        }
+        usize::from(self.afars.hdr.tier_target_end[self.tier.index()]).min(AFARS_MAX_TARGETS)
+    }
+
+    /// Returns raw packed `AfarsTargetId` entries active in the current tier.
+    #[inline]
+    #[must_use]
+    pub fn active_target_ids(&self) -> &[U16] {
+        &self.afars.target_ids[..self.active_target_count()]
+    }
+
+    /// Returns pre-decoded [`AfarsTargetKind`] descriptors active in the current tier.
+    #[inline]
+    #[must_use]
+    pub fn decoded_targets(&self) -> &[Option<AfarsTargetKind>] {
+        &self.afars_lookup.decoded_targets[..self.active_target_count()]
+    }
+
     pub(crate) fn refresh_internal_modulators(&mut self) {
-        let gra_dyn_active = any_gra_dyn_weights(&self.gra);
+        let dyn_active = self
+            .afars_lookup
+            .has_dynamic_activity_for_tier(&self.afars, self.tier.index());
         self.has_internal_modulators = compute_has_internal_modulators(
             self.lfo_active_mask,
             &self.lfo_base_hz,
-            gra_dyn_active,
+            dyn_active,
             self.tempo_lock.active,
         );
     }
 
-    /// Synchronizes Quad-LFO / Log-`u8` configuration from the unified Arena 0 `GRA` without
-    /// disturbing running `lfo_phases_q192` or `lfo_rate_delta_state` (`REQ-5.4`).
-    pub(crate) fn sync_active_gra_lfo_config(&mut self) {
-        if self.gra.active {
-            let dg = &self.gra.dyn_gate;
-            self.lfo_alpha_up_3k = dg.lfo_alpha_up_3k;
-            self.lfo_alpha_dn_3k = dg.lfo_alpha_dn_3k;
-            if dg.quad_lfo_active {
-                self.lfo_active_mask = dg.lfo_active_mask & 0x0F;
-                self.lfo_rate_oct_mask = dg.lfo_rate_oct_mask & 0x0F;
-                self.w_lfo_fm_lt = dg.lfo_fm_lt;
-            } else {
-                self.lfo_active_mask = 0x03;
-                self.lfo_rate_oct_mask = 0;
-                self.w_lfo_fm_lt = [0.0; 6];
+    /// Synchronizes Quad-LFO / Log-`u8` configuration from the unified Arena 0 `AFARS` header
+    /// without disturbing running `lfo_phases_q192` or `lfo_rate_delta_state` (`REQ-5.4`).
+    pub(crate) fn sync_active_afars_lfo_config(&mut self) {
+        let h = &self.afars.hdr;
+        if (h.flags & AFARS_FLAG_LOG_INERTIA) != 0 {
+            for j in 0..4 {
+                self.lfo_alpha_up_3k[j] =
+                    LOG_INERTIA_ALPHA_3K_LUT[usize::from(h.lfo_alpha_up_q8[j])];
+                self.lfo_alpha_dn_3k[j] =
+                    LOG_INERTIA_ALPHA_3K_LUT[usize::from(h.lfo_alpha_dn_q8[j])];
             }
         } else {
             self.lfo_alpha_up_3k = [0.5; 4];
             self.lfo_alpha_dn_3k = [0.25; 4];
+        }
+        if (h.flags & AFARS_FLAG_QUAD_LFO) != 0 {
+            self.lfo_active_mask = h.lfo_active_mask & 0x0F;
+            self.lfo_rate_oct_mask = h.lfo_rate_oct_mask & 0x0F;
+            for k in 0..6 {
+                self.w_lfo_fm_lt[k] =
+                    clamp_finite_f32(fp16_to_f32(h.lfo_fm_lt_fp16[k].get()), -4.0, 4.0, 0.0);
+            }
+        } else if h.lfo_active_mask != 0 {
+            self.lfo_active_mask = h.lfo_active_mask & 0x0F;
+            self.lfo_rate_oct_mask = h.lfo_rate_oct_mask & 0x0F;
+            self.w_lfo_fm_lt = [0.0; 6];
+        } else {
             self.lfo_active_mask = 0x03;
             self.lfo_rate_oct_mask = 0;
             self.w_lfo_fm_lt = [0.0; 6];
@@ -180,13 +184,26 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
         self.ctrl_sub_counter = k_new.saturating_sub(clamped_rem);
     }
 
-    /// Updates active tier while preserving unified Arena 0 `D = 16` control state (`REQ-5.4`).
+    /// Updates active tier while preserving unified Arena 0 `AFARS` control state (`REQ-5.4`).
     #[inline]
     pub fn mark_dirty_for_tier_switch(&mut self, to_tier: Tier) {
         self.tier = to_tier;
-        self.sync_active_gra_lfo_config();
+        let active_n = self.active_target_count();
+        self.ramp_bank.set_active_target_count(active_n);
+        self.ramp_bank.unramped_psi_slots = self.afars_lookup.psi_slots;
+        if active_n < AFARS_MAX_TARGETS {
+            self.target_deltas[active_n..].fill(0.0);
+            self.prev_target_deltas[active_n..].fill(0.0);
+            self.current_targets[active_n..].fill(0.0);
+            self.target_ramp_deltas[active_n..].fill(0.0);
+            self.ramp_bank.target[active_n..AFARS_MAX_TARGETS].fill(0.0);
+            self.ramp_bank.current[active_n..AFARS_MAX_TARGETS].fill(0.0);
+            self.ramp_bank.prev[active_n..AFARS_MAX_TARGETS].fill(0.0);
+            self.ramp_bank.delta[active_n..AFARS_MAX_TARGETS].fill(0.0);
+        }
+        self.sync_active_afars_lfo_config();
         self.refresh_internal_modulators();
-        self.gra_cache.invalidate();
+        self.afars_cache.invalidate();
         self.is_dirty = true;
     }
 
@@ -200,9 +217,11 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
         self.lfo_phases_q192 = [Q0_192Phase::ZERO; 4];
         self.lfo_phasors = [[1.0, 0.0]; 4];
         self.lfo_phase_q32 = [0; 4];
-        self.gra_lfo_rate_state = 0.0;
         self.lfo_rate_delta_state = [0.0; 4];
+        self.lfo_skew = self.lfo_skew_base;
         self.env_states = [0.0; 4];
+        self.prev_switch_opts = [0; 16];
+        self.switch_toggled_pending = false;
         self.tempo_lock.active = false;
         self.tempo_lock.lock_mask = 0;
         self.tempo_lock.beat_mod12 = 0;
@@ -210,19 +229,20 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
         self.tempo_lock.locked_phase_q32 = [0; 4];
         self.tempo_lock.target_phase_q32 = [0; 4];
         self.hydrate_lfo_rates_and_alphas_cold();
-        self.gra_cache.invalidate();
+        self.afars_cache.reset();
         self.ctrl_sub_counter = 0;
         self.is_dirty = true;
 
         self.clamp_and_eval_static_if_dirty();
+        self.switch_toggled_pending = false;
         let (q2_01, q2_23) =
             eval_skewed_lfo_q2_quad(&self.lfo_phasors, &self.lfo_skew, self.lfo_active_mask);
         eval_dispatch_into_ramp_targets(self, &q2_01, &q2_23);
         self.ramp_bank.snap_to_target();
-        self.current_stage_params
-            .copy_from_slice(&self.ramp_bank.current[0..32]);
-        self.prev_stage_targets = self.current_stage_params;
-        self.stage_ramp_deltas = [0.0; STAGE_TARGET_SLOTS];
+        self.current_targets
+            .copy_from_slice(&self.ramp_bank.current[..AFARS_MAX_TARGETS]);
+        self.prev_target_deltas = self.current_targets;
+        self.target_ramp_deltas = [0.0; AFARS_MAX_TARGETS];
     }
 
     /// Updates physical control `ctrl_idx` and marks the bus dirty for the next `K_ctrl` boundary.
@@ -231,7 +251,7 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
             return Err(VmError::InvalidControlDescriptor);
         }
         self.backing.raw_values[ctrl_idx] = val;
-        self.gra_cache.invalidate();
+        self.afars_cache.invalidate();
         self.is_dirty = true;
         Ok(())
     }
@@ -247,7 +267,7 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
             self.backing.raw_values[ctrl_idx] = val;
         }
         if !updates.is_empty() {
-            self.gra_cache.invalidate();
+            self.afars_cache.invalidate();
             self.is_dirty = true;
         }
         Ok(())
@@ -280,7 +300,7 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
         let n_tsyn = self.tsyn_count;
         if n_tsyn == 0 {
             if any_sub {
-                self.gra_cache.invalidate();
+                self.afars_cache.invalidate();
                 self.is_dirty = true;
             }
             return 0;
@@ -301,7 +321,7 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
             &mut out_bufs,
         );
         if updated > 0 || any_sub {
-            self.gra_cache.invalidate();
+            self.afars_cache.invalidate();
             self.is_dirty = true;
         }
         updated
@@ -392,63 +412,11 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
         self.tempo_lock.locked_phase_q32
     }
 
-    /// Returns the target `16`-D stage sensitivity vector `z_stage[0..16]` (`[+0.0; 16]` at StarCenter).
-    #[inline]
-    #[must_use]
-    pub const fn z_stage(&self) -> [f32; 16] {
-        self.z_stage_target
-    }
-
-    /// Returns the active `4`-frame micro-ramped `16`-D stage sensitivity vector `z_stage[0..16]`.
-    #[inline]
-    #[must_use]
-    pub fn current_z_stage_16(&self) -> [f32; 16] {
-        self.ramp_bank.current_z_stage()
-    }
-
-    /// Returns the leading `8` entries of `current_z_stage_16` for transition callers.
-    #[inline]
-    #[must_use]
-    pub fn current_z_stage(&self) -> [f32; 8] {
-        let z16 = self.ramp_bank.current_z_stage();
-        [
-            z16[0], z16[1], z16[2], z16[3], z16[4], z16[5], z16[6], z16[7],
-        ]
-    }
-
     /// Returns the active micro-ramped `8`-D readout head coordinates (`z_head[0..8]`).
     #[inline]
     #[must_use]
-    pub fn z_head_full(&self) -> [f32; 8] {
+    pub fn z_head_full(&self) -> [f32; AFARS_Z_HEAD_DIM] {
         self.ramp_bank.current_z_head()
-    }
-
-    /// Returns active `slot 31 L/R` stereo differential quadrature AM linear gains.
-    #[inline]
-    #[must_use]
-    pub fn slot31_lr_gains(&self) -> [f32; 2] {
-        self.ramp_bank.current_slot31_lr_gains()
-    }
-
-    /// Returns active micro-ramped `8`-strip gain gates `g_strip_eff[0..8]`.
-    #[inline]
-    #[must_use]
-    pub fn g_strip_eff(&self) -> [f32; 8] {
-        self.ramp_bank.current_g_strip_eff()
-    }
-
-    /// Returns the leading `6` entries of `g_strip_eff` for transition callers.
-    #[inline]
-    #[must_use]
-    pub fn g_edge_eff(&self) -> [f32; 6] {
-        self.ramp_bank.current_g_edge_eff()
-    }
-
-    /// Returns active micro-ramped `op_t_q[0..16]` per-quad `Op-T` modulation deltas.
-    #[inline]
-    #[must_use]
-    pub fn op_t_q(&self) -> [f32; 16] {
-        self.ramp_bank.current_op_t_q()
     }
 
     /// Returns read-only view of the live `HostTempoPhaseLock` state.
@@ -458,18 +426,18 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
         &self.tempo_lock
     }
 
-    /// Returns target boundary `stage_targets` (`0..32`).
+    /// Returns target boundary `AFARS` target deltas (`0..128`).
     #[inline]
     #[must_use]
-    pub const fn stage_targets(&self) -> &[f32; STAGE_TARGET_SLOTS] {
-        &self.stage_targets
+    pub const fn target_deltas(&self) -> &[f32; AFARS_MAX_TARGETS] {
+        &self.target_deltas
     }
 
-    /// Returns current micro-ramped `stage_targets` (`0..32`).
+    /// Returns active micro-ramped `AFARS` target deltas (`0..128`).
     #[inline]
     #[must_use]
-    pub const fn current_stage_params(&self) -> &[f32; STAGE_TARGET_SLOTS] {
-        &self.current_stage_params
+    pub const fn current_targets(&self) -> &[f32; AFARS_MAX_TARGETS] {
+        &self.current_targets
     }
 
     /// Returns `true` iff any control update, active micro-ramp, or internal modulator requires stepping.
@@ -479,14 +447,15 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
         self.is_dirty || self.ramp_bank.chunks_remaining > 0 || self.has_internal_modulators
     }
 
-    /// Executes 3-Phase Clamping + unrotated cubic Lobatto `GRA` Stages 1–3 only when dirty
+    /// Executes 3-Phase Clamping + static `AFARS` Levels 1–3 strictly when dirty
     /// (`0` static MACs when `!self.is_dirty`).
     pub fn clamp_and_eval_static_if_dirty(&mut self) {
         if !self.is_dirty {
             return;
         }
-        let p = self.num_controls;
-        let mut xi = [0.0_f32; GRA_MAX_XI];
+        let p = self.num_controls.min(16);
+        let mut u_norm = [0.0_f32; 16];
+        let mut sw_opts = [0_u8; 16];
         if p > 0 {
             crate::control::ControlClampDescriptor::clamp_and_normalize_all(
                 &self.backing.descriptors[..p],
@@ -496,35 +465,53 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
                 &mut self.backing.normalized_values[..p],
                 &mut self.backing.active_switch_options[..p],
             );
-            let _ = fill_unrotated_xi_basis(
-                &self.backing.descriptors[..p],
-                &self.backing.normalized_values[..p],
-                &self.backing.active_switch_options[..p],
-                &mut xi,
-            );
+            for i in 0..p {
+                u_norm[i] = self.backing.normalized_values[i];
+                let opt = self.backing.active_switch_options[i];
+                sw_opts[i] = opt;
+                if self.backing.descriptors[i].ctrl_kind == 1 && opt != self.prev_switch_opts[i] {
+                    self.switch_toggled_pending = true;
+                    self.prev_switch_opts[i] = opt;
+                }
+            }
         }
-        if self.gra.active {
-            eval_gra_static_stages::<B, GRA_MAX_D, GRA_MAX_H, GRA_MAX_M, GRA_MAX_R_PADE>(
-                &self.gra,
-                &xi,
-                &mut self.gra_cache,
+        if self.afars.is_active() {
+            eval_afars_static_into::<B>(
+                &self.afars,
+                &self.afars_lookup,
+                self.tier.index(),
+                &sw_opts,
+                &u_norm,
+                &mut self.afars_cache,
             );
+            for j in 0..4 {
+                self.lfo_skew[j] = clamp_finite_f32(
+                    self.lfo_skew_base[j] + self.afars_cache.lfo_skew_delta[j],
+                    -1.0,
+                    1.0,
+                    0.0,
+                );
+            }
+        } else {
+            self.afars_cache.reset();
+            self.lfo_skew = self.lfo_skew_base;
         }
         self.is_dirty = false;
     }
 
-    /// Clamps and evaluates static dispatch with `q3 = 0` and snaps all micro-ramp targets
-    /// immediately (used after initialization/reset/reload).
+    /// Clamps and evaluates static dispatch with current modulator state and snaps all micro-ramp
+    /// targets immediately (used after initialization/reset/reload).
     pub fn eval_static_and_snap_if_dirty(&mut self) {
         self.clamp_and_eval_static_if_dirty();
+        self.switch_toggled_pending = false;
         let (q2_01, q2_23) =
             eval_skewed_lfo_q2_quad(&self.lfo_phasors, &self.lfo_skew, self.lfo_active_mask);
         eval_dispatch_into_ramp_targets(self, &q2_01, &q2_23);
         self.ramp_bank.snap_to_target();
-        self.current_stage_params
-            .copy_from_slice(&self.ramp_bank.current[0..32]);
-        self.prev_stage_targets = self.current_stage_params;
-        self.stage_ramp_deltas = [0.0; STAGE_TARGET_SLOTS];
+        self.current_targets
+            .copy_from_slice(&self.ramp_bank.current[..AFARS_MAX_TARGETS]);
+        self.prev_target_deltas = self.current_targets;
+        self.target_ramp_deltas = [0.0; AFARS_MAX_TARGETS];
     }
 
     /// Executes one full `K_ctrl` control-boundary update (for tests & explicit boundary calls).
@@ -538,7 +525,7 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
     pub fn step_frame(
         &mut self,
         sensory_env: Option<[f32; 4]>,
-    ) -> Option<&[f32; STAGE_TARGET_SLOTS]> {
+    ) -> Option<&[f32; AFARS_MAX_TARGETS]> {
         self.step_frame_inline(sensory_env)
     }
 }
@@ -559,7 +546,7 @@ pub fn step_control_tick_3khz_default(
 pub fn step_control_frame_default<'a>(
     bus: &'a mut DefaultControlBus<'_>,
     sensory_env: Option<[f32; 4]>,
-) -> Option<&'a [f32; STAGE_TARGET_SLOTS]> {
+) -> Option<&'a [f32; AFARS_MAX_TARGETS]> {
     bus.step_frame(sensory_env)
 }
 
@@ -567,31 +554,81 @@ pub fn step_control_frame_default<'a>(
 mod tests {
     use super::*;
     use crate::bin::{
-        ARENA0_LITE_BYTES, ControlBusV5Wire, DnamBinBuildInput, DnamBinView, encode_dnam_bin_into,
+        ARENA0_LITE_BYTES, AfarsTargetId, ControlBusAfarsV5Wire, DnamBinBuildInput, DnamBinView,
+        OpTQuadParam, StripLParam, encode_dnam_bin_into,
     };
     use crate::control::ControlClampDescriptor;
-    use crate::control::gra::{GRA_OFF_G_STRIP, GRA_OFF_OP_T_Q, GraBaseWeights, GraTierProfile};
-    use crate::math::ScalarBackend;
+    use crate::math::{ScalarBackend, f32_to_fp16};
 
     #[test]
-    fn test_gra_zero_mac_idle_tsyn_q64_q32_lock_and_deterministic_identity() {
+    fn test_afars_zero_mac_idle_switch_micro_ramp_and_tsyn_q64_q32_lock() {
         let mut a0 = DnamBinBuildInput::default_arena0_lite();
-        let desc = ControlClampDescriptor::range(-1.0, 1.0, 0.0, 3, [0.0, -0.5, 0.5]).to_wire();
-        let controls = [desc];
+        let desc_knob =
+            ControlClampDescriptor::range(-1.0, 1.0, 0.0, 3, [0.0, -0.5, 0.5]).to_wire();
+        let desc_sw = ControlClampDescriptor::switch(2, 0b11, 0).to_wire();
+        let controls = [desc_knob, desc_sw];
 
-        let mut base_gra = GraBaseWeights::zeros(GraTierProfile::Lite);
-        base_gra.active = true;
-        base_gra.xi_dim = 3;
-        base_gra.w_in[0][0] = 0.75;
-        base_gra.w_in[1][2] = 0.5; // cubic Lobatto lane!
-        base_gra.w_num[1][0] = 1.2;
-        base_gra.v_proto[1][0] = 0.5;
-        base_gra.v_proto[1][31] = 0.25;
-        base_gra.v_proto[1][32] = -0.25;
-        base_gra.v_proto[1][GRA_OFF_G_STRIP] = 0.4;
-        base_gra.v_proto[1][GRA_OFF_OP_T_Q] = -0.6;
-        base_gra.enforce_anchor_invariant();
-        a0.control_bus = ControlBusV5Wire::from_gra_weights(&base_gra, [0.0; 4], [0.0; 4]).unwrap();
+        let mut afars = ControlBusAfarsV5Wire::active_empty();
+        afars.hdr.switch_ctrl_mask = U16::new(1 << 1);
+        afars.hdr.default_switch_opts[1] = 0;
+        afars.hdr.switch_ramp_frames = 32; // 8 microchunks at 48 kHz!
+        afars.hdr.num_targets = 4;
+        afars.target_ids[0] = U16::new(
+            AfarsTargetId::encode(AfarsTargetKind::StripL {
+                strip: 0,
+                stage: 0,
+                lane: 0,
+                param: StripLParam::Log2Fc,
+            })
+            .unwrap()
+            .0,
+        );
+        afars.target_ids[1] = U16::new(
+            AfarsTargetId::encode(AfarsTargetKind::StripLog2Gain { strip: 0 })
+                .unwrap()
+                .0,
+        );
+        afars.target_ids[2] = U16::new(
+            AfarsTargetId::encode(AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::DelayOct,
+            })
+            .unwrap()
+            .0,
+        );
+        afars.target_ids[3] = U16::new(
+            AfarsTargetId::encode(AfarsTargetKind::Slot31 { ch: 0 })
+                .unwrap()
+                .0,
+        );
+        afars.recompute_tier_target_ends().unwrap();
+
+        afars.hdr.num_sw_rows = 1;
+        afars.sw_rows[0].match_mask = U16::new(1 << 1);
+        afars.sw_rows[0].match_opts[1] = 1;
+        afars.sw_rows[0].deltas_fp16[0] = U16::new(f32_to_fp16(0.8));
+
+        afars.hdr.num_curves_1d = 1;
+        afars.hdr.num_terms_1d = 3;
+        afars.curves_1d[0] = ControlBusAfarsV5Wire::build_curve_1d_header(
+            0,
+            &[-1.0, 0.0, 1.0],
+            1,
+            &[1.0, 1.0],
+            None,
+            0,
+            3,
+        )
+        .unwrap();
+        for (idx, (slot, y_hi)) in [(1_u8, 0.5_f32), (2_u8, -0.6_f32), (3_u8, 0.4_f32)]
+            .into_iter()
+            .enumerate()
+        {
+            afars.terms_1d[idx].target_slot = slot;
+            afars.terms_1d[idx].curve_idx = 0;
+            afars.terms_1d[idx].y_knots_fp16[2] = U16::new(f32_to_fp16(y_hi));
+        }
+        a0.control_bus = afars;
 
         let input = DnamBinBuildInput {
             reference_sample_rate_hz: 48_000,
@@ -615,8 +652,8 @@ mod tests {
         let len = encode_dnam_bin_into(&input, &mut bin).unwrap();
         let view = DnamBinView::parse(&bin[..len]).unwrap();
 
-        let mut descs = [ControlClampDescriptor::empty(); 1];
-        let (mut raw, mut clamped, mut norm, mut sw) = ([0.0; 1], [0.0; 1], [0.0; 1], [0_u8; 1]);
+        let mut descs = [ControlClampDescriptor::empty(); 2];
+        let (mut raw, mut clamped, mut norm, mut sw) = ([0.0; 2], [0.0; 2], [0.0; 2], [0_u8; 2]);
         let backing = ControlBusBacking::from_slices(
             &mut descs,
             &mut raw,
@@ -627,14 +664,13 @@ mod tests {
         )
         .unwrap();
         let mut bus =
-            ControlBus::<ScalarBackend>::from_dnam_bin(&view, Tier::Lite, 44_100.0, backing)
+            ControlBus::<ScalarBackend>::from_dnam_bin(&view, Tier::Lite, 48_000.0, backing)
                 .unwrap();
         assert_eq!(bus.ctrl_stride, 16);
         assert!(!bus.should_tick());
         assert!(bus.step_frame(None).is_none());
-        assert_eq!(bus.slot31_lr_gains(), [1.0, 1.0]);
 
-        // Set non-zero control -> ticks 4 chunks (finishes chunk 3 at frame 12), then returns to 0-MAC idle.
+        // Move knob -> ticks 4 chunks (finishes chunk 3 at frame 12), then returns to 0-MAC idle.
         bus.set_control_physical(0, 1.0).unwrap();
         assert!(bus.should_tick());
         for frame in 0..=12 {
@@ -643,10 +679,22 @@ mod tests {
         assert!(!bus.should_tick());
         assert_eq!(bus.ctrl_sub_counter, 0);
         assert!(bus.step_frame(None).is_none());
-        assert!(bus.g_strip_eff()[0] > 1.0);
-        assert!(bus.op_t_q()[0] < 0.0);
-        assert!(bus.slot31_lr_gains()[0] > 1.0);
-        assert!(bus.slot31_lr_gains()[1] < 1.0);
+        assert!((bus.current_targets()[1] - 0.5).abs() < 1e-3);
+        assert!((bus.current_targets()[2] + 0.6).abs() < 1e-3);
+        assert!((bus.current_targets()[3] - 0.4).abs() < 1e-3);
+
+        // Toggle switch -> spans `switch_ramp_frames = 32` (`8` microchunks across 2 boundaries).
+        bus.set_control_physical(1, 1.0).unwrap();
+        let _ = bus.step_frame(None).unwrap();
+        assert_eq!(bus.ramp_bank.chunks_remaining, 7);
+        assert!((bus.current_targets()[0] - 0.1).abs() < 1e-2);
+        for _ in 1..28 {
+            assert!(bus.step_frame(None).is_some());
+        }
+        // Frame 28 finishes chunk 7 -> snaps cleanly to 0.8 and returns to 0-MAC idle.
+        assert!(bus.step_frame(None).is_some());
+        assert!((bus.current_targets()[0] - 0.8).abs() < 1e-3);
+        assert!(!bus.should_tick());
 
         // Engage host beat phase lock -> wakes bus deterministically and locks phase to Q0.32.
         let locked = bus.sync_transport_beat_phase(

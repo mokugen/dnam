@@ -1,25 +1,26 @@
-//! End-to-end unified Arena 0 `ControlBus v5.0 (GRA, D=16, H=16, M=16, R=8, XI<=64)` contracts:
-//! `4`-frame micro-ramp across `81` targets (`84` SIMD floats), `K_ctrl(44.1k)=16` .. `K_ctrl(384k)=128`,
-//! `slot 31 L/R`, `g_strip[0..8]`, `op_t_q[0..16]`, `TSYN` `Q64`/`Q32` phase lock,
+//! End-to-end unified Arena 0 `ControlBus v5.0 (AFARS, 128 unaliased targets + 8-D z_head)` contracts:
+//! `4`-frame micro-ramp across `136` floats (`34 x Vec4`), `K_ctrl(44.1k)=16` .. `K_ctrl(384k)=128`,
+//! `slot 31 L/R`, `log2_g_strip[0..8]`, `op_t_q[0..16]`, `TSYN` `Q64`/`Q32` phase lock,
 //! `subdivision_override`, and `REQ-5.6` stripped-Lite equivalence (`#![forbid(unsafe_code)]`).
 
 #![forbid(unsafe_code)]
 
 use dnam_vm::bin::{
-    Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire, ControlBusV5Wire,
-    DNBN_FLAG_STEREO_OUT, DnamBinBuildInput, TempoSyncEntryWire, encode_dnam_bin_into,
+    AFARS_FLAG_ACTIVE, AfarsTargetId, AfarsTargetKind, Arena1FullDeltaWire, Arena2ProDeltaWire,
+    Arena3UltraDeltaWire, ControlBusAfarsV5Wire, DNBN_FLAG_STEREO_OUT, DnamBinBuildInput,
+    OpTQuadParam, StripLParam, TempoSyncEntryWire, encode_dnam_bin_into,
 };
 use dnam_vm::control::{
-    ControlClampDescriptor, GraBaseWeights, GraTierProfile, TransportJumpPolicy,
-    control_stride_for_rate, micro_ramp_alpha_chunk,
+    ControlClampDescriptor, TransportJumpPolicy, control_stride_for_rate, micro_ramp_alpha_chunk,
 };
+use dnam_vm::math::f32_to_fp16;
 use dnam_vm::{DefaultMathBackend, SonaVm, Tier, strip_dnam_bin_to_tier};
 use zerocopy::FromZeros;
 use zerocopy::byteorder::little_endian::{F32, U16, U32};
 
 use super::helpers::{make_strip, make_transport_quad, stereo_test_signal};
 
-fn build_gra_fixture_bin(include_ultra: bool, with_tsyn: bool) -> Vec<u8> {
+fn build_afars_fixture_bin(include_ultra: bool, with_tsyn: bool) -> Vec<u8> {
     let mut a0 = DnamBinBuildInput::default_arena0_lite();
     a0.meta_and_pooled_pq.cell_desc.tier_flags =
         U16::new(if include_ultra { 0x000F } else { 0x0001 });
@@ -27,27 +28,67 @@ fn build_gra_fixture_bin(include_ultra: bool, with_tsyn: bool) -> Vec<u8> {
     a0.strip_0 = make_strip(0);
     a0.transport_lite = make_transport_quad(0);
 
-    let mut gra = GraBaseWeights::zeros(GraTierProfile::Ultra);
-    gra.active = true;
-    gra.xi_dim = 1;
-    gra.trust_radius = 2.0;
-    gra.anchor_margin = 1.0;
-    gra.w_in[0][0] = 0.8;
-    gra.w_g[0][0] = 0.5;
-    gra.w_v[0][0] = 0.5;
-    gra.w_o[0][0] = 0.35;
-    gra.w_num[1][0] = 1.4;
-    gra.v_proto[1][0] = 0.75; // svf_g_oct
-    gra.v_proto[1][10] = -0.5; // unramped kautz_oct
-    gra.v_proto[1][11] = 0.4; // unramped kautz_damp
-    gra.v_proto[1][14] = 0.6; // unramped psi
-    gra.v_proto[1][31] = 1.0; // slot 31 L (+1 oct = 2x)
-    gra.v_proto[1][32] = -1.0; // slot 31 R (-1 oct = 0.5x)
-    gra.v_proto[1][dnam_vm::control::gra::GRA_OFF_G_STRIP] = 0.5; // g_strip[0] (+0.5 -> 1.5)
-    gra.v_proto[1][dnam_vm::control::gra::GRA_OFF_OP_T_Q] = -0.4; // op_t_q[0] (quad 0 delay oct)
-    gra.v_proto[1][dnam_vm::control::gra::GRA_OFF_OP_T_Q + 1] = 0.2; // op_t_q[1] (quad 0 g_loop delta)
-    gra.enforce_anchor_invariant();
-    a0.control_bus = ControlBusV5Wire::from_gra_weights(&gra, [0.0; 4], [0.0; 4]).unwrap();
+    // Tier-0 targets (slots 0..7) + Tier-1 target (slot 7: Strip 1 Log2Gain) for REQ-5.6 check!
+    let targets: [(AfarsTargetKind, f32); 8] = [
+        (
+            AfarsTargetKind::StripL {
+                strip: 0,
+                stage: 0,
+                lane: 0,
+                param: StripLParam::Log2Fc,
+            },
+            0.75,
+        ),
+        (
+            AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::FbPsi,
+            },
+            0.60,
+        ),
+        (AfarsTargetKind::Slot31 { ch: 0 }, 1.0),
+        (AfarsTargetKind::Slot31 { ch: 1 }, -1.0),
+        (AfarsTargetKind::StripLog2Gain { strip: 0 }, 0.5),
+        (
+            AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::DelayOct,
+            },
+            -0.4,
+        ),
+        (
+            AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::GLoop,
+            },
+            0.2,
+        ),
+        (AfarsTargetKind::StripLog2Gain { strip: 1 }, -0.75),
+    ];
+    let n_targets = if include_ultra { 8 } else { 7 };
+    let mut afars = ControlBusAfarsV5Wire::active_empty();
+    afars.hdr.flags = AFARS_FLAG_ACTIVE;
+    afars.hdr.num_targets = n_targets as u8;
+    afars.hdr.tier_target_end = [7, n_targets as u8, n_targets as u8, n_targets as u8];
+    afars.hdr.num_curves_1d = 1;
+    afars.hdr.num_terms_1d = n_targets as u8;
+    afars.curves_1d[0] = ControlBusAfarsV5Wire::build_curve_1d_header(
+        0,
+        &[-1.0, 0.0, 1.0],
+        1,
+        &[1.0, 1.0],
+        None,
+        0,
+        n_targets as u8,
+    )
+    .unwrap();
+    for (slot, &(kind, w)) in targets.iter().take(n_targets).enumerate() {
+        afars.target_ids[slot] = U16::new(AfarsTargetId::encode(kind).unwrap().0);
+        afars.terms_1d[slot].target_slot = slot as u8;
+        afars.terms_1d[slot].y_knots_fp16 =
+            [-w, 0.0, w, 0.0, 0.0].map(|v| U16::new(f32_to_fp16(v)));
+    }
+    a0.control_bus = afars;
 
     let desc0 = ControlClampDescriptor::range(100.0, 1000.0, 550.0, 1, [0.0; 3]).to_wire();
     let controls = [desc0];
@@ -95,7 +136,7 @@ fn build_gra_fixture_bin(include_ultra: bool, with_tsyn: bool) -> Vec<u8> {
 
 #[test]
 fn test_gra_unified_arena0_and_req56_stripped_lite_zero_ulp_equivalence() {
-    let full_bin = build_gra_fixture_bin(true, true);
+    let full_bin = build_afars_fixture_bin(true, true);
     let stripped_lite = strip_dnam_bin_to_tier(&full_bin, Tier::Lite).unwrap();
     assert!(stripped_lite.len() < full_bin.len());
 
@@ -127,15 +168,19 @@ fn test_gra_unified_arena0_and_req56_stripped_lite_zero_ulp_equivalence() {
         assert_eq!(out_fl[i].to_bits(), out_sl[i].to_bits(), "REQ-5.6 L@{i}");
         assert_eq!(out_fr[i].to_bits(), out_sr[i].to_bits(), "REQ-5.6 R@{i}");
     }
-    let lr = vm_strip.slab().cold().latched_slot31_lr;
+    let lr = vm_strip
+        .slab()
+        .lite
+        .slot31_lr_gain_fp16
+        .map(dnam_vm::math::fp16_to_f32);
     assert!(lr[0] > 1.0 && lr[1] < 1.0, "slot31_lr={lr:?}");
-    assert!(vm_strip.slab().cold().latched_g_strip[0] > 1.0);
-    assert!(vm_strip.slab().cold().latched_op_t_q[0] < 0.0);
+    assert!(vm_strip.slab().lite.strip0_params.g_strip > 1.0);
+    assert!(vm_strip.slab().cold().latched_target_deltas[5] < 0.0);
 }
 
 #[test]
 fn test_gra_chunk_split_zero_ulp_parity_44k1_and_unified_arena0_bus() {
-    let bin = build_gra_fixture_bin(false, false);
+    let bin = build_afars_fixture_bin(false, false);
     let (in_l, in_r) = stereo_test_signal(96, 13);
 
     let run_with_sched = |sched: &[usize]| -> (Vec<f32>, Vec<f32>) {
@@ -179,7 +224,7 @@ fn test_gra_chunk_split_zero_ulp_parity_44k1_and_unified_arena0_bus() {
 
 #[test]
 fn test_tsyn_q64_q32_phase_lock_and_subdivision_override_end_to_end() {
-    let bin = build_gra_fixture_bin(false, true);
+    let bin = build_afars_fixture_bin(false, true);
     let mut vm =
         SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin, Tier::Lite, 48_000.0).unwrap();
 
@@ -232,7 +277,7 @@ fn test_tsyn_q64_q32_phase_lock_and_subdivision_override_end_to_end() {
 
 #[test]
 fn test_post_idle_unaligned_sample_tick_microramp_latches_and_matches_zero_ulp() {
-    let bin = build_gra_fixture_bin(false, false);
+    let bin = build_afars_fixture_bin(false, false);
     let k_ctrl = control_stride_for_rate(48_000.0) as usize;
     assert_eq!(k_ctrl, 16);
     let active_frames = k_ctrl + 4;
@@ -274,17 +319,18 @@ fn test_post_idle_unaligned_sample_tick_microramp_latches_and_matches_zero_ulp()
             let bus_step = vm_step.slab().cold().ctrl_bus.as_ref().unwrap();
             assert!(!bus_step.should_tick(), "idle={idle_frames}");
             assert!(!vm_step.slab().cold().ctrl_latch_pending);
-            for slot in 0..32 {
+            let n_act = bus_step.active_target_count();
+            for slot in 0..n_act {
                 assert!(
-                    (vm_step.slab().cold().latched_stage_params[slot]
-                        - bus_step.current_stage_params[slot])
+                    (vm_step.slab().cold().latched_target_deltas[slot]
+                        - bus_step.current_targets()[slot])
                         .abs()
                         < 1.0e-6,
                     "offline={offline} idle={idle_frames} slot={slot}"
                 );
             }
             assert!(
-                vm_step.slab().cold().latched_stage_params[0] > 0.05,
+                vm_step.slab().cold().latched_target_deltas[0] > 0.05,
                 "expected non-zero SVF target after post-idle latch"
             );
 
@@ -334,10 +380,10 @@ fn test_post_idle_unaligned_sample_tick_microramp_latches_and_matches_zero_ulp()
                     );
                 }
                 let bus_blk = vm_blk.slab().cold().ctrl_bus.as_ref().unwrap();
-                for slot in 0..32 {
+                for slot in 0..bus_blk.active_target_count() {
                     assert!(
-                        (vm_blk.slab().cold().latched_stage_params[slot]
-                            - bus_blk.current_stage_params[slot])
+                        (vm_blk.slab().cold().latched_target_deltas[slot]
+                            - bus_blk.current_targets()[slot])
                             .abs()
                             < 1.0e-6
                     );

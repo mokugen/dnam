@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use crate::bin::DnamBinView;
+use crate::control::afars::AfarsTargetLookup;
 use crate::math::MathBackend;
 use crate::types::{Tier, VmError};
 
@@ -25,7 +26,7 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
         Ok(())
     }
 
-    /// Reloads all descriptors, `"TSYN"` rows, unified Arena 0 `GRA` weights, and LFO parameters
+    /// Reloads all descriptors, `"TSYN"` rows, unified Arena 0 `AFARS` table, and LFO parameters
     /// in-place from `view` (`0` heap allocations, `0` drops, fail-closed capacity).
     pub fn reload_from_dnam_bin_in_place(
         &mut self,
@@ -37,11 +38,12 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
             return Err(VmError::InvalidTier);
         }
         self.check_reload_capacity(view)?;
+        let decoded = decode_control_wire_params(view, &view.arena0.control_bus)?;
         let num_controls = view.header.num_controls.get() as usize;
         populate_control_backing_from_view(view, num_controls, &mut self.backing, true)?;
 
-        let meta = view.arena0.control_bus.decode_into(&mut self.gra)?;
-        let decoded = decode_control_wire_params(view, meta);
+        self.afars = view.arena0.control_bus;
+        self.afars_lookup = AfarsTargetLookup::from_wire(&self.afars);
         self.apply_decoded_state(
             decoded,
             tier,
@@ -67,7 +69,7 @@ mod tests {
     #[test]
     fn test_in_place_reload_preserves_backing_addrs_and_fails_closed() {
         let mut a0_a = DnamBinBuildInput::default_arena0_lite();
-        a0_a.control_bus.trust_radius_fp16 = U16::new(f32_to_fp16(1.25));
+        a0_a.control_bus.hdr.switch_ramp_frames = 24;
         let desc0 = ControlClampDescriptor::range(0.0, 1.0, 0.5, 1, [0.0; 3]).to_wire();
         let ctrls_a = [desc0];
         let in_a = DnamBinBuildInput {
@@ -93,8 +95,8 @@ mod tests {
         let view_a = DnamBinView::parse(&buf_a[..len_a]).unwrap();
 
         let mut a0_b = DnamBinBuildInput::default_arena0_lite();
-        a0_b.control_bus.trust_radius_fp16 = U16::new(f32_to_fp16(2.75));
-        a0_b.control_bus.lfo_skew_fp16[0] = U16::new(f32_to_fp16(0.5));
+        a0_b.control_bus.hdr.switch_ramp_frames = 48;
+        a0_b.control_bus.hdr.lfo_skew_fp16[0] = U16::new(f32_to_fp16(0.5));
         let ctrls_b = [desc0, desc0];
         let mut tsyn_row = TempoSyncEntryWire::new_zeroed();
         tsyn_row.ctrl_idx = U16::new(0);
@@ -154,7 +156,7 @@ mod tests {
             VmError::InsufficientBackingCapacity
         );
         assert_eq!(bus.num_controls, 1);
-        assert_eq!(bus.trust_radius_mh, 1.25);
+        assert_eq!(bus.switch_ramp_frames, 24);
 
         bus.reload_from_dnam_bin_in_place(&view_b, Tier::Lite, 384_000.0)
             .unwrap();
@@ -162,7 +164,7 @@ mod tests {
         assert_eq!(bus.ctrl_stride, 128);
         assert_eq!(bus.num_controls, 2);
         assert_eq!(bus.tsyn_count, 1);
-        assert_eq!(bus.trust_radius_mh, 2.75);
+        assert_eq!(bus.switch_ramp_frames, 48);
         assert_eq!(bus.lfo_skew, [0.5, 0.0, 0.0, 0.0]);
         assert_eq!(bus.apply_tempo_bpm(120.0), 1);
 

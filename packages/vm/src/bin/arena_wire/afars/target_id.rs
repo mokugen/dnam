@@ -83,12 +83,8 @@ const _: () = assert!(LANE_GLOBAL_END <= (PARAM_LANE_MASK + 1));
 #[inline]
 #[must_use]
 pub const fn strip_owner_tier(strip: usize) -> u8 {
-    match strip {
-        0 => 0,
-        1 => 1,
-        2 | 3 => 2,
-        _ => 3,
-    }
+    // Pure branchless threshold sum (0->0, 1->1, 2..=3->2, 4..=7->3), immune to switch-table lowering.
+    (strip != 0) as u8 + (strip >= 2) as u8 + (strip >= 4) as u8
 }
 
 /// Per-stage, per-lane `L_0..L_5` parameter addressed by [`AfarsTargetId`].
@@ -519,8 +515,13 @@ mod tests {
         assert!(!AfarsTargetId::NONE.is_valid());
 
         // Verify every strip L, S, D, and strip-level target encodes/decodes uniquely.
+        const EXPECTED_STRIP_TIERS: [u8; 8] = [0, 1, 2, 2, 3, 3, 3, 3];
         for strip in 0..8_u8 {
-            let expected_tier = strip_owner_tier(strip as usize);
+            let expected_tier = EXPECTED_STRIP_TIERS[usize::from(strip)];
+            assert_eq!(
+                strip_owner_tier(core::hint::black_box(usize::from(strip))),
+                expected_tier
+            );
             for stage in 0..6_u8 {
                 for lane in 0..4_u8 {
                     for param in [StripLParam::Log2Fc, StripLParam::K, StripLParam::PWG] {
@@ -629,9 +630,10 @@ mod tests {
                 AfarsTargetKind::StripHighwayIntertier { strip },
                 AfarsTargetKind::StripHighwayVtReturn { strip },
             ] {
-                let id = AfarsTargetId::encode(k).unwrap();
+                let id = AfarsTargetId::encode(core::hint::black_box(k)).unwrap();
                 assert_eq!(id.owner_tier(), expected_tier);
-                assert_eq!(id.decode(), Some(k));
+                assert_eq!(id.unit(), strip);
+                assert_eq!(core::hint::black_box(id).decode(), Some(k));
             }
         }
 

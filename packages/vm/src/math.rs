@@ -100,9 +100,10 @@ pub use spec_math::{
     upper_product_f64, upper_sum_squares_f64, widen_f32_bits,
 };
 pub use svf_math::{
-    SVF_G_MAX, SVF_W_MAX, algebraic_softclip_vec4, exp2_signed_oct_f32, recip_nr2_pos_f32,
-    recip_nr2_pos_vec4, recip_nr3_pos_f32, recip_nr3_pos_vec4, rsqrt_nr2_f32, rsqrt_nr2_vec4,
-    rsqrt_nr3_f32, rsqrt_nr3_vec4, tan_prewarp_f32, tan_prewarp_vec4, zero_dc_asym_sat_vec4,
+    SVF_G_MAX, SVF_W_MAX, algebraic_softclip_vec4, exp2_clamped24_f32, exp2_signed_oct_f32,
+    recip_nr2_pos_f32, recip_nr2_pos_vec4, recip_nr3_pos_f32, recip_nr3_pos_vec4, rsqrt_nr2_f32,
+    rsqrt_nr2_vec4, rsqrt_nr3_f32, rsqrt_nr3_vec4, tan_prewarp_f32, tan_prewarp_vec4,
+    zero_dc_asym_sat_vec4,
 };
 
 #[cfg(target_arch = "aarch64")]

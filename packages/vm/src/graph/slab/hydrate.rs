@@ -359,9 +359,24 @@ fn populate_v5_arenas_into_slab<B: GraphBackend>(
     };
     slab.cold_mut().wire_refl_banks = refl_wires;
     for (b, rw) in refl_wires.iter().enumerate().take(retained_banks) {
-        *slab.t_refl_bank_mut(b) = TransportReflBank16Hot::from_wire(rw, zoh.f_s_vm, refl_cap);
+        let bank_hot = TransportReflBank16Hot::from_wire(rw, zoh.f_s_vm, refl_cap);
+        *slab.t_refl_bank_mut(b) = bank_hot;
+        let cold = slab.cold_mut();
+        cold.base_refl_damp_pole_fp16[b] = bank_hot.damp_pole_fp16;
+        for tap in 0..crate::bin::T_REFL_BANK_TAPS {
+            let log2_fc = rw.damp_log2_fc_hz[tap].get();
+            cold.base_refl_damp_fc_hz[b][tap] = if log2_fc.is_finite() && log2_fc > 0.0 {
+                powf_f64(
+                    2.0,
+                    f64::from(log2_fc.clamp(core::f32::consts::LOG2_10, 18.5)),
+                ) as f32
+            } else {
+                0.0
+            };
+        }
     }
 
+    let base_g_di_lr = slab.lite.g_di_lr;
     let active_banks = banks_for_tier(active_tier);
     {
         let cold = slab.cold_mut();
@@ -370,6 +385,7 @@ fn populate_v5_arenas_into_slab<B: GraphBackend>(
         cold.t1_plus_params = t1_params;
         cold.base_phasor_freq_hz = base_freqs;
         cold.base_phasor_init_phase_q32 = base_phases;
+        cold.base_g_di_lr = base_g_di_lr;
         cold.base_op_p_gain = op_p_gain;
         cold.base_op_t_gain = op_t_gain;
         cold.wire_quantizer = q_wire;

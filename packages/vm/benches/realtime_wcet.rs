@@ -10,17 +10,18 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use dnam_vm::bin::{
-    ControlBusV5Wire, DNBN_FLAG_STEREO_OUT, PIPE_CANONICAL_V5_SONA, SONA_META_GRA_CONTROL_BUS,
-    SONA_META_OS2X, SONA_META_TRANSPORT_LFO, SONA_META_TRANSPORT_TAP_GAINS, SonaV5AtomicStripWire,
+    AFARS_FLAG_ACTIVE, AFARS_FLAG_QUAD_LFO, AfarsTargetId, AfarsTargetKind, ControlBusAfarsV5Wire,
+    DNBN_FLAG_STEREO_OUT, PIPE_CANONICAL_V5_SONA, SONA_META_AFARS_CONTROL_BUS, SONA_META_OS2X,
+    SONA_META_TRANSPORT_LFO, SONA_META_TRANSPORT_TAP_GAINS, SonaV5AtomicStripWire, StripLParam,
     TRANSPORT_FLAG_EXT_F32, TransportReflectionBank16Wire,
 };
-use dnam_vm::control::gra::{GraBaseWeights, GraTierProfile};
 use dnam_vm::math::{TANK_DC_BLOCKER_48K_F32, f32_to_fp16};
 use dnam_vm::{
     Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire, ControlClampDescriptor,
     DefaultMathBackend, DnamBinBuildInput, DnamBinView, DynamicSonaVm, FtzDazGuard,
     SONA_FULL_HOT_DELTA_BYTES, SONA_LITE_HOT_BYTES, SONA_PRO_HOT_DELTA_BYTES,
-    SONA_ULTRA_HOT_DELTA_BYTES, SonaHotSlab, Tier, TransportQuadWire, encode_dnam_bin,
+    SONA_ULTRA_HOT_DELTA_BYTES, SonaHotSlab, Tier, TransportQuadWire, audit_afars_bibo_f32,
+    encode_dnam_bin,
 };
 use zerocopy::FromZeros;
 use zerocopy::byteorder::little_endian::{F32, U16, U32};
@@ -137,7 +138,7 @@ fn make_quad(q: usize) -> TransportQuadWire {
 fn build_bench_ultra_fixture(_active_front_svf: bool) -> Vec<u8> {
     let mut a0 = DnamBinBuildInput::default_arena0_lite();
     let meta = SONA_META_OS2X
-        | SONA_META_GRA_CONTROL_BUS
+        | SONA_META_AFARS_CONTROL_BUS
         | SONA_META_TRANSPORT_TAP_GAINS
         | SONA_META_TRANSPORT_LFO;
     a0.meta_and_pooled_pq.pipeline_flags = U32::new(PIPE_CANONICAL_V5_SONA);
@@ -156,17 +157,43 @@ fn build_bench_ultra_fixture(_active_front_svf: bool) -> Vec<u8> {
     a0.reflections_lite = make_refl_bank(0);
     a0.transport_lite = make_quad(0);
 
-    let mut gra = GraBaseWeights::zeros(GraTierProfile::Ultra);
-    gra.active = true;
-    gra.xi_dim = 4;
-    gra.w_in[0][0] = 0.05;
-    gra.w_num[1][0] = 0.5;
-    gra.v_proto[1][0] = 0.015;
-    gra.dyn_gate.w_lfo_base = [0.25, 0.25, 0.0, 0.0];
-    gra.dyn_gate.dyn_to_out[0][0] = 0.015;
-    gra.enforce_anchor_invariant();
-    a0.control_bus = ControlBusV5Wire::from_gra_weights(&gra, [1.5, 3.0, 0.0, 0.0], [0.0; 4])
-        .expect("encode bench control_bus");
+    let mut afars = ControlBusAfarsV5Wire::active_empty();
+    afars.hdr.flags = AFARS_FLAG_ACTIVE | AFARS_FLAG_QUAD_LFO;
+    afars.hdr.lfo_active_mask = 0b0011;
+    afars.hdr.lfo_base_hz = le_f32([1.5, 3.0, 0.0, 0.0]);
+    afars.hdr.dyn_gate_base_fp16[0] = fp16_val(0.25);
+    afars.hdr.dyn_gate_base_fp16[2] = fp16_val(0.25);
+    afars.hdr.num_targets = 1;
+    afars.hdr.tier_target_end = [1; 4];
+    afars.target_ids[0] = U16::new(
+        AfarsTargetId::encode(AfarsTargetKind::StripL {
+            strip: 0,
+            stage: 0,
+            lane: 0,
+            param: StripLParam::Log2Fc,
+        })
+        .unwrap()
+        .0,
+    );
+    afars.hdr.num_curves_1d = 1;
+    afars.hdr.num_terms_1d = 1;
+    afars.curves_1d[0] = ControlBusAfarsV5Wire::build_curve_1d_header(
+        0,
+        &[-1.0, 0.0, 1.0],
+        1,
+        &[1.0, 1.0],
+        None,
+        0,
+        1,
+    )
+    .unwrap();
+    afars.terms_1d[0].target_slot = 0;
+    afars.terms_1d[0].y_knots_fp16 = fp16_arr([-0.015, 0.0, 0.015, 0.0, 0.0]);
+    afars.hdr.num_dyn_terms = 1;
+    afars.dyn_terms[0].target_slot = 0;
+    afars.dyn_terms[0].dyn_ch = 0;
+    afars.dyn_terms[0].weight_fp16 = fp16_val(0.015);
+    a0.control_bus = afars;
 
     let mut a1 = Arena1FullDeltaWire::new_zeroed();
     a1.strip_1 = make_strip(1);
@@ -210,6 +237,107 @@ fn build_bench_ultra_fixture(_active_front_svf: bool) -> Vec<u8> {
 fn percentile(sorted: &[f64], p: f64) -> f64 {
     let idx = ((p / 100.0) * (sorted.len() as f64 - 1.0)).round() as usize;
     sorted[idx.min(sorted.len() - 1)]
+}
+
+fn measure_afars_bibo_ns() -> f64 {
+    // Representative rich AFARS payload (8 curves, 32 targets, 2 cliques, 16 dyn terms, 2 switches).
+    let mut afars = ControlBusAfarsV5Wire::active_empty();
+    afars.hdr.flags = AFARS_FLAG_ACTIVE | AFARS_FLAG_QUAD_LFO;
+    afars.hdr.lfo_active_mask = 0x0F;
+    afars.hdr.switch_ctrl_mask = U16::new(0b11 << 8);
+    for c in 0..12 {
+        afars.hdr.dyn_gate_base_fp16[c] = fp16_val(0.25);
+    }
+    afars.hdr.num_targets = 32;
+    afars.hdr.tier_target_end = [8, 16, 24, 32];
+    for slot in 0..32_usize {
+        let strip = (slot / 4) as u8;
+        let lane = (slot % 4) as u8;
+        afars.target_ids[slot] = U16::new(
+            AfarsTargetId::encode(AfarsTargetKind::StripL {
+                strip,
+                stage: 0,
+                lane,
+                param: StripLParam::Log2Fc,
+            })
+            .unwrap()
+            .0,
+        );
+    }
+    afars.hdr.num_curves_1d = 8;
+    afars.hdr.num_terms_1d = 32;
+    for c in 0..8_u8 {
+        afars.curves_1d[usize::from(c)] = ControlBusAfarsV5Wire::build_curve_1d_header(
+            c,
+            &[-1.0, -0.5, 0.0, 0.5, 1.0],
+            2,
+            &[1.1, 0.9, 1.1, 0.9],
+            None,
+            c * 4,
+            4,
+        )
+        .unwrap();
+        for k in 0..4_u8 {
+            let ti = usize::from(c * 4 + k);
+            afars.terms_1d[ti].curve_idx = c;
+            afars.terms_1d[ti].target_slot = ti as u8;
+            afars.terms_1d[ti].y_knots_fp16 = fp16_arr([-0.4, -0.2, 0.0, 0.2, 0.4]);
+        }
+    }
+    afars.hdr.num_cliques = 2;
+    afars.hdr.num_clique_terms = 4;
+    for cl in 0..2_u8 {
+        afars.cliques[usize::from(cl)] = ControlBusAfarsV5Wire::build_clique_header(
+            &[cl * 2, cl * 2 + 1],
+            &[0.0, 0.0],
+            &[1.0, 1.0],
+            &[1.0, 1.0],
+            None,
+            cl * 2,
+            2,
+        )
+        .unwrap();
+        for k in 0..2_u8 {
+            let ti = usize::from(cl * 2 + k);
+            afars.clique_terms[ti].target_slot = ti as u8;
+            afars.clique_terms[ti].clique_idx = cl;
+            afars.clique_terms[ti].coeffs_fp16 = fp16_arr([0.05; 8]);
+        }
+    }
+    afars.hdr.num_dyn_terms = 16;
+    for d in 0..16_usize {
+        afars.dyn_terms[d].target_slot = d as u8;
+        afars.dyn_terms[d].dyn_ch = (d % 12) as u8;
+        afars.dyn_terms[d].weight_fp16 = fp16_val(0.08);
+    }
+    let descs = [
+        ControlClampDescriptor::range(0.0, 1.0, 0.5, 3, [0.0; 3]),
+        ControlClampDescriptor::range(0.0, 1.0, 0.5, 3, [0.0; 3]),
+        ControlClampDescriptor::range(0.0, 1.0, 0.5, 3, [0.0; 3]),
+        ControlClampDescriptor::range(0.0, 1.0, 0.5, 3, [0.0; 3]),
+        ControlClampDescriptor::range(0.0, 1.0, 0.5, 3, [0.0; 3]),
+        ControlClampDescriptor::range(0.0, 1.0, 0.5, 3, [0.0; 3]),
+        ControlClampDescriptor::range(0.0, 1.0, 0.5, 3, [0.0; 3]),
+        ControlClampDescriptor::range(0.0, 1.0, 0.5, 3, [0.0; 3]),
+        ControlClampDescriptor::switch(2, 0b11, 0),
+        ControlClampDescriptor::switch(2, 0b11, 0),
+    ];
+
+    for _ in 0..500 {
+        let rep = audit_afars_bibo_f32(black_box(&afars), black_box(&descs), Tier::Ultra, 16.0);
+        assert!(rep.is_bibo_safe);
+        black_box(rep.is_bibo_safe);
+    }
+    let iters = 2_000_usize;
+    let mut samples_ns = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        let t0 = Instant::now();
+        let rep = audit_afars_bibo_f32(black_box(&afars), black_box(&descs), Tier::Ultra, 16.0);
+        black_box(rep.is_bibo_safe);
+        samples_ns.push(t0.elapsed().as_nanos() as f64);
+    }
+    samples_ns.sort_by(f64::total_cmp);
+    percentile(&samples_ns, 50.0)
 }
 
 fn measure_bind_prevalidated_ns(ultra_bytes: &[u8]) -> f64 {
@@ -340,6 +468,14 @@ fn main() {
         assert!(
             bind_p50_ns < 50.0,
             "bind_prevalidated median {bind_p50_ns:.2} ns exceeded 50 ns budget"
+        );
+    }
+    let bibo_p50_ns = measure_afars_bibo_ns();
+    println!("audit_afars_bibo_f32 median latency: {bibo_p50_ns:.2} ns");
+    if cfg!(not(debug_assertions)) {
+        assert!(
+            bibo_p50_ns < 1_500.0,
+            "audit_afars_bibo_f32 median {bibo_p50_ns:.2} ns exceeded 1,500 ns budget"
         );
     }
 

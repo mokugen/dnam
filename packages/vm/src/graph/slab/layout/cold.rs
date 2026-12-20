@@ -14,11 +14,10 @@ use dnam_kernels::{
 use zerocopy::FromZeros;
 
 use crate::bin::{
-    PooledQuantizerRouteWire, TransportQuadWire, TransportReflectionBank16Wire,
-    UnifiedTemporalRouteWire,
+    AFARS_MAX_TARGETS, AFARS_Z_HEAD_DIM, AfarsTargetKind, PooledQuantizerRouteWire,
+    T_REFL_BANK_TAPS, TransportQuadWire, TransportReflectionBank16Wire, UnifiedTemporalRouteWire,
 };
-use crate::control::gra::{GRA_NUM_OP_T_MODS, GRA_NUM_STRIPS, GRA_Z_HEAD_DIM, GRA_Z_STAGE_DIM};
-use crate::control::{ControlBus, ControlBusBacking, STAGE_TARGET_SLOTS};
+use crate::control::{ControlBus, ControlBusBacking};
 use crate::graph::GraphBackend;
 use crate::graph::oversample::{
     CoreOversamplerLiveHotV5, CoreOversamplerLiveMono1Ch, CoreOversamplerMasterCold,
@@ -31,8 +30,8 @@ use crate::graph::t_reflections::{
 };
 use crate::graph::transport::ring::{PartitionedSchroederBank, TransportExtRing};
 use crate::graph::transport::{
-    QuadColdMeta, QuadColdRuntime, QuadEffectiveTargets, TRANSPORT_MAX_QUADS,
-    TransportQuadHotCompact,
+    QuadColdMeta, QuadColdRuntime, QuadCtrlRoute, QuadEffectiveTargets, TRANSPORT_MAX_QUADS,
+    TransportModSlots, TransportQuadHotCompact,
 };
 use crate::graph::zoh::ZohRateContext;
 use crate::math::{DefaultMathBackend, ScalarBackend};
@@ -101,6 +100,9 @@ pub struct SonaColdTail<'a, B: GraphBackend> {
     pub wire_refl_banks: [TransportReflectionBank16Wire; MAX_T_REFL_BANKS],
     pub base_phasor_freq_hz: [f32; 4],
     pub base_phasor_init_phase_q32: [u32; 4],
+    pub base_g_di_lr: [f32; 2],
+    pub base_refl_damp_fc_hz: [[f32; T_REFL_BANK_TAPS]; MAX_T_REFL_BANKS],
+    pub base_refl_damp_pole_fp16: [[u16; T_REFL_BANK_TAPS]; MAX_T_REFL_BANKS],
     pub base_op_p_gain: f32,
     pub base_op_t_gain: f32,
     pub tier_gain_trim: [f32; 4],
@@ -108,19 +110,17 @@ pub struct SonaColdTail<'a, B: GraphBackend> {
     pub max_present_tier: Tier,
     pub retained_tier: Tier,
     pub zoh: ZohRateContext,
-    pub latched_stage_params: [f32; STAGE_TARGET_SLOTS],
-    pub latched_z_stage: [f32; GRA_Z_STAGE_DIM],
-    pub latched_z_head: [f32; GRA_Z_HEAD_DIM],
-    pub latched_g_strip: [f32; GRA_NUM_STRIPS],
-    pub latched_op_t_q: [f32; GRA_NUM_OP_T_MODS],
-    pub latched_slot31_lr: [f32; 2],
+    pub latched_target_count: usize,
+    pub latched_target_kinds: [Option<AfarsTargetKind>; AFARS_MAX_TARGETS],
+    pub latched_target_deltas: [f32; AFARS_MAX_TARGETS],
+    pub latched_z_head: [f32; AFARS_Z_HEAD_DIM],
+    pub latched_quad_psi: [f32; TRANSPORT_MAX_QUADS],
+    pub latched_phasor_rate_oct: f32,
+    pub latched_quad_slots: [TransportModSlots; TRANSPORT_MAX_QUADS],
+    pub latched_quad_routes: [QuadCtrlRoute; TRANSPORT_MAX_QUADS],
     pub hoisted_initialized: bool,
-    pub hoisted_stage_bits: [u32; STAGE_TARGET_SLOTS],
-    pub hoisted_z_stage_bits: [u32; GRA_Z_STAGE_DIM],
-    pub hoisted_z_head_bits: [u32; GRA_Z_HEAD_DIM],
-    pub hoisted_g_strip_bits: [u32; GRA_NUM_STRIPS],
-    pub hoisted_op_t_q_bits: [u32; GRA_NUM_OP_T_MODS],
-    pub hoisted_slot31_bits: [u32; 2],
+    pub hoisted_target_bits: [u32; AFARS_MAX_TARGETS],
+    pub hoisted_z_head_bits: [u32; AFARS_Z_HEAD_DIM],
     pub ctrl_latch_pending: bool,
     pub op_n_pre_hoisted: OpNPreV4Hoisted,
     pub t1_plus_params: T1PlusParams,
@@ -193,6 +193,9 @@ impl<B: GraphBackend> SonaColdTail<'_, B> {
             wire_refl_banks: [TransportReflectionBank16Wire::new_zeroed(); MAX_T_REFL_BANKS],
             base_phasor_freq_hz: [0.0; 4],
             base_phasor_init_phase_q32: [0; 4],
+            base_g_di_lr: [0.0; 2],
+            base_refl_damp_fc_hz: [[0.0; T_REFL_BANK_TAPS]; MAX_T_REFL_BANKS],
+            base_refl_damp_pole_fp16: [[0; T_REFL_BANK_TAPS]; MAX_T_REFL_BANKS],
             base_op_p_gain: 0.0,
             base_op_t_gain: 0.0,
             tier_gain_trim: [1.0; 4],
@@ -200,19 +203,17 @@ impl<B: GraphBackend> SonaColdTail<'_, B> {
             max_present_tier: Tier::Lite,
             retained_tier: Tier::Lite,
             zoh: ZohRateContext::default(),
-            latched_stage_params: [0.0; STAGE_TARGET_SLOTS],
-            latched_z_stage: [0.0; GRA_Z_STAGE_DIM],
-            latched_z_head: [0.0; GRA_Z_HEAD_DIM],
-            latched_g_strip: [1.0; GRA_NUM_STRIPS],
-            latched_op_t_q: [0.0; GRA_NUM_OP_T_MODS],
-            latched_slot31_lr: [1.0; 2],
+            latched_target_count: 0,
+            latched_target_kinds: [None; AFARS_MAX_TARGETS],
+            latched_target_deltas: [0.0; AFARS_MAX_TARGETS],
+            latched_z_head: [0.0; AFARS_Z_HEAD_DIM],
+            latched_quad_psi: [0.0; TRANSPORT_MAX_QUADS],
+            latched_phasor_rate_oct: 0.0,
+            latched_quad_slots: [TransportModSlots::default(); TRANSPORT_MAX_QUADS],
+            latched_quad_routes: [QuadCtrlRoute::default(); TRANSPORT_MAX_QUADS],
             hoisted_initialized: false,
-            hoisted_stage_bits: [0; STAGE_TARGET_SLOTS],
-            hoisted_z_stage_bits: [0; GRA_Z_STAGE_DIM],
-            hoisted_z_head_bits: [0; GRA_Z_HEAD_DIM],
-            hoisted_g_strip_bits: [0; GRA_NUM_STRIPS],
-            hoisted_op_t_q_bits: [0; GRA_NUM_OP_T_MODS],
-            hoisted_slot31_bits: [0; 2],
+            hoisted_target_bits: [0; AFARS_MAX_TARGETS],
+            hoisted_z_head_bits: [0; AFARS_Z_HEAD_DIM],
             ctrl_latch_pending: false,
             op_n_pre_hoisted: OpNPreV4Hoisted::bypass(),
             t1_plus_params: T1PlusParams::new_96k_default(),
@@ -389,14 +390,7 @@ impl<'a, B: GraphBackend> SonaHotSlab<'a, B> {
             &self.ultra_delta.strips_ultra_params[2],
             &self.ultra_delta.strips_ultra_params[3],
         ];
-        compute_strip_modal_poles_q8(
-            &cold.strip_meta,
-            &hots,
-            cold.active_strips,
-            &cold.latched_stage_params,
-            &cold.latched_z_stage,
-            cold.zoh.f_s_core,
-        )
+        compute_strip_modal_poles_q8(&cold.strip_meta, &hots, cold.active_strips)
     }
 
     /// Recomputes and caches `DNPR` `modal_poles_q8[16]` and synchronizes pre-decoded cold strip

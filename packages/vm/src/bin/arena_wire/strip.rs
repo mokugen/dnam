@@ -13,7 +13,7 @@ use dnam_kernels::{
 use zerocopy::byteorder::little_endian::{F32, U16};
 use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout, Unaligned};
 
-use crate::control::gra::GRA_Z_HEAD_DIM;
+use super::afars::AFARS_Z_HEAD_DIM;
 use crate::math::f32_to_fp16;
 
 /// Valid low-4-bit rectifier sign mask (`bits 0..=3`); upper bits `4..=15` must be zero.
@@ -160,7 +160,7 @@ pub struct SonaV5AtomicStripWire {
     /// Cold `fp16` per-`(cell, lane)` `z_stage` bias modulation weights (`32 B`).
     pub z_stage_d_bias_fp16: [[U16; 4]; SONA_V5_CELLS_PER_STRIP],
     /// Single unified cold `fp16` head readout basis `[mode 0..8][ch 0..2][feat 0..28]` (`896 B`).
-    pub w_ro_head_fp16: [[[U16; SONA_V5_FEATURES_PER_STRIP]; 2]; GRA_Z_HEAD_DIM],
+    pub w_ro_head_fp16: [[[U16; SONA_V5_FEATURES_PER_STRIP]; 2]; AFARS_Z_HEAD_DIM],
     /// Explicit zero padding aligning `SonaV5AtomicStripWire` to `2,624 B` (`41 x 64 B`).
     pub _pad_64: [u8; 60],
 }

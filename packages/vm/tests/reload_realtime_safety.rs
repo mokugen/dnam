@@ -4,8 +4,10 @@
 
 #![forbid(unsafe_code)]
 
-use dnam_vm::bin::{ControlBusV5Wire, TRANSPORT_FLAG_EXT_F32};
-use dnam_vm::control::gra::{GraBaseWeights, GraTierProfile};
+use dnam_vm::bin::{
+    AFARS_FLAG_ACTIVE, AfarsTargetId, AfarsTargetKind, ControlBusAfarsV5Wire, StripLParam,
+    TRANSPORT_FLAG_EXT_F32,
+};
 use dnam_vm::math::{TANK_DC_BLOCKER_48K_F32, f32_to_fp16};
 use dnam_vm::{
     Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire, ControlBusBacking,
@@ -60,14 +62,35 @@ fn build_lite_inline_model() -> Vec<u8> {
     a0.strip_0.stages_l[0].c_u_fp16 = [U16::new(f32_to_fp16(0.8)); 4];
     a0.strip_0.w_ro_lr_f32[0][0] = F32::new(0.4);
     a0.strip_0.w_ro_lr_f32[1][0] = F32::new(0.3);
-    let mut gra = GraBaseWeights::zeros(GraTierProfile::Lite);
-    gra.active = true;
-    gra.xi_dim = 1;
-    gra.w_in[0][0] = 0.5;
-    gra.w_num[1][0] = 1.0;
-    gra.v_proto[1][0] = 0.15;
-    gra.enforce_anchor_invariant();
-    a0.control_bus = ControlBusV5Wire::from_gra_weights(&gra, [0.0; 4], [0.0; 4]).unwrap();
+    let mut afars = ControlBusAfarsV5Wire::active_empty();
+    afars.hdr.flags = AFARS_FLAG_ACTIVE;
+    afars.hdr.num_targets = 1;
+    afars.hdr.tier_target_end = [1; 4];
+    afars.hdr.num_curves_1d = 1;
+    afars.hdr.num_terms_1d = 1;
+    afars.target_ids[0] = U16::new(
+        AfarsTargetId::encode(AfarsTargetKind::StripL {
+            strip: 0,
+            stage: 0,
+            lane: 0,
+            param: StripLParam::Log2Fc,
+        })
+        .unwrap()
+        .0,
+    );
+    afars.curves_1d[0] = ControlBusAfarsV5Wire::build_curve_1d_header(
+        0,
+        &[-1.0, -0.5, 1.0],
+        1,
+        &[1.0, 1.0],
+        None,
+        0,
+        1,
+    )
+    .unwrap();
+    afars.terms_1d[0].target_slot = 0;
+    afars.terms_1d[0].y_knots_fp16 = [-0.15, 0.0, 0.15, 0.0, 0.0].map(|v| U16::new(f32_to_fp16(v)));
+    a0.control_bus = afars;
     a0.transport_lite.delay_samples = [24.0, 32.0, 40.0, 48.0].map(F32::new);
     a0.transport_lite.g_loop = F32::new(0.35);
     let controls = [ControlClampDescriptor::range(0.0, 1.0, 0.25, 1, [0.0; 3]).to_wire()];
@@ -101,7 +124,7 @@ fn build_ultra_ext_model(want_f32: bool, num_controls: usize, with_tsyn: bool) -
     a0.strip_0.stages_l[0].c_u_fp16 = [U16::new(f32_to_fp16(0.4)); 4];
     a0.strip_0.stages_s[0].drive_fp16 = [U16::new(f32_to_fp16(1.2)); 4];
     a0.strip_0.w_ro_lr_f32[0][0] = F32::new(-0.25);
-    a0.control_bus.lfo_skew_fp16 = [
+    a0.control_bus.hdr.lfo_skew_fp16 = [
         U16::new(f32_to_fp16(0.5)),
         U16::new(0),
         U16::new(0),

@@ -11,11 +11,11 @@ use dnam_kernels::{
     TANK_MAX_G_LIN_F32,
 };
 use dnam_vm::bin::{
-    ControlBusV5Wire, DNBN_FLAG_SINGLE_INPUT, DNBN_FLAG_STEREO_OUT, DnamBinView,
-    SONA_META_GRA_CONTROL_BUS, SONA_META_OS2X, SONA_META_TRANSPORT_TAP_GAINS,
+    AFARS_FLAG_ACTIVE, AfarsTargetId, AfarsTargetKind, ControlBusAfarsV5Wire,
+    DNBN_FLAG_SINGLE_INPUT, DNBN_FLAG_STEREO_OUT, DnamBinView, SONA_META_AFARS_CONTROL_BUS,
+    SONA_META_OS2X, SONA_META_TRANSPORT_TAP_GAINS, StripLParam,
 };
 use dnam_vm::control::bus::laws::eval_op_t_freeze_mix_eff;
-use dnam_vm::control::gra::{GraBaseWeights, GraTierProfile};
 use dnam_vm::math::exp2_signed_oct_f32;
 use dnam_vm::{
     DefaultMathBackend, DnamBinBuildInput, SONA_FULL_HOT_DELTA_BYTES, SONA_LITE_HOT_BYTES,
@@ -152,7 +152,7 @@ fn test_m10b_routing_modes_1x1_2x1_1x2_2x2_and_step_vs_block_0ulp_parity() {
 #[test]
 fn test_m10b_sensory_quad_vca_slot30_and_control_bus_envelope_loop() {
     let mut a0_pass = DnamBinBuildInput::default_arena0_lite();
-    let meta = SONA_META_GRA_CONTROL_BUS;
+    let meta = SONA_META_AFARS_CONTROL_BUS;
     a0_pass.meta_and_pooled_pq.sona_meta_flags = U32::new(meta);
     a0_pass.meta_and_pooled_pq.cell_desc.cell_flags = U32::new(meta);
     a0_pass.strip_0 = dnam_vm::bin::SonaV5AtomicStripWire::identity();
@@ -182,13 +182,37 @@ fn test_m10b_sensory_quad_vca_slot30_and_control_bus_envelope_loop() {
     a0_vca.strip_0.stages_d[0].vca_c_knee_fp16 = fp16_arr([0.01; 4]);
     a0_vca.strip_0.stages_d[0].vca_slope_fp16 = fp16_arr([1.5; 4]);
     a0_vca.strip_0.stages_d[0].vca_l_scale_fp16 = fp16_arr([-4.0; 4]);
-    let mut gra = GraBaseWeights::zeros(GraTierProfile::Ultra);
-    gra.active = true;
-    gra.dyn_gate.w_env_base = [1.0; 4];
-    gra.dyn_gate.dyn_to_out[0][4] = -0.35;
-    gra.dyn_gate.dyn_to_out[dnam_vm::control::gra::GRA_OFF_G_STRIP][4] = -0.45;
-    gra.enforce_anchor_invariant();
-    a0_vca.control_bus = ControlBusV5Wire::from_gra_weights(&gra, [0.0; 4], [0.0; 4]).unwrap();
+    let mut afars = ControlBusAfarsV5Wire::active_empty();
+    afars.hdr.flags = AFARS_FLAG_ACTIVE;
+    afars.hdr.num_targets = 2;
+    afars.hdr.tier_target_end = [2; 4];
+    afars.hdr.num_dyn_terms = 2;
+    afars.hdr.dyn_gate_base_fp16[8] = fp16_val(1.0);
+    afars.hdr.dyn_gate_base_fp16[9] = fp16_val(1.0);
+    afars.hdr.dyn_gate_base_fp16[10] = fp16_val(1.0);
+    afars.hdr.dyn_gate_base_fp16[11] = fp16_val(1.0);
+    afars.target_ids[0] = U16::new(
+        AfarsTargetId::encode(AfarsTargetKind::StripL {
+            strip: 0,
+            stage: 0,
+            lane: 0,
+            param: StripLParam::Log2Fc,
+        })
+        .unwrap()
+        .0,
+    );
+    afars.target_ids[1] = U16::new(
+        AfarsTargetId::encode(AfarsTargetKind::StripLog2Gain { strip: 0 })
+            .unwrap()
+            .0,
+    );
+    afars.dyn_terms[0].target_slot = 0;
+    afars.dyn_terms[0].dyn_ch = 8;
+    afars.dyn_terms[0].weight_fp16 = fp16_val(-0.35);
+    afars.dyn_terms[1].target_slot = 1;
+    afars.dyn_terms[1].dyn_ch = 8;
+    afars.dyn_terms[1].weight_fp16 = fp16_val(-0.45);
+    a0_vca.control_bus = afars;
 
     let bin_pass = encode_lite_fixture(&a0_pass, DNBN_FLAG_STEREO_OUT, &[]);
     let bin_vca = encode_lite_fixture(&a0_vca, DNBN_FLAG_STEREO_OUT, &[]);

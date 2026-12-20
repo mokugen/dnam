@@ -3,11 +3,11 @@
 #![forbid(unsafe_code)]
 
 use dnam_vm::bin::{
-    ControlBusV5Wire, DNBN_FLAG_STEREO_OUT, PIPE_CANONICAL_V5_SONA, SONA_META_GRA_CONTROL_BUS,
+    AFARS_FLAG_ACTIVE, AFARS_FLAG_QUAD_LFO, AfarsTargetId, AfarsTargetKind, ControlBusAfarsV5Wire,
+    DNBN_FLAG_STEREO_OUT, OpTQuadParam, PIPE_CANONICAL_V5_SONA, SONA_META_AFARS_CONTROL_BUS,
     SONA_META_OS2X, SONA_META_TRANSPORT_LFO, SONA_META_TRANSPORT_TAP_GAINS, SonaV5AtomicStripWire,
-    TRANSPORT_FLAG_EXT_F32, TransportReflectionBank16Wire,
+    StripLParam, TRANSPORT_FLAG_EXT_F32, TransportReflectionBank16Wire,
 };
-use dnam_vm::control::gra::{GraBaseWeights, GraTierProfile};
 use dnam_vm::math::{TANK_DC_BLOCKER_48K_F32, f32_to_fp16};
 use dnam_vm::{
     Arena0LiteWire, Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire,
@@ -18,17 +18,45 @@ use dnam_vm::{
 use zerocopy::FromZeros;
 use zerocopy::byteorder::little_endian::{F32, U16, U32};
 
-pub(crate) fn encode_gra_v5_slots(slot_weights: &[(usize, f32)]) -> ControlBusV5Wire {
-    let mut gra = GraBaseWeights::zeros(GraTierProfile::Ultra);
-    gra.active = true;
-    gra.xi_dim = 1;
-    gra.w_in[0][0] = 1.0;
-    gra.w_num[1][0] = 1.0;
-    for &(slot, w) in slot_weights {
-        gra.v_proto[1][slot] = w;
+pub(crate) fn encode_afars_v5_targets(targets: &[(AfarsTargetKind, f32)]) -> ControlBusAfarsV5Wire {
+    let mut afars = ControlBusAfarsV5Wire::active_empty();
+    afars.hdr.flags = AFARS_FLAG_ACTIVE;
+    let n = targets.len().min(dnam_vm::AFARS_MAX_TARGETS);
+    afars.hdr.num_targets = n as u8;
+    afars.hdr.num_curves_1d = 1;
+    afars.hdr.num_terms_1d = n as u8;
+
+    let mut sorted: Vec<(u8, u16, f32)> = targets
+        .iter()
+        .take(n)
+        .map(|&(k, w)| {
+            let id = AfarsTargetId::encode(k).expect("valid AFARS target kind");
+            (id.owner_tier(), id.0, w)
+        })
+        .collect();
+    sorted.sort_by_key(|&(t, id, _)| (t, id));
+
+    let mut counts = [0_u8; 4];
+    for (slot, &(t, raw_id, w)) in sorted.iter().enumerate() {
+        afars.target_ids[slot] = U16::new(raw_id);
+        for ti in usize::from(t)..4 {
+            counts[ti] = counts[ti].saturating_add(1);
+        }
+        afars.terms_1d[slot].target_slot = slot as u8;
+        afars.terms_1d[slot].y_knots_fp16 = [-w, 0.0, w, 0.0, 0.0].map(fp16_val);
     }
-    gra.enforce_anchor_invariant();
-    ControlBusV5Wire::from_gra_weights(&gra, [0.0; 4], [0.0; 4]).unwrap()
+    afars.hdr.tier_target_end = counts;
+    afars.curves_1d[0] = ControlBusAfarsV5Wire::build_curve_1d_header(
+        0,
+        &[-1.0, 0.0, 1.0],
+        1,
+        &[1.0, 1.0],
+        None,
+        0,
+        n as u8,
+    )
+    .unwrap();
+    afars
 }
 
 pub(crate) fn le_f32<const N: usize>(vals: [f32; N]) -> [F32; N] {
@@ -197,7 +225,7 @@ pub(crate) fn make_transport_quad(q: usize) -> TransportQuadWire {
 
 pub(crate) fn configure_default_meta(a0: &mut Arena0LiteWire, tier_flags: u16) {
     let meta_flags = SONA_META_OS2X
-        | SONA_META_GRA_CONTROL_BUS
+        | SONA_META_AFARS_CONTROL_BUS
         | SONA_META_TRANSPORT_TAP_GAINS
         | SONA_META_TRANSPORT_LFO;
     a0.meta_and_pooled_pq.pipeline_flags = U32::new(PIPE_CANONICAL_V5_SONA);
@@ -275,29 +303,109 @@ pub(crate) fn build_full_pipeline_ultra_fixture() -> Vec<u8> {
         declared_max: F32::new(2_000.0),
     }];
 
-    // Unified Arena 0 GRA (xi_dim = 7: c0 -> 0..3, c1 -> 3, c2 -> 4, c3 -> 5..7).
-    let mut gra = GraBaseWeights::zeros(GraTierProfile::Ultra);
-    gra.active = true;
-    gra.xi_dim = 7;
-    gra.has_rat_direct = true;
-    gra.w_in[0][0] = 1.0; // c0 linear
-    gra.w_in[1][3] = 1.0; // c1 linear
-    gra.w_in[2][4] = 1.0; // c2 linear
-    gra.w_num[1][0] = 1.0;
-    gra.w_num[2][1] = 1.0;
-    gra.w_num[3][2] = 1.0;
-    gra.w_rat_direct[0][1] = 0.16;
-    gra.w_rat_direct[1][2] = 0.12;
-    gra.w_rat_direct[10][1] = 0.10;
-    gra.w_rat_direct[13][2] = 0.25;
-    gra.w_rat_direct[14][1] = 0.15;
-    gra.w_rat_direct[14][3] = 0.30;
-    gra.dyn_gate.w_lfo_base = [1.0, 0.0, 0.0, 0.0];
-    gra.dyn_gate.dyn_to_out[15][0] = 0.05;
-    gra.enforce_anchor_invariant();
-    a0.control_bus =
-        ControlBusV5Wire::from_gra_weights(&gra, [1.9, 4.3, 0.0, 0.0], [0.25, -0.25, 0.0, 0.0])
-            .unwrap();
+    // Unified Arena 0 AFARS (controls c0, c1, c2 + dynamic LFO 0 cos -> Quad 0 wet_scale):
+    // Slot 0: Strip 0 L_0 lane 0 Log2Fc (driven by c0)
+    // Slot 1: Strip 0 L_0 lane 0 K (driven by c1)
+    // Slot 2: Op-T Quad 0 GLoop (driven by c1, 4-frame micro-ramped)
+    // Slot 3: Op-T Quad 0 FbPsi (driven by c0 + c2, 3 kHz slew)
+    // Slot 4: Op-T Quad 0 WetScale (driven by LFO 0 cos)
+    // Slot 5: GlobalHighwayIntertier (driven by c0)
+    let mut afars = ControlBusAfarsV5Wire::active_empty();
+    afars.hdr.flags = AFARS_FLAG_ACTIVE | AFARS_FLAG_QUAD_LFO;
+    afars.hdr.lfo_active_mask = 0b0011;
+    afars.hdr.lfo_base_hz = le_f32([1.9, 4.3, 0.0, 0.0]);
+    afars.hdr.lfo_skew_fp16 = fp16_arr([0.25, -0.25, 0.0, 0.0]);
+    afars.hdr.dyn_gate_base_fp16[0] = fp16_val(1.0);
+    afars.hdr.switch_ctrl_mask = U16::new(1 << 3);
+    let kinds = [
+        AfarsTargetKind::StripL {
+            strip: 0,
+            stage: 0,
+            lane: 0,
+            param: StripLParam::Log2Fc,
+        },
+        AfarsTargetKind::StripL {
+            strip: 0,
+            stage: 0,
+            lane: 0,
+            param: StripLParam::K,
+        },
+        AfarsTargetKind::OpTQuad {
+            quad: 0,
+            param: OpTQuadParam::GLoop,
+        },
+        AfarsTargetKind::OpTQuad {
+            quad: 0,
+            param: OpTQuadParam::FbPsi,
+        },
+        AfarsTargetKind::OpTQuad {
+            quad: 0,
+            param: OpTQuadParam::WetScale,
+        },
+        AfarsTargetKind::GlobalHighwayIntertier,
+    ];
+    afars.hdr.num_targets = kinds.len() as u8;
+    afars.hdr.tier_target_end = [kinds.len() as u8; 4];
+    for (i, &k) in kinds.iter().enumerate() {
+        afars.target_ids[i] = U16::new(AfarsTargetId::encode(k).unwrap().0);
+    }
+    afars.hdr.num_curves_1d = 3;
+    afars.hdr.num_terms_1d = 6;
+    // Curve 0 (c0, anchor at u_default): drives slots 0 (Log2Fc), 3 (FbPsi), 5 (GlobalHighwayIntertier).
+    let c0_u0 = (c0.scale_norm * c0.default_val + c0.offset_norm).clamp(-1.0, 1.0);
+    afars.curves_1d[0] = ControlBusAfarsV5Wire::build_curve_1d_header(
+        0,
+        &[-1.0, c0_u0, 1.0],
+        1,
+        &[1.0, 1.0],
+        None,
+        0,
+        3,
+    )
+    .unwrap();
+    afars.terms_1d[0].target_slot = 0;
+    afars.terms_1d[0].y_knots_fp16 = fp16_arr([-0.16, 0.0, 0.16, 0.0, 0.0]);
+    afars.terms_1d[1].target_slot = 3;
+    afars.terms_1d[1].y_knots_fp16 = fp16_arr([-0.15, 0.0, 0.15, 0.0, 0.0]);
+    afars.terms_1d[2].target_slot = 5;
+    afars.terms_1d[2].y_knots_fp16 = fp16_arr([-0.10, 0.0, 0.10, 0.0, 0.0]);
+    // Curve 1 (c1, default=1.0 -> u_anchor=+1.0!): drives slots 1 (K) and 2 (GLoop).
+    afars.curves_1d[1] = ControlBusAfarsV5Wire::build_curve_1d_header(
+        1,
+        &[-1.0, 0.0, 1.0],
+        2,
+        &[1.0, 1.0],
+        None,
+        3,
+        2,
+    )
+    .unwrap();
+    afars.terms_1d[3].curve_idx = 1;
+    afars.terms_1d[3].target_slot = 1;
+    afars.terms_1d[3].y_knots_fp16 = fp16_arr([-0.12, -0.06, 0.0, 0.0, 0.0]);
+    afars.terms_1d[4].curve_idx = 1;
+    afars.terms_1d[4].target_slot = 2;
+    afars.terms_1d[4].y_knots_fp16 = fp16_arr([-0.25, -0.12, 0.0, 0.0, 0.0]);
+    // Curve 2 (c2, default=0.0 -> u_anchor=-1.0!): drives slot 3 (FbPsi).
+    afars.curves_1d[2] = ControlBusAfarsV5Wire::build_curve_1d_header(
+        2,
+        &[-1.0, 0.0, 1.0],
+        0,
+        &[1.0, 1.0],
+        None,
+        5,
+        1,
+    )
+    .unwrap();
+    afars.terms_1d[5].curve_idx = 2;
+    afars.terms_1d[5].target_slot = 3;
+    afars.terms_1d[5].y_knots_fp16 = fp16_arr([0.0, 0.15, 0.30, 0.0, 0.0]);
+
+    afars.hdr.num_dyn_terms = 1;
+    afars.dyn_terms[0].target_slot = 4;
+    afars.dyn_terms[0].dyn_ch = 0;
+    afars.dyn_terms[0].weight_fp16 = fp16_val(0.05);
+    a0.control_bus = afars;
 
     encode_dnam_bin(&DnamBinBuildInput {
         reference_sample_rate_hz: 48_000,

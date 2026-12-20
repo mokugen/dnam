@@ -7,7 +7,6 @@
 pub mod afars;
 pub mod arenas;
 pub mod blocks;
-pub mod control_bus;
 pub mod strip;
 pub mod v5_blocks;
 
@@ -18,13 +17,14 @@ pub use afars::{
     AFARS_MAX_SW_ROWS, AFARS_MAX_TARGETS, AFARS_MAX_TERMS_1D, AFARS_OFF_CLIQUE_TERMS,
     AFARS_OFF_CLIQUE_Z_HEAD, AFARS_OFF_CLIQUES, AFARS_OFF_CURVE1D_Z_HEAD, AFARS_OFF_CURVES_1D,
     AFARS_OFF_DYN_TERMS, AFARS_OFF_DYN_Z_HEAD, AFARS_OFF_SW_ROWS, AFARS_OFF_SW_Z_HEAD,
-    AFARS_OFF_TARGET_IDS, AFARS_OFF_TERMS_1D, AFARS_SWITCH_RAMP_DEFAULT_FRAMES,
-    AFARS_SWITCH_RAMP_MAX_FRAMES, AFARS_SWITCH_RAMP_MIN_FRAMES, AFARS_TARGET_NONE_RAW,
-    AFARS_Z_HEAD_DIM, AfarsCliqueHeaderWire, AfarsCliqueTermWire, AfarsDynTermWire,
-    AfarsHeader128BWire, AfarsSpline1DHeaderWire, AfarsSpline1DTermWire, AfarsSwitchRowWire,
-    AfarsTargetId, AfarsTargetKind, CONTROL_BUS_AFARS_MAGIC, CONTROL_BUS_AFARS_WIRE_BYTES,
-    ControlBusAfarsV5Wire, OpTQuadParam, PooledQParam, ReflTapParam, StripDParam, StripLParam,
-    StripSParam, fp16_bits_is_finite, fp16_bits_is_zero, strip_owner_tier,
+    AFARS_OFF_TARGET_IDS, AFARS_OFF_TERMS_1D, AFARS_RAMP_ALIGNED_LEN,
+    AFARS_SWITCH_RAMP_DEFAULT_FRAMES, AFARS_SWITCH_RAMP_MAX_FRAMES, AFARS_SWITCH_RAMP_MIN_FRAMES,
+    AFARS_TARGET_NONE_RAW, AFARS_Z_HEAD_DIM, AfarsCliqueHeaderWire, AfarsCliqueTermWire,
+    AfarsDynTermWire, AfarsHeader128BWire, AfarsSpline1DHeaderWire, AfarsSpline1DTermWire,
+    AfarsSwitchRowWire, AfarsTargetId, AfarsTargetKind, CONTROL_BUS_AFARS_MAGIC,
+    CONTROL_BUS_AFARS_WIRE_BYTES, ControlBusAfarsV5Wire, OpTQuadParam, PooledQParam, ReflTapParam,
+    StripDParam, StripLParam, StripSParam, fp16_bits_is_finite, fp16_bits_is_zero,
+    quantize_log_inertia_v5_q8, strip_owner_tier,
 };
 pub use arenas::{
     ARENA0_LITE_BYTES, ARENA1_FULL_CUMULATIVE_BYTES, ARENA1_FULL_DELTA_BYTES,
@@ -34,12 +34,6 @@ pub use arenas::{
     STRIPS_PER_TIER_DELTA, T_REFL_BASES, TRANSPORT_DELAY_BASES,
 };
 pub use blocks::{SonaCellDescWire, TransportQuadWire};
-pub use control_bus::{
-    CONTROL_BUS_V5_MAGIC, CONTROL_BUS_V5_WIRE_BYTES, CTRL_BUS_V5_ALL_FLAGS,
-    CTRL_BUS_V5_FLAG_ACTIVE, CTRL_BUS_V5_FLAG_LOG_INERTIA, CTRL_BUS_V5_FLAG_QUAD_LFO,
-    CTRL_BUS_V5_FLAG_RAT_DIRECT, ControlBusV5Wire, DecodedControlBusV5Meta, GRA_V5_DYN_CHANNELS,
-    GRA_V5_NON_ANCHOR_PROTOS, quantize_log_inertia_v5_q8,
-};
 pub use strip::{
     SONA_V5_STRIP_WIRE_BYTES, STRIP_D_STAGE_BYTES, STRIP_HIGHWAY_INGRESS_BYTES,
     STRIP_L_STAGE_BYTES, STRIP_M_STAGE_BYTES, STRIP_POST_S3_B_MODAL_BYTES,
@@ -58,8 +52,10 @@ pub use v5_blocks::{
 pub const SONA_META_OS2X: u32 = 1 << 4;
 /// `sona_meta_flags` bit 16: pooled `T` transport tap gains active.
 pub const SONA_META_TRANSPORT_TAP_GAINS: u32 = 1 << 16;
-/// `sona_meta_flags` bit 18: unified Arena 0 `ControlBus` `GRA` active.
-pub const SONA_META_GRA_CONTROL_BUS: u32 = 1 << 18;
+/// `sona_meta_flags` bit 18: unified Arena 0 `ControlBus` `AFARS` active.
+pub const SONA_META_AFARS_CONTROL_BUS: u32 = 1 << 18;
+/// Compatibility alias for [`SONA_META_AFARS_CONTROL_BUS`].
+pub const SONA_META_GRA_CONTROL_BUS: u32 = SONA_META_AFARS_CONTROL_BUS;
 /// `sona_meta_flags` bit 20: pooled `T` LFO & modulation active.
 pub const SONA_META_TRANSPORT_LFO: u32 = 1 << 20;
 /// Supported `sona_meta_flags` mask in `SONA v5.0`.
@@ -88,7 +84,7 @@ mod tests {
         assert_eq!(size_of::<TransportReflectionTapWire>(), 16);
         assert_eq!(size_of::<TransportReflectionBank16Wire>(), 256);
         assert_eq!(size_of::<TransportQuadWire>(), 192);
-        assert_eq!(size_of::<ControlBusV5Wire>(), 11_968);
+        assert_eq!(size_of::<ControlBusAfarsV5Wire>(), 11_968);
         assert_eq!(ARENA0_LITE_BYTES, 15_552);
         assert_eq!(ARENA1_FULL_CUMULATIVE_BYTES, 18_624);
         assert_eq!(ARENA2_PRO_CUMULATIVE_BYTES, 24_320);

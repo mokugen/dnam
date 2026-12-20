@@ -1,4 +1,4 @@
-//! Cold-path `.dnam-bin` v5.0 loader constructors for unified Arena 0 [`super::ControlBus`]
+//! Cold-path `.dnam-bin` v5.0 loader constructors for unified Arena 0 `AFARS` [`super::ControlBus`]
 //! (`#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`, `ADR-0030`, zero overflow streams).
 
 #![forbid(unsafe_code)]
@@ -9,26 +9,39 @@ use core::marker::PhantomData;
 
 use zerocopy::FromZeros;
 
-use super::dispatch::{
-    ANTI_ZIPPER_SNAP_EPS, DEFAULT_ANTI_ZIPPER_POLE, STAGE_TARGET_SLOTS, micro_ramp_alpha_chunk,
+use super::dispatch::{ANTI_ZIPPER_SNAP_EPS, DEFAULT_ANTI_ZIPPER_POLE, micro_ramp_alpha_chunk};
+use super::state::{AfarsRampBank, ControlBus, ControlBusBacking, HostTempoPhaseLock};
+use crate::bin::{
+    AFARS_MAX_TARGETS, AFARS_Z_HEAD_DIM, ControlBusAfarsV5Wire, DnamBinView, TempoSyncEntryWire,
 };
-use super::state::{ControlBus, ControlBusBacking, GraRampBank, HostTempoPhaseLock};
-use crate::bin::{DecodedControlBusV5Meta, DnamBinView, TempoSyncEntryWire};
-use crate::control::gra::{GraBaseWeights, GraStaticCache, GraTierProfile};
+use crate::control::afars::{AfarsStaticCache, AfarsTargetLookup};
 use crate::control::{ControlClampDescriptor, ControlTsynBacking};
-use crate::math::{MathBackend, Q0_192Phase, round_f64};
+use crate::math::{MathBackend, Q0_192Phase, clamp_finite_f32, fp16_to_f32, round_f64};
 use crate::types::{Tier, VmError};
 
 pub(crate) struct DecodedControlWire {
-    pub meta: DecodedControlBusV5Meta,
+    pub lfo_base_hz: [f32; 4],
+    pub lfo_skew_base: [f32; 4],
     pub anti_zipper_scale: f32,
     pub ref_sample_rate_hz: f32,
 }
 
 pub(crate) fn decode_control_wire_params(
     view: &DnamBinView<'_>,
-    meta: DecodedControlBusV5Meta,
-) -> DecodedControlWire {
+    afars: &ControlBusAfarsV5Wire,
+) -> Result<DecodedControlWire, VmError> {
+    afars.validate()?;
+    let mut lfo_base_hz = [0.0_f32; 4];
+    let mut lfo_skew_base = [0.0_f32; 4];
+    for j in 0..4 {
+        lfo_base_hz[j] = clamp_finite_f32(afars.hdr.lfo_base_hz[j].get(), 0.0, 16.0, 0.0);
+        lfo_skew_base[j] = clamp_finite_f32(
+            fp16_to_f32(afars.hdr.lfo_skew_fp16[j].get()),
+            -1.0,
+            1.0,
+            0.0,
+        );
+    }
     let anti_zipper_scale = {
         let s = view.arena0.meta_and_pooled_pq.anti_zipper_ramp_scale.get();
         if !s.is_finite() || s <= ANTI_ZIPPER_SNAP_EPS {
@@ -38,11 +51,12 @@ pub(crate) fn decode_control_wire_params(
         }
     };
     let ref_sample_rate_hz = view.header.reference_sample_rate_hz.get() as f32;
-    DecodedControlWire {
-        meta,
+    Ok(DecodedControlWire {
+        lfo_base_hz,
+        lfo_skew_base,
         anti_zipper_scale,
         ref_sample_rate_hz,
-    }
+    })
 }
 
 pub(crate) fn populate_control_backing_from_view(
@@ -98,17 +112,17 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
         num_controls: usize,
         tsyn_count: usize,
     ) {
-        self.stage_targets = [0.0; STAGE_TARGET_SLOTS];
-        self.prev_stage_targets = [0.0; STAGE_TARGET_SLOTS];
-        self.current_stage_params = [0.0; STAGE_TARGET_SLOTS];
-        self.stage_ramp_deltas = [0.0; STAGE_TARGET_SLOTS];
+        self.target_deltas = [0.0; AFARS_MAX_TARGETS];
+        self.prev_target_deltas = [0.0; AFARS_MAX_TARGETS];
+        self.current_targets = [0.0; AFARS_MAX_TARGETS];
+        self.target_ramp_deltas = [0.0; AFARS_MAX_TARGETS];
         self.ramp_bank.reset();
-        self.z_stage_target = [0.0; 16];
-        self.z_head_target = [0.0; 8];
+        self.z_head_target = [0.0; AFARS_Z_HEAD_DIM];
         self.lfo_phases_q192 = [Q0_192Phase::ZERO; 4];
         self.lfo_phasors = [[1.0, 0.0]; 4];
-        self.lfo_base_hz = decoded.meta.lfo_base_hz;
-        self.lfo_skew = decoded.meta.lfo_skew;
+        self.lfo_base_hz = decoded.lfo_base_hz;
+        self.lfo_skew_base = decoded.lfo_skew_base;
+        self.lfo_skew = decoded.lfo_skew_base;
         self.lfo_active_mask = 0x03;
         self.lfo_rate_oct_mask = 0;
         self.w_lfo_fm_lt = [0.0; 6];
@@ -119,9 +133,10 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
         self.lfo_rate_delta_state = [0.0; 4];
         self.lfo_phase_q32 = [0; 4];
         self.lfo_inc_vm_q32 = [0; 4];
-        self.gra_lfo_rate_state = 0.0;
         self.env_states = [0.0; 4];
-        self.trust_radius_mh = decoded.meta.trust_radius_mh;
+        self.prev_switch_opts = [0; 16];
+        self.switch_ramp_frames = self.afars.effective_switch_ramp_frames();
+        self.switch_toggled_pending = false;
         self.anti_zipper_scale = decoded.anti_zipper_scale;
         self.tier = tier;
         self.ref_sample_rate_hz = decoded.ref_sample_rate_hz;
@@ -129,12 +144,15 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
         self.tsyn_count = tsyn_count;
         self.ctrl_sub_counter = 0;
         self.is_dirty = true;
-        self.gra_cache.invalidate();
+        self.afars_cache.reset();
         self.tempo_lock = HostTempoPhaseLock::new(
             (round_f64(f64::from(host_sample_rate_hz)) as i64).clamp(1, 768_000) as u32,
         );
 
-        self.sync_active_gra_lfo_config();
+        self.ramp_bank
+            .set_active_target_count(self.active_target_count());
+        self.ramp_bank.unramped_psi_slots = self.afars_lookup.psi_slots;
+        self.sync_active_afars_lfo_config();
         self.configure_sample_rate(host_sample_rate_hz);
         self.reset();
     }
@@ -162,22 +180,22 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
         let overwrite_tsyn = matches!(backing.tsyn_entries, ControlTsynBacking::Mutable(_));
         populate_control_backing_from_view(view, num_controls, &mut backing, overwrite_tsyn)?;
 
-        let mut gra = GraBaseWeights::zeros(GraTierProfile::from_tier(tier));
-        let meta = view.arena0.control_bus.decode_into(&mut gra)?;
-        let decoded = decode_control_wire_params(view, meta);
+        let afars = view.arena0.control_bus;
+        let decoded = decode_control_wire_params(view, &afars)?;
+        let afars_lookup = AfarsTargetLookup::from_wire(&afars);
 
         let mut bus = Self {
-            stage_targets: [0.0; STAGE_TARGET_SLOTS],
-            prev_stage_targets: [0.0; STAGE_TARGET_SLOTS],
-            current_stage_params: [0.0; STAGE_TARGET_SLOTS],
-            stage_ramp_deltas: [0.0; STAGE_TARGET_SLOTS],
-            ramp_bank: GraRampBank::zeroed(),
-            z_stage_target: [0.0; 16],
-            z_head_target: [0.0; 8],
+            target_deltas: [0.0; AFARS_MAX_TARGETS],
+            prev_target_deltas: [0.0; AFARS_MAX_TARGETS],
+            current_targets: [0.0; AFARS_MAX_TARGETS],
+            target_ramp_deltas: [0.0; AFARS_MAX_TARGETS],
+            ramp_bank: AfarsRampBank::zeroed(),
+            z_head_target: [0.0; AFARS_Z_HEAD_DIM],
             lfo_phases_q192: [Q0_192Phase::ZERO; 4],
             lfo_phasors: [[1.0, 0.0]; 4],
-            lfo_skew: decoded.meta.lfo_skew,
-            lfo_base_hz: decoded.meta.lfo_base_hz,
+            lfo_skew_base: decoded.lfo_skew_base,
+            lfo_skew: decoded.lfo_skew_base,
+            lfo_base_hz: decoded.lfo_base_hz,
             lfo_active_mask: 0x03,
             lfo_rate_oct_mask: 0,
             w_lfo_fm_lt: [0.0; 6],
@@ -190,9 +208,10 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
             lfo_inc_vm_q32: [0; 4],
             ctrl_dt_2pi_f64: core::f64::consts::TAU * (16.0 / 48_000.0),
             inv_fs_vm_q32: crate::math::Q32_SCALE_F64 / 48_000.0,
-            gra_lfo_rate_state: 0.0,
             env_states: [0.0; 4],
-            trust_radius_mh: decoded.meta.trust_radius_mh,
+            prev_switch_opts: [0; 16],
+            switch_ramp_frames: afars.effective_switch_ramp_frames(),
+            switch_toggled_pending: false,
             anti_zipper_scale: decoded.anti_zipper_scale,
             alpha_ramp: micro_ramp_alpha_chunk(16),
             tier,
@@ -204,8 +223,9 @@ impl<'a, B: MathBackend> ControlBus<'a, B> {
             tsyn_count: view.tsyn_entries.len(),
             has_internal_modulators: false,
             is_dirty: true,
-            gra,
-            gra_cache: GraStaticCache::new(),
+            afars,
+            afars_lookup,
+            afars_cache: AfarsStaticCache::new(),
             tempo_lock: HostTempoPhaseLock::new(48_000),
             backing,
             _backend: PhantomData,
@@ -263,15 +283,15 @@ mod tests {
     use zerocopy::byteorder::little_endian::U16;
 
     #[test]
-    fn test_from_dnam_bin_rejects_missing_tier_and_decodes_lfo_skew() {
+    fn test_from_dnam_bin_rejects_missing_tier_and_decodes_lfo_skew_and_switch_ramp() {
         let mut a0 = DnamBinBuildInput::default_arena0_lite();
-        a0.control_bus.lfo_skew_fp16 = [
+        a0.control_bus.hdr.lfo_skew_fp16 = [
             U16::new(f32_to_fp16(0.5)),
             U16::new(f32_to_fp16(-0.5)),
             U16::new(f32_to_fp16(0.25)),
             U16::new(f32_to_fp16(-0.25)),
         ];
-        a0.control_bus.trust_radius_fp16 = U16::new(f32_to_fp16(3.5));
+        a0.control_bus.hdr.switch_ramp_frames = 32;
         let input = DnamBinBuildInput {
             reference_sample_rate_hz: 48_000,
             header_flags: 0,
@@ -316,6 +336,6 @@ mod tests {
         assert_eq!(bus.ctrl_stride, 128);
         assert_eq!(bus.alpha_ramp, 0.03125);
         assert_eq!(bus.lfo_skew, [0.5, -0.5, 0.25, -0.25]);
-        assert_eq!(bus.trust_radius_mh, 3.5);
+        assert_eq!(bus.switch_ramp_frames, 32);
     }
 }

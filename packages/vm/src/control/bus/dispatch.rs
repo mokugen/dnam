@@ -1,20 +1,43 @@
-//! Control stride derivation (`K_ctrl(44.1k) = 16`, 4-frame aligned), micro-ramp chunk math,
-//! and un-ramped Kautz/Psi slot classification (`#![no_std]`, `#![forbid(unsafe_code)]`,
-//! deterministic `GRA`, zero `CEXT`).
+//! Control stride derivation (`K_ctrl(44.1k) = 16`, 4-frame aligned), compile-time reciprocal
+//! chunk ramp LUT (`0 FDIV`), and `16..=64`-frame switch toggle micro-ramp helpers
+//! (`#![no_std]`, `#![forbid(unsafe_code)]`, `ADR-0030`).
 
 #![forbid(unsafe_code)]
 
 use crate::math::{rcp_nr6_f64, round_f64};
 
-/// Number of base `stage_targets` slots (`slot 31` carries `L` stereo AM delta).
+/// Legacy base stage target count constant retained for compatibility helpers (`32`).
 pub const STAGE_TARGET_SLOTS: usize = 32;
 /// Default `48 kHz` anti-zipper reference pole (`1.0 / 16.0`).
 pub const DEFAULT_ANTI_ZIPPER_POLE: f32 = 0.0625;
 /// Threshold below which wire `anti_zipper_ramp_scale` falls back to [`DEFAULT_ANTI_ZIPPER_POLE`].
 pub const ANTI_ZIPPER_SNAP_EPS: f32 = 1.0e-7;
 
-/// Number of `4`-frame microchunks per `44.1 / 48 kHz` control window (`16 / 4 = 4`).
+/// Number of host frames per micro-ramp step (`4` frames; `16 / 4 = 4` chunks at `44.1/48 kHz`).
 pub const MICRO_RAMP_FRAMES: u32 = 4;
+
+/// Maximum supported micro-ramp chunk count (`64` chunks = `256` frames).
+pub const MAX_MICRO_RAMP_CHUNKS: usize = 64;
+
+const fn build_inv_ramp_chunks_lut() -> [f32; MAX_MICRO_RAMP_CHUNKS + 1] {
+    let mut lut = [1.0_f32; MAX_MICRO_RAMP_CHUNKS + 1];
+    let mut k = 1_usize;
+    while k <= MAX_MICRO_RAMP_CHUNKS {
+        lut[k] = (1.0_f64 / (k as f64)) as f32;
+        k += 1;
+    }
+    lut
+}
+
+/// Compile-time reciprocal LUT `1.0 / chunks` for `chunks in 1..=64` (`0` runtime `FDIV`).
+pub const INV_RAMP_CHUNKS_F32: [f32; MAX_MICRO_RAMP_CHUNKS + 1] = build_inv_ramp_chunks_lut();
+
+const _: () = assert!(INV_RAMP_CHUNKS_F32[1] == 1.0);
+const _: () = assert!(INV_RAMP_CHUNKS_F32[4] == 0.25);
+const _: () = assert!(INV_RAMP_CHUNKS_F32[8] == 0.125);
+const _: () = assert!(INV_RAMP_CHUNKS_F32[16] == 0.0625);
+const _: () = assert!(INV_RAMP_CHUNKS_F32[32] == 0.03125);
+const _: () = assert!(INV_RAMP_CHUNKS_F32[64] == 0.015625);
 
 /// Computes $K_{\text{ctrl}}(f_{s,\text{vm}}) = 4 \cdot \max(2, \mathrm{round}(f_{s,\text{vm}} / 12\,000.0))$
 /// (`44.1k => 16`, `48k => 16`, `88.2k => 28`, `96k => 32`, `176.4k => 60`, `192k => 64`,
@@ -50,8 +73,7 @@ pub fn control_tick_ratio(sample_rate_hz: f32, ref_sample_rate_hz: f32) -> f64 {
     (k_host * fs_ref) * rcp_nr6_f64(fs * k_ref)
 }
 
-/// Returns `true` iff `slot` is an un-ramped Givens angle slew target (`slot == 14`, slewed
-/// independently at `<= 0.25 rad/tick` at control boundaries; `slots 10..=11` micro-ramp Strip-Highway gains).
+/// Returns `true` iff `slot` is the legacy Givens angle slew slot (`14`).
 #[inline(always)]
 #[must_use]
 pub const fn is_unramped_psi_slot(slot: usize) -> bool {
@@ -65,6 +87,20 @@ pub const fn is_unramped_kautz_or_psi_slot(slot: usize) -> bool {
     is_unramped_psi_slot(slot)
 }
 
+/// Returns `1.0 / chunks` for `chunks in 1..=64` via compile-time LUT (`0 FDIV`).
+#[inline(always)]
+#[must_use]
+pub const fn micro_ramp_alpha_for_chunks(chunks: u8) -> f32 {
+    let idx = if chunks == 0 {
+        1
+    } else if (chunks as usize) > MAX_MICRO_RAMP_CHUNKS {
+        MAX_MICRO_RAMP_CHUNKS
+    } else {
+        chunks as usize
+    };
+    INV_RAMP_CHUNKS_F32[idx]
+}
+
 /// Computes 4-frame aligned micro-ramp chunk step $\alpha_{\text{chunk}} = \mathrm{clamp}(4.0 / K_{\text{ctrl}}, 0.0, 1.0)$
 /// (`0.25` at `44.1 / 48 kHz`, `0 FDIV`).
 #[inline]
@@ -73,6 +109,10 @@ pub fn micro_ramp_alpha_chunk(ctrl_stride: u32) -> f32 {
     if ctrl_stride <= MICRO_RAMP_FRAMES {
         return 1.0;
     }
+    let chunks = (ctrl_stride >> 2).min(MAX_MICRO_RAMP_CHUNKS as u32) as u8;
+    if (ctrl_stride & 3) == 0 && chunks > 0 {
+        return INV_RAMP_CHUNKS_F32[usize::from(chunks)];
+    }
     let alpha = (f64::from(MICRO_RAMP_FRAMES) * rcp_nr6_f64(f64::from(ctrl_stride))) as f32;
     alpha.clamp(0.0, 1.0)
 }
@@ -80,17 +120,16 @@ pub fn micro_ramp_alpha_chunk(ctrl_stride: u32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control::bus::state::{
-        GraRampBank, RAMP_OFF_G_STRIP, RAMP_OFF_OP_T_Q, RAMP_OFF_SLOT31_R, RAMP_OFF_Z_HEAD,
-        RAMP_OFF_Z_STAGE,
-    };
+    use crate::control::afars::AFARS_SLOT_ABSENT;
+    use crate::control::bus::state::{AFARS_RAMP_OFF_Z_HEAD, AfarsRampBank};
     use crate::math::ScalarBackend;
 
     /// verify[dsp.ctrl.dispatch.matrix]
     /// verify[dsp.ctrl.dispatch.micro-ramp]
+    /// verify[dsp.ctrl.dispatch.sparse-and-active-ramps]
     /// verify[dsp.zoh.ctrl-stride]
     #[test]
-    fn test_control_stride_4_frame_aligned_and_81_target_micro_ramp() {
+    fn test_control_stride_4_frame_aligned_and_afars_136_lane_micro_ramp() {
         assert_eq!(control_stride_for_rate(44_100.0), 16);
         assert_eq!(control_stride_for_rate(48_000.0), 16);
         assert_eq!(control_stride_for_rate(88_200.0), 28);
@@ -102,51 +141,34 @@ mod tests {
         assert_eq!(micro_ramp_alpha_chunk(16), 0.25);
         assert_eq!(micro_ramp_alpha_chunk(64), 0.0625);
         assert_eq!(micro_ramp_alpha_chunk(128), 0.03125);
+        assert_eq!(micro_ramp_alpha_for_chunks(4), 0.25);
+        assert_eq!(micro_ramp_alpha_for_chunks(8), 0.125);
+        assert_eq!(micro_ramp_alpha_for_chunks(16), 0.0625);
         assert!((control_tick_ratio(48_000.0, 48_000.0) - 1.0).abs() < 1.0e-12);
         assert!((control_tick_ratio(96_000.0, 48_000.0) - 1.0).abs() < 1.0e-12);
         assert!((control_tick_ratio(384_000.0, 48_000.0) - 1.0).abs() < 1.0e-12);
 
-        let mut bank = GraRampBank::zeroed();
+        let mut bank = AfarsRampBank::zeroed();
+        bank.set_active_target_count(16);
+        bank.unramped_psi_slots = [5, AFARS_SLOT_ABSENT, AFARS_SLOT_ABSENT, AFARS_SLOT_ABSENT];
         bank.target[0] = 1.0;
-        bank.target[10] = -0.8; // Micro-ramped highway inter-tier gain mod
-        bank.target[11] = 0.4; // Micro-ramped highway v_T return mod
-        bank.target[14] = 1.25; // Un-ramped Psi (slewed at control tick)
-        bank.target[31] = 0.8; // Slot 31 L
-        bank.target[RAMP_OFF_SLOT31_R] = -0.4; // Slot 31 R
-        bank.target[RAMP_OFF_Z_STAGE + 15] = 0.5;
-        bank.target[RAMP_OFF_Z_HEAD + 7] = -0.25;
-        bank.target[RAMP_OFF_G_STRIP] = 0.6;
-        bank.target[RAMP_OFF_G_STRIP + 7] = -0.6;
-        bank.target[RAMP_OFF_OP_T_Q + 15] = -0.8;
+        bank.target[5] = 1.25; // Un-ramped Psi slot snaps immediately
+        bank.target[15] = -0.8;
+        bank.target[AFARS_RAMP_OFF_Z_HEAD + 7] = -0.25;
 
         bank.start_window_and_step_chunk0::<ScalarBackend>(0.25, 4);
-        // Un-ramped slot 14 snaps on chunk 0; highway slots {10, 11} micro-ramp 0.25/chunk; pad [33..36] stays zero!
-        assert!((bank.current[10] - (-0.20)).abs() < 1.0e-6);
-        assert!((bank.current[11] - 0.10).abs() < 1.0e-6);
-        assert_eq!(bank.current[14], 1.25);
-        assert_eq!(&bank.current[33..36], &[0.0, 0.0, 0.0]);
-        // Ramped targets step 0.25 per 4-frame microchunk.
+        assert_eq!(bank.current[5], 1.25);
         assert!((bank.current[0] - 0.25).abs() < 1.0e-6);
-        assert!((bank.current[31] - 0.20).abs() < 1.0e-6);
-        assert!((bank.current[RAMP_OFF_SLOT31_R] - (-0.10)).abs() < 1.0e-6);
-        assert!((bank.current[RAMP_OFF_Z_STAGE + 15] - 0.125).abs() < 1.0e-6);
-        assert!((bank.current[RAMP_OFF_Z_HEAD + 7] - (-0.0625)).abs() < 1.0e-6);
-        assert!((bank.current[RAMP_OFF_G_STRIP] - 0.15).abs() < 1.0e-6);
-        assert!((bank.current[RAMP_OFF_G_STRIP + 7] - (-0.15)).abs() < 1.0e-6);
-        assert!((bank.current[RAMP_OFF_OP_T_Q + 15] - (-0.20)).abs() < 1.0e-6);
+        assert!((bank.current[15] - (-0.20)).abs() < 1.0e-6);
+        assert!((bank.current[AFARS_RAMP_OFF_Z_HEAD + 7] - (-0.0625)).abs() < 1.0e-6);
 
         for _ in 0..3 {
             bank.advance_chunk::<ScalarBackend>();
         }
         assert_eq!(bank.chunks_remaining, 0);
-        assert_eq!(&bank.current[33..36], &[0.0, 0.0, 0.0]);
         assert_eq!(bank.current[0], 1.0);
-        assert_eq!(bank.current[31], 0.8);
-        assert_eq!(bank.current[RAMP_OFF_SLOT31_R], -0.4);
-        assert_eq!(bank.current[RAMP_OFF_Z_STAGE + 15], 0.5);
-        assert_eq!(bank.current[RAMP_OFF_Z_HEAD + 7], -0.25);
-        assert_eq!(bank.current[RAMP_OFF_G_STRIP], 0.6);
-        assert_eq!(bank.current[RAMP_OFF_G_STRIP + 7], -0.6);
-        assert_eq!(bank.current[RAMP_OFF_OP_T_Q + 15], -0.8);
+        assert_eq!(bank.current[5], 1.25);
+        assert_eq!(bank.current[15], -0.8);
+        assert_eq!(bank.current[AFARS_RAMP_OFF_Z_HEAD + 7], -0.25);
     }
 }

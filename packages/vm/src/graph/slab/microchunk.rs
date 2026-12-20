@@ -149,26 +149,27 @@ fn control_step_frame_inner<B: GraphBackend, const INLINE_HOT: bool>(
         }
         if tick_mod4 || was_zero {
             cold.ctrl_latch_pending = false;
-            let new_zs = bus.current_z_stage_16();
+            let n_active = bus.active_target_count();
             let new_zh = bus.z_head_full();
-            let new_gs = bus.g_strip_eff();
-            let new_otq = bus.op_t_q();
-            let new_s31 = bus.slot31_lr_gains();
-            let changed = (0..32).any(|i| {
-                bus.current_stage_params[i].to_bits() != cold.latched_stage_params[i].to_bits()
-            }) || (0..16)
-                .any(|i| new_zs[i].to_bits() != cold.latched_z_stage[i].to_bits())
-                || (0..8).any(|i| new_zh[i].to_bits() != cold.latched_z_head[i].to_bits())
-                || (0..8).any(|i| new_gs[i].to_bits() != cold.latched_g_strip[i].to_bits())
-                || (0..16).any(|i| new_otq[i].to_bits() != cold.latched_op_t_q[i].to_bits())
-                || (0..2).any(|i| new_s31[i].to_bits() != cold.latched_slot31_lr[i].to_bits());
+            let count_changed = n_active != cold.latched_target_count;
+            let changed = count_changed
+                || (0..n_active).any(|i| {
+                    bus.current_targets[i].to_bits() != cold.latched_target_deltas[i].to_bits()
+                })
+                || (0..8).any(|i| new_zh[i].to_bits() != cold.latched_z_head[i].to_bits());
             if changed {
-                cold.latched_stage_params = bus.current_stage_params;
-                cold.latched_z_stage = new_zs;
+                if count_changed {
+                    cold.latched_target_count = n_active;
+                    cold.latched_target_kinds[..n_active].copy_from_slice(bus.decoded_targets());
+                    if n_active < crate::bin::AFARS_MAX_TARGETS {
+                        cold.latched_target_kinds[n_active..].fill(None);
+                        cold.latched_target_deltas[n_active..].fill(0.0);
+                    }
+                    cold.hoisted_initialized = false;
+                }
+                cold.latched_target_deltas[..n_active]
+                    .copy_from_slice(&bus.current_targets[..n_active]);
                 cold.latched_z_head = new_zh;
-                cold.latched_g_strip = new_gs;
-                cold.latched_op_t_q = new_otq;
-                cold.latched_slot31_lr = new_s31;
                 need_hoist = true;
             }
         }

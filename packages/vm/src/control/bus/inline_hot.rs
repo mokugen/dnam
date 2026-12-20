@@ -1,20 +1,18 @@
-//! Always-inlined unified Arena 0 `ControlBus` boundary evaluation & `4`-frame micro-ramp frame
-//! stepping (`#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`, `ADR-0030`, `0`-MAC idle skip,
-//! `0-ULP` parity with [`crate::control::ControlBus::step_frame`]).
+//! Always-inlined unified Arena 0 `AFARS` `ControlBus` boundary evaluation & `4`-frame micro-ramp
+//! (`16..64`-frame switch toggle continuation, `#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`,
+//! `ADR-0030`, `0`-MAC idle skip, `0-ULP` parity with [`crate::control::ControlBus::step_frame`]).
 
 #![forbid(unsafe_code)]
 
-use crate::control::gra::{GRA_MAX_D, eval_gra_dynamic_stage_12ch};
+use crate::bin::arena_wire::afars::{AFARS_MAX_TARGETS, AFARS_Z_HEAD_DIM};
+use crate::control::afars::eval_afars_dynamic_into;
 use crate::control::tempo::{
     CANONICAL_SUBDIV_HZ_PER_BPM_F64, smooth_relock_q32_tick, subdivision_phase_q32,
 };
 use crate::math::{MathBackend, Q0_192Phase, q32_phase_to_phasor, rcp_nr6_f64, round_f64};
 
-use super::dispatch::{STAGE_TARGET_SLOTS, micro_ramp_alpha_chunk};
-use super::state::{
-    ControlBus, RAMP_OFF_G_STRIP, RAMP_OFF_OP_T_Q, RAMP_OFF_SLOT31_PAD, RAMP_OFF_SLOT31_R,
-    RAMP_OFF_Z_HEAD, RAMP_OFF_Z_STAGE,
-};
+use super::dispatch::micro_ramp_alpha_for_chunks;
+use super::state::{AFARS_RAMP_OFF_Z_HEAD, ControlBus};
 use super::tick::{step_lfos_quad_bank, update_env_states};
 
 #[inline(always)]
@@ -74,40 +72,39 @@ pub(super) fn eval_dispatch_into_ramp_targets<B: MathBackend>(
     q2_01: &[f32; 4],
     q2_23: &[f32; 4],
 ) {
-    if bus.gra.active {
-        let out = eval_gra_dynamic_stage_12ch::<B, GRA_MAX_D>(
-            &bus.gra.dyn_gate,
-            &bus.gra_cache,
+    if bus.afars.is_active() {
+        eval_afars_dynamic_into::<B>(
+            &bus.afars,
+            &bus.afars_lookup,
+            bus.tier.index(),
+            &bus.afars_cache,
             *q2_01,
             *q2_23,
             bus.env_states,
-            bus.gra_lfo_rate_state,
+            &mut bus.target_deltas,
+            &mut bus.z_head_target,
         );
-        bus.gra_lfo_rate_state = bus.lfo_rate_delta_state[0];
-        bus.stage_targets = out.stage_targets;
-        bus.z_stage_target = out.z_stage;
-        bus.z_head_target = out.z_head;
-
-        bus.ramp_bank.target[0..32].copy_from_slice(&out.stage_targets);
-        bus.ramp_bank.target[RAMP_OFF_SLOT31_R] = out.slot31_lr[1];
-        bus.ramp_bank.target[RAMP_OFF_SLOT31_PAD..RAMP_OFF_Z_STAGE].fill(0.0);
-        bus.ramp_bank.target[RAMP_OFF_Z_STAGE..RAMP_OFF_Z_STAGE + 16].copy_from_slice(&out.z_stage);
-        bus.ramp_bank.target[RAMP_OFF_Z_HEAD..RAMP_OFF_Z_HEAD + 8].copy_from_slice(&out.z_head);
-        bus.ramp_bank.target[RAMP_OFF_G_STRIP..RAMP_OFF_G_STRIP + 8].copy_from_slice(&out.g_strip);
-        bus.ramp_bank.target[RAMP_OFF_OP_T_Q..RAMP_OFF_OP_T_Q + 16].copy_from_slice(&out.op_t_q);
+        let active_n = bus.active_target_count();
+        bus.ramp_bank.target[..active_n].copy_from_slice(&bus.target_deltas[..active_n]);
+        if active_n < AFARS_MAX_TARGETS {
+            bus.ramp_bank.target[active_n..AFARS_MAX_TARGETS].fill(0.0);
+        }
+        bus.ramp_bank.target[AFARS_RAMP_OFF_Z_HEAD..AFARS_RAMP_OFF_Z_HEAD + AFARS_Z_HEAD_DIM]
+            .copy_from_slice(&bus.z_head_target);
         return;
     }
 
-    bus.stage_targets = [0.0; STAGE_TARGET_SLOTS];
-    bus.z_stage_target = [0.0; 16];
-    bus.z_head_target = [0.0; 8];
+    bus.target_deltas = [0.0; AFARS_MAX_TARGETS];
+    bus.z_head_target = [0.0; AFARS_Z_HEAD_DIM];
     bus.ramp_bank.target.fill(0.0);
 }
 
 impl<B: MathBackend> ControlBus<'_, B> {
     /// Always-inlined control-boundary update for `#[target_feature]` loops (`0-ULP` parity).
     ///
-    /// When `!self.is_dirty`, `GRA` Stages 1–3 are skipped (`0` static MACs).
+    /// When `!self.is_dirty`, `AFARS` static Levels 1–3 are skipped (`0` static MACs).
+    /// Discrete switch toggles extend micro-ramping smoothly over `switch_ramp_frames` (`16..=64`
+    /// host frames) via compile-time reciprocal lookup (`0 FDIV`).
     #[inline(always)]
     pub(crate) fn tick_control_boundary_inline(&mut self, sensory_env: Option<[f32; 4]>) {
         self.clamp_and_eval_static_if_dirty();
@@ -118,17 +115,24 @@ impl<B: MathBackend> ControlBus<'_, B> {
 
         eval_dispatch_into_ramp_targets(self, &q2_01, &q2_23);
 
-        let alpha_chunk = micro_ramp_alpha_chunk(self.ctrl_stride);
-        let total_chunks = (self.ctrl_stride >> 2).clamp(1, 64) as u8;
+        let normal_chunks = (self.ctrl_stride >> 2).clamp(1, 64) as u8;
+        let switch_chunks = ((u32::from(self.switch_ramp_frames) + 3) >> 2).clamp(4, 16) as u8;
+        let total_chunks = if self.switch_toggled_pending {
+            self.switch_toggled_pending = false;
+            normal_chunks.max(switch_chunks)
+        } else if self.ramp_bank.chunks_remaining > normal_chunks {
+            self.ramp_bank.chunks_remaining
+        } else {
+            normal_chunks
+        };
+        let alpha_chunk = micro_ramp_alpha_for_chunks(total_chunks);
         self.alpha_ramp = alpha_chunk;
         self.ramp_bank
             .start_window_and_step_chunk0::<B>(alpha_chunk, total_chunks);
-        self.current_stage_params
-            .copy_from_slice(&self.ramp_bank.current[0..32]);
-        self.prev_stage_targets
-            .copy_from_slice(&self.ramp_bank.prev[0..32]);
-        self.stage_ramp_deltas
-            .copy_from_slice(&self.ramp_bank.delta[0..32]);
+        let active_n = self.active_target_count();
+        self.current_targets[..active_n].copy_from_slice(&self.ramp_bank.current[..active_n]);
+        self.prev_target_deltas[..active_n].copy_from_slice(&self.ramp_bank.prev[..active_n]);
+        self.target_ramp_deltas[..active_n].copy_from_slice(&self.ramp_bank.delta[..active_n]);
     }
 
     /// Always-inlined frame step for `#[target_feature]` loops (`0-ULP` parity, `0`-MAC idle).
@@ -136,7 +140,7 @@ impl<B: MathBackend> ControlBus<'_, B> {
     pub(crate) fn step_frame_inline(
         &mut self,
         sensory_env: Option<[f32; 4]>,
-    ) -> Option<&[f32; super::STAGE_TARGET_SLOTS]> {
+    ) -> Option<&[f32; AFARS_MAX_TARGETS]> {
         if !self.should_tick() {
             self.ctrl_sub_counter = 0;
             return None;
@@ -145,8 +149,8 @@ impl<B: MathBackend> ControlBus<'_, B> {
             self.tick_control_boundary_inline(sensory_env);
         } else if (self.ctrl_sub_counter & 3) == 0 {
             self.ramp_bank.advance_chunk::<B>();
-            self.current_stage_params
-                .copy_from_slice(&self.ramp_bank.current[0..32]);
+            let active_n = self.active_target_count();
+            self.current_targets[..active_n].copy_from_slice(&self.ramp_bank.current[..active_n]);
         }
         self.ctrl_sub_counter += 1;
         if self.ctrl_sub_counter >= self.ctrl_stride {
@@ -155,6 +159,6 @@ impl<B: MathBackend> ControlBus<'_, B> {
         if !self.should_tick() {
             self.ctrl_sub_counter = 0;
         }
-        Some(&self.current_stage_params)
+        Some(&self.current_targets)
     }
 }

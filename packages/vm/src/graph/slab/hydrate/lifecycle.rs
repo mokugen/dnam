@@ -21,9 +21,8 @@ use crate::graph::t_reflections::{
     T_REFL_EXT_RING_CAP, T_REFL_EXT_STORAGE_F32_LEN, T_REFL_INLINE_RING_CAP, TransportReflBank16Hot,
 };
 use crate::graph::transport::{
-    QuadCtrlRoute, QuadEffectiveTargets, QuadHydrateConfig, TRANSPORT_MAX_QUADS, TransportModSlots,
-    TransportQuadHotCompact, compute_quad_ext_requirements, compute_schroeder_requirements,
-    latch_quad_nonslew_targets,
+    QuadEffectiveTargets, QuadHydrateConfig, TRANSPORT_MAX_QUADS, TransportQuadHotCompact,
+    compute_quad_ext_requirements, compute_schroeder_requirements, latch_quad_nonslew_targets,
 };
 use crate::graph::zoh::ZohRateContext;
 use crate::types::{Tier, VmError};
@@ -226,8 +225,9 @@ fn retime_with_mode<B: GraphBackend>(
     // Retime all strips (`L_0..L_5` prewarped tan + `D_0..D_3` ZOH pole).
     let retained_strips = strips_for_tier(slab.cold().retained_tier);
     for s in 0..retained_strips {
-        let meta = slab.cold().strip_meta[s];
-        retime_strip_core_rate(slab.strip_params_mut(s), &meta, zoh.f_s_core);
+        let mut meta = slab.cold().strip_meta[s];
+        retime_strip_core_rate(slab.strip_params_mut(s), &mut meta, zoh.f_s_core);
+        slab.cold_mut().strip_meta[s] = meta;
     }
 
     // Retime `[16, 32, 48, 64]` `1x` `T` reflection banks.
@@ -241,7 +241,9 @@ fn retime_with_mode<B: GraphBackend>(
         .enumerate()
         .take(retained_q.min(MAX_T_REFL_BANKS))
     {
-        *slab.t_refl_bank_mut(b) = TransportReflBank16Hot::from_wire(rw, zoh.f_s_vm, refl_cap);
+        let bank_hot = TransportReflBank16Hot::from_wire(rw, zoh.f_s_vm, refl_cap);
+        *slab.t_refl_bank_mut(b) = bank_hot;
+        slab.cold_mut().base_refl_damp_pole_fp16[b] = bank_hot.damp_pole_fp16;
     }
 
     // Retime `ControlBus`.
@@ -284,8 +286,8 @@ fn retime_with_mode<B: GraphBackend>(
         *slab.transport_quad_hot_mut(q) = hot_q;
     }
 
-    let slot29 = slab.cold().latched_stage_params[29];
-    setup_phasor_increments_with_mod(slab, &zoh, slot29);
+    let phasor_oct = slab.cold().latched_phasor_rate_oct;
+    setup_phasor_increments_with_mod(slab, &zoh, phasor_oct);
     sync_transport_crossbar_latency_masks(slab, tier, &zoh);
     slab.cold_mut().hoisted_initialized = false;
     latch_immediate_at_init_or_reset(slab);
@@ -349,11 +351,12 @@ pub fn set_render_mode<B: GraphBackend>(
 
     let retained_strips = strips_for_tier(slab.cold().retained_tier).min(SONA_V5_MAX_STRIPS);
     for s in 0..retained_strips {
-        let meta = slab.cold().strip_meta[s];
-        retime_strip_core_rate(slab.strip_params_mut(s), &meta, zoh.f_s_core);
+        let mut meta = slab.cold().strip_meta[s];
+        retime_strip_core_rate(slab.strip_params_mut(s), &mut meta, zoh.f_s_core);
+        slab.cold_mut().strip_meta[s] = meta;
     }
 
-    let slot29 = {
+    let phasor_oct = {
         let cold = slab.cold_mut();
         cold.zoh = zoh;
         cold.render_mode = mode;
@@ -361,10 +364,10 @@ pub fn set_render_mode<B: GraphBackend>(
         cold.master_os.reset();
         cold.sharpener_1x_mono.reset();
         cold.hoisted_initialized = false;
-        cold.latched_stage_params[29]
+        cold.latched_phasor_rate_oct
     };
 
-    setup_phasor_increments_with_mod(slab, &zoh, slot29);
+    setup_phasor_increments_with_mod(slab, &zoh, phasor_oct);
     sync_transport_crossbar_latency_masks(slab, tier, &zoh);
     hoist_core_quads_and_readouts(slab);
     slab.refresh_modal_poles_q8();
@@ -544,28 +547,23 @@ pub fn reset_to_dc_equilibrium<B: GraphBackend>(slab: &mut SonaHotSlab<'_, B>) {
 /// Sets or clears `QUAD_FLAG_HOST_WRITE_LOCK` (bit 2) across all retained `TransportQuad`s and
 /// refreshes effective `freeze_mix` (`0` allocs, `0 FDIV`).
 pub fn set_quad_write_enable<B: GraphBackend>(slab: &mut SonaHotSlab<'_, B>, locked: bool) {
-    let (retained_q, t, op_t_q) = {
+    let (retained_q, quad_slots, quad_routes) = {
         let cold = slab.cold();
         (
             banks_for_tier(cold.retained_tier).min(TRANSPORT_MAX_QUADS),
-            cold.latched_stage_params,
-            cold.latched_op_t_q,
+            cold.latched_quad_slots,
+            cold.latched_quad_routes,
         )
     };
-    let slots = TransportModSlots::from_targets_32(&t);
     for q in 0..retained_q {
         let mut quad = *slab.transport_quad_hot(q);
-        let base = q * 4;
-        let route = QuadCtrlRoute::from_op_t_q4([
-            op_t_q[base],
-            op_t_q[base + 1],
-            op_t_q[base + 2],
-            op_t_q[base + 3],
-        ]);
+        let slots = &quad_slots[q];
+        let route = &quad_routes[q];
         {
             let cold = slab.cold_mut();
             let meta = &cold.transport_quad_meta[q];
-            let mu_eff = eval_op_t_freeze_mix_eff(meta.base_freeze_mix, t[16], locked);
+            let mu_eff =
+                eval_op_t_freeze_mix_eff(meta.base_freeze_mix, slots.op_t_freeze_mix_delta, locked);
             quad.set_host_write_lock(locked, cold.transport_ext.get_mut(q), mu_eff);
             let (ext, sch, eff, rt) = (
                 cold.transport_ext.get_mut(q),
@@ -573,7 +571,7 @@ pub fn set_quad_write_enable<B: GraphBackend>(slab: &mut SonaHotSlab<'_, B>, loc
                 &mut cold.transport_quad_eff[q],
                 &mut cold.transport_quad_runtime[q],
             );
-            latch_quad_nonslew_targets(&mut quad, meta, &slots, &route, (ext, sch), eff, rt);
+            latch_quad_nonslew_targets(&mut quad, meta, slots, route, (ext, sch), eff, rt);
         }
         *slab.transport_quad_hot_mut(q) = quad;
     }

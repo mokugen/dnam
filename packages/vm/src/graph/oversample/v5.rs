@@ -19,6 +19,7 @@ use dnam_kernels::{
 };
 
 use super::RenderMode;
+use crate::bin::{AFARS_MAX_TARGETS, AFARS_Z_HEAD_DIM};
 use crate::math::flush_recursive_state_f32;
 
 /// Master `4x` (`44.1..96 kHz`) cold control snapshot ring depth (`3` microchunks = `12` frames).
@@ -369,23 +370,21 @@ impl MasterFir1ChBank {
     }
 }
 
-/// Core-bound `SONA v5.0` control snapshot delayed in `Master` mode (`z_stage[16]`, `z_head[8]`,
-/// `g_strip_eff[8]`, `stage_targets[32]`).
+/// Core-bound `SONA v5.0` `AFARS` control snapshot delayed in `Master` mode
+/// (`active_targets`, `target_deltas[128]`, and dense `z_head[8]`).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct MasterCtrlSnapshotV5Cold {
-    pub stage_targets: [f32; 32],
-    pub z_stage: [f32; 16],
-    pub z_head: [f32; 8],
-    pub g_strip_eff: [f32; SONA_V5_MAX_STRIPS],
+    pub active_targets: u8,
+    pub target_deltas: [f32; AFARS_MAX_TARGETS],
+    pub z_head: [f32; AFARS_Z_HEAD_DIM],
 }
 
 impl Default for MasterCtrlSnapshotV5Cold {
     fn default() -> Self {
         Self {
-            stage_targets: [0.0; 32],
-            z_stage: [0.0; 16],
-            z_head: [0.0; 8],
-            g_strip_eff: [1.0; SONA_V5_MAX_STRIPS],
+            active_targets: 0,
+            target_deltas: [0.0; AFARS_MAX_TARGETS],
+            z_head: [0.0; AFARS_Z_HEAD_DIM],
         }
     }
 }
@@ -639,20 +638,23 @@ mod tests {
         // Control delay ring: 3-chunk delay @ Master 4x, 2-chunk delay @ Master 2x.
         let mut ring = MasterCtrlDelayRingV5Cold::default();
         let make_snap = |v: f32| {
-            let mut s = MasterCtrlSnapshotV5Cold::default();
-            s.z_stage[0] = v;
+            let mut s = MasterCtrlSnapshotV5Cold {
+                active_targets: 1,
+                ..Default::default()
+            };
+            s.target_deltas[0] = v;
             s
         };
         ring.seed_for_m_core(4, make_snap(0.0));
-        assert_eq!(ring.push_and_pop(make_snap(1.0)).z_stage[0], 0.0);
-        assert_eq!(ring.push_and_pop(make_snap(2.0)).z_stage[0], 0.0);
-        assert_eq!(ring.push_and_pop(make_snap(3.0)).z_stage[0], 0.0);
-        assert_eq!(ring.push_and_pop(make_snap(4.0)).z_stage[0], 1.0);
+        assert_eq!(ring.push_and_pop(make_snap(1.0)).target_deltas[0], 0.0);
+        assert_eq!(ring.push_and_pop(make_snap(2.0)).target_deltas[0], 0.0);
+        assert_eq!(ring.push_and_pop(make_snap(3.0)).target_deltas[0], 0.0);
+        assert_eq!(ring.push_and_pop(make_snap(4.0)).target_deltas[0], 1.0);
 
         ring.seed_for_m_core(2, make_snap(0.0));
-        assert_eq!(ring.push_and_pop(make_snap(10.0)).z_stage[0], 0.0);
-        assert_eq!(ring.push_and_pop(make_snap(20.0)).z_stage[0], 0.0);
-        assert_eq!(ring.push_and_pop(make_snap(30.0)).z_stage[0], 10.0);
+        assert_eq!(ring.push_and_pop(make_snap(10.0)).target_deltas[0], 0.0);
+        assert_eq!(ring.push_and_pop(make_snap(20.0)).target_deltas[0], 0.0);
+        assert_eq!(ring.push_and_pop(make_snap(30.0)).target_deltas[0], 10.0);
     }
 
     proptest! {

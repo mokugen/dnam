@@ -22,20 +22,20 @@ use zerocopy::FromZeros;
 use zerocopy::byteorder::little_endian::{F32, U16, U32};
 
 use dnam_vm::bin::{
-    Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire, DNBN_FLAG_SINGLE_INPUT,
-    DNBN_FLAG_STEREO_OUT, DnamBinBuildInput, PIPE_CANONICAL_V5_SONA, SONA_META_GRA_CONTROL_BUS,
+    AFARS_FLAG_ACTIVE, AFARS_FLAG_QUAD_LFO, AfarsTargetId, AfarsTargetKind, Arena1FullDeltaWire,
+    Arena2ProDeltaWire, Arena3UltraDeltaWire, ControlBusAfarsV5Wire, DNBN_FLAG_SINGLE_INPUT,
+    DNBN_FLAG_STEREO_OUT, DnamBinBuildInput, PIPE_CANONICAL_V5_SONA, SONA_META_AFARS_CONTROL_BUS,
     SONA_META_OS2X, SONA_META_TRANSPORT_LFO, SONA_META_TRANSPORT_TAP_GAINS, SonaV5AtomicStripWire,
-    TempoSyncEntryWire, encode_dnam_bin, strip_dnam_bin_to_tier,
+    StripLParam, TempoSyncEntryWire, encode_dnam_bin, strip_dnam_bin_to_tier,
 };
-use dnam_vm::control::gra::{GRA_OFF_G_STRIP, GraBaseWeights, GraTierProfile};
 use dnam_vm::graph::oversample::{
     RenderMode, SONA_V5_BYPASS_1X_PDC, SONA_V5_LIVE_2X_PDC, SONA_V5_MASTER_2X_PDC,
     SONA_V5_MASTER_4X_PDC,
 };
 use dnam_vm::math::TANK_DC_BLOCKER_48K_F32;
 use dnam_vm::{
-    BackendKind, ControlBusV5Wire, ControlClampDescriptor, DefaultMathBackend, DynamicSonaVm,
-    SonaVm, Tier, TransportJumpPolicy,
+    BackendKind, ControlClampDescriptor, DefaultMathBackend, DynamicSonaVm, SonaVm, Tier,
+    TransportJumpPolicy,
 };
 
 use super::helpers::{fp16_arr, fp16_val, le_f32, make_refl_bank, make_strip, make_transport_quad};
@@ -284,7 +284,7 @@ fn test_v5_strip_highway_lower_triangular_tier_causal_vt_zero_cycle_skip_and_0ul
         |with_vt: bool, swap_pro: bool, swap_ultra_pairs: bool, modal_kappa: f32| -> Vec<u8> {
             let mut a0 = DnamBinBuildInput::default_arena0_lite();
             let meta_flags = SONA_META_OS2X
-                | SONA_META_GRA_CONTROL_BUS
+                | SONA_META_AFARS_CONTROL_BUS
                 | SONA_META_TRANSPORT_LFO
                 | SONA_META_TRANSPORT_TAP_GAINS;
             a0.meta_and_pooled_pq.sona_meta_flags = U32::new(meta_flags);
@@ -360,11 +360,6 @@ fn test_v5_strip_highway_lower_triangular_tier_causal_vt_zero_cycle_skip_and_0ul
             a3.transport_ultra = make_transport_quad(3);
             a3.transport_ultra.delay_samples = le_f32([72.0, 80.0, 88.0, 96.0]);
 
-            let mut gra = GraBaseWeights::zeros(GraTierProfile::Ultra);
-            gra.active = true;
-            gra.xi_dim = 1;
-            gra.w_in[0][0] = 1.0;
-            gra.w_num[1][0] = 1.0;
             let mut g_strip_rows = [0.15_f32, -0.10, 0.25, -0.20, 0.30, -0.15, -0.25, 0.20];
             if swap_pro {
                 g_strip_rows.swap(2, 3);
@@ -373,11 +368,33 @@ fn test_v5_strip_highway_lower_triangular_tier_causal_vt_zero_cycle_skip_and_0ul
                 g_strip_rows.swap(4, 6);
                 g_strip_rows.swap(5, 7);
             }
+            let mut afars = ControlBusAfarsV5Wire::active_empty();
+            afars.hdr.flags = AFARS_FLAG_ACTIVE;
+            afars.hdr.num_targets = 8;
+            // Tier-sorted: Strip 0 (Lite -> 1), Strip 1 (Full -> 2), Strips 2..3 (Pro -> 4), Strips 4..7 (Ultra -> 8).
+            afars.hdr.tier_target_end = [1, 2, 4, 8];
+            afars.hdr.num_curves_1d = 1;
+            afars.hdr.num_terms_1d = 8;
+            afars.curves_1d[0] = ControlBusAfarsV5Wire::build_curve_1d_header(
+                0,
+                &[-1.0, 0.0, 1.0],
+                1,
+                &[1.0, 1.0],
+                None,
+                0,
+                8,
+            )
+            .unwrap();
             for (i, &w) in g_strip_rows.iter().enumerate() {
-                gra.v_proto[1][GRA_OFF_G_STRIP + i] = w;
+                afars.target_ids[i] = U16::new(
+                    AfarsTargetId::encode(AfarsTargetKind::StripLog2Gain { strip: i as u8 })
+                        .unwrap()
+                        .0,
+                );
+                afars.terms_1d[i].target_slot = i as u8;
+                afars.terms_1d[i].y_knots_fp16 = fp16_arr([-w, 0.0, w, 0.0, 0.0]);
             }
-            gra.enforce_anchor_invariant();
-            a0.control_bus = ControlBusV5Wire::from_gra_weights(&gra, [0.0; 4], [0.0; 4]).unwrap();
+            a0.control_bus = afars;
 
             let ctrl = ControlClampDescriptor::range(-1.0, 1.0, 0.0, 1, [0.0; 3]).to_wire();
             encode_dnam_bin(&DnamBinBuildInput {
@@ -545,7 +562,7 @@ fn test_v5_strip_highway_lower_triangular_tier_causal_vt_zero_cycle_skip_and_0ul
 fn test_v5_live_vs_master_tsyn_lfo_phase_parity_and_modal_poles_q8_across_backends() {
     let mut a0 = DnamBinBuildInput::default_arena0_lite();
     let meta_flags = SONA_META_OS2X
-        | SONA_META_GRA_CONTROL_BUS
+        | SONA_META_AFARS_CONTROL_BUS
         | SONA_META_TRANSPORT_LFO
         | SONA_META_TRANSPORT_TAP_GAINS;
     a0.meta_and_pooled_pq.sona_meta_flags = U32::new(meta_flags);
@@ -556,19 +573,48 @@ fn test_v5_live_vs_master_tsyn_lfo_phase_parity_and_modal_poles_q8_across_backen
     a0.strip_0.stages_l[4].k_fp16 = fp16_arr([0.15, 0.20, 0.25, 0.30]);
     a0.transport_lite = make_transport_quad(0);
 
-    let mut gra = GraBaseWeights::zeros(GraTierProfile::Lite);
-    gra.active = true;
-    gra.xi_dim = 1;
-    gra.w_in[0][0] = 1.0;
-    gra.w_num[1][0] = 1.0;
-    gra.v_proto[1][0] = 1.5; // slot 0 -> strip L SVF octave shift
-    gra.dyn_gate.lfo_active_mask = 0x0F;
-    gra.dyn_gate.w_lfo_base = [1.0; 4];
-    gra.enforce_anchor_invariant();
-    a0.control_bus =
-        ControlBusV5Wire::from_gra_weights(&gra, [2.0, 4.0, 1.0, 3.0], [0.0; 4]).unwrap();
+    let mut afars = ControlBusAfarsV5Wire::active_empty();
+    afars.hdr.flags = AFARS_FLAG_ACTIVE | AFARS_FLAG_QUAD_LFO;
+    afars.hdr.lfo_active_mask = 0x0F;
+    afars.hdr.lfo_base_hz = le_f32([2.0, 4.0, 1.0, 3.0]);
+    for c in 0..8 {
+        afars.hdr.dyn_gate_base_fp16[c] = fp16_val(1.0);
+    }
+    afars.hdr.num_targets = 4;
+    afars.hdr.tier_target_end = [4; 4];
+    afars.hdr.num_curves_1d = 1;
+    afars.hdr.num_terms_1d = 4;
+    let ctrl_desc_host = ControlClampDescriptor::range(0.1, 20.0, 2.0, 1, [0.0; 3]);
+    let ctrl_u0 = (ctrl_desc_host.scale_norm * ctrl_desc_host.default_val
+        + ctrl_desc_host.offset_norm)
+        .clamp(-1.0, 1.0);
+    afars.curves_1d[0] = ControlBusAfarsV5Wire::build_curve_1d_header(
+        0,
+        &[-1.0, ctrl_u0, 1.0],
+        1,
+        &[1.0, 1.0],
+        None,
+        0,
+        4,
+    )
+    .unwrap();
+    for lane in 0..4_u8 {
+        afars.target_ids[usize::from(lane)] = U16::new(
+            AfarsTargetId::encode(AfarsTargetKind::StripL {
+                strip: 0,
+                stage: 4,
+                lane,
+                param: StripLParam::Log2Fc,
+            })
+            .unwrap()
+            .0,
+        );
+        afars.terms_1d[usize::from(lane)].target_slot = lane;
+        afars.terms_1d[usize::from(lane)].y_knots_fp16 = fp16_arr([-1.5, 0.0, 1.5, 0.0, 0.0]);
+    }
+    a0.control_bus = afars;
 
-    let ctrl_desc = ControlClampDescriptor::range(0.1, 20.0, 2.0, 1, [0.0; 3]).to_wire();
+    let ctrl_desc = ctrl_desc_host.to_wire();
     let mut tsyn_row = TempoSyncEntryWire::new_zeroed();
     tsyn_row.ctrl_idx = U16::new(0);
     tsyn_row.mode = 1;

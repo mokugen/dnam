@@ -387,21 +387,21 @@ impl ControlClampDescriptor {
         }
     }
 
-    /// Computes total unrotated `GRA` basis width across `descriptors`, failing closed with
-    /// [`crate::types::VmError::InvalidControlDescriptor`] when `xi_dim > GRA_MAX_XI` (`64`).
+    /// Computes total unrotated control basis width across `descriptors`, failing closed with
+    /// [`crate::types::VmError::InvalidControlDescriptor`] when `xi_dim > 64`.
     pub fn total_xi_dim(descriptors: &[Self]) -> Result<usize, crate::types::VmError> {
         let mut total = 0_usize;
         for desc in descriptors {
             total += desc.basis_dim();
-            if total > crate::control::gra::GRA_MAX_XI {
+            if total > 64 {
                 return Err(crate::types::VmError::InvalidControlDescriptor);
             }
         }
         Ok(total)
     }
 
-    /// Computes total unrotated `GRA` basis width directly from wire descriptors, failing closed
-    /// when `xi_dim > GRA_MAX_XI` (`64`).
+    /// Computes total unrotated control basis width directly from wire descriptors, failing closed
+    /// when `xi_dim > 64`.
     pub fn total_wire_xi_dim(
         descriptors: &[ControlClampDescriptorWire],
     ) -> Result<usize, crate::types::VmError> {
@@ -409,7 +409,7 @@ impl ControlClampDescriptor {
         for w in descriptors {
             let desc = Self::from_wire(w);
             total += desc.basis_dim();
-            if total > crate::control::gra::GRA_MAX_XI {
+            if total > 64 {
                 return Err(crate::types::VmError::InvalidControlDescriptor);
             }
         }

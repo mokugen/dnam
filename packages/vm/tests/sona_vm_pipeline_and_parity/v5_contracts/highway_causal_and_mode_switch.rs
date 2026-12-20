@@ -8,18 +8,14 @@ use zerocopy::FromZeros;
 use zerocopy::byteorder::little_endian::{F32, U16, U32};
 
 use dnam_vm::bin::{
-    Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire, DNBN_FLAG_STEREO_OUT,
-    DnamBinBuildInput, SONA_META_GRA_CONTROL_BUS, SONA_META_OS2X, SONA_META_TRANSPORT_TAP_GAINS,
-    SonaV5AtomicStripWire, TransportQuadWire, encode_dnam_bin, strip_dnam_bin_to_tier,
-};
-use dnam_vm::control::gra::{
-    GRA_OFF_STAGE_TARGETS, GRA_OFF_Z_STAGE, GraBaseWeights, GraTierProfile,
+    AFARS_FLAG_ACTIVE, AfarsTargetId, AfarsTargetKind, Arena1FullDeltaWire, Arena2ProDeltaWire,
+    Arena3UltraDeltaWire, ControlBusAfarsV5Wire, DNBN_FLAG_STEREO_OUT, DnamBinBuildInput,
+    SONA_META_AFARS_CONTROL_BUS, SONA_META_OS2X, SONA_META_TRANSPORT_TAP_GAINS,
+    SonaV5AtomicStripWire, StripLParam, TransportQuadWire, encode_dnam_bin, strip_dnam_bin_to_tier,
 };
 use dnam_vm::graph::oversample::RenderMode;
 use dnam_vm::math::TANK_DC_BLOCKER_48K_F32;
-use dnam_vm::{
-    ControlBusV5Wire, ControlClampDescriptor, DefaultMathBackend, DynamicSonaVm, SonaVm, Tier,
-};
+use dnam_vm::{ControlClampDescriptor, DefaultMathBackend, DynamicSonaVm, SonaVm, Tier};
 
 use super::super::helpers::{fp16_arr, fp16_val, le_f32, make_strip, make_transport_quad};
 
@@ -27,7 +23,7 @@ use super::super::helpers::{fp16_arr, fp16_val, le_f32, make_strip, make_transpo
 #[test]
 fn test_set_render_mode_and_offline_bounce_preserve_settled_l_cutoff_modulation() {
     let mut a0 = DnamBinBuildInput::default_arena0_lite();
-    let meta_flags = SONA_META_OS2X | SONA_META_GRA_CONTROL_BUS;
+    let meta_flags = SONA_META_OS2X | SONA_META_AFARS_CONTROL_BUS;
     a0.meta_and_pooled_pq.sona_meta_flags = U32::new(meta_flags);
     a0.meta_and_pooled_pq.cell_desc.cell_flags = U32::new(meta_flags);
     a0.meta_and_pooled_pq.cell_desc.tier_flags = U16::new(0x0001);
@@ -36,13 +32,12 @@ fn test_set_render_mode_and_offline_bounce_preserve_settled_l_cutoff_modulation(
     strip0.w_in_mid_fp16 = [fp16_val(1.0); 4];
     for st in 0..6 {
         // Pure 2-pole lowpass at base cutoff 600 Hz (~9.23 log2_fc_hz), modulated upward +3 octaves
-        // to ~4.8 kHz by t[0] (+1.75 oct) + z_stage_l_g * z_stage (+1.25 oct).
+        // to ~4.8 kHz via unaliased AFARS StripL::Log2Fc targets across all 6 stages x 4 lanes.
         strip0.stages_l[st].log2_fc_hz = [F32::new(9.228_819); 4];
         strip0.stages_l[st].k_fp16 = [fp16_val(0.5); 4];
         strip0.stages_l[st].c_lp_fp16 = [fp16_val(1.0); 4];
         strip0.stages_l[st].c_bp_fp16 = [U16::new(0); 4];
         strip0.stages_l[st].c_u_fp16 = [U16::new(0); 4];
-        strip0.z_stage_l_g_fp16[st] = [fp16_val(1.25); 4];
     }
     // Read out L_5 lowpass lanes (features 16..20).
     for l in 0..4 {
@@ -51,18 +46,41 @@ fn test_set_render_mode_and_offline_bounce_preserve_settled_l_cutoff_modulation(
     }
     a0.strip_0 = strip0;
 
-    let mut gra = GraBaseWeights::zeros(GraTierProfile::Lite);
-    gra.active = true;
-    gra.xi_dim = 1;
-    gra.w_in[0][0] = 1.0;
-    gra.w_num[1][0] = 1.0;
-    // Slot 0 = svf_g_oct (+1.75 oct) + z_stage[0..16] (+1.0 -> +1.25 oct via z_stage_l_g).
-    gra.v_proto[1][GRA_OFF_STAGE_TARGETS] = 1.75;
-    for k in 0..16 {
-        gra.v_proto[1][GRA_OFF_Z_STAGE + k] = 1.0;
+    let mut afars = ControlBusAfarsV5Wire::active_empty();
+    afars.hdr.flags = AFARS_FLAG_ACTIVE;
+    afars.hdr.num_targets = 24;
+    afars.hdr.tier_target_end = [24; 4];
+    afars.hdr.num_curves_1d = 1;
+    afars.hdr.num_terms_1d = 24;
+    afars.curves_1d[0] = ControlBusAfarsV5Wire::build_curve_1d_header(
+        0,
+        &[-1.0, 0.0, 1.0],
+        1,
+        &[1.0, 1.0],
+        None,
+        0,
+        24,
+    )
+    .unwrap();
+    let mut slot = 0_usize;
+    for st in 0..6_u8 {
+        for lane in 0..4_u8 {
+            afars.target_ids[slot] = U16::new(
+                AfarsTargetId::encode(AfarsTargetKind::StripL {
+                    strip: 0,
+                    stage: st,
+                    lane,
+                    param: StripLParam::Log2Fc,
+                })
+                .unwrap()
+                .0,
+            );
+            afars.terms_1d[slot].target_slot = slot as u8;
+            afars.terms_1d[slot].y_knots_fp16 = fp16_arr([-3.0, 0.0, 3.0, 0.0, 0.0]);
+            slot += 1;
+        }
     }
-    gra.enforce_anchor_invariant();
-    a0.control_bus = ControlBusV5Wire::from_gra_weights(&gra, [0.0; 4], [0.0; 4]).unwrap();
+    a0.control_bus = afars;
 
     let ctrl = ControlClampDescriptor::range(-1.0, 1.0, 0.0, 1, [0.0; 3]).to_wire();
     let bin = encode_dnam_bin(&DnamBinBuildInput {

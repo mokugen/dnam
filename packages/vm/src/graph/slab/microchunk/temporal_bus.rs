@@ -223,7 +223,7 @@ pub(super) fn step_unified_1x_t_and_sum<B: GraphBackend>(
     }
 
     // 3. Evaluate `[1, 2, 3, 4]` modulated `TransportQuad`s + Schroeder FDN + unitary freeze.
-    let (sum_l, sum_r, wet_scale, sat) = {
+    let (wet_sum_l, wet_sum_r, sat) = {
         let cold = &mut slab.cold.as_mut_slice()[0];
         let active_q = cold.active_transport_quads.min(TRANSPORT_MAX_QUADS);
         let quad_refs = [
@@ -235,6 +235,7 @@ pub(super) fn step_unified_1x_t_and_sum<B: GraphBackend>(
         let mut y_wet = [(0.0_f32, 0.0_f32); TRANSPORT_MAX_QUADS];
         let mut prefix_sum = [(0.0_f32, 0.0_f32); TRANSPORT_MAX_QUADS];
         let (mut sum_l, mut sum_r) = (0.0_f32, 0.0_f32);
+        let (mut wet_sum_l, mut wet_sum_r) = (0.0_f32, 0.0_f32);
         for q in 0..active_q {
             let eff = &cold.transport_quad_eff[q];
             let (yl, yr) = quad_refs[q].finish_post_convolver_output::<B>(eff, &reads[q]);
@@ -242,6 +243,13 @@ pub(super) fn step_unified_1x_t_and_sum<B: GraphBackend>(
             sum_l += yl;
             sum_r += yr;
             prefix_sum[q] = (sum_l, sum_r);
+            if eff.wet_scale.to_bits() == 1.0_f32.to_bits() {
+                wet_sum_l += yl;
+                wet_sum_r += yr;
+            } else {
+                wet_sum_l += eff.wet_scale * yl;
+                wet_sum_r += eff.wet_scale * yr;
+            }
         }
         let inv_all = INV_ACTIVE_QUADS[active_q];
         let (mean_all_l, mean_all_r) = (sum_l * inv_all, sum_r * inv_all);
@@ -289,19 +297,14 @@ pub(super) fn step_unified_1x_t_and_sum<B: GraphBackend>(
                 &mut cold.transport_quad_runtime[q],
             );
         }
-        let ws = if active_q > 0 {
-            cold.transport_quad_eff[0].wet_scale
-        } else {
-            1.0
-        };
-        (sum_l, sum_r, ws, sat)
+        (wet_sum_l, wet_sum_r, sat)
     };
     if sat {
         tel.sat_flags |= saturation_flags::FP16_SATURATED;
     }
 
-    let y_t_l = g_refl * refl_acc[0] + wet_scale * sum_l;
-    let y_t_r = g_refl * refl_acc[1] + wet_scale * sum_r;
+    let y_t_l = g_refl * refl_acc[0] + wet_sum_l;
+    let y_t_r = g_refl * refl_acc[1] + wet_sum_r;
 
     let sum_pre_q_l = scrub_and_flush_f32_bits(y_strips[0] + y_t_l + g_di[0] * u_pdc[0]);
     let sum_pre_q_r = if mono_fast && y_t_l.to_bits() == y_t_r.to_bits() {

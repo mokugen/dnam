@@ -12,7 +12,7 @@ use dnam_kernels::{
     MAX_LTV_TPT_K_BASE, PhasorQ32Bank4, SONA_V5_HOT_L1D_BYTES, SONA_V5_HOT_L1D_CEILINGS,
     SONA_V5_L2_READOUT_OFFSET, SONA_V5_L4_READOUT_OFFSET, SONA_V5_L5_READOUT_OFFSET,
     SONA_V5_LANES_PER_CHANNEL, SONA_V5_MAX_STRIPS, SONA_V5_STAGES_L, Sharpener3Stereo,
-    prewarp_tan_pi_f_over_fs_f32, scalar_rcp_ge1_nr3_f32, scalar_rsqrt_pos_nr3_f32,
+    scalar_rcp_ge1_nr3_f32, scalar_rsqrt_pos_nr3_f32,
 };
 
 use crate::graph::d0_front::D0FrontHot;
@@ -21,7 +21,7 @@ use crate::graph::pooled_bus::{PooledBusPHot, PooledBusQHot};
 use crate::graph::t_reflections::TransportReflBank16Hot;
 use crate::graph::transport::TransportQuadHotCompact;
 use crate::graph::transport::ring::TRANSPORT_INLINE_QUAD0_CAP;
-use crate::math::{clamp_finite_f32, exp2_signed_oct_f32, f32_to_fp16, fp16_to_f32, rcp_nr6_f64};
+use crate::math::{f32_to_fp16, fp16_to_f32};
 use crate::types::Tier;
 
 use super::strip_hot::{AtomicStripParamsHot, AtomicStripStateHot, StripColdMeta};
@@ -324,20 +324,8 @@ pub fn compute_strip_modal_poles_q8(
     strip_metas: &[StripColdMeta; SONA_V5_MAX_STRIPS],
     strip_hots: &[&AtomicStripParamsHot; SONA_V5_MAX_STRIPS],
     active_strips: usize,
-    stage_t: &[f32; 32],
-    z_stage: &[f32; 16],
-    f_s_core_hz: f64,
 ) -> [(u8, u8); 16] {
     let strips = active_strips.min(SONA_V5_MAX_STRIPS);
-    let fs = if f_s_core_hz.is_finite() && f_s_core_hz >= 44_100.0 {
-        f_s_core_hz
-    } else {
-        96_000.0
-    };
-    let inv_fs = rcp_nr6_f64(fs);
-    let max_fc = (0.48 * fs) as f32;
-    let t_svf_g = stage_t[0];
-    let t_svf_k = stage_t[1];
 
     // Candidate tuple: `(is_active_u8, q_score, activity_weight, r_u8, f_u8)`.
     let mut candidates = [(0_u8, 0.0_f32, 0.0_f32, 0_u8, 0_u8); MAX_STRIP_MODAL_BIQUADS];
@@ -353,32 +341,10 @@ pub fn compute_strip_modal_poles_q8(
             || hot.vt_active != 0;
 
         for stg in 0..SONA_V5_STAGES_L {
-            let cell_base = if stg < 4 { stg * 4 } else { 12 };
             for lane in 0..SONA_V5_LANES_PER_CHANNEL {
-                let z_val = z_stage[cell_base + lane];
-                let g_oct = clamp_finite_f32(
-                    t_svf_g + fp16_to_f32(cold.z_stage_l_g_fp16[stg][lane]) * z_val,
-                    -4.0,
-                    4.0,
-                    0.0,
-                );
-                let log2_fc = (cold.base_l_log2_fc_hz[stg][lane] + g_oct)
-                    .clamp(core::f32::consts::LOG2_10, 18.0);
-                let fc_raw = if g_oct == 0.0 {
-                    cold.base_l_fc_hz[stg][lane]
-                } else {
-                    cold.base_l_fc_hz[stg][lane] * exp2_signed_oct_f32(g_oct)
-                };
-                let fc = fc_raw.clamp(10.0, max_fc.max(10.0));
-                let g = prewarp_tan_pi_f_over_fs_f32((f64::from(fc) * inv_fs) as f32);
-
-                let k_delta = clamp_finite_f32(
-                    t_svf_k + fp16_to_f32(cold.z_stage_l_k_fp16[stg][lane]) * z_val,
-                    -0.8,
-                    2.0,
-                    0.0,
-                );
-                let k = (cold.base_l_k[stg][lane] + k_delta).clamp(0.01, MAX_LTV_TPT_K_BASE);
+                let g = hot.l_g_host[stg][lane];
+                let k = fp16_to_f32(hot.l_k_fp16[stg][lane]).clamp(0.01, MAX_LTV_TPT_K_BASE);
+                let log2_fc = cold.eff_l_log2_fc_hz[stg][lane];
 
                 let g2 = g * g;
                 let kg = k * g;
@@ -504,8 +470,7 @@ mod tests {
             &hot0, &idle_hot, &idle_hot, &idle_hot, &idle_hot, &idle_hot, &idle_hot, &idle_hot,
         ];
 
-        let poles =
-            compute_strip_modal_poles_q8(&metas, &hots, 1, &[0.0; 32], &[0.0; 16], 96_000.0);
+        let poles = compute_strip_modal_poles_q8(&metas, &hots, 1);
         // Highest Q is lane 0 (k=0.02, 20 Hz -> f_u8 == 0), then lane 1 (1 kHz), lane 2 (20 kHz -> 255), lane 3 (200 Hz).
         assert_eq!(poles[0].1, 0);
         assert!(poles[0].0 >= 250);

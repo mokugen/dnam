@@ -10,8 +10,8 @@ use core::mem::{align_of, offset_of, size_of};
 
 use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout, Unaligned};
 
+use super::afars::{CONTROL_BUS_AFARS_WIRE_BYTES, ControlBusAfarsV5Wire};
 use super::blocks::TransportQuadWire;
-use super::control_bus::{CONTROL_BUS_V5_WIRE_BYTES, ControlBusV5Wire};
 use super::strip::{SONA_V5_STRIP_WIRE_BYTES, SonaV5AtomicStripWire};
 use super::v5_blocks::{
     SONA_V5_META_AND_POOLED_PQ_BYTES, SonaV5MetaAndPooledPQWire,
@@ -28,7 +28,7 @@ pub const POST_S3_MODAL_QUADS_PER_TIER_DELTA: [usize; 4] = [2, 2, 4, 8];
 /// Self-contained `Lite` Arena 0 (`15,552 B` = `243 x 64 B`):
 /// `meta_and_pooled_pq` (`512 B`), `strip_0` (`2,624 B`), `reflections_lite` (`16` continuous-lag
 /// damped `1x` `T` taps, `256 B`), `transport_lite` (`T` Quad 0, `192 B`), and unified all-tier
-/// `D = 16` `ControlBusV5Wire` (`11,968 B`).
+/// `AFARS` [`ControlBusAfarsV5Wire`] (`11,968 B`).
 #[repr(C)]
 #[derive(
     Clone, Copy, Debug, PartialEq, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned,
@@ -38,7 +38,7 @@ pub struct Arena0LiteWire {
     pub strip_0: SonaV5AtomicStripWire,
     pub reflections_lite: TransportReflectionBank16Wire,
     pub transport_lite: TransportQuadWire,
-    pub control_bus: ControlBusV5Wire,
+    pub control_bus: ControlBusAfarsV5Wire,
 }
 
 /// Strictly additive `Full` Arena 1 delta (`3,072 B` = `48 x 64 B`, cumulative `18,624 B` = `291 CL`):
@@ -84,7 +84,7 @@ pub const ARENA0_LITE_BYTES: usize = SONA_V5_META_AND_POOLED_PQ_BYTES
     + SONA_V5_STRIP_WIRE_BYTES
     + TRANSPORT_REFLECTION_BANK16_WIRE_BYTES
     + size_of::<TransportQuadWire>()
-    + CONTROL_BUS_V5_WIRE_BYTES;
+    + CONTROL_BUS_AFARS_WIRE_BYTES;
 pub const ARENA1_FULL_DELTA_BYTES: usize = SONA_V5_STRIP_WIRE_BYTES
     + TRANSPORT_REFLECTION_BANK16_WIRE_BYTES
     + size_of::<TransportQuadWire>();
@@ -125,7 +125,7 @@ pub const TRANSPORT_DELAY_BASES: [usize; 4] = [
     ARENA2_PRO_CUMULATIVE_BYTES + offset_of!(Arena3UltraDeltaWire, transport_ultra),
 ];
 
-/// Relative `64 B`-aligned Arena 0 `ControlBusV5Wire` base offset from `arena0_offset`.
+/// Relative `64 B`-aligned Arena 0 [`ControlBusAfarsV5Wire`] base offset from `arena0_offset`.
 pub const CONTROL_BUS_V5_BASE: usize = offset_of!(Arena0LiteWire, control_bus);
 
 const _: () = assert!(size_of::<Arena0LiteWire>() == ARENA0_LITE_BYTES);
@@ -183,7 +183,7 @@ impl Arena0LiteWire {
             strip_0: SonaV5AtomicStripWire::identity(),
             reflections_lite: TransportReflectionBank16Wire::new_zeroed(),
             transport_lite: TransportQuadWire::new_zeroed(),
-            control_bus: ControlBusV5Wire::inactive_default(),
+            control_bus: ControlBusAfarsV5Wire::inactive_default(),
         }
     }
 }

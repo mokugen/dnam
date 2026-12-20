@@ -275,6 +275,17 @@ pub fn eval_op_t_freeze_mix_eff(
         .clamp(0.0, 1.0)
 }
 
+/// Converts `slot 31 L/R` stereo differential AM octave deltas (`[-4.0, +4.0]`) into positive
+/// linear gains (`[0.0625, 16.0]`, exact `1.0` at `+0.0` `StarCenter`).
+#[inline(always)]
+#[must_use]
+pub fn eval_slot31_stereo_am_gains(slot31_lr: [f32; 2]) -> [f32; 2] {
+    [
+        exp2_signed_oct_f32(clamp_finite_f32(slot31_lr[0], -4.0, 4.0, 0.0)),
+        exp2_signed_oct_f32(clamp_finite_f32(slot31_lr[1], -4.0, 4.0, 0.0)),
+    ]
+}
+
 /// Evaluates `slot 30` (`sense_vca_log_bias_delta`) Log-Knee VCA threshold/makeup octave bias
 /// clamped inside `[-5.0, +4.0]` octaves (`-30..+24 dB`).
 #[inline]

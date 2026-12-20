@@ -8,8 +8,8 @@
 
 use dnam_kernels::interpolate_hilbert_h1_alphas;
 use dnam_vm::bin::{
-    DNBN_FLAG_STEREO_OUT, DnamBinBuildInput, SONA_META_GRA_CONTROL_BUS, SONA_META_OS2X,
-    TransportReflectionBank16Wire, encode_dnam_bin_into,
+    AfarsTargetKind, DNBN_FLAG_STEREO_OUT, DnamBinBuildInput, SONA_META_AFARS_CONTROL_BUS,
+    SONA_META_OS2X, StripLParam, TransportReflectionBank16Wire, encode_dnam_bin_into,
 };
 use dnam_vm::graph::RenderMode;
 use dnam_vm::graph::oversample::{
@@ -24,8 +24,8 @@ use zerocopy::FromZeros;
 use zerocopy::byteorder::little_endian::{F32, U16, U32};
 
 use super::helpers::{
-    assert_finite_non_silent, encode_gra_v5_slots, encode_lite_fixture, fp16_arr, fp16_val, le_f32,
-    make_strip, stereo_test_signal,
+    assert_finite_non_silent, encode_afars_v5_targets, encode_lite_fixture, fp16_arr, fp16_val,
+    le_f32, make_strip, stereo_test_signal,
 };
 
 /// verify[dsp.op-m.tracker.t1-plus]
@@ -111,7 +111,7 @@ fn test_v4_opp_native_core_rate_t1_plus_and_wet_scale_decoupling() {
             .unwrap();
     vm_ref.slab_mut().cold_mut().ctrl_bus = None;
     vm_wet.slab_mut().cold_mut().ctrl_bus = None;
-    vm_wet.slab_mut().cold_mut().latched_stage_params[15] = -1.0;
+    vm_wet.slab_mut().cold_mut().transport_quad_eff[0].wet_scale = 0.0;
 
     let (mut l_a, mut r_a, mut l_b, mut r_b) =
         ([0.0_f32; 64], [0.0_f32; 64], [0.0_f32; 64], [0.0_f32; 64]);
@@ -572,7 +572,7 @@ fn test_v4_er_sparse_two_bank_full_pro_ultra_zero_ulp_parity_and_lifecycle() {
 fn test_v4_block0_matched_front_svf_pre_bank_e2e_parity_lockstep_and_lifecycle() {
     let build_bin = |with_front_svf: bool| -> Vec<u8> {
         let mut a0 = DnamBinBuildInput::default_arena0_lite();
-        let meta = SONA_META_OS2X | SONA_META_GRA_CONTROL_BUS;
+        let meta = SONA_META_OS2X | SONA_META_AFARS_CONTROL_BUS;
         a0.meta_and_pooled_pq.sona_meta_flags = U32::new(meta);
         a0.meta_and_pooled_pq.cell_desc.cell_flags = U32::new(meta);
         a0.meta_and_pooled_pq.cell_desc.tier_flags = U16::new(0x000F);
@@ -598,7 +598,15 @@ fn test_v4_block0_matched_front_svf_pre_bank_e2e_parity_lockstep_and_lifecycle()
             s
         };
         a0.strip_0 = mk(0);
-        a0.control_bus = encode_gra_v5_slots(&[(0, 1.5)]);
+        a0.control_bus = encode_afars_v5_targets(&[(
+            AfarsTargetKind::StripL {
+                strip: 0,
+                stage: 0,
+                lane: 0,
+                param: StripLParam::Log2Fc,
+            },
+            1.5,
+        )]);
 
         let mut a1 = Arena1FullDeltaWire::new_zeroed();
         a1.strip_1 = mk(1);

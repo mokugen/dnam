@@ -11,8 +11,10 @@
 pub mod hydrate;
 
 pub use hydrate::{
-    StripColdMeta, StripLatchDirtyMask, apply_strip_ctrl_latch, apply_strip_ctrl_latch_cached,
-    hydrate_strip_from_wire, retime_strip_core_rate,
+    StripColdMeta, apply_strip_ctrl_latch, apply_strip_d_target_cached, apply_strip_d_tau_cached,
+    apply_strip_gain_and_highway_cached, apply_strip_l_target_cached, apply_strip_s_target_cached,
+    apply_strip_z_head_cached, hydrate_strip_from_wire, reset_strip_hot_to_bases,
+    retime_strip_core_rate,
 };
 
 use core::mem::{align_of, size_of};
@@ -479,69 +481,79 @@ mod tests {
         wire.stages_s[0].drive_fp16 = [U16::new(f32_to_fp16(2.0)); 4];
         wire.w_ro_lr_f32[0][16] = F32::new(0.75);
         wire.w_ro_lr_f32[1][16] = F32::new(0.75);
-        wire.z_stage_l_g_fp16[0][0] = U16::new(f32_to_fp16(1.0));
-        wire.z_stage_s_drive_fp16[0][0] = U16::new(f32_to_fp16(0.5));
         wire.w_ro_head_fp16[0][0][16] = U16::new(f32_to_fp16(0.25));
         wire.w_ro_head_fp16[0][1][16] = U16::new(f32_to_fp16(0.25));
 
-        let (mut hot_96k, cold) = hydrate_strip_from_wire(&wire, 96_000.0);
+        let (mut hot_96k, mut cold) = hydrate_strip_from_wire(&wire, 96_000.0);
         assert_eq!(hot_96k.mono_eligible, 1);
         assert_eq!(hot_96k.hwy_active, 1);
         assert_eq!(hot_96k.vt_active, 1);
         let g_96k = hot_96k.l_g_host[0][0];
         let a_96k = hot_96k.d_alpha[0][0];
 
-        retime_strip_core_rate(&mut hot_96k, &cold, 384_000.0);
+        retime_strip_core_rate(&mut hot_96k, &mut cold, 384_000.0);
         assert!(hot_96k.l_g_host[0][0] < g_96k);
         assert!(hot_96k.d_alpha[0][0] > a_96k);
+        retime_strip_core_rate(&mut hot_96k, &mut cold, 96_000.0);
 
-        apply_strip_ctrl_latch(
+        let mut decoded = hot_96k.decode_to_kernel_params::<ScalarBackend>(&cold);
+        apply_strip_ctrl_latch::<ScalarBackend>(
             &mut hot_96k,
-            &cold,
-            &[0.0; 32],
-            &[0.0; 16],
-            &[0.0; 8],
-            1.0,
+            &mut decoded,
+            &mut cold,
+            0,
+            (&[], &[], &[0.0; 8]),
             96_000.0,
         );
         assert_eq!(hot_96k.w_ro_eff[0][16].to_bits(), 0.75_f32.to_bits());
 
-        let mut z_st = [0.0_f32; 16];
-        z_st[0] = 1.0;
+        let kinds = [
+            Some(crate::bin::AfarsTargetKind::StripL {
+                strip: 0,
+                stage: 0,
+                lane: 0,
+                param: crate::bin::StripLParam::Log2Fc,
+            }),
+            Some(crate::bin::AfarsTargetKind::StripS {
+                strip: 0,
+                cell: 0,
+                lane: 0,
+                param: crate::bin::StripSParam::Log2Drive,
+            }),
+            Some(crate::bin::AfarsTargetKind::StripD {
+                strip: 0,
+                cell: 0,
+                lane: 0,
+                param: crate::bin::StripDParam::Log2TauRel,
+            }),
+            Some(crate::bin::AfarsTargetKind::StripLog2Gain { strip: 0 }),
+            Some(crate::bin::AfarsTargetKind::GlobalHighwayIntertier),
+            Some(crate::bin::AfarsTargetKind::GlobalHighwayVtReturn),
+        ];
+        let deltas = [1.0_f32, 0.5, 1.0, 1.0, 1.0, -1.0];
         let mut z_hd = [0.0_f32; 8];
         z_hd[0] = 1.0;
-        let mut stage_t = [0.0_f32; 32];
-        stage_t[10] = 1.0;
-        stage_t[11] = -1.0;
-        apply_strip_ctrl_latch(&mut hot_96k, &cold, &stage_t, &z_st, &z_hd, 1.5, 96_000.0);
-        assert_eq!(hot_96k.g_strip, 1.5);
+        apply_strip_ctrl_latch::<ScalarBackend>(
+            &mut hot_96k,
+            &mut decoded,
+            &mut cold,
+            0,
+            (&kinds, &deltas, &z_hd),
+            96_000.0,
+        );
+        assert!((hot_96k.g_strip - 2.0).abs() < 1.0e-6);
         assert!((hot_96k.g_hwy_scale - 2.0).abs() < 1.0e-6);
         assert!((hot_96k.g_vt_scale - 0.5).abs() < 1.0e-6);
         assert!((hot_96k.w_ro_eff[0][16] - 1.0).abs() < 1.0e-5);
         assert!(hot_96k.l_g_host[0][0] > g_96k * 1.9);
         assert!(fp16_to_f32(hot_96k.s_drive_fp16[0][0]) > 2.5);
+        // Doubling tau_rel (+1.0 oct) slows decay -> larger ZOH pole alpha!
+        assert!(hot_96k.d_alpha[0][0] > a_96k);
 
         let kparams = hot_96k.decode_to_kernel_params::<ScalarBackend>(&cold);
-        assert_eq!(kparams.g_strip, 1.5);
+        assert_eq!(decoded, kparams);
         assert!((kparams.w_hwy_mid.to_array()[0] - 0.5).abs() < 1.0e-5);
         assert!((kparams.w_vt_mid.to_array()[0] - 0.0625).abs() < 1.0e-5);
-
-        let (mut hot_cached, _) = hydrate_strip_from_wire(&wire, 96_000.0);
-        retime_strip_core_rate(&mut hot_cached, &cold, 384_000.0);
-        let mut kparams_cached = hot_cached.decode_to_kernel_params::<ScalarBackend>(&cold);
-        apply_strip_ctrl_latch_cached::<ScalarBackend>(
-            &mut hot_cached,
-            &mut kparams_cached,
-            &cold,
-            &stage_t,
-            &z_st,
-            &z_hd,
-            1.5,
-            96_000.0,
-            StripLatchDirtyMask::ALL,
-        );
-        assert_eq!(hot_cached, hot_96k);
-        assert_eq!(kparams_cached, kparams);
 
         let mut st = AtomicStripStateHot::zero();
         st.l_s1[5][0] = [0.1, -0.2, 0.3, -0.4];

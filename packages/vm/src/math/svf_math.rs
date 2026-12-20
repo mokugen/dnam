@@ -126,6 +126,20 @@ pub fn exp2_signed_oct_f32(oct: f32) -> f32 {
     dnam_kernels::exp2_clamped5_f32(oct)
 }
 
+/// Wide-range octave-warping curve $2^{\text{oct}}$ across `oct in [-24.0, +8.0]` (`0 FDIV`,
+/// `0 FSQRT`, `0 libm`, exact `0-ULP` integer powers of two for `log2_g_strip` in `[-6, +4]` and
+/// `3 kHz` `D_0..D_3` ZOH pole decay in `[-24, 0]`).
+#[inline(always)]
+#[must_use]
+pub fn exp2_clamped24_f32(oct: f32) -> f32 {
+    let x = crate::math::clamp_finite_f32(oct, -24.0, 8.0, 0.0);
+    let k_f = crate::math::floor_f32(x);
+    let k = k_f as i32;
+    let frac = (x - k_f).clamp(0.0, 1.0);
+    let pow2_k = f32::from_bits(((127 + k) as u32) << 23);
+    pow2_k * exp2_signed_oct_f32(frac)
+}
+
 /// Octant-reduced pure-`f32` bilinear `tan(w_half)` frequency pre-warping across 4 lanes (`0 FDIV`, `0 libm`).
 #[inline(always)]
 #[must_use]
@@ -207,6 +221,14 @@ mod tests {
         for &oct in &[-5.0_f32, -2.5, 0.0, 1.25, 5.0] {
             let exact = f64::from(oct).exp2();
             assert!(((f64::from(exp2_signed_oct_f32(oct)) - exact) / exact).abs() < 2.0e-6);
+        }
+        assert_eq!(exp2_clamped24_f32(f32::NAN), 1.0);
+        assert_eq!(exp2_clamped24_f32(-6.0), 0.015_625);
+        assert_eq!(exp2_clamped24_f32(0.0), 1.0);
+        assert_eq!(exp2_clamped24_f32(4.0), 16.0);
+        for &oct in &[-24.0_f32, -16.5, -6.25, -0.75, 0.0, 3.5, 8.0] {
+            let exact = f64::from(oct).exp2();
+            assert!(((f64::from(exp2_clamped24_f32(oct)) - exact) / exact).abs() < 2.0e-6);
         }
         let w = ScalarVec4::from_array([0.05, 0.2, 0.9, 1.4]);
         let g = tan_prewarp_vec4::<ScalarBackend>(w).to_array();

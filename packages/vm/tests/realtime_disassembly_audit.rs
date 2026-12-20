@@ -26,17 +26,18 @@ use dnam_vm::graph::{
     sona_graph_step_strip_v5_default, sona_graph_t_refl_step_default,
 };
 use dnam_vm::{
-    ControlBus, DefaultControlBus, DefaultMathBackend, DnamBinView, DynamicSonaVm, MathBackend,
-    PartitionedSchroederBank, QuadColdMeta, QuadColdRuntime, QuadCtrlRoute, QuadEffectiveTargets,
-    QuadTopRead, RenderMode, SonaHotSlab, SonaTelemetrySnapshot, SonaVm, TRANSPORT_MAX_QUADS, Tier,
-    TransportExtRing, TransportModSlots, TransportQuadHotCompact, TransportStageState,
-    TransportTopOfFrameResult, VmError, bind_dnam_bin_prevalidated,
-    reload_slab_from_dnam_bin_in_place, sona_graph_dispatch_transport_3khz_default,
-    sona_graph_op_n_pre_step_default, sona_graph_t1_plus_step_default,
-    sona_graph_transport_end_default, sona_graph_transport_top_default,
-    sona_vm_apply_tempo_bpm_with_subdiv_default, sona_vm_clear_saturation_flags_default,
-    sona_vm_process_block_default, sona_vm_process_tick16_default,
-    sona_vm_step_control_tick_default, sona_vm_step_frame_default,
+    AFARS_MAX_TARGETS, AfarsBiboReportF32, ControlBus, ControlBusAfarsV5Wire,
+    ControlClampDescriptor, DefaultControlBus, DefaultMathBackend, DnamBinView, DynamicSonaVm,
+    MathBackend, PartitionedSchroederBank, QuadColdMeta, QuadColdRuntime, QuadCtrlRoute,
+    QuadEffectiveTargets, QuadTopRead, RenderMode, SonaHotSlab, SonaTelemetrySnapshot, SonaVm,
+    TRANSPORT_MAX_QUADS, Tier, TransportExtRing, TransportModSlots, TransportQuadHotCompact,
+    TransportStageState, TransportTopOfFrameResult, VmError, audit_afars_bibo_f32,
+    bind_dnam_bin_prevalidated, reload_slab_from_dnam_bin_in_place,
+    sona_graph_dispatch_transport_3khz_default, sona_graph_op_n_pre_step_default,
+    sona_graph_t1_plus_step_default, sona_graph_transport_end_default,
+    sona_graph_transport_top_default, sona_vm_apply_tempo_bpm_with_subdiv_default,
+    sona_vm_clear_saturation_flags_default, sona_vm_process_block_default,
+    sona_vm_process_tick16_default, sona_vm_step_control_tick_default, sona_vm_step_frame_default,
     sona_vm_sync_transport_beat_phase_default, step_control_frame_default,
     step_control_tick_3khz_default,
 };
@@ -47,14 +48,23 @@ use realtime_disassembly_audit::objdump_parser::{
 
 fn retain_vm_realtime_roots() {
     core::hint::black_box::<
-        for<'a> fn(&'a mut DefaultControlBus<'static>, Option<[f32; 4]>) -> Option<&'a [f32; 32]>,
+        for<'a> fn(
+            &'a mut DefaultControlBus<'static>,
+            Option<[f32; 4]>,
+        ) -> Option<&'a [f32; AFARS_MAX_TARGETS]>,
     >(ControlBus::<'static, DefaultMathBackend>::step_frame);
     core::hint::black_box::<
-        for<'a> fn(&'a mut DefaultControlBus<'static>, Option<[f32; 4]>) -> Option<&'a [f32; 32]>,
+        for<'a> fn(
+            &'a mut DefaultControlBus<'static>,
+            Option<[f32; 4]>,
+        ) -> Option<&'a [f32; AFARS_MAX_TARGETS]>,
     >(step_control_frame_default);
     core::hint::black_box::<fn(&mut DefaultControlBus<'_>, Option<[f32; 4]>)>(
         step_control_tick_3khz_default,
     );
+    core::hint::black_box::<
+        fn(&ControlBusAfarsV5Wire, &[ControlClampDescriptor], Tier, f32) -> AfarsBiboReportF32,
+    >(audit_afars_bibo_f32);
     core::hint::black_box::<fn(&mut OpNPreHotState, f32, f32, f32, f32) -> (f32, f32)>(
         OpNPreHotState::step_stereo,
     );
@@ -281,9 +291,10 @@ const EXACT_OR_SUBSTR_ROOTS: &[&str] = &[
     "ControlBus<dnam_vm::math::scalar::ScalarBackend>>::step_frame",
     "tick_control_boundary",
     "eval_static_and_snap_if_dirty",
-    "eval_gra_static_stages",
-    "eval_gra_dynamic_stage_12ch",
-    "entmax15_forward_f32",
+    "eval_afars_static_into",
+    "eval_afars_dynamic_into",
+    "audit_afars_bibo_f32",
+    "audit_afars_bibo_with_bases_f32",
     "sona_graph_step_strip_v5_default",
     "sona_graph_t_refl_step_default",
     "sona_graph_d0_front_step_default",

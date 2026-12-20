@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bibo;
+pub mod eval;
 
 use crate::bin::arena_wire::afars::{
     AFARS_CURVE1D_Z_HEAD_COUNT, AFARS_DYN_CHANNELS, AFARS_MAX_CLIQUES, AFARS_MAX_CURVES_1D,
@@ -17,6 +18,10 @@ use crate::math::{fp16_to_f32, recip_nr3_pos_f32};
 pub use bibo::{
     AfarsBiboReportF32, AfarsPhysicalBasesF32, audit_afars_bibo_f32,
     audit_afars_bibo_with_bases_f32,
+};
+pub use eval::{
+    AFARS_SLOT_ABSENT, AfarsStaticCache, AfarsTargetLookup, eval_afars_dynamic_into,
+    eval_afars_static_into,
 };
 
 /// Upper clamp for `D_0` CIC-16 detector envelopes fed into `AFARS` Padé saturation (`4.0`).

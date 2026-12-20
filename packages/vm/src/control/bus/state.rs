@@ -1,6 +1,7 @@
-//! Unified Arena 0 `ControlBus` v5.0 backing storage, `16`-byte aligned `81`-target (`84`-float =
-//! `21 x Vec4`) `4`-frame micro-ramp bank, `TSYN` `Q64`/`Q32` host tempo phase lock state, and
-//! `ControlBus` struct definition (`#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`, `ADR-0030`).
+//! Unified Arena 0 `AFARS` `ControlBus` backing storage, `16`-byte aligned `136`-lane (`34 x Vec4`:
+//! `128` active targets + `8` dense `z_head`) `4`-frame micro-ramp bank, `TSYN` `Q64`/`Q32` host
+//! tempo phase lock state, and `ControlBus` struct definition (`#![no_std]`, `!alloc`,
+//! `#![forbid(unsafe_code)]`, `ADR-0030`).
 
 #![forbid(unsafe_code)]
 
@@ -12,41 +13,29 @@ use alloc::vec;
 use zerocopy::FromZeros;
 
 use crate::bin::TempoSyncEntryWire;
-use crate::control::ControlClampDescriptor;
-use crate::control::gra::{
-    GRA_NUM_EDGES, GRA_NUM_OP_T_MODS, GRA_NUM_STRIPS, GRA_RAMP_ALIGNED_LEN, GRA_Z_HEAD_DIM,
-    GRA_Z_STAGE_DIM, GraBaseWeights, GraStaticCache, eval_slot31_stereo_am_gains,
+use crate::bin::arena_wire::afars::{
+    AFARS_MAX_TARGETS, AFARS_RAMP_ALIGNED_LEN, AFARS_Z_HEAD_DIM, ControlBusAfarsV5Wire,
 };
+use crate::control::ControlClampDescriptor;
+use crate::control::afars::{AFARS_SLOT_ABSENT, AfarsStaticCache, AfarsTargetLookup};
 use crate::control::tempo::{
     CANONICAL_SUBDIV_QUARTER_IDX, OrderedClockPulseTracker, TransportJumpPolicy,
     host_frame_q64_increment,
 };
-use crate::math::{MathBackend, Q0_192Phase, SimdVec4, clamp_finite_f32};
+use crate::math::{MathBackend, Q0_192Phase, SimdVec4};
 use crate::types::{ColdBuf, Tier, VmError};
 
-use super::dispatch::STAGE_TARGET_SLOTS;
+/// Offset of active `AFARS` targets (`0..128`) inside [`AfarsRampBank`].
+pub const AFARS_RAMP_OFF_TARGETS: usize = 0;
+/// Offset of dense `SO(8)`-closed `z_head[0..8]` (`128..136`) inside [`AfarsRampBank`].
+pub const AFARS_RAMP_OFF_Z_HEAD: usize = AFARS_MAX_TARGETS;
+/// Number of 4-lane SIMD vectors covering `AFARS_RAMP_ALIGNED_LEN` (`136 / 4 = 34`).
+pub const AFARS_RAMP_VEC_LEN: usize = AFARS_RAMP_ALIGNED_LEN / 4;
 
-/// Packed SIMD-aligned slice layout for the `81`-target (`84`-float = `21 x Vec4`)
-/// `4`-frame micro-ramp vector inside [`GraRampBank`]:
-/// `stage_targets[0..32]`, `slot31_r` (`32`) + `3` zero pad floats (`33..36`),
-/// `z_stage[0..16]` (`36..52`), `z_head[0..8]` (`52..60`), `g_strip[0..8]` (`60..68`),
-/// and `op_t_q[0..16]` (`68..84`).
-pub const RAMP_OFF_STAGE_TARGETS: usize = 0;
-pub const RAMP_OFF_SLOT31_R: usize = 32;
-pub const RAMP_OFF_SLOT31_PAD: usize = 33;
-pub const RAMP_OFF_Z_STAGE: usize = 36;
-pub const RAMP_OFF_Z_HEAD: usize = 52;
-pub const RAMP_OFF_G_STRIP: usize = 60;
-/// Transition alias for [`RAMP_OFF_G_STRIP`].
-pub const RAMP_OFF_G_EDGE: usize = RAMP_OFF_G_STRIP;
-pub const RAMP_OFF_OP_T_Q: usize = 68;
-
-const _: () = assert!(RAMP_OFF_Z_STAGE.is_multiple_of(4));
-const _: () = assert!(RAMP_OFF_Z_HEAD == RAMP_OFF_Z_STAGE + GRA_Z_STAGE_DIM);
-const _: () = assert!(RAMP_OFF_G_STRIP == RAMP_OFF_Z_HEAD + GRA_Z_HEAD_DIM);
-const _: () = assert!(RAMP_OFF_OP_T_Q == RAMP_OFF_G_STRIP + GRA_NUM_STRIPS);
-const _: () = assert!(RAMP_OFF_OP_T_Q + GRA_NUM_OP_T_MODS == GRA_RAMP_ALIGNED_LEN);
-const _: () = assert!(GRA_RAMP_ALIGNED_LEN == 84);
+const _: () = assert!(AFARS_RAMP_ALIGNED_LEN == 136);
+const _: () = assert!(AFARS_RAMP_OFF_Z_HEAD == 128);
+const _: () = assert!(AFARS_RAMP_OFF_Z_HEAD.is_multiple_of(4));
+const _: () = assert!(AFARS_RAMP_ALIGNED_LEN.is_multiple_of(4));
 
 /// Pure-binary `"TSYN"` table backing (`ReadOnly` zero-alloc slice or mutable scratch storage).
 #[derive(Debug)]
@@ -177,163 +166,146 @@ impl<'a> ControlBusBacking<'a> {
     }
 }
 
-/// `16`-byte aligned `84`-float (`21 x Vec4`) micro-ramp bank covering all `81` `GRA` targets:
-/// `[stage_targets(32), slot31_r(1), pad(3), z_stage(16), z_head(8), g_strip(8), op_t_q(16)]`.
+/// `16`-byte aligned `136`-float (`34 x Vec4`) `4`-frame micro-ramp bank covering up to `128`
+/// tier-sorted `AFARS` physical targets (`0..128`) plus `8` dense `z_head` modes (`128..136`).
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct GraRampBank {
-    pub target: [f32; GRA_RAMP_ALIGNED_LEN],
-    pub current: [f32; GRA_RAMP_ALIGNED_LEN],
-    pub delta: [f32; GRA_RAMP_ALIGNED_LEN],
-    pub prev: [f32; GRA_RAMP_ALIGNED_LEN],
+pub struct AfarsRampBank {
+    pub target: [f32; AFARS_RAMP_ALIGNED_LEN],
+    pub current: [f32; AFARS_RAMP_ALIGNED_LEN],
+    pub delta: [f32; AFARS_RAMP_ALIGNED_LEN],
+    pub prev: [f32; AFARS_RAMP_ALIGNED_LEN],
+    /// Number of active 4-lane SIMD quads in `target[0..128]` (`(tier_end + 3) >> 2 <= 32`).
+    pub active_target_quads: u8,
+    /// Optional un-ramped Givens `FbPsi` target slots (`0xFF` = absent, slewed at `3 kHz` tick).
+    pub unramped_psi_slots: [u8; 4],
+    /// Remaining 4-frame microchunks until `current` snaps cleanly to `target`.
     pub chunks_remaining: u8,
 }
 
-impl Default for GraRampBank {
+impl Default for AfarsRampBank {
     fn default() -> Self {
         Self::zeroed()
     }
 }
 
-impl GraRampBank {
-    /// Returns a zero-initialized `84`-lane micro-ramp bank (`StarCenter` `+0.0`).
+impl AfarsRampBank {
+    /// Returns a zero-initialized `136`-lane micro-ramp bank (`StarCenter` `+0.0`).
     #[must_use]
     pub const fn zeroed() -> Self {
         Self {
-            target: [0.0; GRA_RAMP_ALIGNED_LEN],
-            current: [0.0; GRA_RAMP_ALIGNED_LEN],
-            delta: [0.0; GRA_RAMP_ALIGNED_LEN],
-            prev: [0.0; GRA_RAMP_ALIGNED_LEN],
+            target: [0.0; AFARS_RAMP_ALIGNED_LEN],
+            current: [0.0; AFARS_RAMP_ALIGNED_LEN],
+            delta: [0.0; AFARS_RAMP_ALIGNED_LEN],
+            prev: [0.0; AFARS_RAMP_ALIGNED_LEN],
+            active_target_quads: 0,
+            unramped_psi_slots: [AFARS_SLOT_ABSENT; 4],
             chunks_remaining: 0,
         }
     }
 
+    /// Configures active 4-lane SIMD target quad count from `tier_target_end[active_tier]`.
+    #[inline]
+    pub fn set_active_target_count(&mut self, active_targets: usize) {
+        let clamped = active_targets.min(AFARS_MAX_TARGETS);
+        self.active_target_quads = ((clamped + 3) >> 2) as u8;
+    }
+
     /// Resets all vectors and pending ramp count to exact `+0.0`.
     pub fn reset(&mut self) {
-        self.target = [0.0; GRA_RAMP_ALIGNED_LEN];
-        self.current = [0.0; GRA_RAMP_ALIGNED_LEN];
-        self.delta = [0.0; GRA_RAMP_ALIGNED_LEN];
-        self.prev = [0.0; GRA_RAMP_ALIGNED_LEN];
+        self.target = [0.0; AFARS_RAMP_ALIGNED_LEN];
+        self.current = [0.0; AFARS_RAMP_ALIGNED_LEN];
+        self.delta = [0.0; AFARS_RAMP_ALIGNED_LEN];
+        self.prev = [0.0; AFARS_RAMP_ALIGNED_LEN];
         self.chunks_remaining = 0;
     }
 
-    /// Snaps `current = target` across all `81` targets and clears `delta` and `chunks_remaining`.
+    /// Snaps `current = target` across all active lanes and clears `delta` and `chunks_remaining`.
     pub fn snap_to_target(&mut self) {
-        self.target[RAMP_OFF_SLOT31_PAD..RAMP_OFF_Z_STAGE].fill(0.0);
         self.current = self.target;
         self.prev = self.target;
-        self.delta = [0.0; GRA_RAMP_ALIGNED_LEN];
+        self.delta = [0.0; AFARS_RAMP_ALIGNED_LEN];
         self.chunks_remaining = 0;
     }
 
-    /// Prepares per-4-frame-chunk linear micro-ramp deltas (`delta = (target - current) * alpha_chunk`),
-    /// snaps un-ramped Psi slot `14` immediately (while micro-ramping highway slots `10..=11`), and applies chunk 0.
+    /// Prepares per-4-frame-chunk linear micro-ramp deltas (`delta = (target - current) * alpha`),
+    /// snaps un-ramped Givens `FbPsi` slots immediately, and applies chunk 0 (`0 FDIV`).
+    #[inline(always)]
     pub fn start_window_and_step_chunk0<B: MathBackend>(
         &mut self,
         alpha_chunk: f32,
         total_chunks: u8,
     ) {
-        self.prev = self.current;
+        let q_cnt = usize::from(self.active_target_quads).min(32);
+        let t_len = q_cnt * 4;
+        self.prev[..t_len].copy_from_slice(&self.current[..t_len]);
+        self.prev[AFARS_RAMP_OFF_Z_HEAD..AFARS_RAMP_ALIGNED_LEN]
+            .copy_from_slice(&self.current[AFARS_RAMP_OFF_Z_HEAD..AFARS_RAMP_ALIGNED_LEN]);
+
         let alpha_vec = B::Vec4::splat(alpha_chunk);
         let (cur_quads, _) = self.current.as_chunks::<4>();
         let (tgt_quads, _) = self.target.as_chunks::<4>();
         let (delta_quads, _) = self.delta.as_chunks_mut::<4>();
-        for ((cur_q, tgt_q), delta_q) in cur_quads
-            .iter()
-            .zip(tgt_quads.iter())
-            .zip(delta_quads.iter_mut())
-        {
-            let cur = B::Vec4::load(cur_q);
-            let tgt = B::Vec4::load(tgt_q);
-            tgt.sub(cur).mul(alpha_vec).store(delta_q);
+        for q in 0..q_cnt {
+            let cur = B::Vec4::load(&cur_quads[q]);
+            let tgt = B::Vec4::load(&tgt_quads[q]);
+            tgt.sub(cur).mul(alpha_vec).store(&mut delta_quads[q]);
         }
-        self.delta[14] = 0.0;
-        self.current[14] = self.target[14];
-        for pad in RAMP_OFF_SLOT31_PAD..RAMP_OFF_Z_STAGE {
-            self.target[pad] = 0.0;
-            self.current[pad] = 0.0;
-            self.delta[pad] = 0.0;
+        // Dense `z_head[0..8]` sits at quads `32..34`.
+        for q in 32..34 {
+            let cur = B::Vec4::load(&cur_quads[q]);
+            let tgt = B::Vec4::load(&tgt_quads[q]);
+            tgt.sub(cur).mul(alpha_vec).store(&mut delta_quads[q]);
         }
-
+        for &psi_slot in &self.unramped_psi_slots {
+            let idx = usize::from(psi_slot);
+            if idx < t_len {
+                self.delta[idx] = 0.0;
+                self.current[idx] = self.target[idx];
+            }
+        }
         self.chunks_remaining = total_chunks.max(1);
         self.advance_chunk::<B>();
     }
 
-    /// Advances all ramped targets by one `4`-frame microchunk (`0` FDIV, `0` branch per lane).
+    /// Advances all active ramped targets and `z_head[0..8]` by one `4`-frame microchunk (`0 FDIV`).
+    #[inline(always)]
     pub fn advance_chunk<B: MathBackend>(&mut self) {
         if self.chunks_remaining == 0 {
             return;
         }
         self.chunks_remaining -= 1;
+        let q_cnt = usize::from(self.active_target_quads).min(32);
         if self.chunks_remaining == 0 {
-            self.current = self.target;
-            self.current[RAMP_OFF_SLOT31_PAD..RAMP_OFF_Z_STAGE].fill(0.0);
+            let t_len = q_cnt * 4;
+            self.current[..t_len].copy_from_slice(&self.target[..t_len]);
+            self.current[AFARS_RAMP_OFF_Z_HEAD..AFARS_RAMP_ALIGNED_LEN]
+                .copy_from_slice(&self.target[AFARS_RAMP_OFF_Z_HEAD..AFARS_RAMP_ALIGNED_LEN]);
             return;
         }
         let (cur_quads, _) = self.current.as_chunks_mut::<4>();
         let (delta_quads, _) = self.delta.as_chunks::<4>();
-        for (cur_q, delta_q) in cur_quads.iter_mut().zip(delta_quads.iter()) {
-            let cur = B::Vec4::load(cur_q);
-            let d = B::Vec4::load(delta_q);
-            cur.add(d).store(cur_q);
+        for q in 0..q_cnt {
+            let cur = B::Vec4::load(&cur_quads[q]);
+            let d = B::Vec4::load(&delta_quads[q]);
+            cur.add(d).store(&mut cur_quads[q]);
         }
-        self.current[RAMP_OFF_SLOT31_PAD..RAMP_OFF_Z_STAGE].fill(0.0);
-    }
-
-    /// Returns current ramped `z_stage[0..16]` (`[f32; 16]`).
-    #[inline]
-    #[must_use]
-    pub fn current_z_stage(&self) -> [f32; GRA_Z_STAGE_DIM] {
-        let mut out = [0.0_f32; GRA_Z_STAGE_DIM];
-        out.copy_from_slice(&self.current[RAMP_OFF_Z_STAGE..RAMP_OFF_Z_STAGE + GRA_Z_STAGE_DIM]);
-        out
-    }
-
-    /// Returns current ramped `z_head[0..8]` (unrotated `GRA` readout coordinates).
-    #[inline]
-    #[must_use]
-    pub fn current_z_head(&self) -> [f32; GRA_Z_HEAD_DIM] {
-        let mut out = [0.0_f32; GRA_Z_HEAD_DIM];
-        out.copy_from_slice(&self.current[RAMP_OFF_Z_HEAD..RAMP_OFF_Z_HEAD + GRA_Z_HEAD_DIM]);
-        out
-    }
-
-    /// Returns current ramped effective `g_strip[0..8]` (`clamp(1.0 + delta, 0.0, 2.0)`).
-    #[inline]
-    #[must_use]
-    pub fn current_g_strip_eff(&self) -> [f32; GRA_NUM_STRIPS] {
-        let mut out = [1.0_f32; GRA_NUM_STRIPS];
-        for (i, dst) in out.iter_mut().enumerate() {
-            *dst = clamp_finite_f32(1.0_f32 + self.current[RAMP_OFF_G_STRIP + i], 0.0, 2.0, 1.0);
+        for q in 32..34 {
+            let cur = B::Vec4::load(&cur_quads[q]);
+            let d = B::Vec4::load(&delta_quads[q]);
+            cur.add(d).store(&mut cur_quads[q]);
         }
+    }
+
+    /// Returns current ramped `z_head[0..8]` (`SO(8)`-closed readout coordinates).
+    #[inline]
+    #[must_use]
+    pub fn current_z_head(&self) -> [f32; AFARS_Z_HEAD_DIM] {
+        let mut out = [0.0_f32; AFARS_Z_HEAD_DIM];
+        out.copy_from_slice(
+            &self.current[AFARS_RAMP_OFF_Z_HEAD..AFARS_RAMP_OFF_Z_HEAD + AFARS_Z_HEAD_DIM],
+        );
         out
-    }
-
-    /// Returns the first `6` entries of `g_strip_eff` for transition callers.
-    #[inline]
-    #[must_use]
-    pub fn current_g_edge_eff(&self) -> [f32; GRA_NUM_EDGES] {
-        let strips = self.current_g_strip_eff();
-        [
-            strips[0], strips[1], strips[2], strips[3], strips[4], strips[5],
-        ]
-    }
-
-    /// Returns current ramped `op_t_q[0..16]`.
-    #[inline]
-    #[must_use]
-    pub fn current_op_t_q(&self) -> [f32; GRA_NUM_OP_T_MODS] {
-        let mut out = [0.0_f32; GRA_NUM_OP_T_MODS];
-        out.copy_from_slice(&self.current[RAMP_OFF_OP_T_Q..RAMP_OFF_OP_T_Q + GRA_NUM_OP_T_MODS]);
-        out
-    }
-
-    /// Returns active `slot 31 L/R` differential stereo quadrature AM linear gains (`[1.0, 1.0]`
-    /// at `+0.0` `StarCenter`).
-    #[inline]
-    #[must_use]
-    pub fn current_slot31_lr_gains(&self) -> [f32; 2] {
-        eval_slot31_stereo_am_gains([self.current[31], self.current[RAMP_OFF_SLOT31_R]])
     }
 }
 
@@ -403,28 +375,29 @@ impl HostTempoPhaseLock {
     }
 }
 
-/// Real-time `3 kHz` unified Arena 0 `ControlBus` (`GRA`, `D=16, H=16, M=16, R=8, XI<=64`, `81`
-/// targets) evaluator (`#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`, `ADR-0030`).
+/// Real-time `3 kHz` unified Arena 0 `ControlBus` (`AFARS`, `128` tier-sorted unaliased physical
+/// targets + `8`-D `SO(8)`-closed `z_head`, `Quad-LFO` `Q0.192` + Log-`u8` inertia, `16..64`-frame
+/// switch micro-ramps) evaluator (`#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`, `ADR-0030`).
 pub struct ControlBus<'a, B: MathBackend> {
-    /// Latest boundary `stage_targets` (`0..32`, `slot 31` holds Left AM delta).
-    pub stage_targets: [f32; STAGE_TARGET_SLOTS],
-    /// Previous boundary `stage_targets` before micro-ramp interpolation.
-    pub prev_stage_targets: [f32; STAGE_TARGET_SLOTS],
-    /// Active micro-ramped output `stage_targets` (`0..32`).
-    pub current_stage_params: [f32; STAGE_TARGET_SLOTS],
-    /// Per-4-frame-chunk linear micro-ramp step delta for `stage_targets[0..32]`.
-    pub stage_ramp_deltas: [f32; STAGE_TARGET_SLOTS],
-    /// Aligned `81`-target (`84`-float = `21 x Vec4`) `4`-frame micro-ramp bank.
-    pub ramp_bank: GraRampBank,
-    /// Latest boundary `16`-D stage sensitivity vector `z_stage[0..16]`.
-    pub z_stage_target: [f32; GRA_Z_STAGE_DIM],
+    /// Latest boundary physical target deltas (`0..128`, active prefix `0..tier_target_end[tier]`).
+    pub target_deltas: [f32; AFARS_MAX_TARGETS],
+    /// Previous boundary target deltas before micro-ramp interpolation.
+    pub prev_target_deltas: [f32; AFARS_MAX_TARGETS],
+    /// Active `4`-frame micro-ramped target deltas (`0..128`).
+    pub current_targets: [f32; AFARS_MAX_TARGETS],
+    /// Per-4-frame-chunk linear micro-ramp step delta for `target_deltas[0..128]`.
+    pub target_ramp_deltas: [f32; AFARS_MAX_TARGETS],
+    /// Aligned `136`-lane (`34 x Vec4`) `4`-frame micro-ramp bank (`targets[0..128] + z_head[0..8]`).
+    pub ramp_bank: AfarsRampBank,
     /// Latest boundary `8`-D readout head coordinates `z_head[0..8]`.
-    pub z_head_target: [f32; GRA_Z_HEAD_DIM],
+    pub z_head_target: [f32; AFARS_Z_HEAD_DIM],
     /// Four `Q0.192` fixed-point LFO phase accumulators (`ref[dsp.ctrl.lfo.quad-bank]`).
     pub lfo_phases_q192: [Q0_192Phase; 4],
     /// Unit phasor state `[[cos, sin]; 4]`.
     pub lfo_phasors: [[f32; 2]; 4],
-    /// Chebyshev-2 LFO skew parameters `[-1.0, 1.0]` across oscillators `0..3`.
+    /// Base wire Chebyshev-2 LFO skew parameters `[-1.0, 1.0]` across oscillators `0..3`.
+    pub lfo_skew_base: [f32; 4],
+    /// Effective modulated Chebyshev-2 LFO skew (`clamp(base + LFO_SKEW_DELTA, -1.0, 1.0)`).
     pub lfo_skew: [f32; 4],
     /// Continuous-time Quad-LFO base oscillator rates in Hz (`[0.0, 16.0]`) across `0..3`.
     pub lfo_base_hz: [f32; 4],
@@ -452,12 +425,14 @@ pub struct ControlBus<'a, B: MathBackend> {
     pub ctrl_dt_2pi_f64: f64,
     /// Precomputed `2^32 / host_sample_rate_hz` in `f64` (`0 FDIV` in RT tick).
     pub inv_fs_vm_q32: f64,
-    /// Asymmetric inertia LFO rate slew state carried between `K_ctrl` ticks.
-    pub gra_lfo_rate_state: f32,
     /// Latched 4-band envelope vector `[e_0, e_1, e_2, e_3]` (`q3`).
     pub env_states: [f32; 4],
-    /// 4-D trust-region radius (`[0.01, 16.0]`, default `2.0`).
-    pub trust_radius_mh: f32,
+    /// Previous latched switch options (`0..16`) for detecting discrete switch toggles.
+    pub prev_switch_opts: [u8; 16],
+    /// Switch toggle micro-ramp duration in host frames (`16..=64`, default `16`).
+    pub switch_ramp_frames: u8,
+    /// `true` when any discrete switch control toggled since the last control boundary.
+    pub switch_toggled_pending: bool,
     /// Wire anti-zipper pole scalar (`(0.0, 1.0]`).
     pub anti_zipper_scale: f32,
     /// Host `4`-frame micro-ramp alpha (`clamp(4.0 / K_ctrl, 0.0, 1.0)`).
@@ -476,14 +451,16 @@ pub struct ControlBus<'a, B: MathBackend> {
     pub num_controls: usize,
     /// Active `TSYN` row count.
     pub tsyn_count: usize,
-    /// Whether LFOs, envelopes, `TSYN` phase lock, or dynamic gates are non-zero.
+    /// Whether LFOs, envelopes, `TSYN` phase lock, or dynamic terms are active.
     pub has_internal_modulators: bool,
     /// Whether static control state changed since last boundary.
     pub is_dirty: bool,
-    /// Unified Arena 0 `ControlBus` `GRA` weights (`D=16, H=16, M=16, R=8` across all tiers).
-    pub gra: GraBaseWeights,
-    /// Cached Stages 1–3 output allowing `0`-MAC static skip when `!is_dirty`.
-    pub gra_cache: GraStaticCache,
+    /// Unified Arena 0 `AFARS` control table (`11,968 B`, zero static MACs when idle).
+    pub afars: ControlBusAfarsV5Wire,
+    /// Cold-load pre-decoded target lookup and dynamic activity summary.
+    pub afars_lookup: AfarsTargetLookup,
+    /// Cached Levels 1–3 static output allowing `0`-MAC static skip when `!is_dirty`.
+    pub afars_cache: AfarsStaticCache,
     /// Live `TSYN` `Q64`/`Q32` host phase lock & subdivision override state.
     pub tempo_lock: HostTempoPhaseLock,
     /// Mutable/borrowed storage backing.
@@ -498,7 +475,7 @@ impl<B: MathBackend> core::fmt::Debug for ControlBus<'_, B> {
             .field("tier", &self.tier)
             .field("num_controls", &self.num_controls)
             .field("ctrl_stride", &self.ctrl_stride)
-            .field("gra_active", &self.gra.active)
+            .field("afars_active", &self.afars.is_active())
             .finish()
     }
 }

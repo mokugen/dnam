@@ -121,6 +121,7 @@ impl AfarsBiboReportF32 {
 /// `< 1.5 µs` (`0 FDIV`, `0 FSQRT`, `!alloc`) using exact cubic-Bernstein segment envelopes,
 /// mutually-exclusive octant bounds, exact switch-tuple enumeration under `ConditionalClampRule`,
 /// and `L1` `12`-channel dynamic Padé bounds (`ref[dsp.ctrl.gra.bibo-convex-hull]`).
+#[inline(never)]
 #[must_use]
 pub fn audit_afars_bibo_f32(
     wire: &ControlBusAfarsV5Wire,
@@ -134,6 +135,7 @@ pub fn audit_afars_bibo_f32(
 /// Full `< 1.5 µs` Bernstein convex-box BIBO verifier with optional physical base parameters
 /// enforcing `k >= 0.01`, `|g_loop| <= 0.9990`, `damp_pole <= 0.99995`, `|allpass_g| <= 0.75`,
 /// and causal `Op-T` delay floor `tau_min >= floor` (`ref[train.audit.phase3.clamp-dynamic]`).
+#[inline(never)]
 #[must_use]
 pub fn audit_afars_bibo_with_bases_f32(
     wire: &ControlBusAfarsV5Wire,

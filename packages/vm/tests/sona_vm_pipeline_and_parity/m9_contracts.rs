@@ -321,16 +321,18 @@ fn test_mid_window_ctrl_dirty_waits_for_3khz_boundary_with_zero_ulp_chunk_parity
         .process_block(&in_l[..5], &in_r[..5], &mut blk_l[..5], &mut blk_r[..5])
         .unwrap();
 
-    let stage_5 = vm_step
+    let stage_5: [f32; 6] = vm_step
         .slab()
         .cold()
         .ctrl_bus
         .as_ref()
         .unwrap()
-        .stage_targets;
+        .target_deltas()[..6]
+        .try_into()
+        .unwrap();
     let psi_5 = vm_step.slab().lite.transport_quad0.current_psi;
     let gloop_5 = vm_step.slab().lite.transport_quad0.g_loop;
-    let slot10_5 = vm_step.slab().cold().latched_stage_params[10];
+    let slot5_5 = vm_step.slab().cold().latched_target_deltas[5];
 
     // Mid-window writes at frame 5 (ctrl_sub_counter == 5) must defer until the 3 kHz boundary.
     vm_step
@@ -343,15 +345,17 @@ fn test_mid_window_ctrl_dirty_waits_for_3khz_boundary_with_zero_ulp_chunk_parity
     for t in 5..16 {
         (step_l[t], step_r[t]) = vm_step.step_frame(in_l[t], in_r[t]).unwrap();
         assert!(vm_step.slab().cold().ctrl_bus.as_ref().unwrap().is_dirty);
+        let cur_targets: [f32; 6] = vm_step
+            .slab()
+            .cold()
+            .ctrl_bus
+            .as_ref()
+            .unwrap()
+            .target_deltas()[..6]
+            .try_into()
+            .unwrap();
         assert_eq!(
-            vm_step
-                .slab()
-                .cold()
-                .ctrl_bus
-                .as_ref()
-                .unwrap()
-                .stage_targets
-                .map(f32::to_bits),
+            cur_targets.map(f32::to_bits),
             stage_5.map(f32::to_bits),
             "mid-window control must defer until K_ctrl boundary @{t}"
         );
@@ -364,8 +368,8 @@ fn test_mid_window_ctrl_dirty_waits_for_3khz_boundary_with_zero_ulp_chunk_parity
             gloop_5.to_bits()
         );
         assert_eq!(
-            vm_step.slab().cold().latched_stage_params[10].to_bits(),
-            slot10_5.to_bits()
+            vm_step.slab().cold().latched_target_deltas[5].to_bits(),
+            slot5_5.to_bits()
         );
     }
 
@@ -460,7 +464,7 @@ fn test_deterministic_live_and_master_null_identity_across_control_windows() {
     a0.strip_0 = make_strip(0);
     a0.transport_lite = make_transport_quad(0);
     a0.meta_and_pooled_pq.g_di_lr = le_f32([0.5, 0.5]);
-    a0.control_bus.lfo_base_hz = le_f32([2.4, 1.5, 0.0, 0.0]);
+    a0.control_bus.hdr.lfo_base_hz = le_f32([2.4, 1.5, 0.0, 0.0]);
 
     let bin = encode_lite_fixture(&a0, DNBN_FLAG_STEREO_OUT, &[]);
     let (in_l, in_r) = stereo_test_signal(128, 19);
@@ -482,24 +486,24 @@ fn test_deterministic_live_and_master_null_identity_across_control_windows() {
     let bus_a = vm_a.slab().cold().ctrl_bus.as_ref().unwrap();
     let bus_b = vm_b.slab().cold().ctrl_bus.as_ref().unwrap();
     assert_eq!(
-        bus_a.z_stage().map(f32::to_bits),
-        bus_b.z_stage().map(f32::to_bits)
+        bus_a.z_head_full().map(f32::to_bits),
+        bus_b.z_head_full().map(f32::to_bits)
     );
-    for &slot in &[2_usize, 5, 10, 14] {
-        assert_eq!(bus_a.current_stage_params[slot].to_bits(), 0);
-        assert_eq!(vm_a.slab().cold().latched_stage_params[slot].to_bits(), 0);
+    for &slot in &[0_usize, 2, 5, 10, 14] {
+        assert_eq!(bus_a.current_targets()[slot].to_bits(), 0);
+        assert_eq!(vm_a.slab().cold().latched_target_deltas[slot].to_bits(), 0);
     }
 
-    // Switching render mode between Live and Master preserves identical ControlBus stage targets.
+    // Switching render mode between Live and Master preserves identical ControlBus targets.
     vm_b.set_offline_bounce(true).unwrap();
     let bus_b_master = vm_b.slab().cold().ctrl_bus.as_ref().unwrap();
     assert_eq!(
-        bus_a.current_stage_params.map(f32::to_bits),
-        bus_b_master.current_stage_params.map(f32::to_bits)
+        bus_a.current_targets().map(f32::to_bits),
+        bus_b_master.current_targets().map(f32::to_bits)
     );
     assert_eq!(
-        bus_a.z_stage().map(f32::to_bits),
-        bus_b_master.z_stage().map(f32::to_bits)
+        bus_a.z_head_full().map(f32::to_bits),
+        bus_b_master.z_head_full().map(f32::to_bits)
     );
 }
 

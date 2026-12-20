@@ -1,45 +1,69 @@
-//! Zero-allocation in-place latched control target and reset helpers on [`SonaVm`]
+//! Zero-allocation in-place latched `AFARS` control target and reset helpers on [`SonaVm`]
 //! for deterministic host/solver sweeping (`#![no_std]`, `#![forbid(unsafe_code)]`).
 
-use crate::control::STAGE_TARGET_SLOTS;
+use crate::bin::{AFARS_MAX_TARGETS, AFARS_Z_HEAD_DIM, AfarsTargetKind};
 use crate::graph::{GraphBackend, latch_immediate_at_init_or_reset, step_control_tick_3khz};
 use crate::types::VmError;
 
 use super::SonaVm;
 
 impl<'a, B: GraphBackend> SonaVm<'a, B> {
-    /// Resets DSP/slew state to resting equilibrium, disables `ControlBus`, latches `stage_targets`
-    /// and `z_stage` (`slot 31` forced to `0.0`), and snaps hoisted registers with `0` allocations.
+    /// Resets DSP/slew state to resting equilibrium, disables `ControlBus`, latches an explicit
+    /// slice of `(AfarsTargetKind, delta)` pairs and dense `z_head[0..8]`, and snaps hoisted
+    /// registers with `0` allocations.
     #[inline(never)]
-    pub fn reset_with_latched_stage_targets(
+    pub fn reset_with_latched_afars_targets(
         &mut self,
-        stage_targets: &[f32; STAGE_TARGET_SLOTS],
-        z_stage: &[f32; 16],
+        targets: &[(AfarsTargetKind, f32)],
+        z_head: &[f32; AFARS_Z_HEAD_DIM],
     ) {
         self.slab.cold_mut().ctrl_bus = None;
         self.reset();
         {
             let cold = self.slab.cold_mut();
-            cold.latched_stage_params = *stage_targets;
-            cold.latched_stage_params[STAGE_TARGET_SLOTS - 1] = 0.0;
-            cold.latched_z_stage = *z_stage;
+            let n = targets.len().min(AFARS_MAX_TARGETS);
+            cold.latched_target_count = n;
+            cold.latched_target_kinds.fill(None);
+            cold.latched_target_deltas.fill(0.0);
+            for (i, &(kind, delta)) in targets.iter().take(n).enumerate() {
+                cold.latched_target_kinds[i] = Some(kind);
+                cold.latched_target_deltas[i] = delta;
+            }
+            cold.latched_z_head = *z_head;
         }
         latch_immediate_at_init_or_reset(&mut self.slab);
     }
 
-    /// Updates `latched_stage_params` (`slot 31` forced `0.0`) and `latched_z_stage` in place and
-    /// steps one `3 kHz` control slew/hoist tick without resetting delay or filter states.
+    /// Updates latched `AFARS` target deltas and `z_head[0..8]` in place and steps one `3 kHz`
+    /// control slew/hoist tick without resetting delay or filter states.
     #[inline(never)]
-    pub fn set_latched_stage_targets_tick(
+    pub fn set_latched_afars_targets_tick(
         &mut self,
-        stage_targets: &[f32; STAGE_TARGET_SLOTS],
-        z_stage: &[f32; 16],
+        targets: &[(AfarsTargetKind, f32)],
+        z_head: &[f32; AFARS_Z_HEAD_DIM],
     ) {
-        let cold = self.slab.cold_mut();
-        cold.ctrl_bus = None;
-        cold.latched_stage_params = *stage_targets;
-        cold.latched_stage_params[STAGE_TARGET_SLOTS - 1] = 0.0;
-        cold.latched_z_stage = *z_stage;
+        {
+            let cold = self.slab.cold_mut();
+            cold.ctrl_bus = None;
+            let n = targets.len().min(AFARS_MAX_TARGETS);
+            let mut kinds_changed = n != cold.latched_target_count;
+            cold.latched_target_count = n;
+            for (i, &(kind, delta)) in targets.iter().take(n).enumerate() {
+                if cold.latched_target_kinds[i] != Some(kind) {
+                    cold.latched_target_kinds[i] = Some(kind);
+                    kinds_changed = true;
+                }
+                cold.latched_target_deltas[i] = delta;
+            }
+            if n < AFARS_MAX_TARGETS {
+                cold.latched_target_kinds[n..].fill(None);
+                cold.latched_target_deltas[n..].fill(0.0);
+            }
+            if kinds_changed {
+                cold.hoisted_initialized = false;
+            }
+            cold.latched_z_head = *z_head;
+        }
         step_control_tick_3khz(&mut self.slab);
     }
 
@@ -63,9 +87,9 @@ mod tests {
 
     use super::*;
     use crate::bin::{
-        ControlBusV5Wire, DNBN_FLAG_STEREO_OUT, DnamBinBuildInput, encode_dnam_bin_into,
+        AfarsTargetId, ControlBusAfarsV5Wire, DNBN_FLAG_STEREO_OUT, DnamBinBuildInput, StripLParam,
+        StripSParam, encode_dnam_bin_into,
     };
-    use crate::control::gra::{GraBaseWeights, GraTierProfile};
     use crate::control::{ControlBusBacking, ControlClampDescriptor};
     use crate::graph::SonaColdTail;
     use crate::math::DefaultMathBackend;
@@ -74,20 +98,64 @@ mod tests {
 
     fn build_stage_latch_test_bin() -> ([u8; 128 + crate::bin::ARENA0_LITE_BYTES + 256], usize) {
         let mut a0 = DnamBinBuildInput::default_arena0_lite();
+        a0.strip_0.w_in_mid_fp16[0] = U16::new(f32_to_fp16(0.5));
+        a0.strip_0.w_ro_lr_f32[0][0] = zerocopy::byteorder::little_endian::F32::new(0.5);
+        a0.strip_0.w_ro_lr_f32[1][0] = zerocopy::byteorder::little_endian::F32::new(0.5);
         a0.strip_0.stages_l[0].k_fp16[0] = U16::new(f32_to_fp16(0.85));
         a0.strip_0.stages_s[0].drive_fp16[0] = U16::new(f32_to_fp16(1.25));
         a0.strip_0.stages_s[0].wf_mix_fp16[0] = U16::new(f32_to_fp16(0.35));
 
-        let mut gra = GraBaseWeights::zeros(GraTierProfile::Lite);
-        gra.active = true;
-        gra.xi_dim = 1;
-        gra.w_in[0][0] = 1.0;
-        gra.w_num[1][0] = 1.0;
-        gra.v_proto[1][0] = 0.45;
-        gra.v_proto[1][1] = -0.15;
-        gra.v_proto[1][2] = 0.60;
-        gra.enforce_anchor_invariant();
-        a0.control_bus = ControlBusV5Wire::from_gra_weights(&gra, [0.0; 4], [0.0; 4]).unwrap();
+        let mut afars = ControlBusAfarsV5Wire::active_empty();
+        afars.hdr.num_targets = 3;
+        afars.target_ids[0] = U16::new(
+            AfarsTargetId::encode(AfarsTargetKind::StripL {
+                strip: 0,
+                stage: 0,
+                lane: 0,
+                param: StripLParam::Log2Fc,
+            })
+            .unwrap()
+            .0,
+        );
+        afars.target_ids[1] = U16::new(
+            AfarsTargetId::encode(AfarsTargetKind::StripL {
+                strip: 0,
+                stage: 0,
+                lane: 0,
+                param: StripLParam::K,
+            })
+            .unwrap()
+            .0,
+        );
+        afars.target_ids[2] = U16::new(
+            AfarsTargetId::encode(AfarsTargetKind::StripS {
+                strip: 0,
+                cell: 0,
+                lane: 0,
+                param: StripSParam::Log2Drive,
+            })
+            .unwrap()
+            .0,
+        );
+        afars.recompute_tier_target_ends().unwrap();
+        afars.hdr.num_curves_1d = 1;
+        afars.hdr.num_terms_1d = 3;
+        afars.curves_1d[0] = ControlBusAfarsV5Wire::build_curve_1d_header(
+            0,
+            &[-1.0, 0.0, 1.0],
+            1,
+            &[1.0, 1.0],
+            None,
+            0,
+            3,
+        )
+        .unwrap();
+        for (i, val) in [0.45_f32, -0.15_f32, 0.60_f32].into_iter().enumerate() {
+            afars.terms_1d[i].target_slot = i as u8;
+            afars.terms_1d[i].curve_idx = 0;
+            afars.terms_1d[i].y_knots_fp16[2] = U16::new(f32_to_fp16(val));
+        }
+        a0.control_bus = afars;
         let raw_desc = ControlClampDescriptor::range(-1.0, 1.0, 0.0, 1, [0.0; 3]).to_wire();
 
         let input = DnamBinBuildInput {
@@ -193,27 +261,30 @@ mod tests {
             assert_eq!(y_ref.1.to_bits(), y_reuse.1.to_bits());
         }
 
-        // 2. `reset_with_latched_stage_targets` & continuous `set_latched_stage_targets_tick`
-        let mut targets = [0.0_f32; STAGE_TARGET_SLOTS];
-        targets[0] = 0.35;
-        targets[2] = 0.55;
-        targets[STAGE_TARGET_SLOTS - 1] = 123.0; // must be forced to 0.0
-        let mut z_stage = [0.0_f32; 16];
-        z_stage[0] = 0.1;
-        z_stage[1] = -0.05;
-
-        vm_ref.slab.cold_mut().ctrl_bus = None;
-        vm_ref.reset();
-        vm_ref.slab.cold_mut().latched_stage_params = targets;
-        vm_ref.slab.cold_mut().latched_stage_params[STAGE_TARGET_SLOTS - 1] = 0.0;
-        vm_ref.slab.cold_mut().latched_z_stage = z_stage;
-        latch_immediate_at_init_or_reset(&mut vm_ref.slab);
-
-        vm_reuse.reset_with_latched_stage_targets(&targets, &z_stage);
-        assert_eq!(
-            vm_reuse.slab.cold().latched_stage_params[STAGE_TARGET_SLOTS - 1],
-            0.0
-        );
+        // 2. `reset_with_latched_afars_targets` & continuous `set_latched_afars_targets_tick`
+        let targets = [
+            (
+                AfarsTargetKind::StripL {
+                    strip: 0,
+                    stage: 0,
+                    lane: 0,
+                    param: StripLParam::Log2Fc,
+                },
+                0.35_f32,
+            ),
+            (
+                AfarsTargetKind::StripS {
+                    strip: 0,
+                    cell: 0,
+                    lane: 0,
+                    param: StripSParam::Log2Drive,
+                },
+                0.55_f32,
+            ),
+        ];
+        let z_head = [0.1, -0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        vm_ref.reset_with_latched_afars_targets(&targets, &z_head);
+        vm_reuse.reset_with_latched_afars_targets(&targets, &z_head);
         for t in 0..32 {
             let x = 0.20 * ((t as f32) * 0.11).cos();
             let y_ref = vm_ref.step_frame(x, x).unwrap();
@@ -222,13 +293,20 @@ mod tests {
             assert_eq!(y_ref.1.to_bits(), y_reuse.1.to_bits());
         }
 
-        targets[2] = -0.25;
-        vm_reuse.set_latched_stage_targets_tick(&targets, &z_stage);
+        let updated = [
+            targets[0],
+            (
+                AfarsTargetKind::StripS {
+                    strip: 0,
+                    cell: 0,
+                    lane: 0,
+                    param: StripSParam::Log2Drive,
+                },
+                -0.25_f32,
+            ),
+        ];
+        vm_reuse.set_latched_afars_targets_tick(&updated, &z_head);
         let y_tick = vm_reuse.step_frame(0.15, -0.15).unwrap();
         assert!(y_tick.0.is_finite() && y_tick.1.is_finite());
-        assert_eq!(
-            vm_reuse.slab.cold().latched_stage_params[STAGE_TARGET_SLOTS - 1],
-            0.0
-        );
     }
 }
