@@ -25,7 +25,7 @@ use super::causal_guard::has_causal_probe_activity;
 
 /// Minimum wet RMS (`-60 dBFS`) required for an active alignment probe candidate.
 pub(crate) const ACTIVE_ALIGN_MIN_RMS_LIN: f64 = 1.0e-3;
-/// Strong broadband wet RMS (`-46 dBFS`) permitting immediate single-probe lock on Candidate 0.
+/// Strong broadband wet RMS (`-46 dBFS`) permitting immediate single-probe lock on the declared default.
 const ACTIVE_ALIGN_STRONG_RMS_LIN: f64 = 5.0e-3;
 /// Minimum broadband linear coherence required for active alignment candidate acceptance.
 pub(crate) const ACTIVE_ALIGN_MIN_COHERENCE: f64 = 0.20;
@@ -294,7 +294,7 @@ pub(in crate::stimulus::pipeline) fn run_active_alignment_probe_cascade(
             &ctrls,
         )?;
         let (active, score, rms) = eval_probe_observability(probe_dry_l_48k, &wl, wr.as_deref());
-        // Fast single-probe lock on Candidate 0 when clearly active above `-46 dBFS`.
+        // Fast single-probe lock on the declared default probe when clearly active above `-46 dBFS`.
         if idx == 0 && active && rms >= ACTIVE_ALIGN_STRONG_RMS_LIN {
             let meta = build_controls_meta_map(manifest, &ctrls, &sw_map);
             let dep = compute_default_departure_inf(manifest, &default_ctrls, &ctrls);
@@ -533,7 +533,7 @@ mod tests {
         assert!((est.total_lag_samples - 24.35).abs() < 0.15);
         assert!(est.polarity_inverted);
 
-        // 2. Bypass switch default (`sw = 0` silent -> wakes on Candidate 2 `sw = 1`)
+        // 2. Bypass switch default (`sw = 0` silent -> wakes on toggled-switch midpoint probe `sw = 1`)
         let mut m1 = DnamProjManifest::default_reference();
         m1.base.controls_schema =
             vec![mk_range("lvl", 0.0), mk_switch("bypass", &["Off", "On"], 0)];
@@ -553,7 +553,7 @@ mod tests {
         assert!(res1.locked_active);
         assert_eq!(res1.pivot_ctrls[1], 1.0);
 
-        // 3. Inverted gate (`c0 >= 0.35` silent -> wakes on Candidate 3 `u_norm = -0.5` -> `0.25`)
+        // 3. Inverted gate (`c0 >= 0.35` silent -> wakes on lower-quarter interior probe `u_norm = -0.5` -> `0.25`)
         let mut m2 = DnamProjManifest::default_reference();
         m2.base.controls_schema = vec![mk_range("gate", 1.0)];
         let mut t2 = MutedDefaultTarget {
