@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 
 use dnam_vm::bin::{
     AFARS_CURVE1D_Z_HEAD_COUNT, AFARS_MAX_CURVES_1D, AFARS_MAX_KNOTS, AFARS_MAX_SW_ROWS,
-    AFARS_MAX_TERMS_1D, AFARS_Z_HEAD_DIM, AfarsSpline1DTermWire, AfarsSwitchRowWire,
-    ControlBusAfarsV5Wire,
+    AFARS_MAX_TERMS_1D, AFARS_Z_HEAD_DIM, AfarsSpline1DTermWire, AfarsSwitchRowWire, AfarsTargetId,
+    AfarsTargetKind, ControlBusAfarsV5Wire,
 };
 use dnam_vm::control::afars::eval_afars_wire_point_f32;
 use dnam_vm::math::{f32_to_fp16, fp16_to_f32};
@@ -82,9 +82,22 @@ pub(in super::super) fn pack_joint_helmert_into_wire(
                 continue;
             }
             let slopes = compute_fritsch_carlson_slopes(&curve.knots, &y_arr[..k_cnt], &unit_w);
+            let is_primary_gain = matches!(
+                AfarsTargetId(wire.target_ids[i].get()).decode(),
+                Some(
+                    AfarsTargetKind::Slot31 { .. }
+                        | AfarsTargetKind::StripLog2Gain { .. }
+                        | AfarsTargetKind::GDi { .. }
+                )
+            );
+            let prio_boost = if is_primary_gain && max_abs >= 0.02 {
+                100.0
+            } else {
+                1.0
+            };
             terms.push(PackedCurveTerm {
                 slot: i as u8,
-                importance: curve.importance[i],
+                importance: curve.importance[i] * prio_boost,
                 y_knots: y_arr,
                 slopes,
             });

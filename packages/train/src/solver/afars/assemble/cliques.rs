@@ -3,11 +3,11 @@
 //! strictly `0-ULP` transparent on `L1` and all 1-knob `L3`/`L4` trajectories; `ADR-0030`,
 //! `ref[train.pipeline.control-projection-fit]`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use dnam_vm::bin::{
     AFARS_MAX_CLIQUE_TERMS, AFARS_MAX_CLIQUES, AFARS_MAX_SW_ROWS, AFARS_Z_HEAD_DIM,
-    AfarsCliqueTermWire, AfarsSwitchRowWire, ControlBusAfarsV5Wire,
+    AfarsCliqueHeaderWire, AfarsCliqueTermWire, AfarsSwitchRowWire, ControlBusAfarsV5Wire,
 };
 use dnam_vm::control::afars::{eval_afars_wire_point_f32, eval_clique_octant};
 use dnam_vm::math::{f32_to_fp16, fp16_to_f32};
@@ -21,6 +21,18 @@ use super::ShiftedSettingView;
 
 const CLIQUE_RESIDUAL_NOISE_FLOOR: f64 = 1.0e-5;
 const CLIQUE_TERM_ABS_EPS: f32 = 1.0e-4;
+/// Minimum octant basis product `prod = prod_a warped(t_a)` required for an observation to
+/// contribute to a clique fit, preventing low-leverage (`prod ~ 0.02`) `1 / prod` extrapolation.
+const CLIQUE_MIN_OCTANT_LEVERAGE: f64 = 0.15;
+/// Relative ridge `lambda = 0.25 * sum(w)` in octant LS `num / (den + lambda)`, bounding peak
+/// leverage gain `p / (p^2 + 0.25) <= 1.0` so noisy residuals can never amplify past `1x`.
+const CLIQUE_OCTANT_RIDGE: f64 = 0.25;
+/// Minimum relative reduction in global pullback-weighted multi-control residual energy (`15%`)
+/// required to accept a greedy Level-3 clique (`ADR-0030`, BIC/parsimony gate).
+const CLIQUE_MIN_REL_ENERGY_DROP: f64 = 0.15;
+/// Minimum fraction of initial Level-2 multi-control residual energy (`5%`) an additional clique
+/// must eliminate before greedy pursuit terminates cleanly.
+const CLIQUE_MIN_INIT_ENERGY_FRAC: f64 = 0.05;
 
 /// Checks if a switch row with `(match_mask, match_opts)` fires on `sw_opts`.
 #[inline]
@@ -157,6 +169,199 @@ pub(super) fn assemble_level1_switch_anova(
 /// Assembles Level 3 vanishing-boundary `2D`/`3D` coupled octant cliques (`<= 4` cliques, `<= 32`
 /// terms) from coupled multi-knob residuals exceeding [`CLIQUE_RESIDUAL_NOISE_FLOOR`], leaving
 /// `L1` (`StarCenter`) and all 1-knob `L3`/`L4` trajectories 100% invariant at `0-ULP`.
+struct EvaluatedCandidateClique {
+    ctrl_indices: Vec<u8>,
+    slot_coeffs: Vec<(u8, [f32; 8])>,
+    z_coeffs: [[f32; AFARS_Z_HEAD_DIM]; 8],
+    energy_drop: f64,
+    rel_drop: f64,
+}
+
+fn collect_candidate_clique_tuples(
+    multi_settings: &[&ShiftedSettingView<'_>],
+    meta: &AfarsControlMeta,
+) -> Vec<Vec<u8>> {
+    let mut keys: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for s in multi_settings {
+        let moved = meta.moved_controls_from_default(&s.switch_opts, &s.u_norm);
+        if moved.len() < 2 || moved.iter().any(|&c| meta.is_switch(c)) {
+            continue;
+        }
+        // Always include all 2D continuous pairs active on multi-control observations.
+        for i in 0..moved.len() {
+            for j in (i + 1)..moved.len() {
+                keys.insert(vec![moved[i] as u8, moved[j] as u8]);
+            }
+        }
+        // Include 3D continuous tuples from exact 3-control observations or stationary multi-knob probes.
+        if moved.len() == 3 {
+            keys.insert(vec![moved[0] as u8, moved[1] as u8, moved[2] as u8]);
+        } else if moved.len() > 3 && !s.is_sweep {
+            let mut top3 = moved;
+            top3.sort_by(|&a, &b| {
+                let da = (s.u_norm[a] - meta.default_u_norm[a]).abs();
+                let db = (s.u_norm[b] - meta.default_u_norm[b]).abs();
+                db.total_cmp(&da).then_with(|| a.cmp(&b))
+            });
+            top3.truncate(3);
+            top3.sort_unstable();
+            keys.insert(vec![top3[0] as u8, top3[1] as u8, top3[2] as u8]);
+        }
+    }
+    keys.into_iter().collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fit_and_score_candidate_clique(
+    ctrl_indices: &[u8],
+    multi_settings: &[&ShiftedSettingView<'_>],
+    res_theta_all: &[Vec<f64>],
+    res_z_all: &[[f64; AFARS_Z_HEAD_DIM]],
+    cur_total_energy: f64,
+    meta: &AfarsControlMeta,
+    n_coords: usize,
+    max_terms: usize,
+) -> Result<Option<EvaluatedCandidateClique>, TrainError> {
+    let arity = ctrl_indices.len();
+    let anchors: Vec<f32> = ctrl_indices
+        .iter()
+        .map(|&c| meta.default_u_norm[usize::from(c)])
+        .collect();
+    // `build_clique_header` computes exact `span_neg = anc + 1`, `span_pos = 1 - anc` internally;
+    // args 3 & 4 are Möbius Padé weights (`1.0` = unwarped linear octant coordinates).
+    let ones = vec![1.0_f32; arity];
+    let temp_hdr: AfarsCliqueHeaderWire = ControlBusAfarsV5Wire::build_clique_header(
+        ctrl_indices,
+        &anchors,
+        &ones,
+        &ones,
+        None,
+        0,
+        0,
+    )
+    .map_err(|_| TrainError::InvalidControlSpec {
+        context: "afars.assemble.clique_header",
+        detail: "invalid 2D/3D clique header parameters",
+    })?;
+
+    let n_octants = 1_usize << arity;
+    let evals: Vec<Option<(usize, f64)>> = multi_settings
+        .iter()
+        .map(|s| eval_clique_octant(&temp_hdr, &s.u_norm).map(|(o, p)| (o, f64::from(p))))
+        .collect();
+    if !evals
+        .iter()
+        .any(|e| matches!(e, Some((_, p)) if *p >= CLIQUE_MIN_OCTANT_LEVERAGE))
+    {
+        return Ok(None);
+    }
+
+    let mut ranked_slots: Vec<(u8, f64, [f32; 8])> = Vec::new();
+    for i in 0..n_coords {
+        let mut coeffs = [0.0_f32; 8];
+        let mut imp = 0.0_f64;
+        let mut max_abs = 0.0_f32;
+        for oct in 0..n_octants {
+            let mut num = 0.0_f64;
+            let mut den = 0.0_f64;
+            let mut sum_w = 0.0_f64;
+            for (idx, s) in multi_settings.iter().enumerate() {
+                if let Some((o, p)) = evals[idx]
+                    && o == oct
+                    && p >= CLIQUE_MIN_OCTANT_LEVERAGE
+                {
+                    let w = s.effective_weight * s.coord_precision(i);
+                    num += w * p * res_theta_all[idx][i];
+                    den += w * p * p;
+                    sum_w += w;
+                }
+            }
+            if den > 1.0e-12 && sum_w > 0.0 {
+                let c_q = fp16_to_f32(f32_to_fp16(
+                    (num / (den + CLIQUE_OCTANT_RIDGE * sum_w)) as f32,
+                ));
+                coeffs[oct] = c_q;
+                max_abs = max_abs.max(c_q.abs());
+                imp += f64::from(c_q) * f64::from(c_q) * den;
+            }
+        }
+        if max_abs >= CLIQUE_TERM_ABS_EPS {
+            ranked_slots.push((i as u8, imp, coeffs));
+        }
+    }
+    ranked_slots.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked_slots.truncate(max_terms);
+    let slot_coeffs: Vec<(u8, [f32; 8])> = ranked_slots
+        .into_iter()
+        .map(|(slot, _, c)| (slot, c))
+        .collect();
+
+    let mut z_coeffs = [[0.0_f32; AFARS_Z_HEAD_DIM]; 8];
+    for oct in 0..n_octants {
+        for m in 0..AFARS_Z_HEAD_DIM {
+            let mut num = 0.0_f64;
+            let mut den = 0.0_f64;
+            let mut sum_w = 0.0_f64;
+            for (idx, s) in multi_settings.iter().enumerate() {
+                if let Some((o, p)) = evals[idx]
+                    && o == oct
+                    && p >= CLIQUE_MIN_OCTANT_LEVERAGE
+                {
+                    let w = s.effective_weight * f64::from(s.z_prec[m]).max(1.0e-4);
+                    num += w * p * res_z_all[idx][m];
+                    den += w * p * p;
+                    sum_w += w;
+                }
+            }
+            if den > 1.0e-12 && sum_w > 0.0 {
+                z_coeffs[oct][m] = fp16_to_f32(f32_to_fp16(
+                    (num / (den + CLIQUE_OCTANT_RIDGE * sum_w)) as f32,
+                ));
+            }
+        }
+    }
+
+    // Score exact post-clique residual energy globally across ALL multi-control observations
+    // (including points where `0 < p < CLIQUE_MIN_OCTANT_LEVERAGE`) so any clique that overfits
+    // one point at the expense of another pose is rejected.
+    let mut post_energy = cur_total_energy;
+    for (idx, s) in multi_settings.iter().enumerate() {
+        let Some((o, p)) = evals[idx] else {
+            continue;
+        };
+        for &(slot, ref coeffs) in &slot_coeffs {
+            let i = usize::from(slot);
+            let old_r = res_theta_all[idx][i];
+            let new_r = old_r - p * f64::from(coeffs[o]);
+            let w = s.effective_weight * s.coord_precision(i);
+            post_energy += w * (new_r * new_r - old_r * old_r);
+        }
+        for m in 0..AFARS_Z_HEAD_DIM {
+            let c_z = f64::from(z_coeffs[o][m]);
+            if c_z == 0.0 {
+                continue;
+            }
+            let old_r = res_z_all[idx][m];
+            let new_r = old_r - p * c_z;
+            let w = s.effective_weight * f64::from(s.z_prec[m]).max(1.0e-4);
+            post_energy += w * (new_r * new_r - old_r * old_r);
+        }
+    }
+    let energy_drop = cur_total_energy - post_energy;
+    let rel_drop = energy_drop / cur_total_energy.max(1.0e-12);
+    if energy_drop <= CLIQUE_RESIDUAL_NOISE_FLOOR || rel_drop < CLIQUE_MIN_REL_ENERGY_DROP {
+        return Ok(None);
+    }
+
+    Ok(Some(EvaluatedCandidateClique {
+        ctrl_indices: ctrl_indices.to_vec(),
+        slot_coeffs,
+        z_coeffs,
+        energy_drop,
+        rel_drop,
+    }))
+}
+
 pub(super) fn assemble_level3_coupled_cliques(
     wire: &mut ControlBusAfarsV5Wire,
     settings: &[ShiftedSettingView<'_>],
@@ -167,144 +372,134 @@ pub(super) fn assemble_level3_coupled_cliques(
     let zero_lfo = [0.0_f32; 8];
     let zero_env = [0.0_f32; 4];
 
-    // Group coupled 2-knob and 3-knob settings (on default switches) by sorted knob tuple.
-    type CliqueKey = Vec<u8>;
-    struct CoupledResidual<'a> {
-        setting: &'a ShiftedSettingView<'a>,
-        res_theta: Vec<f64>,
-        res_z: [f64; AFARS_Z_HEAD_DIM],
-        energy: f64,
-    }
-    let mut by_tuple: BTreeMap<CliqueKey, Vec<CoupledResidual<'_>>> = BTreeMap::new();
-
-    for s in settings {
-        let moved = meta.moved_controls_from_default(&s.switch_opts, &s.u_norm);
-        if moved.len() < 2 || moved.iter().any(|&c| meta.is_switch(c)) {
-            continue;
-        }
-        // For `P >= 4` hub-free poses where `> 3` continuous controls differ from `u_0`, bind the
-        // interaction residual to the top-3 largest-excursion continuous controls.
-        let mut clique_ctrls: Vec<usize> = moved;
-        if clique_ctrls.len() > 3 {
-            clique_ctrls.sort_by(|&a, &b| {
-                let da = (s.u_norm[a] - meta.default_u_norm[a]).abs();
-                let db = (s.u_norm[b] - meta.default_u_norm[b]).abs();
-                db.total_cmp(&da).then_with(|| a.cmp(&b))
-            });
-            clique_ctrls.truncate(3);
-        }
-        let (pred_t, pred_z) = eval_afars_wire_point_f32(
-            wire,
-            active_tier_idx,
-            &s.switch_opts,
-            &s.u_norm,
-            &zero_lfo,
-            &zero_env,
-        );
-        let mut res_theta = vec![0.0_f64; n_coords];
-        let mut res_z = [0.0_f64; AFARS_Z_HEAD_DIM];
-        let mut energy = 0.0_f64;
-        for i in 0..n_coords {
-            let r = s.theta[i] - f64::from(pred_t[i]);
-            res_theta[i] = r;
-            energy += s.effective_weight * s.coord_precision(i) * r * r;
-        }
-        for m in 0..AFARS_Z_HEAD_DIM {
-            let r = s.z_head[m] - f64::from(pred_z[m]);
-            res_z[m] = r;
-            energy += s.effective_weight * f64::from(s.z_prec[m]).max(1.0e-4) * r * r;
-        }
-        if energy > CLIQUE_RESIDUAL_NOISE_FLOOR {
-            let mut key: Vec<u8> = clique_ctrls.iter().map(|&c| c as u8).collect();
-            key.sort_unstable();
-            by_tuple.entry(key).or_default().push(CoupledResidual {
-                setting: s,
-                res_theta,
-                res_z,
-                energy,
-            });
-        }
-    }
-
-    // Rank cliques by total pullback-weighted residual energy and keep top `<= 4`.
-    let mut ranked_cliques: Vec<(CliqueKey, Vec<CoupledResidual<'_>>, f64)> = by_tuple
-        .into_iter()
-        .map(|(k, v)| {
-            let tot: f64 = v.iter().map(|r| r.energy).sum();
-            (k, v, tot)
+    let multi_settings: Vec<&ShiftedSettingView<'_>> = settings
+        .iter()
+        .filter(|s| {
+            let moved = meta.moved_controls_from_default(&s.switch_opts, &s.u_norm);
+            moved.len() >= 2 && moved.iter().all(|&c| !meta.is_switch(c))
         })
         .collect();
-    ranked_cliques.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-    ranked_cliques.truncate(AFARS_MAX_CLIQUES);
+    if multi_settings.is_empty() {
+        wire.hdr.num_cliques = 0;
+        wire.hdr.num_clique_terms = 0;
+        return Ok(0);
+    }
 
+    let candidate_tuples = collect_candidate_clique_tuples(&multi_settings, meta);
+    if candidate_tuples.is_empty() {
+        wire.hdr.num_cliques = 0;
+        wire.hdr.num_clique_terms = 0;
+        return Ok(0);
+    }
+
+    let mut used_tuples: BTreeSet<Vec<u8>> = BTreeSet::new();
     let mut clique_count = 0_usize;
     let mut term_cursor = 0_usize;
-    let max_terms_per_clique = if ranked_cliques.is_empty() {
-        0
-    } else {
-        (AFARS_MAX_CLIQUE_TERMS / ranked_cliques.len()).max(1)
-    };
+    let mut init_total_energy: Option<f64> = None;
 
-    for (ctrl_indices, items, _) in ranked_cliques {
-        let arity = ctrl_indices.len();
-        let anchors: Vec<f32> = ctrl_indices
+    // Sequential greedy residual pursuit: re-evaluate `eval_afars_wire_point_f32` after each
+    // accepted clique so overlapping cliques never double-count the same residual.
+    while clique_count < AFARS_MAX_CLIQUES {
+        let mut res_theta_all = Vec::with_capacity(multi_settings.len());
+        let mut res_z_all = Vec::with_capacity(multi_settings.len());
+        let mut cur_total_energy = 0.0_f64;
+        for s in &multi_settings {
+            let (pred_t, pred_z) = eval_afars_wire_point_f32(
+                wire,
+                active_tier_idx,
+                &s.switch_opts,
+                &s.u_norm,
+                &zero_lfo,
+                &zero_env,
+            );
+            let mut rt = vec![0.0_f64; n_coords];
+            let mut rz = [0.0_f64; AFARS_Z_HEAD_DIM];
+            for i in 0..n_coords {
+                let r = s.theta[i] - f64::from(pred_t[i]);
+                rt[i] = r;
+                cur_total_energy += s.effective_weight * s.coord_precision(i) * r * r;
+            }
+            for m in 0..AFARS_Z_HEAD_DIM {
+                let r = s.z_head[m] - f64::from(pred_z[m]);
+                rz[m] = r;
+                cur_total_energy += s.effective_weight * f64::from(s.z_prec[m]).max(1.0e-4) * r * r;
+            }
+            res_theta_all.push(rt);
+            res_z_all.push(rz);
+        }
+        if cur_total_energy <= CLIQUE_RESIDUAL_NOISE_FLOOR {
+            break;
+        }
+        let init_e = *init_total_energy.get_or_insert(cur_total_energy);
+        if cur_total_energy < CLIQUE_MIN_INIT_ENERGY_FRAC * init_e {
+            break;
+        }
+
+        let rem_cliques = (AFARS_MAX_CLIQUES - clique_count).max(1);
+        let avail_terms = AFARS_MAX_CLIQUE_TERMS.saturating_sub(term_cursor);
+        let max_terms_this = (avail_terms / rem_cliques).max(avail_terms.min(8));
+
+        let mut best: Option<EvaluatedCandidateClique> = None;
+        for cand_key in &candidate_tuples {
+            if used_tuples.contains(cand_key) {
+                continue;
+            }
+            if let Some(cand) = fit_and_score_candidate_clique(
+                cand_key,
+                &multi_settings,
+                &res_theta_all,
+                &res_z_all,
+                cur_total_energy,
+                meta,
+                n_coords,
+                max_terms_this,
+            )? {
+                let replace = match &best {
+                    None => true,
+                    Some(prev) => {
+                        // Prefer 2D parsimony when within 3% relative drop of a 3D candidate.
+                        if cand.ctrl_indices.len() < prev.ctrl_indices.len()
+                            && cand.rel_drop + 0.03 >= prev.rel_drop
+                        {
+                            true
+                        } else if cand.ctrl_indices.len() > prev.ctrl_indices.len()
+                            && prev.rel_drop + 0.03 >= cand.rel_drop
+                        {
+                            false
+                        } else {
+                            cand.energy_drop > prev.energy_drop + 1.0e-12
+                                || ((cand.energy_drop - prev.energy_drop).abs() <= 1.0e-12
+                                    && cand.ctrl_indices < prev.ctrl_indices)
+                        }
+                    }
+                };
+                if replace {
+                    best = Some(cand);
+                }
+            }
+        }
+
+        let Some(chosen) = best else {
+            break;
+        };
+        if chosen.energy_drop < CLIQUE_MIN_INIT_ENERGY_FRAC * init_e {
+            break;
+        }
+        let arity = chosen.ctrl_indices.len();
+        let n_octants = 1_usize << arity;
+        let anchors: Vec<f32> = chosen
+            .ctrl_indices
             .iter()
             .map(|&c| meta.default_u_norm[usize::from(c)])
             .collect();
         let ones = vec![1.0_f32; arity];
-        // Build temporary clique header to evaluate exact octant basis `eval_clique_octant`.
-        let temp_hdr = ControlBusAfarsV5Wire::build_clique_header(
-            &ctrl_indices,
-            &anchors,
-            &ones,
-            &ones,
-            None,
-            0,
-            0,
-        )
-        .map_err(|_| TrainError::InvalidControlSpec {
-            context: "afars.assemble.clique_header",
-            detail: "invalid 2D/3D clique header parameters",
-        })?;
-
-        let n_octants = 1_usize << arity;
-        let mut slot_coeffs: Vec<(u8, f64, [f32; 8])> = Vec::new();
-        for i in 0..n_coords {
-            let mut coeffs = [0.0_f32; 8];
-            let mut imp = 0.0_f64;
-            let mut max_abs = 0.0_f32;
-            for oct in 0..n_octants {
-                let mut num = 0.0_f64;
-                let mut den = 0.0_f64;
-                for it in &items {
-                    if let Some((o, prod)) = eval_clique_octant(&temp_hdr, &it.setting.u_norm)
-                        && o == oct
-                    {
-                        let p = f64::from(prod);
-                        let w = it.setting.effective_weight * it.setting.coord_precision(i);
-                        num += w * p * it.res_theta[i];
-                        den += w * p * p;
-                    }
-                }
-                if den > 1.0e-12 {
-                    let c_val = (num / (den + 1.0e-9)) as f32;
-                    coeffs[oct] = c_val;
-                    max_abs = max_abs.max(c_val.abs());
-                    imp += f64::from(c_val) * f64::from(c_val) * den;
-                }
-            }
-            if max_abs >= CLIQUE_TERM_ABS_EPS {
-                slot_coeffs.push((i as u8, imp, coeffs));
-            }
-        }
-        slot_coeffs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        let avail_terms = AFARS_MAX_CLIQUE_TERMS.saturating_sub(term_cursor);
-        slot_coeffs.truncate(max_terms_per_clique.min(avail_terms));
-
         let term_start = term_cursor as u8;
-        let term_count = slot_coeffs.len() as u8;
+        let term_count = chosen
+            .slot_coeffs
+            .len()
+            .min(AFARS_MAX_CLIQUE_TERMS.saturating_sub(term_cursor)) as u8;
         let hdr = ControlBusAfarsV5Wire::build_clique_header(
-            &ctrl_indices,
+            &chosen.ctrl_indices,
             &anchors,
             &ones,
             &ones,
@@ -318,7 +513,7 @@ pub(super) fn assemble_level3_coupled_cliques(
         })?;
         wire.cliques[clique_count] = hdr;
 
-        for (slot, _, coeffs) in slot_coeffs {
+        for &(slot, ref coeffs) in chosen.slot_coeffs.iter().take(usize::from(term_count)) {
             let mut tw = AfarsCliqueTermWire::new_zeroed();
             tw.target_slot = slot;
             tw.clique_idx = clique_count as u8;
@@ -328,33 +523,103 @@ pub(super) fn assemble_level3_coupled_cliques(
             wire.clique_terms[term_cursor] = tw;
             term_cursor += 1;
         }
-
-        // Fit dense `clique_z_head_fp16[clique_count][oct][0..8]`.
         for oct in 0..n_octants {
             for m in 0..AFARS_Z_HEAD_DIM {
-                let mut num = 0.0_f64;
-                let mut den = 0.0_f64;
-                for it in &items {
-                    if let Some((o, prod)) = eval_clique_octant(&hdr, &it.setting.u_norm)
-                        && o == oct
-                    {
-                        let p = f64::from(prod);
-                        let w = it.setting.effective_weight
-                            * f64::from(it.setting.z_prec[m]).max(1.0e-4);
-                        num += w * p * it.res_z[m];
-                        den += w * p * p;
-                    }
-                }
-                if den > 1.0e-12 {
-                    let c_val = (num / (den + 1.0e-9)) as f32;
-                    wire.clique_z_head_fp16[clique_count][oct][m] = U16::new(f32_to_fp16(c_val));
-                }
+                wire.clique_z_head_fp16[clique_count][oct][m] =
+                    U16::new(f32_to_fp16(chosen.z_coeffs[oct][m]));
             }
         }
+
+        used_tuples.insert(chosen.ctrl_indices);
         clique_count += 1;
+        wire.hdr.num_cliques = clique_count as u8;
+        wire.hdr.num_clique_terms = term_cursor as u8;
     }
 
     wire.hdr.num_cliques = clique_count as u8;
     wire.hdr.num_clique_terms = term_cursor as u8;
     Ok(clique_count)
+}
+
+#[cfg(test)]
+mod tests {
+    use dnam_vm::bin::{AFARS_FLAG_ACTIVE, AfarsTargetId, AfarsTargetKind, StripLParam};
+
+    use super::*;
+
+    #[test]
+    fn test_greedy_cliques_block_low_leverage_blowup_and_overlapping_double_counting() {
+        let mut meta = AfarsControlMeta {
+            num_controls: 4,
+            ..AfarsControlMeta::default()
+        };
+        meta.default_u_norm[0] = -1.0;
+        meta.default_u_norm[1] = -1.0;
+        meta.default_u_norm[2] = -1.0;
+        meta.default_u_norm[3] = -1.0;
+
+        let mut wire = ControlBusAfarsV5Wire::active_empty();
+        wire.hdr.flags = AFARS_FLAG_ACTIVE;
+        wire.hdr.num_targets = 1;
+        let tid = AfarsTargetId::encode(AfarsTargetKind::StripL {
+            strip: 0,
+            stage: 0,
+            lane: 0,
+            param: StripLParam::Log2Fc,
+        })
+        .unwrap();
+        wire.target_ids[0] = U16::new(tid.0);
+        wire.recompute_tier_target_ends().unwrap();
+
+        // Low-leverage interior pose (`t = 0.1` per axis -> `prod_2d = 0.01`, `prod_3d = 0.001`)
+        // must NOT trigger a `1 / prod` blow-up clique.
+        let low_lev = [ShiftedSettingView {
+            is_sweep: true,
+            switch_opts: [0; 16],
+            u_norm: [
+                -0.8, -0.8, -0.8, -0.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            ],
+            effective_weight: 1.0,
+            theta: vec![0.05],
+            z_head: [0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            z_prec: [1.0; AFARS_Z_HEAD_DIM],
+            diag_prec: vec![1.0],
+            _marker: core::marker::PhantomData,
+        }];
+        let n_low = assemble_level3_coupled_cliques(&mut wire, &low_lev, &meta, 0, 1).unwrap();
+        assert_eq!(n_low, 0, "low-leverage prod < 0.15 must produce 0 cliques");
+
+        // Genuine high-leverage corner `(+1, +1, +1, +1)` with residual `+1.0` must produce a
+        // single parsimonious 2D clique (never 4 overlapping cliques summing to 4x!).
+        let corner = [ShiftedSettingView {
+            is_sweep: false,
+            switch_opts: [0; 16],
+            u_norm: [
+                1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            ],
+            effective_weight: 1.0,
+            theta: vec![1.0],
+            z_head: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            z_prec: [1.0; AFARS_Z_HEAD_DIM],
+            diag_prec: vec![1.0],
+            _marker: core::marker::PhantomData,
+        }];
+        let n_hi = assemble_level3_coupled_cliques(&mut wire, &corner, &meta, 0, 1).unwrap();
+        assert!(
+            n_hi <= 2,
+            "greedy pursuit must not over-pack overlapping cliques"
+        );
+        let (pt, pz) =
+            eval_afars_wire_point_f32(&wire, 0, &[0; 16], &corner[0].u_norm, &[0.0; 8], &[0.0; 4]);
+        assert!(
+            pt[0] > 0.75 && pt[0] <= 1.05,
+            "no 4x overshoot: pt[0]={}",
+            pt[0]
+        );
+        assert!(
+            pz[0] > 0.75 && pz[0] <= 1.05,
+            "no 4x overshoot: pz[0]={}",
+            pz[0]
+        );
+    }
 }

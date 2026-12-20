@@ -152,6 +152,52 @@ pub(super) struct JointCurve1DSolved {
     pub importance: Vec<f64>,
 }
 
+/// Computes median of positive finite values (`1.0` fallback) to bound cross-setting precision
+/// scale ratios in Joint Helmert-ANOVA so ERB-whitened `d / target_energy` on dark/quiet probes
+/// cannot overwhelm single-axis sweeps by `100x+`.
+fn median_positive(vals: &[f64]) -> f64 {
+    let mut pos: Vec<f64> = vals
+        .iter()
+        .copied()
+        .filter(|&v| v.is_finite() && v > 1.0e-8)
+        .collect();
+    if pos.is_empty() {
+        return 1.0;
+    }
+    pos.sort_by(|a, b| a.total_cmp(b));
+    let mid = pos.len() / 2;
+    if pos.len().is_multiple_of(2) {
+        0.5 * (pos[mid - 1] + pos[mid])
+    } else {
+        pos[mid]
+    }
+}
+
+/// Level-2 additive main-effect multiplier per setting: keeps `1.0` on single-axis sweeps,
+/// `StarCenter`, declared default, and 1-control stops/switches, while down-weighting multi-knob
+/// continuous interaction probes (`>= 2` continuous knobs off pivot) to `0.25` during additive
+/// Level-2 fitting (leaving them at full `1.0` weight in Level-3 `cliques.rs`).
+fn level2_additive_setting_scale(
+    s: &OwnedSettingInput,
+    pivot_u: &[f32; 16],
+    meta: &AfarsControlMeta,
+) -> f64 {
+    if s.is_sweep || s.is_star_center {
+        return 1.0;
+    }
+    if meta
+        .moved_controls_from_default(&s.switch_opts, &s.u_norm)
+        .is_empty()
+    {
+        return 1.0;
+    }
+    let p = meta.num_controls.min(16);
+    let moved_cont = (0..p)
+        .filter(|&c| !meta.is_switch(c) && (s.u_norm[c] - pivot_u[c]).abs() > 1.0e-3)
+        .count();
+    if moved_cont >= 2 { 0.25 } else { 1.0 }
+}
+
 /// Runs Joint Sparse Functional-ANOVA in orthonormal Helmert sum-to-zero gauge across all enabled
 /// scattered settings (`< 2 ms`, `f64` `uplo='U'` Cholesky).
 #[must_use]
@@ -164,19 +210,41 @@ pub(super) fn solve_joint_helmert_anova(
     let design = build_helmert_design(settings, meta);
     let m = design.total_cols;
     let w_cnt = settings.len();
+    let pivot_u = settings
+        .iter()
+        .find(|s| s.is_star_center)
+        .map_or(meta.default_u_norm, |s| s.u_norm);
+    let has_sweeps = settings.iter().any(|s| s.is_sweep);
+    let setting_scales: Vec<f64> = settings
+        .iter()
+        .map(|s| {
+            if has_sweeps {
+                level2_additive_setting_scale(s, &pivot_u, meta)
+            } else {
+                1.0
+            }
+        })
+        .collect();
 
     let mut beta_theta: Vec<Vec<f64>> = Vec::with_capacity(n_coords);
     let mut vals_buf = vec![0.0_f64; w_cnt];
+    let mut raw_prec = vec![0.0_f64; w_cnt];
     let mut wts_buf = vec![0.0_f64; w_cnt];
     let mut coord_mean_prec = vec![1.0_f64; n_coords];
 
     for i in 0..n_coords {
-        let mut p_sum = 0.0_f64;
         for (idx, s) in settings.iter().enumerate() {
             vals_buf[idx] = s.theta.get(i).copied().unwrap_or(0.0);
-            let pr = s.diag_prec.get(i).copied().unwrap_or(1.0e-4).max(1.0e-4);
-            wts_buf[idx] = s.stem_weight * pr;
-            p_sum += wts_buf[idx];
+            raw_prec[idx] = s.diag_prec.get(i).copied().unwrap_or(1.0e-4).max(1.0e-4);
+        }
+        let med = median_positive(&raw_prec);
+        let lo_p = (0.25 * med).max(1.0e-4);
+        let hi_p = (2.5 * med).max(lo_p);
+        let mut p_sum = 0.0_f64;
+        for (idx, s) in settings.iter().enumerate() {
+            let pr = raw_prec[idx].clamp(lo_p, hi_p);
+            wts_buf[idx] = s.stem_weight * setting_scales[idx] * pr;
+            p_sum += s.stem_weight * raw_prec[idx];
         }
         coord_mean_prec[i] = (p_sum / (w_cnt.max(1) as f64)).max(1.0e-4);
         beta_theta.push(solve_helmert_scalar_channel(
@@ -191,7 +259,14 @@ pub(super) fn solve_joint_helmert_anova(
     for z_idx in 0..AFARS_Z_HEAD_DIM {
         for (idx, s) in settings.iter().enumerate() {
             vals_buf[idx] = s.z_head[z_idx];
-            wts_buf[idx] = s.stem_weight * f64::from(s.z_prec[z_idx]).max(1.0e-4);
+            raw_prec[idx] = f64::from(s.z_prec[z_idx]).max(1.0e-4);
+        }
+        let med = median_positive(&raw_prec);
+        let lo_p = (0.25 * med).max(1.0e-4);
+        let hi_p = (2.5 * med).max(lo_p);
+        for (idx, s) in settings.iter().enumerate() {
+            let pr = raw_prec[idx].clamp(lo_p, hi_p);
+            wts_buf[idx] = s.stem_weight * setting_scales[idx] * pr;
         }
         beta_z.push(solve_helmert_scalar_channel(
             &design,
