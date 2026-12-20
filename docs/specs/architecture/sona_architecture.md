@@ -39,7 +39,7 @@ adrs:
 
 # State-Space Operator Neural Architecture (SONA) System Overview
 
-This specification defines the State-Space Operator Neural Architecture (SONA v5.0) for **Dynamic Neural Audio Modeler (DNAM)** across its portable 32-bit operator library, deterministic zero-allocation DSP virtual machine, compiled GPU compute shaders, unified client runtime, and constructive residual-boosting plus differentiable hypernetwork solver.
+This specification defines the State-Space Operator Neural Architecture (SONA v5.0) for **Dynamic Neural Audio Modeler (DNAM)** across its portable 32-bit operator library, deterministic zero-allocation DSP virtual machine, compiled GPU compute shaders, unified client runtime, and Circuit-Union plus Anchored Functional-ANOVA Rational-Simplicial (AFARS) solver.
 
 SONA v5.0 unifies analog, digital, and acoustic hardware inside a pure 2-in / 2-out DSP virtual machine running unconditionally at host rate `f_{s,vm} == f_{s,host}` across 44.1–384 kHz. Its complete seven-atom physical basis pairs four homogeneous per-cell stream atoms (L, M, D, S) executed in fixed `[L -> M -> D -> S] × 4 + [L_4 -> M_4 -> L_5]` order over 8-lane stereo strips (4 left plus 4 right lanes per strip, scaled by pure 2× doubling at 1, 2, 4, or 8 strips) with three shared pooled bus atoms (T, P, Q).
 
