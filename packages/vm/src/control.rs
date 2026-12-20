@@ -4,11 +4,18 @@
 //! (`ADR-0030`, `ref[dsp.ctrl.op-m.ballistic-lfo]`, `ref[dsp.ctrl.dispatch.modulation-laws]`,
 //! `ref[dsp.tempo.subdivisions]`).
 
+pub mod afars;
 pub mod bus;
 pub mod descriptor;
 pub mod gra;
 pub mod tempo;
 
+pub use afars::{
+    AFARS_ENV_MAX_F32, AfarsBiboReportF32, AfarsCurve1DEvalBasis, AfarsPhysicalBasesF32,
+    afars_canonicalize_zero_f32, afars_hermite_basis_f32, afars_mobius_warp_f32,
+    audit_afars_bibo_f32, audit_afars_bibo_with_bases_f32, eval_afars_wire_point_f32,
+    eval_clique_octant, eval_curve_1d_basis,
+};
 pub use bus::dispatch::{
     ANTI_ZIPPER_SNAP_EPS, DEFAULT_ANTI_ZIPPER_POLE, MICRO_RAMP_FRAMES, STAGE_TARGET_SLOTS,
     control_stride_for_rate, control_tick_ratio, is_unramped_kautz_or_psi_slot,
