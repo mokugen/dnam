@@ -225,7 +225,7 @@ Inside the Top-of-Frame Crossbar, true-stereo `H1` analytic pairs $(I_L, Q_L, I_
 
 During oversampled core execution (Live 2× up to 192 kHz, or Master 4× up to 96 kHz and 2× at 176.4–192 kHz), Op-P (H1, pre-T1 tracking LPF, T1+, and 4× `Q0.32` carrier phasors) executes natively at `f_{s,core}` using the 15-rate `HILBERT-H1-ANCHORS` table (44.1–384 kHz). Native `f_{s,core}` H1 execution eliminates midpoint interpolation imaging without storing 1× midpoint history buffers.
 
-In the Top-of-Frame Crossbar, Op-P and Q0.32 phasor crossbar injection gains (`op_p_to_core` and `phasor_to_core`) operate as dedicated crossbar gates decoupled from Op-T `wet_scale` (`stage_targets[15]`), while Q0.32 phasors step at `inc_core` under active `CoreOversampler` scaling after optional octave modulation via slot 29 `op_p_phasor_rate_oct`. Because Op-P depends solely on dry input $x[n]$, training pipelines precompute native `f_{s,core}` tracks on CPU in under 0.5 ms before GPU upload.
+In the Top-of-Frame Crossbar, Op-P and Q0.32 phasor crossbar injection gains (`op_p_to_core` and `phasor_to_core`) operate as dedicated crossbar gates decoupled from Op-T `wet_scale` (`op_t_q`), while Q0.32 phasors step at `inc_core` under active `CoreOversampler` scaling after optional octave modulation via AFARS `op_p_phasor_rate_oct`. Because Op-P depends solely on dry input $x[n]$, training precomputes native core-rate tracks on CPU in under 0.5 ms before GPU upload.
 
 ### 2.1 Hilbert Coefficient Profile `H1`
 
@@ -402,7 +402,7 @@ To model analog octave dividers, upper-octave rectifiers, and ring-modulated tra
 | `feat[6]` | `alpha_oct * (|x_trk| - env_dc) + beta_oc2 * soft_square(w_1)` | DC-cancelled full-wave Octavia rectifier blended smoothly with soft-square sub-octave shaping |
 | `feat[7]` | `feat_stereo_2band` (differential L/R + filtered sub-band tracking) | Captures stereo tracking asymmetry and dual-band octave envelope weighting |
 
-All `Op-P` and `Q0.32` phasor crossbar injection gains (`op_p_to_core` and `phasor_to_core`) apply as dedicated crossbar gates decoupled from `Op-T` `wet_scale` (`stage_targets[15]`), preventing spatial mix automation from muting octave and carrier paths.
+All `Op-P` and `Q0.32` phasor crossbar injection gains (`op_p_to_core` and `phasor_to_core`) apply as dedicated crossbar gates decoupled from `Op-T` `wet_scale` (`op_t_q` `wet_scale`), preventing spatial mix automation from muting octave and carrier paths.
 
 ---
 

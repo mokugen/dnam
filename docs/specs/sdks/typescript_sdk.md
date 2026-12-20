@@ -60,7 +60,7 @@ flowchart LR
         Par["parameters/ & tempo/: Parameter, ControlSpace, clampParameters, Tempo, Subdivisions"]
         Sch["schema/: Pure TS Interfaces, v5.0 sona camelCase Codec, Native Schema + JCS"]
         Prov["provenance/: verify, sign, seal/unseal, dau2, preview, watermark"]
-        Dsp["dsp/: SONA v5.0 Reference Kernels (transport, modal, tpt-svf, paralru, algadaa1, gra-bus, mixing)"]
+        Dsp["dsp/: SONA v5.0 Reference Kernels (transport, modal, tpt-svf, paralru, algadaa1, control-bus, mixing)"]
         Web["web-audio/: DnamAudioNode, AudioWorkletProcessor, SAB + Atomics"]
         Gpu["trainer/: Desktop/Worker WebGPU .wgsl Driver (4,096 B L+M / 2,064 B D+S) + Async WASM Worker Pool"]
         Int["internal/native/: NativeDriver, NapiDriver, WasmDriver (Private)"]

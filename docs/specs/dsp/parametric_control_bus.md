@@ -334,7 +334,7 @@ Each strip stores static base binary32 `W_ro[28]` coupled with cold binary16 `W_
 
 | Hydration Law | Exact Zero-FDIV 3 kHz Combining Equation (`FP_CONTRACT OFF`) |
 | :--- | :--- |
-| Strip `L_0..L_5` Cutoff, `k` & LTV | `g_eff = g_base * exp2_signed_oct_f32(clamp(log2_fc_delta, -4.0, 4.0))`; `k_eff = clamp(k_base + k_delta, 0.01, 8.0)`; independent `L_1..L_5.{env_w_g, env_w_k}` and `L_0..L_5.p_w_g` additive updates (`L_0` holds `env_w_g == 0`, `env_w_k == 0`) |
+| Strip `L_0..L_5` Cutoff, `k` & LTV | `fc_eff = fc_base * exp2_signed_oct_f32(clamp(log2_fc_delta, -4.0, 4.0))` followed by zero-FDIV/zero-libm bilinear prewarp `g_eff = prewarp_fc_at_core_rate(fc_eff, f_s_core_hz, inv_fs)`; `k_eff = clamp(k_base + k_delta, 0.01, 8.0)`; independent `L_1..L_5.{env_w_g, env_w_k}` and `L_0..L_5.p_w_g` additive updates (`L_0` holds `env_w_g == 0`, `env_w_k == 0`) |
 | Strip `D_0..D_3` ZOH Ballistics & VCA | Retime modulated `log2_tau_atk` / `log2_tau_rel` via `alpha = exp2_signed_oct_f32((-LOG2_E * base_tau_inv_hz * inv_fs_core * exp2_signed_oct_f32(-tau_oct)).clamp(-24.0, 0.0))` (0 FDIV, 0 math libraries) and refresh `vca_active_mask`, `lin_bypass_mask`, and `mono_eligible` |
 | Strip `S_0..S_3` & Exponential `log2_g_strip` | `drive_eff = drive_base * exp2_signed_oct_f32(clamp(log2_drive, -3.0, 3.0))`; multiplicative strip gain `g_strip_eff[s] = g_strip_base[s] * exp2_signed_oct_f32(clamp(log2_g_strip[s], -6.0, +4.0))` so serial cascades compose as exact addition `2^(a + b)` |
 | `G_di[0..2]`, `slot31_lr` & 1× `T` Reflections | Direct clamped additive updates to `g_di_lr`, `slot31_lr_gain_fp16`, and per-tap `t_refl_gain_eff_fp16` / damping without interfering with `Op-P` or `phasor` paths |

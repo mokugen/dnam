@@ -135,7 +135,7 @@ Phase 3 bounds worst-case joint switch, 1D spline, clique, and 12-channel dynami
 
 Over the highest compiled tier, Phase 3 evaluates exact static AFARS Bernstein + octant + switch envelopes $[L_m^{\text{stat}}, U_m^{\text{stat}}]$ (enumerating active switch tuples under `ConditionalClampRule` effective bounds when $|\mathcal{S}| \le 36$ ) plus the L1 dynamic excursion envelope $\delta_m = \sum_{e:\text{slot}(e)=m} |w_e| (|w_{\text{dyn-base},c(e)}| + U_{\text{gate},c(e)}^{\text{stat}}) m_{\max,c(e)}$:
 
-Here `w_e` spans all active sparse `dyn_terms` edges onto physical targets (including delay shifts up to ±240,000.0 samples at 48 kHz) and `dyn_z_head_fp16`, with $\mathbf{m}_{\max} = [1 + |\beta_0|, 1, 1 + |\beta_1|, 1, 1 + |\beta_2|, 1, 1 + |\beta_3|, 1, 1, 1, 1, 1]^\top$ where each $\beta_j$ includes the worst-case static `LFO_SKEW_DELTA[j]` bound.
+Here `w_e` spans all active sparse `dyn_terms` edges onto physical targets (including delay shifts up to ±240,000.0 samples at 48 kHz) and `dyn_z_head_fp16`, with $\mathbf{m}_{\max} = [1 + |\beta_0|, 1, 1 + |\beta_1|, 1, 1 + |\beta_2|, 1, 1 + |\beta_3|, 1, \tilde{e}_{\max,0}, \tilde{e}_{\max,1}, \tilde{e}_{\max,2}, \tilde{e}_{\max,3}]^\top$, where each $\beta_j$ includes its worst-case static `LFO_SKEW_DELTA[j]` bound and each `D_0` Padé envelope channel satisfies $\tilde{e}_{\max,b} = 4.0 \cdot \mathrm{recip}(1.0 + 4.0 d_{\text{env},b})$ for $d_{\text{env},b} \ge 0$ and $e_b \in [0, 4.0]$ (`CONTROL_BUS_ENV_MAX = 4.0`).
 
 With static-plus-dynamic worst-case target intervals $[\Delta_m^{\min}, \Delta_m^{\max}] = [L_m^{\text{stat}} - \delta_m, U_m^{\text{stat}} + \delta_m]$, every strip filter, quad delay, feedback loop, and diffuser must satisfy:
 

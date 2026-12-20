@@ -122,7 +122,7 @@ S_router =        [ S_10  S_11 |   0     0   ] = [                              
 
 $$\mathbf{y}_{\mathrm{send}}[n] = \mathbf{S}_{\mathrm{inst} \to \mathrm{send}} \mathbf{x}_{\mathrm{inst}}[n], \qquad \mathbf{u}_{\mathrm{down}}[n] = \mathbf{S}_{\mathrm{inst} \to \mathrm{down}} \mathbf{x}_{\mathrm{inst}}[n] + \mathbf{S}_{\mathrm{ret} \to \mathrm{down}} \mathbf{x}_{\mathrm{ret, aligned}}[n]$$
 
-Zeroing $\mathbf{S}_{\mathrm{ret} \to \mathrm{send}} \equiv \mathbf{0}_{2 \times 2}$ in the host-shell patchbay guarantees open-loop return ratio $\mathbf{T}_{\mathrm{loop}}(z) = \mathbf{S}_{\mathrm{ret} \to \mathrm{send}} \mathbf{H}_{\mathrm{amp}}(z) \equiv \mathbf{0}_{2 \times 2}$ and $\det(\mathbf{I} - \mathbf{T}_{\mathrm{loop}}(z)) \equiv 1$, eliminating external feedback loops through hardware effects loops while each wrapped VM receives clean stereo `(in_L, in_R)` (`stage_targets[0..32]` fed uniformly by $\mathbf{q}_{16}$; [parametric_control_bus.md §3.1](parametric_control_bus.md#31-operator-parameter-dispatch-matrix--sensitivity-laws)).
+Zeroing $\mathbf{S}_{\mathrm{ret} \to \mathrm{send}} \equiv \mathbf{0}_{2 \times 2}$ in the host-shell patchbay guarantees open-loop return ratio $\mathbf{T}_{\mathrm{loop}}(z) = \mathbf{S}_{\mathrm{ret} \to \mathrm{send}} \mathbf{H}_{\mathrm{amp}}(z) \equiv \mathbf{0}_{2 \times 2}$ and $\det(\mathbf{I} - \mathbf{T}_{\mathrm{loop}}(z)) \equiv 1$, eliminating external feedback loops through hardware effects loops while each wrapped VM receives clean stereo `(in_L, in_R)` (unaliased Arena 0 `AFARS` targets `0..tier_target_end[active_tier]` and dense `z_head[0..8]`; [parametric_control_bus.md §3.1](parametric_control_bus.md#31-operator-parameter-dispatch-matrix--sensitivity-laws)).
 
 ### 2.3 Drive-Invariant Voltage-Normalized Mid/Side Coupling (`REQ-7.4`)
 
@@ -257,7 +257,7 @@ Top-of-frame return vector $v_T$ applies memoryless `SO(4)` scattering `Q(theta_
 
 Upsampling $v_T$ into $f_{s,\mathrm{core}}$ is gated to 0 cycles whenever a strip's `w_in_t == 0`, while `CoreOversampler` upsamples `u_in` into $f_{s,\mathrm{core}}$ and native `Op-P` steps directly at $f_{s,\mathrm{core}}$ with `op_p_to_core` and `phasor_to_core` decoupled from `Op-T` `wet_scale`.
 
-Cold initialization sets the `Op-P` T1+ tracker to `prev_w1_re = 1.0`, `prev_w1_im = 0.0`, `sheet = +1`, `sheet2 = +1`, `prev_valid = false`, and `(prev_re, prev_im) = (1.0, 0.0)`, with D_0 sensing, g_trk LPF, 5 Hz DC blocker, and H1 states zeroed. At control ticks, slot 29 `op_p_phasor_rate_oct` scales each phasor:
+Cold initialization sets the `Op-P` T1+ tracker to `prev_w1_re = 1.0`, `prev_w1_im = 0.0`, `sheet = +1`, `sheet2 = +1`, `prev_valid = false`, and `(prev_re, prev_im) = (1.0, 0.0)`, with D_0 sensing, g_trk LPF, 5 Hz DC blocker, and H1 states zeroed. At control ticks, AFARS target `op_p_phasor_rate_oct` scales each phasor:
 
 $$f_{\mathrm{eff}} = \mathrm{clamp}\big(f_{\mathrm{base}} \cdot 2^{\mathrm{clamp}(t_{29},\ -4.0,\ +4.0)},\ -0.49 f_{s,\mathrm{core}},\ +0.49 f_{s,\mathrm{core}}\big)$$
 
@@ -271,13 +271,13 @@ Pure-32-bit `algebraic_unit_rotor_f32` ([op_m_modal_kautz.md §1.2.4](op_m_modal
 
 $$\mathrm{car}_c[p] = w_0[p] I_c \cos_c[p] + w_1[p] Q_c \sin_c[p] + w_2[p] \sin_c[p]$$
 
-Crucially, `op_p_gain`, `op_p_to_core`, and `phasor_to_core` are completely decoupled from Op-T `wet_scale` (slot 15 scales only `op_t_gain` and Op-T tank wet sum). Per-lane injection adds `w_opP[g][l]` and `w_ph[g][l]` into strip g:
+Crucially, `op_p_gain`, `op_p_to_core`, and `phasor_to_core` are completely decoupled from Op-T `wet_scale` (AFARS per-quad wet-scale targets scale only `op_t_gain` and the Op-T tank wet sum). Per-lane injection adds `w_opP[g][l]` and `w_ph[g][l]` into strip g:
 
 $$u_{g,c}[l] \mathrel{+}= w_{\mathrm{opP}}[g][l] \cdot \big(g_{\mathrm{opP}} \cdot T_1[l]\big) + w_{\mathrm{ph}}[g][l] \cdot \mathrm{car}_c[l], \qquad c \in \lbrace L, R \rbrace, \quad l \in \lbrace 0, 1, 2, 3 \rbrace$$
 
 Each strip $s$ in tier $t \in \lbrace 0, 1, 2, 3 \rbrace$ enters `L_0` via causal lower-triangular 3-source M/S Strip-Highway ingress combining oversampled host input `u_in` with frozen lower-tier core output `s_core_<t` directly at $f_{s,\mathrm{core}}$ for $t \ge 1$ (Full Strip 1 reads tiers < 1, Pro Strips 2..3 read tiers < 2, and Ultra Strips 4..7 read tiers < 3, chaining up to 16 serial nonlinear stages with 0 extra oversampler crossings).
 
-Top-of-frame upsampled temporal return $v_T$ supplies the third causal ingress source at lag $\tau \ge 4$ host frames from tier-causal `Quad q <= t(s)`, with highway inter-tier and return gains modulated by `stage_targets[10..=11]`.
+Top-of-frame upsampled temporal return $v_T$ supplies the third causal ingress source at lag $\tau \ge 4$ host frames from tier-causal `Quad q <= t(s)`, with highway inter-tier and return gains modulated by `highway_intertier_gain_mod` and `highway_vt_return_mod`.
 
 ---
 
@@ -362,9 +362,9 @@ On each quadrant $u \in [0, 1]$, $P(u) = c_1 u - c_3 u^3 + c_5 u^5$ satisfies $c
 
 `r[dsp.tank.captured-freeze]`
 
-Sustained hold transitions captured in training stems ([capture_and_alignment.md §1.3](../training/capture_and_alignment.md#sustain-hold-and-write-enable-transition-capture)) calibrate naturally onto uniformly micro-ramped `ControlBus` slot 16 (`op_t_freeze_mix_delta`), while unobserved actuator ranges or options clamp via non-stop 3-phase auditing ([control_space_audit.md](../training/control_space_audit.md)) with zero dedicated container freeze flags and zero host freeze APIs.
+Sustained hold transitions captured in training stems ([capture_and_alignment.md §1.3](../training/capture_and_alignment.md#sustain-hold-and-write-enable-transition-capture)) calibrate naturally onto uniformly micro-ramped `AFARS` `op_t_freeze_mix_delta` / per-quad `freeze_mix` targets, while unobserved actuator ranges or options clamp via non-stop 3-phase auditing ([control_space_audit.md](../training/control_space_audit.md)) with zero dedicated container freeze flags and zero host freeze APIs.
 
-Each quad forms effective recirculation ratio `mu_freeze = clamp(base_freeze_mix[q] + t[16], 0.0, 1.0)` (forced to 1.0 whenever host `QUAD_FLAG_HOST_WRITE_LOCK` bit 2 is set), tapers half_alpha_cubic, lfo_depths, ramp_spans, Schroeder allpass_g, and scat_psi by 1 - mu_freeze, and writes passive blend w_ring = (1 - mu_freeze) * y_dc + mu_freeze * r_win into both fp16 and f32 rings. At mu_freeze >= 1.0 - 1.0e-6, `we_hold_off` holds ring addresses bit-for-bit at 0 ULP with zero re-quantization hiss while strips, 1× T reflections, `G_di * u_pdc`, and non-recirculating readouts continue processing live audio.
+Each quad forms effective recirculation ratio `mu_freeze = clamp(base_freeze_mix[q] + freeze_mix_delta[q], 0.0, 1.0)` (forced to 1.0 whenever host `QUAD_FLAG_HOST_WRITE_LOCK` bit 2 is set), tapers half_alpha_cubic, lfo_depths, ramp_spans, Schroeder allpass_g, and scat_psi by 1 - mu_freeze, and writes passive blend w_ring = (1 - mu_freeze) * y_dc + mu_freeze * r_win into both fp16 and f32 rings. At mu_freeze >= 1.0 - 1.0e-6, `we_hold_off` holds ring addresses bit-for-bit at 0 ULP with zero re-quantization hiss while strips, 1× T reflections, `G_di * u_pdc`, and non-recirculating readouts continue processing live audio.
 
 ### 7.2 `Transport` Passband-Normalized DC Blocker
 
@@ -429,9 +429,9 @@ All output spectral tilt, speaker cone breakup, Helmholtz port resonance, and ph
 
 Following horizontal reduction across active strips in unfused IEEE-754 `binary32` (`FP_CONTRACT OFF`), `CoreOversampler` decimates `s_core` back to $f_{s,\mathrm{vm}}$ (`y_strips`).
 
-At $f_{s,\mathrm{vm}}$, the unified 1× temporal bus T combines 16, 32, 48, or 64 continuous-lag damped reflection outputs $y_{\mathrm{refl},c}$ with per-quad wet outputs $y_{\mathrm{wet},q,c}$ scaled by temporal gain modulation (`stage_targets[22]` and `w_scale`) into $y_{T,c}$, sums `y = y_strips + y_T + G_di * u_pdc` (plus optional post-core pooled Q delta), and applies slot 31 L/R differential AM gain (`g_stereo,c`):
+At $f_{s,\mathrm{vm}}$, the unified 1× temporal bus T combines 16, 32, 48, or 64 continuous-lag damped reflection outputs $y_{\mathrm{refl},c}$ with per-quad wet outputs $y_{\mathrm{wet},q,c}$ scaled by temporal gain modulation (`op_t_refl_gain_mod` and `wet_scale`) into $y_{T,c}$, sums `y = y_strips + y_T + G_di * u_pdc` (plus optional post-core pooled Q delta), and applies `slot31_lr` L/R differential AM gain (`g_stereo,c`):
 
-$$g_{\mathrm{refl,eff}} = \mathrm{clamp}\big(1.0 + t_{22}, 0.0, 2.0\big), \qquad y_{T,c} = g_{\mathrm{refl,eff}} y_{\mathrm{refl},c} + w_{\mathrm{scale}} \sum_{q=0}^{P_Q - 1} y_{\mathrm{wet},q,c}$$
+$$g_{\mathrm{refl,eff}} = \mathrm{clamp}\big(1.0 + \Delta_{\mathrm{refl}}, 0.0, 2.0\big), \qquad y_{T,c} = g_{\mathrm{refl,eff}} y_{\mathrm{refl},c} + w_{\mathrm{scale}} \sum_{q=0}^{P_Q - 1} y_{\mathrm{wet},q,c}$$
 $$y_{\mathrm{vm},c}[n] = g_{\mathrm{stereo},c}\Big(y_{\mathrm{strips},c}[n] + y_{T,c}[n] + \big(\mathbf{G}_{\mathrm{di}}\mathbf{u}_{\mathrm{pdc}}[n]\big)_c + \Delta y_{Q,\mathrm{post},c}[n]\Big)$$
 
 ```text
@@ -570,7 +570,7 @@ kaiser_sinc (all 1/k! and INV_M_SQ[m] = 1/(m*m) are compile-time f64 constants f
 
 $$\delta_{\text{align},ch}^{\text{samples}}(f_{s,\text{vm}}) = \frac{\delta_{\text{align},ch}^{\text{samples}}(f_{s,\text{train}})}{\rho_{\text{vm}}}, \qquad \alpha_{\text{rel},k}' = \mathrm{clamp}\Big(1 - e^{-\tau_{\mathrm{rel,inv},k} / f_{s,\mathrm{vm}}},\ 0,\ r_{\max}\Big)$$
 
-D_0 front-end sensing additionally averages stereo-symmetric `0.5 * (|e_{0,L}| + |e_{0,R}|)` through a `K_ctrl`-sample CIC integrator before latching ControlBus `q3` at every control boundary (stride 16 at 44.1/48 kHz) and modulates Log-Knee VCA makeup bias via `stage_targets[30]` (`sense_vca_log_bias_delta`) inside `[-5.0, +4.0]` octaves.
+D_0 front-end sensing additionally averages stereo-symmetric `0.5 * (|e_{0,L}| + |e_{0,R}|)` through a `K_ctrl`-sample CIC integrator before latching AFARS dynamic envelope channels `m[8..12]` at every control boundary (stride 16 at 44.1/48 kHz) and modulates Log-Knee VCA makeup bias via `sense_vca_log_bias_delta` inside `[-5.0, +4.0]` octaves.
 
 ### 9.3 Seven-Atom Core `TPT-SVF`, `Op-P` & `ParaLRU` ZOH Adaptation
 

@@ -59,7 +59,7 @@ flowchart LR
 
 The solver operates as a 100% black-box, fixed-shape asymptotic identifier (`REQ-1.6`, `REQ-1.9`, `ref[repo.code.universal-black-box]`) with zero external pretraining, zero circuit-specific seed templates, zero hardcoded crossover frequencies, and zero capture-time tier resizing (`ref[arch.tiers.maximize-quality-within-budget]`).
 
-Every optimization and emission stage consumes one unified ground-truth stereo `(dry_l, dry_r, target_l, target_r)` signal contract and one shared empirical `RepeatabilityBaseline` ([ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md)). All four causally nested SONA v5.0 fixed-shape tiers train at 2× oversampling (Live 2× `HB31_LIVE`/`DECIM47_LIVE` with PDC 20/20/3, deploying identically to Master 4× `DECIM63_MASTER` with PDC 38/32/3) over multi-scale time horizons pairing 4,096-frame transient tiles with >= 32,768-frame causal macro windows (`REQ-4.1`, `REQ-5.1`, `REQ-5.2`).
+Every optimization and emission stage consumes one unified ground-truth stereo `(dry_l, dry_r, target_l, target_r)` signal contract and one shared empirical `RepeatabilityBaseline` ([ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md)). Progressive training is mode-matched (Live 2× `HB31_LIVE`/`DECIM47_LIVE`, PDC 20/20/3, on Lite/Full; Master 4× `DECIM63_MASTER`, PDC 38/32/3, on Pro/Ultra) over multi-scale time horizons pairing 4,096-frame transient tiles with >= 32,768-frame causal macro windows (`REQ-4.1`, `REQ-5.1`, `REQ-5.2`).
 
 | Solver Property | Lite / Full / Pro / Ultra Nesting (Lite ⊂ Full ⊂ Pro ⊂ Ultra) |
 | :--- | :--- |
@@ -149,7 +149,7 @@ This tier-causal split keeps lower-strip caches `(y_strips_<t, s_core_<t)` and `
 
 **Discrete Polarity & Phase Seeding & Quad-LFO Binding:** Pass 1 and Phase 2A initialize each strip's `rect_sign_mask`, `phasor_init_phase_q32`, `lfo_phase_off_q16`, `ramp_phase_off_q16`, 1× `T` continuous reflection lags, and `allpass_delays`.
 
-During Phase 2, differentiable ControlBus Quad-LFO parameters (`lfo_base_hz`, `lfo_skew`, `w_lfo_base`, `dyn_to_out`, `w_lfo_fm_lt` with tapered group-L1) jointly train alongside gauge-free `Op-T` lane frequencies `f_lane`; any lane within |f_lane - f_cb| <= 0.08 Hz binds automatically into `lfo_lane_src_packed` ([ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md)).
+During Stage 2, differentiable ControlBus Quad-LFO parameters (`lfo_base_hz`, `lfo_skew`, `dyn_gate_base_fp16`, `dyn_terms`, `dyn_z_head_fp16`, `w_lfo_fm_lt` with tapered group-L1) jointly train alongside gauge-free Op-T lane frequencies; any lane within |f_lane - f_cb| <= 0.08 Hz binds automatically into `lfo_lane_src_packed` ([ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md)).
 
 **Conditioned Unconstrained Optimization Coordinates:** To remove multi-decade curvature disparities during optimization, continuous parameters optimize in unconstrained coordinates $u \in \mathbb{R}$ via smooth analytic bijections with exact analytical chain-rule Jacobians $\partial v / \partial u$:
 
@@ -323,7 +323,7 @@ To maximize model quality inside locked v5.0 runtime shapes (`REQ-1.9`, `REQ-5.3
 | **Residual-Band Weighting (`RBA`)** | §2.2 Bi-Level Outer Loop (`P == 0` & `P >= 1`) | Noise-floored 2D weighting over 36 ERB bands × 4 time regimes (`N_floor` noise-gated) directing capacity toward residual-heavy cells without chasing converter noise |
 | **Two-Stage Delay Dictionary** | Pass 1 `Op-T` delay seeding | Coarse correlation + 524,288-pt FFT GCC-PHAT dictionary over 1..240,000 samples (5.0 s at 48 kHz) subtracting active `D_os` (20 in Live 2× `HB31_LIVE`/`DECIM47_LIVE` at 44.1..192 kHz, 3 at 352.8..384 kHz) and enforcing `tau >= 4` on `v_T -> Strip` returns |
 | **Macro `EnvOT` & `TF-Sinkhorn`** | §2.2 Bi-Level Macro Windows (`>= 32,768` frames) | Multi-scale macro-window Envelope Optimal Transport and 64×32 TF-Sinkhorn alignment locking slow reverbs, echoes, B+ sag, and optical release curves |
-| **54-D `NW-PANAMA` Selector** | Pass 4 active corner recommender | Expands telemetry to 54 physical/modulation descriptors under `N_int >= 2` LOOCV validation to pick minimum-uncertainty control corners |
+| **54-D `NW-PANAMA` Selector** | Stage 3 (§2.5) active corner recommender | Expands telemetry to 54 physical/modulation descriptors under `N_int >= 2` LOOCV validation to pick minimum-uncertainty control corners |
 | **Quad-Bus `SSM-LFO` Seeder** | Pass 1 modulation/shimmer init | 4-pole 25 Hz anti-aliased LFO state-space seeder over 4 normalized observables (up to 4 peaks <= 16 Hz) plus ±64 Hz Doppler/shimmer rates (+1.5 Hz preserved) |
 
 ---
