@@ -28,7 +28,7 @@ fn clamp_range_conditional_corners(
     let (safe_lo, safe_hi) = ctx.safe_bounds;
     ctrl.conditional_bounds.clear();
     for sw_id in ctx.switch_ids {
-        let mut by_opt: BTreeMap<String, (f32, f32)> = BTreeMap::new();
+        let mut by_opt: BTreeMap<String, (f32, f32, usize)> = BTreeMap::new();
         for s in ctx.enabled_stems {
             let Some(opt_str) = s.controls_meta.get(sw_id).and_then(|v| v.as_str()) else {
                 continue;
@@ -56,15 +56,31 @@ fn clamp_range_conditional_corners(
             for vf in stem_vals {
                 by_opt
                     .entry(opt_str.to_string())
-                    .and_modify(|(lo, hi)| {
+                    .and_modify(|(lo, hi, uniq)| {
+                        let prev_lo = *lo;
+                        let prev_hi = *hi;
                         *lo = lo.min(vf);
                         *hi = hi.max(vf);
+                        if (*lo - prev_lo).abs() > 1.0e-4
+                            || (*hi - prev_hi).abs() > 1.0e-4
+                            || (*uniq == 1 && (vf - prev_lo).abs() > 1.0e-4)
+                        {
+                            *uniq = (*uniq).saturating_add(1);
+                        }
                     })
-                    .or_insert((vf, vf));
+                    .or_insert((vf, vf, 1));
             }
         }
-        for (opt_str, (c_lo, c_hi)) in by_opt {
-            if (c_hi - c_lo).abs() <= 1.0e-4 && (c_lo - ctx.default_clamped).abs() <= 1.0e-4 {
+        let global_range_active = (safe_hi - safe_lo) > 1.0e-4;
+        for (opt_str, (c_lo, c_hi, unique_vals)) in by_opt {
+            // Skip constant single-point companion observations (including interior hub-free
+            // anchor poses `u_companion != default`) whenever the control's global `[safe_lo,
+            // safe_hi]` range is observed; fire `[CLAMP-CORNER]` strictly on genuine multi-point
+            // narrowed sub-intervals (`unique_vals >= 2 && c_hi - c_lo > 1e-4`).
+            let is_single_point = unique_vals < 2 || (c_hi - c_lo).abs() <= 1.0e-4;
+            if is_single_point
+                && (global_range_active || (c_lo - ctx.default_clamped).abs() <= 1.0e-4)
+            {
                 continue;
             }
             let min_opt = (c_lo > safe_lo + 1.0e-4).then_some(f64::from(c_lo));
@@ -540,5 +556,58 @@ mod tests {
         );
         let rep = m.audit_report.as_ref().unwrap();
         assert!(!rep.phase1_clamps.iter().any(|t| t == "CLAMP-CORNER"));
+    }
+
+    #[test]
+    fn test_phase1_interior_companion_switch_stem_does_not_fire_spurious_clamp_corner() {
+        let mut m = make_manifest_with_range_and_switch();
+        // Default is `gain = 4.0`, `mode = "crunch"`, while hub-free switch anchor sits at an
+        // off-default interior companion pose `gain = 6.5` (`!= 4.0`)!
+        m.stems_registry = vec![
+            make_stem(
+                1,
+                true,
+                &[
+                    ("gain", serde_json::json!(0.0)),
+                    ("mode", serde_json::json!("crunch")),
+                ],
+            ),
+            make_stem(
+                2,
+                true,
+                &[
+                    ("gain", serde_json::json!(10.0)),
+                    ("mode", serde_json::json!("crunch")),
+                ],
+            ),
+            make_stem(
+                3,
+                true,
+                &[
+                    ("gain", serde_json::json!(6.5)),
+                    ("mode", serde_json::json!("lead")),
+                ],
+            ),
+            make_stem(
+                4,
+                true,
+                &[
+                    ("gain", serde_json::json!(2.5)),
+                    ("mode", serde_json::json!("clean")),
+                ],
+            ),
+        ];
+        recompute_vault_phase1_audit_and_clamps(&mut m);
+        let range_ctrl = &m.base.controls_schema[0];
+        assert_eq!(range_ctrl.safe_clamped_range, Some([0.0, 10.0]));
+        assert!(
+            range_ctrl.conditional_bounds.is_empty(),
+            "single-point interior companion switch poses must not fire [CLAMP-CORNER]: {:?}",
+            range_ctrl.conditional_bounds
+        );
+        let rep = m.audit_report.as_ref().unwrap();
+        assert!(!rep.phase1_clamps.iter().any(|t| t == "CLAMP-CORNER"));
+        assert!(!rep.phase1_clamps.iter().any(|t| t == "CLAMP-RANGE"));
+        assert!(!rep.phase1_clamps.iter().any(|t| t == "CLAMP-SWITCH"));
     }
 }
