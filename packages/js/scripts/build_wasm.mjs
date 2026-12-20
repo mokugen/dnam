@@ -17,6 +17,9 @@ import { fileURLToPath } from "node:url";
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const pkgDir = resolve(scriptDir, "..");
 const repoRoot = resolve(pkgDir, "../..");
+const cargoTargetRoot = process.env["CARGO_TARGET_DIR"]
+  ? resolve(repoRoot, process.env["CARGO_TARGET_DIR"])
+  : join(repoRoot, "target");
 const distDir = join(pkgDir, "dist");
 
 const isDebug = process.argv.includes("--debug") || process.env["DNAM_BUILD_PROFILE"] === "debug";
@@ -56,7 +59,7 @@ execFileSync("cargo", ["build", "--package", "dnam-js", ...cargoProfileArgs], {
   cwd: repoRoot,
   stdio: "inherit",
 });
-const hostLibPath = join(repoRoot, "target", cargoTargetProfileDir, libFileName);
+const hostLibPath = join(cargoTargetRoot, cargoTargetProfileDir, libFileName);
 if (!existsSync(hostLibPath)) {
   throw new Error(`Expected host cdylib at ${hostLibPath}`);
 }
@@ -176,8 +179,7 @@ execFileSync(
 );
 
 const wasmSrcPath = join(
-  repoRoot,
-  "target",
+  cargoTargetRoot,
   "wasm32-unknown-unknown",
   cargoTargetProfileDir,
   "dnam_js.wasm",

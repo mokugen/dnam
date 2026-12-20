@@ -11,11 +11,12 @@ import { initWasm } from "../internal/native/load.js";
 import { Model } from "../model/model.js";
 import { createTrainerSession } from "./session.js";
 import {
+  AFARS_GRAS_WIRE_BYTES,
+  type AfarsSettingShardItem,
   BOOSTER_SHARD_CHUNK_FRAMES,
   type BoosterShardItem,
   chunkStereoAudioForBooster,
-  GRA_ADJ_DIM,
-  type GraShardItem,
+  isValidPackedGrasBytes,
 } from "./sharded-solver.js";
 import { decodeSimpleProgress256b, readTrainerProgressSeqlock } from "./shared-progress.js";
 
@@ -94,7 +95,7 @@ describe("Chromium Browser WASM Worker Trainer Pool (Atomics.wait + Fallback)", 
     }
   });
 
-  it("achieves 0-ULP 1-worker vs 4-worker parity for 16,384-frame Booster chunks and 32-stem GRA(u) adjoints", async () => {
+  it("achieves 0-ULP 1-worker vs 4-worker parity for 16,384-frame Booster chunks and per-setting P = 0 AFARS homotopy shards", async () => {
     expect(globalThis.crossOriginIsolated).toBe(true);
     const wasmUrl = new URL("../../dist/wasm/debug/dnam_capture_worker.wasm", import.meta.url).href;
 
@@ -129,14 +130,17 @@ describe("Chromium Browser WASM Worker Trainer Pool (Atomics.wait + Fallback)", 
       },
     ];
 
-    const graItems: GraShardItem[] = Array.from({ length: 32 }, (_, idx) => {
-      const start = idx * 128;
+    const uGrid = [0.0, -1.0, -0.5, 0.5, 1.0, -0.25, 0.25, 0.75];
+    const afarsItems: AfarsSettingShardItem[] = uGrid.map((uVal, idx) => {
+      const start = idx * 256;
       return {
-        xi: new Float64Array([1.0, (idx - 16) / 16, Math.cos(idx * 0.3), 0.2 * (idx % 3)]),
-        dryL: longDryL.subarray(start, start + 128),
-        dryR: longDryR.subarray(start, start + 128),
-        wetL: longWetL.subarray(start, start + 128),
-        wetR: longWetR.subarray(start, start + 128),
+        stemIndex: idx,
+        isStarCenter: idx === 0,
+        uNorm: new Float32Array([uVal]),
+        dryL: longDryL.subarray(start, start + 256),
+        dryR: longDryR.subarray(start, start + 256),
+        wetL: longWetL.subarray(start, start + 256),
+        wetR: longWetR.subarray(start, start + 256),
       };
     });
 
@@ -200,21 +204,24 @@ describe("Chromium Browser WASM Worker Trainer Pool (Atomics.wait + Fallback)", 
       ),
     );
 
-    const graSpec = {
+    const afarsSpec = {
       dbinBytes: b1.updatedDbinBytes,
-      tier: 1 as const,
+      tier: 0 as const,
       isStereo: true,
       sampleRateHz: 48_000,
-      items: graItems,
+      numControls: 1,
+      maxIters: 2,
+      items: afarsItems,
     };
-    const [g1, g4] = await Promise.all([
-      oneWorker.evalGraShards(graSpec),
-      fourWorkers.evalGraShards(graSpec),
+    const [a1, a4] = await Promise.all([
+      oneWorker.runAfarsSettingShards(afarsSpec),
+      fourWorkers.runAfarsSettingShards(afarsSpec),
     ]);
-    expect(g1.reducedAdjGra81.length).toBe(GRA_ADJ_DIM);
-    expect(new BigUint64Array(g1.reducedAdjGra81.buffer, 0, GRA_ADJ_DIM)).toEqual(
-      new BigUint64Array(g4.reducedAdjGra81.buffer, 0, GRA_ADJ_DIM),
-    );
+    expect(isValidPackedGrasBytes(a1.packedGrasBytes)).toBe(true);
+    expect(a1.packedGrasBytes.byteLength).toBe(afarsItems.length * AFARS_GRAS_WIRE_BYTES);
+    expect(a1.dbinSha256Hex).toBe(a4.dbinSha256Hex);
+    expect(a1.packedGrasBytes).toEqual(a4.packedGrasBytes);
+    expect(a1.updatedDbinBytes).toEqual(a4.updatedDbinBytes);
   }, 60_000);
 
   it("runs solveBatch end-to-end inside WorkerGlobalScope returning valid .dnam bytes without wasm32 panic or stack overflow", async () => {

@@ -1,7 +1,7 @@
 /**
  * Unit and `0-ULP` multi-worker parity tests for `sharded-solver.ts`,
- * `drainSharedBoosterShards`, `drainSharedGraShards`, `executeBoosterShardStepInCoordinator`,
- * `executeGraShardsInCoordinator`, and `TrainerSession.{runBoosterShardStep, evalGraShards}`.
+ * `drainSharedBoosterShards`, `drainSharedAfarsShards`, `executeBoosterShardStepInCoordinator`,
+ * `executeAfarsSettingShardsInCoordinator`, and `TrainerSession.{runBoosterShardStep, runAfarsSettingShards}`.
  */
 
 import { readFileSync } from "node:fs";
@@ -10,36 +10,43 @@ import { Worker as NodeWorker } from "node:worker_threads";
 import { describe, expect, it } from "vitest";
 import {
   attachComputeWorkerHost,
+  drainSharedAfarsShards,
   drainSharedBoosterShards,
-  drainSharedGraShards,
   runComputeWorkerAtomicsLoop,
   type WorkerPortLike,
 } from "./compute-worker.js";
 import {
   attachCoordinatorWorkerHost,
+  executeAfarsSettingShardsInCoordinator,
   executeBoosterShardStepInCoordinator,
-  executeGraShardsInCoordinator,
 } from "./coordinator-worker.js";
 import { instantiateWorkerTrainerWasm } from "./cpu-fallback.js";
 import { createTrainerSession } from "./session.js";
 import {
+  AFARS_GRAS_WIRE_BYTES,
+  AFARS_MAX_CONTROLS,
+  type AfarsSettingShardItem,
   BOOSTER_SHARD_CHUNK_FRAMES,
   type BoosterShardItem,
   boosterGradLengthForTier,
   chunkStereoAudioForBooster,
-  GRA_ADJ_DIM,
-  GRA_MAX_XI,
-  type GraShardItem,
+  encodeAfarsShardFlags,
+  isValidPackedGrasBytes,
+  packGrasCapsulesCanonical,
+  readGrasCapsuleUattLoss,
   reduceMeanLossCanonical,
   reduceShardVectorsCanonical,
   sha256HexAsync,
 } from "./sharded-solver.js";
 import {
   createSharedArenaViews,
+  POOL_CMD_RUN_AFARS_SHARDS,
   POOL_CMD_RUN_BOOSTER_SHARDS,
-  POOL_CMD_RUN_GRA_SHARDS,
   POOL_CMD_SHUTDOWN,
   POOL_CTRL_ABORT_FLAG,
+  POOL_CTRL_AFARS_MAX_ITERS,
+  POOL_CTRL_AFARS_NUM_CONTROLS,
+  POOL_CTRL_AFARS_NUM_TARGETS,
   POOL_CTRL_CHUNK_FRAMES,
   POOL_CTRL_COMMAND,
   POOL_CTRL_COMPLETED_TASKS,
@@ -104,7 +111,7 @@ function createMockWorker(attachFn: (scope: WorkerPortLike) => void): WorkerLike
 }
 
 describe("trainer/sharded-solver deterministic 0-ULP parity", () => {
-  it("computes exact tier gradient lengths, 16,384-frame chunking, canonical reduction, and SHA-256", async () => {
+  it("computes exact tier gradient lengths, 16,384-frame chunking, GRAS helpers, and SHA-256", async () => {
     expect(boosterGradLengthForTier(0)).toBe(6);
     expect(boosterGradLengthForTier(1)).toBe(10);
     expect(boosterGradLengthForTier(2)).toBe(18);
@@ -126,13 +133,24 @@ describe("trainer/sharded-solver deterministic 0-ULP parity", () => {
     expect(reduceShardVectorsCanonical([], 6)).toEqual(new Float64Array(6));
     expect(reduceShardVectorsCanonical([new Float64Array([1, 2])], 0).length).toBe(0);
 
+    // Multi-record W_s >= 1 GRAS validation (`byteLength >= 7104 && byteLength % 7104 === 0`)
+    expect(isValidPackedGrasBytes(new Uint8Array(0))).toBe(false);
+    expect(isValidPackedGrasBytes(new Uint8Array(64))).toBe(false);
+    expect(isValidPackedGrasBytes(new Uint8Array(AFARS_GRAS_WIRE_BYTES))).toBe(true);
+    expect(isValidPackedGrasBytes(new Uint8Array(AFARS_GRAS_WIRE_BYTES * 5))).toBe(true);
+    expect(isValidPackedGrasBytes(new Uint8Array(AFARS_GRAS_WIRE_BYTES + 64))).toBe(false);
+    expect(Number.isNaN(readGrasCapsuleUattLoss(new Uint8Array(64)))).toBe(true);
+    expect(encodeAfarsShardFlags({ isStarCenter: true, isSweep: true, isSwitchFlip: true })).toBe(
+      7,
+    );
+
     const hashA = await sha256HexAsync(new Uint8Array([0x44, 0x4e, 0x41, 0x4d]));
     const hashB = await sha256HexAsync(new Uint8Array([0x44, 0x4e, 0x41, 0x4d]));
     expect(hashA).toBe(hashB);
     expect(hashA.length).toBe(64);
   });
 
-  it("matches 0-ULP across SAB draining vs single-worker vs fallback for Booster chunks and 32-stem GRA(u)", async () => {
+  it("matches 0-ULP across SAB draining vs single-worker vs fallback for Booster and AFARS homotopy shards", async () => {
     const wasmBytes = readWorkerTrainerWasmBytes();
     const wasmA = await instantiateWorkerTrainerWasm({ bytes: wasmBytes });
     const wasmB = await instantiateWorkerTrainerWasm({ bytes: wasmBytes });
@@ -201,7 +219,7 @@ describe("trainer/sharded-solver deterministic 0-ULP parity", () => {
       g["crossOriginIsolated"] = true;
       const totalFrames = boosterItems.reduce((acc, it) => acc + it.dryL.length, 0);
       const stride = 64 * 1024;
-      const views = createSharedArenaViews(totalFrames, 36, stride);
+      const views = createSharedArenaViews(totalFrames, 16, stride);
       expect(views.buffer).toBeInstanceOf(SharedArrayBuffer);
 
       views.dbinLengths[0] = baseDbin.byteLength;
@@ -253,81 +271,84 @@ describe("trainer/sharded-solver deterministic 0-ULP parity", () => {
       });
       expect(await sha256HexAsync(sabUpdated)).toBe(fbBooster.dbinSha256Hex);
 
-      // 4. 32-stem GRA(u) stationary adjoint parity across fallback, single-worker, and SAB drain
-      const graItems: GraShardItem[] = Array.from({ length: 32 }, (_, idx) => {
-        const stem = makeSyntheticStem(64, idx + 10);
-        const xi = new Float64Array([1.0, (idx - 16) / 16, Math.sin(idx * 0.25), 0.1 * (idx % 4)]);
-        return { xi, ...stem };
-      });
-      const graSpec = {
+      // 4. Independent per-setting P = 0 AFARS homotopy parity across fallback, single-worker, and SAB drain
+      const uGrid = [0.0, -1.0, -0.5, 0.5, 1.0, 0.25];
+      const afarsItems: AfarsSettingShardItem[] = uGrid.map((uVal, idx) => ({
+        stemIndex: idx,
+        isStarCenter: idx === 0,
+        uNorm: new Float32Array([uVal]),
+        ...makeSyntheticStem(256, idx + 10),
+      }));
+      const afarsSpec = {
         dbinBytes: baseDbin,
-        tier: 1 as const,
+        tier: 0 as const,
         isStereo: true,
         sampleRateHz: 48_000,
-        items: graItems,
+        numControls: 1,
+        maxIters: 2,
+        items: afarsItems,
       };
-      const fbGra = await fbSession.evalGraShards(graSpec);
-      const swGra = await singleWorkerSession.evalGraShards(graSpec);
-      expect(fbGra.reducedAdjGra81.length).toBe(GRA_ADJ_DIM);
-      expect(
-        new BigUint64Array(
-          swGra.reducedAdjGra81.buffer,
-          swGra.reducedAdjGra81.byteOffset,
-          GRA_ADJ_DIM,
-        ),
-      ).toEqual(
-        new BigUint64Array(
-          fbGra.reducedAdjGra81.buffer,
-          fbGra.reducedAdjGra81.byteOffset,
-          GRA_ADJ_DIM,
-        ),
-      );
+      const fbAfars = await fbSession.runAfarsSettingShards(afarsSpec);
+      const swAfars = await singleWorkerSession.runAfarsSettingShards(afarsSpec);
+      expect(isValidPackedGrasBytes(fbAfars.packedGrasBytes)).toBe(true);
+      expect(fbAfars.packedGrasBytes.byteLength).toBe(afarsItems.length * AFARS_GRAS_WIRE_BYTES);
+      expect(swAfars.dbinSha256Hex).toBe(fbAfars.dbinSha256Hex);
+      expect(swAfars.packedGrasBytes).toEqual(fbAfars.packedGrasBytes);
+      expect(swAfars.updatedDbinBytes).toEqual(fbAfars.updatedDbinBytes);
 
-      // Drain 32-stem GRA shards through SAB views
-      const graTotalFrames = graItems.reduce((acc, it) => acc + it.dryL.length, 0);
-      const graViews = createSharedArenaViews(graTotalFrames, 36, stride);
-      graViews.dbinLengths[0] = baseDbin.byteLength;
-      graViews.dbinPayloads.set(baseDbin, 0);
-      let graCur = 0;
-      for (let t = 0; t < graItems.length; t += 1) {
-        const it = graItems[t];
+      // Drain per-setting AFARS homotopy shards through SAB views
+      const afarsTotalFrames = afarsItems.reduce((acc, it) => acc + it.dryL.length, 0);
+      const afarsViews = createSharedArenaViews(afarsTotalFrames, 12, stride);
+      afarsViews.dbinLengths[0] = baseDbin.byteLength;
+      afarsViews.dbinPayloads.set(baseDbin, 0);
+      let afarsCur = 0;
+      for (let t = 0; t < afarsItems.length; t += 1) {
+        const it = afarsItems[t];
         if (!it) {
           continue;
         }
-        graViews.shardAudioOffsets[t] = graCur;
-        graViews.shardAudioLengths[t] = it.dryL.length;
-        graViews.dryL.set(it.dryL, graCur);
-        graViews.dryR.set(it.dryR, graCur);
-        graViews.wetL.set(it.wetL, graCur);
-        graViews.wetR.set(it.wetR, graCur);
-        graViews.shardXiLengths[t] = it.xi.length;
-        graViews.shardXiPayloads.set(it.xi, t * GRA_MAX_XI);
-        graCur += it.dryL.length;
+        afarsViews.shardAudioOffsets[t] = afarsCur;
+        afarsViews.shardAudioLengths[t] = it.dryL.length;
+        afarsViews.dryL.set(it.dryL, afarsCur);
+        afarsViews.dryR.set(it.dryR, afarsCur);
+        afarsViews.wetL.set(it.wetL, afarsCur);
+        afarsViews.wetR.set(it.wetR, afarsCur);
+        const flags = encodeAfarsShardFlags(it);
+        afarsViews.shardStemMeta[t] = ((it.stemIndex & 0xffff) | ((flags & 0xffff) << 16)) >>> 0;
+        afarsViews.shardUNorm.set(it.uNorm, t * AFARS_MAX_CONTROLS);
+        afarsCur += it.dryL.length;
       }
-      const graOutStride = 1 + GRA_ADJ_DIM;
-      Atomics.store(graViews.ctrl, POOL_CTRL_ABORT_FLAG, 0);
-      Atomics.store(graViews.ctrl, POOL_CTRL_SAMPLE_RATE_HZ, 48_000);
-      Atomics.store(graViews.ctrl, POOL_CTRL_NUM_FRAMES, graTotalFrames);
-      Atomics.store(graViews.ctrl, POOL_CTRL_DBIN_STRIDE_BYTES, stride);
-      Atomics.store(graViews.ctrl, POOL_CTRL_TIER, 1);
-      Atomics.store(graViews.ctrl, POOL_CTRL_IS_STEREO, 1);
-      Atomics.store(graViews.ctrl, POOL_CTRL_SHARD_OUT_STRIDE, graOutStride);
-      Atomics.store(graViews.ctrl, POOL_CTRL_NUM_TASKS, graItems.length);
-      Atomics.store(graViews.ctrl, POOL_CTRL_TASK_CURSOR, 0);
-      Atomics.store(graViews.ctrl, POOL_CTRL_COMPLETED_TASKS, 0);
-      Atomics.store(graViews.ctrl, POOL_CTRL_FAILED_TASKS, 0);
-      Atomics.store(graViews.ctrl, POOL_CTRL_COMMAND, POOL_CMD_RUN_GRA_SHARDS);
+      Atomics.store(afarsViews.ctrl, POOL_CTRL_ABORT_FLAG, 0);
+      Atomics.store(afarsViews.ctrl, POOL_CTRL_SAMPLE_RATE_HZ, 48_000);
+      Atomics.store(afarsViews.ctrl, POOL_CTRL_NUM_FRAMES, afarsTotalFrames);
+      Atomics.store(afarsViews.ctrl, POOL_CTRL_DBIN_STRIDE_BYTES, stride);
+      Atomics.store(afarsViews.ctrl, POOL_CTRL_TIER, 0);
+      Atomics.store(afarsViews.ctrl, POOL_CTRL_IS_STEREO, 1);
+      Atomics.store(afarsViews.ctrl, POOL_CTRL_AFARS_MAX_ITERS, 2);
+      Atomics.store(afarsViews.ctrl, POOL_CTRL_AFARS_NUM_CONTROLS, 1);
+      Atomics.store(afarsViews.ctrl, POOL_CTRL_AFARS_NUM_TARGETS, 0);
+      Atomics.store(afarsViews.ctrl, POOL_CTRL_NUM_TASKS, afarsItems.length);
+      Atomics.store(afarsViews.ctrl, POOL_CTRL_TASK_CURSOR, 0);
+      Atomics.store(afarsViews.ctrl, POOL_CTRL_COMPLETED_TASKS, 0);
+      Atomics.store(afarsViews.ctrl, POOL_CTRL_FAILED_TASKS, 0);
+      Atomics.store(afarsViews.ctrl, POOL_CTRL_COMMAND, POOL_CMD_RUN_AFARS_SHARDS);
 
-      expect(drainSharedGraShards(wasmB, graViews)).toBe(32);
-      const sabAdjVecs: Float64Array[] = [];
-      for (let t = 0; t < 32; t += 1) {
-        const base = t * graOutStride;
-        sabAdjVecs.push(graViews.shardOut.slice(base + 1, base + 1 + GRA_ADJ_DIM));
+      expect(drainSharedAfarsShards(wasmB, afarsViews)).toBe(afarsItems.length);
+      const sabCapsules: Uint8Array[] = [];
+      for (let t = 0; t < afarsItems.length; t += 1) {
+        const base = t * AFARS_GRAS_WIRE_BYTES;
+        sabCapsules.push(afarsViews.shardGrasOut.slice(base, base + AFARS_GRAS_WIRE_BYTES));
       }
-      const sabReducedGra = reduceShardVectorsCanonical(sabAdjVecs, GRA_ADJ_DIM);
-      expect(new BigUint64Array(sabReducedGra.buffer, 0, GRA_ADJ_DIM)).toEqual(
-        new BigUint64Array(fbGra.reducedAdjGra81.buffer, 0, GRA_ADJ_DIM),
-      );
+      const sabPackedGras = packGrasCapsulesCanonical(sabCapsules);
+      expect(sabPackedGras).toEqual(fbAfars.packedGrasBytes);
+      const sabAssembledDbin = wasmB.assembleAfarsFromGras({
+        dbinBytes: baseDbin,
+        tier: 0,
+        numControls: 1,
+        switchCtrlMask: 0,
+        packedGrasBytes: sabPackedGras,
+      });
+      expect(await sha256HexAsync(sabAssembledDbin)).toBe(fbAfars.dbinSha256Hex);
     } finally {
       g["crossOriginIsolated"] = prevCoi;
     }
@@ -336,10 +357,10 @@ describe("trainer/sharded-solver deterministic 0-ULP parity", () => {
   it("covers structured-clone compute shard messages, error paths, and abort handling", async () => {
     const wasmBytes = readWorkerTrainerWasmBytes();
     const wasm = await instantiateWorkerTrainerWasm({ bytes: wasmBytes });
-    const stem = makeSyntheticStem(128, 3);
+    const stem = makeSyntheticStem(256, 3);
     const stageA = wasm.runStageA(stem.dryL, stem.dryR, stem.wetL, stem.wetR, 48_000);
 
-    // 1. Compute worker direct structured-clone eval-booster-shards & eval-gra-shards
+    // 1. Compute worker direct structured-clone eval-booster-shards & eval-afars-shards
     const compute = createMockWorker(attachComputeWorkerHost);
     const initReady = new Promise<void>((resolveReady) => {
       compute.onmessage = (ev) => {
@@ -370,23 +391,32 @@ describe("trainer/sharded-solver deterministic 0-ULP parity", () => {
     expect(boosterResp.type).toBe("eval-booster-shards-done");
     expect(boosterResp.results?.length).toBe(1);
 
-    const graResp = await new Promise<{ type: string; results?: readonly unknown[] }>(
-      (resolveDone) => {
-        compute.onmessage = (ev) =>
-          resolveDone(ev.data as { type: string; results?: readonly unknown[] });
-        compute.postMessage({
-          type: "eval-gra-shards",
-          jobId: 11,
-          dbinBytes: stageA.dnamBinBytes,
-          tier: 0,
-          isStereo: false,
-          sampleRateHz: 48_000,
-          items: [{ xi: new Float64Array([1.0, 0.25]), ...stem }],
-        });
-      },
-    );
-    expect(graResp.type).toBe("eval-gra-shards-done");
-    expect(graResp.results?.length).toBe(1);
+    const afarsResp = await new Promise<{
+      type: string;
+      results?: readonly { loss: number; grasBytes: Uint8Array }[];
+    }>((resolveDone) => {
+      compute.onmessage = (ev) =>
+        resolveDone(
+          ev.data as {
+            type: string;
+            results?: readonly { loss: number; grasBytes: Uint8Array }[];
+          },
+        );
+      compute.postMessage({
+        type: "eval-afars-shards",
+        jobId: 11,
+        dbinBytes: stageA.dnamBinBytes,
+        tier: 0,
+        isStereo: false,
+        sampleRateHz: 48_000,
+        numControls: 1,
+        maxIters: 2,
+        items: [{ stemIndex: 0, isStarCenter: true, uNorm: new Float32Array([0.0]), ...stem }],
+      });
+    });
+    expect(afarsResp.type).toBe("eval-afars-shards-done");
+    expect(afarsResp.results?.length).toBe(1);
+    expect(afarsResp.results?.[0]?.grasBytes.byteLength).toBe(AFARS_GRAS_WIRE_BYTES);
 
     // 2. Uninitialized compute worker shard error paths
     const uninit = createMockWorker(attachComputeWorkerHost);
@@ -405,19 +435,21 @@ describe("trainer/sharded-solver deterministic 0-ULP parity", () => {
     });
     expect(uninitBoosterErr).toContain("before init");
 
-    const uninitGraErr = await new Promise<string>((resolveErr) => {
+    const uninitAfarsErr = await new Promise<string>((resolveErr) => {
       uninit.onmessage = (ev) => resolveErr(String((ev.data as { message?: string }).message));
       uninit.postMessage({
-        type: "eval-gra-shards",
+        type: "eval-afars-shards",
         jobId: 2,
         dbinBytes: new Uint8Array(0),
         tier: 0,
         isStereo: false,
         sampleRateHz: 48_000,
+        numControls: 1,
+        maxIters: 2,
         items: [],
       });
     });
-    expect(uninitGraErr).toContain("before init");
+    expect(uninitAfarsErr).toContain("before init");
 
     // 3. Coordinator uninitialized error + drainShared invalid-payload / abort edge cases
     await expect(
@@ -433,8 +465,8 @@ describe("trainer/sharded-solver deterministic 0-ULP parity", () => {
         },
       ),
     ).rejects.toThrow("not initialized");
-    expect(() =>
-      executeGraShardsInCoordinator(
+    await expect(
+      executeAfarsSettingShardsInCoordinator(
         { wasm: undefined, webgpu: null, probe: undefined, sharedViews: undefined },
         {
           dbinBytes: stageA.dnamBinBytes,
@@ -444,11 +476,11 @@ describe("trainer/sharded-solver deterministic 0-ULP parity", () => {
           items: [],
         },
       ),
-    ).toThrow("not initialized");
+    ).rejects.toThrow("not initialized");
 
     const badViews = createSharedArenaViews(64, 2, 64);
     expect(drainSharedBoosterShards(wasm, badViews)).toBe(0);
-    expect(drainSharedGraShards(wasm, badViews)).toBe(0);
+    expect(drainSharedAfarsShards(wasm, badViews)).toBe(0);
     badViews.dbinLengths[0] = 4;
     badViews.dbinPayloads.set([1, 2, 3, 4], 0);
     Atomics.store(badViews.ctrl, POOL_CTRL_NUM_TASKS, 1);
@@ -460,20 +492,20 @@ describe("trainer/sharded-solver deterministic 0-ULP parity", () => {
 
     Atomics.store(badViews.ctrl, POOL_CTRL_TASK_CURSOR, 0);
     Atomics.store(badViews.ctrl, POOL_CTRL_COMPLETED_TASKS, 0);
-    expect(drainSharedGraShards(wasm, badViews)).toBe(0);
-    expect(Number.isNaN(badViews.shardOut[0])).toBe(true);
+    expect(drainSharedAfarsShards(wasm, badViews)).toBe(0);
+    expect(Number.isNaN(badViews.results[0])).toBe(true);
 
     Atomics.store(badViews.ctrl, POOL_CTRL_ABORT_FLAG, 1);
     Atomics.store(badViews.ctrl, POOL_CTRL_TASK_CURSOR, 0);
     expect(drainSharedBoosterShards(wasm, badViews)).toBe(0);
-    expect(drainSharedGraShards(wasm, badViews)).toBe(0);
+    expect(drainSharedAfarsShards(wasm, badViews)).toBe(0);
   });
 
   it("covers Coordinator SAB shard dispatch, failed-task errors, abort break, and Compute Atomics shard loop", async () => {
     const wasmBytes = readWorkerTrainerWasmBytes();
     const wasm = await instantiateWorkerTrainerWasm({ bytes: wasmBytes });
-    const stem0 = makeSyntheticStem(128, 1);
-    const stem1 = makeSyntheticStem(128, 2);
+    const stem0 = makeSyntheticStem(256, 1);
+    const stem1 = makeSyntheticStem(256, 2);
     const stageA = wasm.runStageA(stem0.dryL, stem0.dryR, stem0.wetL, stem0.wetR, 48_000);
     const baseDbin = stageA.dnamBinBytes;
 
@@ -513,12 +545,45 @@ describe("trainer/sharded-solver deterministic 0-ULP parity", () => {
       expect(sabBooster.perItemLosses.length).toBe(2);
       expect(sabBooster.dbinSha256Hex.length).toBe(64);
 
-      // 2. Coordinator SAB GRA dispatch completed by a background NodeWorker
-      const graNotifier = new NodeWorker(
+      // 2. Coordinator SAB AFARS dispatch with real pre-populated GRAS capsules via NodeWorker
+      const cap0 = wasm.evalAfarsSettingShard({
+        dbinBytes: baseDbin,
+        tier: 0,
+        isStereo: true,
+        sampleRateHz: 48_000,
+        stemIndex: 0,
+        shardFlags: encodeAfarsShardFlags({ isStarCenter: true }),
+        numControls: 1,
+        maxIters: 1,
+        uNorm: new Float32Array([0.0]),
+        switchOpts: new Uint8Array(0),
+        targetIds: new Uint16Array(0),
+        ...stem0,
+      });
+      const cap1 = wasm.evalAfarsSettingShard({
+        dbinBytes: baseDbin,
+        tier: 0,
+        isStereo: true,
+        sampleRateHz: 48_000,
+        stemIndex: 1,
+        shardFlags: 0,
+        numControls: 1,
+        maxIters: 1,
+        uNorm: new Float32Array([1.0]),
+        switchOpts: new Uint8Array(0),
+        targetIds: new Uint16Array(0),
+        ...stem1,
+      });
+      sabViews.shardGrasOut.set(cap0.grasBytes, 0);
+      sabViews.shardGrasOut.set(cap1.grasBytes, AFARS_GRAS_WIRE_BYTES);
+      sabViews.results[0] = cap0.loss;
+      sabViews.results[1] = cap1.loss;
+
+      const afarsNotifier = new NodeWorker(
         `const { workerData } = require("node:worker_threads");
          const ctrl = new Int32Array(workerData);
          const poll = setInterval(() => {
-           if (Atomics.load(ctrl, ${POOL_CTRL_COMMAND}) === ${POOL_CMD_RUN_GRA_SHARDS}) {
+           if (Atomics.load(ctrl, ${POOL_CTRL_COMMAND}) === ${POOL_CMD_RUN_AFARS_SHARDS}) {
              clearInterval(poll);
              Atomics.store(ctrl, ${POOL_CTRL_COMPLETED_TASKS}, 2);
              Atomics.add(ctrl, ${POOL_CTRL_DONE_NOTIFY}, 1);
@@ -527,28 +592,43 @@ describe("trainer/sharded-solver deterministic 0-ULP parity", () => {
          }, 2);`,
         { eval: true, workerData: sabViews.buffer },
       );
-      const sabGra = executeGraShardsInCoordinator(
+      const sabAfars = await executeAfarsSettingShardsInCoordinator(
         { wasm, webgpu: null, probe: undefined, sharedViews: sabViews },
         {
           dbinBytes: baseDbin,
           tier: 0,
           isStereo: true,
           sampleRateHz: 48_000,
+          numControls: 1,
+          maxIters: 1,
           items: [
-            { xi: new Float64Array([1.0, 0.25]), ...stem0 },
-            { xi: new Float64Array([1.0, -0.25]), ...stem1 },
+            {
+              stemIndex: 0,
+              isStarCenter: true,
+              uNorm: new Float32Array([0.0]),
+              switchOpts: new Uint8Array([0]),
+              ...stem0,
+            },
+            {
+              stemIndex: 1,
+              uNorm: new Float32Array([1.0]),
+              switchOpts: new Uint8Array([0]),
+              ...stem1,
+            },
           ],
         },
       );
-      await graNotifier.terminate();
-      expect(sabGra.reducedAdjGra81.length).toBe(GRA_ADJ_DIM);
+      await afarsNotifier.terminate();
+      expect(isValidPackedGrasBytes(sabAfars.packedGrasBytes)).toBe(true);
+      expect(sabAfars.packedGrasBytes.byteLength).toBe(2 * AFARS_GRAS_WIRE_BYTES);
+      expect(sabAfars.dbinSha256Hex.length).toBe(64);
 
       // 3. Coordinator SAB abort-flag break + failed-task throw
       const failNotifier = new NodeWorker(
         `const { workerData } = require("node:worker_threads");
          const ctrl = new Int32Array(workerData);
          const poll = setInterval(() => {
-           if (Atomics.load(ctrl, ${POOL_CTRL_COMMAND}) === ${POOL_CMD_RUN_GRA_SHARDS}) {
+           if (Atomics.load(ctrl, ${POOL_CTRL_COMMAND}) === ${POOL_CMD_RUN_AFARS_SHARDS}) {
              clearInterval(poll);
              Atomics.store(ctrl, ${POOL_CTRL_FAILED_TASKS}, 1);
              Atomics.store(ctrl, ${POOL_CTRL_ABORT_FLAG}, 1);
@@ -558,21 +638,23 @@ describe("trainer/sharded-solver deterministic 0-ULP parity", () => {
          }, 2);`,
         { eval: true, workerData: sabViews.buffer },
       );
-      expect(() =>
-        executeGraShardsInCoordinator(
+      await expect(
+        executeAfarsSettingShardsInCoordinator(
           { wasm, webgpu: null, probe: undefined, sharedViews: sabViews },
           {
             dbinBytes: baseDbin,
             tier: 0,
             isStereo: false,
             sampleRateHz: 48_000,
-            items: [{ xi: new Float64Array([1.0]), ...stem0 }],
+            numControls: 1,
+            maxIters: 1,
+            items: [{ stemIndex: 0, isStarCenter: true, uNorm: new Float32Array([0.0]), ...stem0 }],
           },
         ),
-      ).toThrow(/failed task/);
+      ).rejects.toThrow(/failed task/);
       await failNotifier.terminate();
 
-      // 4. Compute worker Atomics loop dispatching BOOSTER -> GRA -> SHUTDOWN commands
+      // 4. Compute worker Atomics loop dispatching BOOSTER -> AFARS -> SHUTDOWN commands
       const loopViews = createSharedArenaViews(256, 2, 64 * 1024);
       loopViews.dbinLengths[0] = baseDbin.byteLength;
       loopViews.dbinPayloads.set(baseDbin, 0);
@@ -582,14 +664,17 @@ describe("trainer/sharded-solver deterministic 0-ULP parity", () => {
       loopViews.dryR.set(stem0.dryR, 0);
       loopViews.wetL.set(stem0.wetL, 0);
       loopViews.wetR.set(stem0.wetR, 0);
-      loopViews.shardXiLengths[0] = 2;
-      loopViews.shardXiPayloads.set([1.0, 0.2], 0);
+      loopViews.shardStemMeta[0] = encodeAfarsShardFlags({ isStarCenter: true }) << 16;
+      loopViews.shardUNorm.set([0.0], 0);
       Atomics.store(loopViews.ctrl, POOL_CTRL_ABORT_FLAG, 0);
       Atomics.store(loopViews.ctrl, POOL_CTRL_SAMPLE_RATE_HZ, 48_000);
       Atomics.store(loopViews.ctrl, POOL_CTRL_TIER, 0);
       Atomics.store(loopViews.ctrl, POOL_CTRL_IS_STEREO, 0);
       Atomics.store(loopViews.ctrl, POOL_CTRL_CHUNK_FRAMES, BOOSTER_SHARD_CHUNK_FRAMES);
-      Atomics.store(loopViews.ctrl, POOL_CTRL_SHARD_OUT_STRIDE, 1 + GRA_ADJ_DIM);
+      Atomics.store(loopViews.ctrl, POOL_CTRL_SHARD_OUT_STRIDE, 1 + boosterGradLengthForTier(0));
+      Atomics.store(loopViews.ctrl, POOL_CTRL_AFARS_MAX_ITERS, 1);
+      Atomics.store(loopViews.ctrl, POOL_CTRL_AFARS_NUM_CONTROLS, 1);
+      Atomics.store(loopViews.ctrl, POOL_CTRL_AFARS_NUM_TARGETS, 0);
       Atomics.store(loopViews.ctrl, POOL_CTRL_NUM_TASKS, 1);
       Atomics.store(loopViews.ctrl, POOL_CTRL_TASK_CURSOR, 0);
       Atomics.store(loopViews.ctrl, POOL_CTRL_COMPLETED_TASKS, 0);
@@ -609,7 +694,7 @@ describe("trainer/sharded-solver deterministic 0-ULP parity", () => {
          waitDone(() => {
            Atomics.store(ctrl, ${POOL_CTRL_TASK_CURSOR}, 0);
            Atomics.store(ctrl, ${POOL_CTRL_COMPLETED_TASKS}, 0);
-           Atomics.store(ctrl, ${POOL_CTRL_COMMAND}, ${POOL_CMD_RUN_GRA_SHARDS});
+           Atomics.store(ctrl, ${POOL_CTRL_COMMAND}, ${POOL_CMD_RUN_AFARS_SHARDS});
            Atomics.add(ctrl, ${POOL_CTRL_WAKE_EPOCH}, 1);
            Atomics.notify(ctrl, ${POOL_CTRL_WAKE_EPOCH});
            waitDone(() => {

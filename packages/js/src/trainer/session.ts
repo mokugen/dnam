@@ -13,10 +13,10 @@ import type {
   WorkerBatchSolveSpecInput,
 } from "./cpu-fallback.js";
 import type {
+  AfarsSettingShardResult,
+  AfarsSettingShardSpec,
   BoosterShardStepResult,
   BoosterShardStepSpec,
-  GraShardEvalResult,
-  GraShardEvalSpec,
 } from "./sharded-solver.js";
 import {
   TRAINER_BROWSER_WEBGPU_BUDGET_BYTES,
@@ -160,11 +160,11 @@ export class TrainerSession {
     return this.#pool.runBoosterShardStep(spec);
   }
 
-  async evalGraShards(spec: GraShardEvalSpec): Promise<GraShardEvalResult> {
+  async runAfarsSettingShards(spec: AfarsSettingShardSpec): Promise<AfarsSettingShardResult> {
     if (!this.#pool.isInitialized) {
       await this.initialize();
     }
-    return this.#pool.evalGraShards(spec);
+    return this.#pool.runAfarsSettingShards(spec);
   }
 
   async respawn(): Promise<TrainerSessionTelemetry> {

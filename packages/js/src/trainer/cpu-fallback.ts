@@ -8,129 +8,13 @@
 
 import { DnamError, fromNativeError } from "../errors.js";
 import { patchWasmMemoryImport } from "../internal/native/wasm/memory.js";
+import { decodeUtf8, encodeUtf8, type RawWorkerTrainerExports } from "./cpu-fallback/abi.js";
+import { readGrasCapsuleUattLoss } from "./sharded-solver.js";
 import {
   DNPR_WIRE_BYTES,
   TRAINER_WASM_INITIAL_PAGES,
   TRAINER_WASM_MAXIMUM_PAGES,
 } from "./shared-progress.js";
-
-const UTF8_ENCODER = typeof TextEncoder !== "undefined" ? new TextEncoder() : undefined;
-const UTF8_DECODER = typeof TextDecoder !== "undefined" ? new TextDecoder() : undefined;
-
-function encodeUtf8(str: string): Uint8Array {
-  return UTF8_ENCODER ? UTF8_ENCODER.encode(str) : Uint8Array.from(str, (c) => c.charCodeAt(0));
-}
-
-function decodeUtf8(bytes: Uint8Array): string {
-  if (!UTF8_DECODER) {
-    let out = "";
-    for (let i = 0; i < bytes.length; i += 1) {
-      out += String.fromCharCode(bytes[i] ?? 0);
-    }
-    return out;
-  }
-  return UTF8_DECODER.decode(bytes);
-}
-
-export interface RawWorkerTrainerExports extends WebAssembly.Exports {
-  readonly memory: WebAssembly.Memory;
-  dnam_wasm_alloc(size: number, align: number): number;
-  dnam_wasm_dealloc(ptr: number, size: number, align: number): void;
-  dnam_wasm_last_error_ptr(): number;
-  dnam_wasm_last_error_len(): number;
-  dnam_wasm_result_ptr(): number;
-  dnam_wasm_result_len(): number;
-  dnam_wasm_arena_ptr(): number;
-  dnam_wasm_arena_len(): number;
-
-  dnam_wasm_trainer_abi_version(): number;
-  dnam_wasm_trainer_is_busy(): number;
-  dnam_wasm_trainer_reset_busy(): void;
-  dnam_wasm_trainer_progress_256b(outPtr: number, outLen: number): number;
-  dnam_wasm_trainer_solve_varpro_uplo_u(
-    gramPtr: number,
-    gramLen: number,
-    rhsPtr: number,
-    rhsLen: number,
-    dim: number,
-    channels: number,
-    ridge: number,
-    outPtr: number,
-    outLen: number,
-  ): number;
-  dnam_wasm_trainer_reconstruct_ozaki_and_solve_varpro(
-    split64Ptr: number,
-    split64Len: number,
-    colScalesPtr: number,
-    colScalesLen: number,
-    dim: number,
-    channels: number,
-    ridge: number,
-    outPtr: number,
-    outLen: number,
-  ): number;
-  dnam_wasm_trainer_eval_dnam_bin_loss(
-    dbinPtr: number,
-    dbinLen: number,
-    dryLPtr: number,
-    dryRPtr: number,
-    wetLPtr: number,
-    wetRPtr: number,
-    numFrames: number,
-    sampleRateHz: number,
-    outLossPtr: number,
-  ): number;
-  dnam_wasm_trainer_run_stage_a(
-    dryLPtr: number,
-    dryRPtr: number,
-    wetLPtr: number,
-    wetRPtr: number,
-    numFrames: number,
-    sampleRateHz: number,
-  ): number;
-  dnam_wasm_trainer_solve_batch(
-    specJsonPtr: number,
-    specJsonLen: number,
-    audioPtr: number,
-    audioLen: number,
-  ): number;
-  dnam_wasm_trainer_eval_booster_shard(
-    dbinPtr: number,
-    dbinLen: number,
-    tier: number,
-    isStereo: number,
-    chunkFrames: number,
-    sampleRateHz: number,
-    dryLPtr: number,
-    dryRPtr: number,
-    wetLPtr: number,
-    wetRPtr: number,
-    numFrames: number,
-  ): number;
-  dnam_wasm_trainer_eval_gra_shard(
-    dbinPtr: number,
-    dbinLen: number,
-    tier: number,
-    isStereo: number,
-    sampleRateHz: number,
-    xiPtr: number,
-    xiLen: number,
-    dryLPtr: number,
-    dryRPtr: number,
-    wetLPtr: number,
-    wetRPtr: number,
-    numFrames: number,
-  ): number;
-  dnam_wasm_trainer_apply_canonical_step(
-    dbinPtr: number,
-    dbinLen: number,
-    tier: number,
-    isStereo: number,
-    stepSize: number,
-    gradsPtr: number,
-    gradsLen: number,
-  ): number;
-}
 
 export interface LoadWorkerTrainerOptions {
   readonly module?: WebAssembly.Module | undefined;
@@ -733,59 +617,112 @@ export class WorkerTrainerWasm {
   }
 
   /**
-   * Evaluates one stationary `GRA(u)` hypernetwork adjoint shard (`30..90` stems), returning
-   * `{ loss, adjGra81 }`.
+   * Solves one independent per-setting `P = 0` `AFARS` homotopy shard on the frozen SIMO
+   * Circuit-Union board (`dbinBytes`), returning `{ loss, grasBytes }` (`7,104 B` capsule).
    */
-  evalGraShard(options: {
+  evalAfarsSettingShard(options: {
     readonly dbinBytes: Uint8Array;
     readonly tier: 0 | 1 | 2 | 3;
     readonly isStereo: boolean;
     readonly sampleRateHz: number;
-    readonly xi: Float64Array;
+    readonly stemIndex: number;
+    readonly shardFlags: number;
+    readonly numControls: number;
+    readonly maxIters: number;
+    readonly uNorm: Float32Array;
+    readonly switchOpts: Uint8Array;
+    readonly targetIds: Uint16Array;
     readonly dryL: Float32Array;
     readonly dryR: Float32Array;
     readonly wetL: Float32Array;
     readonly wetR: Float32Array;
-  }): { readonly loss: number; readonly adjGra81: Float64Array } {
+  }): { readonly loss: number; readonly grasBytes: Uint8Array } {
     const n = Math.min(
       options.dryL.length,
       options.dryR.length,
       options.wetL.length,
       options.wetR.length,
     );
-    const vals = this.withBytes(options.dbinBytes, (dPtr, dLen) =>
-      this.withF64(options.xi, (xPtr, xLen) =>
-        this.withF32(options.dryL.subarray(0, n), (dlPtr) =>
-          this.withF32(options.dryR.subarray(0, n), (drPtr) =>
-            this.withF32(options.wetL.subarray(0, n), (wlPtr) =>
-              this.withF32(options.wetR.subarray(0, n), (wrPtr) => {
-                this.checkRc(
-                  this.exports.dnam_wasm_trainer_eval_gra_shard(
-                    dPtr,
-                    dLen,
-                    options.tier,
-                    options.isStereo ? 1 : 0,
-                    options.sampleRateHz,
-                    xPtr,
-                    xLen,
-                    dlPtr,
-                    drPtr,
-                    wlPtr,
-                    wrPtr,
-                    n,
-                  ),
-                );
-                return this.readResultF64Array();
-              }),
+    const tidBytes = new Uint8Array(
+      options.targetIds.buffer,
+      options.targetIds.byteOffset,
+      options.targetIds.byteLength,
+    );
+    const grasBytes = this.withBytes(options.dbinBytes, (dPtr, dLen) =>
+      this.withF32(options.uNorm, (uPtr, uLen) =>
+        this.withBytes(options.switchOpts, (swPtr, swLen) =>
+          this.withBytes(tidBytes, (tPtr) =>
+            this.withF32(options.dryL.subarray(0, n), (dlPtr) =>
+              this.withF32(options.dryR.subarray(0, n), (drPtr) =>
+                this.withF32(options.wetL.subarray(0, n), (wlPtr) =>
+                  this.withF32(options.wetR.subarray(0, n), (wrPtr) => {
+                    this.checkRc(
+                      this.exports.dnam_wasm_trainer_eval_afars_setting_shard(
+                        dPtr,
+                        dLen,
+                        options.tier,
+                        options.isStereo ? 1 : 0,
+                        options.sampleRateHz,
+                        options.stemIndex & 0xffff,
+                        options.shardFlags >>> 0,
+                        options.numControls & 0xff,
+                        options.maxIters & 0xff,
+                        uPtr,
+                        uLen,
+                        swPtr,
+                        swLen,
+                        tPtr,
+                        options.targetIds.length,
+                        dlPtr,
+                        drPtr,
+                        wlPtr,
+                        wrPtr,
+                        n,
+                      ),
+                    );
+                    const resPtr = this.exports.dnam_wasm_result_ptr();
+                    const resLen = this.exports.dnam_wasm_result_len();
+                    return this.u8().slice(resPtr, resPtr + resLen);
+                  }),
+                ),
+              ),
             ),
           ),
         ),
       ),
     );
-    return {
-      loss: vals[0] ?? Number.NaN,
-      adjGra81: vals.slice(1),
-    };
+    return { loss: readGrasCapsuleUattLoss(grasBytes, 0), grasBytes };
+  }
+
+  /**
+   * Assembles `ControlBusAfarsV5Wire` in closed form (`< 2 ms`) from canonically ordered packed
+   * `W_s x 7,104 B` `"GRAS"` pullback capsules, returning updated `.dnam-bin` bytes (`0-ULP`).
+   */
+  assembleAfarsFromGras(options: {
+    readonly dbinBytes: Uint8Array;
+    readonly tier: 0 | 1 | 2 | 3;
+    readonly numControls: number;
+    readonly switchCtrlMask: number;
+    readonly packedGrasBytes: Uint8Array;
+  }): Uint8Array {
+    return this.withBytes(options.dbinBytes, (dPtr, dLen) =>
+      this.withBytes(options.packedGrasBytes, (gPtr, gLen) => {
+        this.checkRc(
+          this.exports.dnam_wasm_trainer_assemble_afars_from_gras(
+            dPtr,
+            dLen,
+            options.tier,
+            options.numControls & 0xff,
+            options.switchCtrlMask & 0xffff,
+            gPtr,
+            gLen,
+          ),
+        );
+        const resPtr = this.exports.dnam_wasm_result_ptr();
+        const resLen = this.exports.dnam_wasm_result_len();
+        return this.u8().slice(resPtr, resPtr + resLen);
+      }),
+    );
   }
 
   /**

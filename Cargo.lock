@@ -1496,6 +1496,7 @@ version = "0.1.0"
 dependencies = [
  "dnam-capture",
  "dnam-engine",
+ "dnam-train",
  "dnam-vm",
  "napi",
  "napi-build",

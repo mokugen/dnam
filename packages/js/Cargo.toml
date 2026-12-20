@@ -17,10 +17,16 @@ bench = false
 [features]
 default = ["testing"]
 testing = []
-worker-trainer = ["dep:dnam-capture", "dnam-capture/solver", "dnam-capture/wasm-solver"]
+worker-trainer = [
+  "dep:dnam-capture",
+  "dep:dnam-train",
+  "dnam-capture/solver",
+  "dnam-capture/wasm-solver",
+]
 
 [dependencies]
 dnam-capture = { workspace = true, optional = true }
+dnam-train = { workspace = true, optional = true }
 dnam-engine.workspace = true
 dnam-vm.workspace = true
 serde.workspace = true

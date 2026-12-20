@@ -9,8 +9,8 @@
 
 import { DnamError } from "../errors.js";
 import {
+  executeAfarsSettingShardsInCoordinator,
   executeBoosterShardStepInCoordinator,
-  executeGraShardsInCoordinator,
 } from "./coordinator-worker.js";
 import {
   instantiateWorkerTrainerWasm,
@@ -21,10 +21,10 @@ import {
   type WorkerTrainerWasm,
 } from "./cpu-fallback.js";
 import type {
+  AfarsSettingShardResult,
+  AfarsSettingShardSpec,
   BoosterShardStepResult,
   BoosterShardStepSpec,
-  GraShardEvalResult,
-  GraShardEvalSpec,
 } from "./sharded-solver.js";
 import {
   createSharedArenaViews,
@@ -533,12 +533,12 @@ export class TrainerWorkerPool {
     return resp.result;
   }
 
-  async evalGraShards(spec: GraShardEvalSpec): Promise<GraShardEvalResult> {
+  async runAfarsSettingShards(spec: AfarsSettingShardSpec): Promise<AfarsSettingShardResult> {
     if (!this.#initialized) {
       await this.init();
     }
     if (this.#mode === "async-fallback" && this.#inProcessWasm) {
-      return executeGraShardsInCoordinator(
+      return executeAfarsSettingShardsInCoordinator(
         {
           wasm: this.#inProcessWasm,
           webgpu: this.#inProcessWebGpu,
@@ -548,8 +548,8 @@ export class TrainerWorkerPool {
         spec,
       );
     }
-    const resp = await this.dispatchCoordinatorJob<{ readonly result: GraShardEvalResult }>({
-      type: "eval-gra-shards",
+    const resp = await this.dispatchCoordinatorJob<{ readonly result: AfarsSettingShardResult }>({
+      type: "run-afars-setting-shards",
       spec,
     });
     return resp.result;

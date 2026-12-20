@@ -16,15 +16,18 @@ import {
   type WorkerTrainerWasm,
 } from "./cpu-fallback.js";
 import {
+  AFARS_GRAS_WIRE_BYTES,
+  AFARS_MAX_CONTROLS,
+  AFARS_MAX_TARGETS,
+  type AfarsSettingShardResult,
+  type AfarsSettingShardSpec,
   BOOSTER_SHARD_CHUNK_FRAMES,
   type BoosterShardStepResult,
   type BoosterShardStepSpec,
   boosterGradLengthForTier,
-  GRA_ADJ_DIM,
-  GRA_MAX_XI,
-  type GraShardEvalResult,
-  type GraShardEvalSpec,
+  encodeAfarsShardFlags,
   MAX_SHARD_OUT_F64,
+  packGrasCapsulesCanonical,
   reduceMeanLossCanonical,
   reduceShardVectorsCanonical,
   sha256HexAsync,
@@ -32,10 +35,13 @@ import {
 import {
   createSharedArenaViews,
   POOL_CMD_IDLE,
+  POOL_CMD_RUN_AFARS_SHARDS,
   POOL_CMD_RUN_BOOSTER_SHARDS,
   POOL_CMD_RUN_EVAL_TASKS,
-  POOL_CMD_RUN_GRA_SHARDS,
   POOL_CTRL_ABORT_FLAG,
+  POOL_CTRL_AFARS_MAX_ITERS,
+  POOL_CTRL_AFARS_NUM_CONTROLS,
+  POOL_CTRL_AFARS_NUM_TARGETS,
   POOL_CTRL_CHUNK_FRAMES,
   POOL_CTRL_COMMAND,
   POOL_CTRL_COMPLETED_TASKS,
@@ -105,10 +111,10 @@ export interface CoordinatorRunBoosterShardStepMessage {
   readonly spec: BoosterShardStepSpec;
 }
 
-export interface CoordinatorEvalGraShardsMessage {
-  readonly type: "eval-gra-shards";
+export interface CoordinatorRunAfarsSettingShardsMessage {
+  readonly type: "run-afars-setting-shards";
   readonly jobId: number;
-  readonly spec: GraShardEvalSpec;
+  readonly spec: AfarsSettingShardSpec;
 }
 
 export interface CoordinatorAbortMessage {
@@ -121,7 +127,7 @@ export type CoordinatorInboundMessage =
   | CoordinatorSolveBatchMessage
   | CoordinatorEvalTasksMessage
   | CoordinatorRunBoosterShardStepMessage
-  | CoordinatorEvalGraShardsMessage
+  | CoordinatorRunAfarsSettingShardsMessage
   | CoordinatorAbortMessage;
 
 export interface CoordinatorState {
@@ -417,36 +423,74 @@ export async function executeBoosterShardStepInCoordinator(
   return { meanLoss, perItemLosses, reducedGrads, updatedDbinBytes, dbinSha256Hex };
 }
 
+function packAfarsSettingsIntoSharedArena(
+  views: SharedArenaViews,
+  items: AfarsSettingShardSpec["items"],
+  targetIds: Uint16Array,
+): number {
+  const numTargets = Math.min(AFARS_MAX_TARGETS, targetIds.length);
+  if (numTargets > 0) {
+    views.afarsTargetIds.set(targetIds.subarray(0, numTargets), 0);
+  }
+  for (let t = 0; t < items.length; t += 1) {
+    const it = items[t];
+    if (!it) {
+      continue;
+    }
+    const flags = encodeAfarsShardFlags(it);
+    views.shardStemMeta[t] = ((it.stemIndex & 0xffff) | ((flags & 0xffff) << 16)) >>> 0;
+    const ctrlBase = t * AFARS_MAX_CONTROLS;
+    views.shardUNorm.fill(0, ctrlBase, ctrlBase + AFARS_MAX_CONTROLS);
+    views.shardUNorm.set(
+      it.uNorm.subarray(0, Math.min(AFARS_MAX_CONTROLS, it.uNorm.length)),
+      ctrlBase,
+    );
+    views.shardSwitchOpts.fill(0, ctrlBase, ctrlBase + AFARS_MAX_CONTROLS);
+    if (it.switchOpts && it.switchOpts.length > 0) {
+      views.shardSwitchOpts.set(
+        it.switchOpts.subarray(0, Math.min(AFARS_MAX_CONTROLS, it.switchOpts.length)),
+        ctrlBase,
+      );
+    }
+  }
+  return numTargets;
+}
+
 /**
- * Evaluates `30..90`-stem `GRA(u)` hypernetwork stationary adjoints across the SAB worker pool
- * (or single-worker loop) and reduces the `81`-dim adjoint strictly in canonical index order.
+ * Evaluates independent per-setting `P = 0` `AFARS` homotopy shards across the SAB worker pool
+ * (or single-worker loop), packs the resulting `7,104 B` `"GRAS"` pullback capsules strictly in
+ * canonical index order `0..M-1`, runs closed-form `< 2 ms` `AFARS` assembly, and hashes the
+ * updated `.dnam-bin` via SHA-256 (`0-ULP` `1`-worker vs `N`-worker parity).
  */
-export function executeGraShardsInCoordinator(
+export async function executeAfarsSettingShardsInCoordinator(
   state: CoordinatorState,
-  spec: GraShardEvalSpec,
-): GraShardEvalResult {
+  spec: AfarsSettingShardSpec,
+): Promise<AfarsSettingShardResult> {
   const wasm = state.wasm;
   if (!wasm) {
     throw new Error("CoordinatorWorker not initialized");
   }
   const numTasks = spec.items.length;
-  const outStride = 1 + GRA_ADJ_DIM;
+  const maxIters = Math.max(1, Math.min(24, Math.trunc(spec.maxIters ?? 4)));
+  const numControls = Math.max(
+    0,
+    Math.min(AFARS_MAX_CONTROLS, Math.trunc(spec.numControls ?? spec.items[0]?.uNorm.length ?? 0)),
+  );
+  const switchCtrlMask = (spec.switchCtrlMask ?? 0) & 0xffff;
+  const targetIds = spec.targetIds ?? new Uint16Array(0);
   const perItemLosses = new Float64Array(numTasks);
-  const adjVectors: Float64Array[] = new Array<Float64Array>(numTasks);
+  const grasCapsules: Uint8Array[] = new Array<Uint8Array>(numTasks);
 
   let totalFrames = 0;
-  for (let t = 0; t < numTasks; t += 1) {
-    const it = spec.items[t];
-    if (it) {
-      totalFrames += Math.min(it.dryL.length, it.dryR.length, it.wetL.length, it.wetR.length);
-    }
+  for (const it of spec.items) {
+    totalFrames += Math.min(it.dryL.length, it.dryR.length, it.wetL.length, it.wetR.length);
   }
 
   const views = state.sharedViews;
   if (
     numTasks > 0 &&
     views &&
-    canUseSharedShardArena(views, numTasks, totalFrames, spec.dbinBytes.byteLength, outStride)
+    canUseSharedShardArena(views, numTasks, totalFrames, spec.dbinBytes.byteLength, 1)
   ) {
     const strideBytes = Math.floor(
       views.dbinPayloads.byteLength / Math.max(1, views.dbinLengths.length),
@@ -454,17 +498,13 @@ export function executeGraShardsInCoordinator(
     views.dbinLengths[0] = spec.dbinBytes.byteLength;
     views.dbinPayloads.set(spec.dbinBytes, 0);
     packShardAudioIntoSharedArena(views, spec.items);
-    for (let t = 0; t < numTasks; t += 1) {
-      const xi = spec.items[t]?.xi;
-      const xiLen = Math.min(GRA_MAX_XI, xi?.length ?? 0);
-      views.shardXiLengths[t] = xiLen;
-      if (xi && xiLen > 0) {
-        views.shardXiPayloads.set(xi.subarray(0, xiLen), t * GRA_MAX_XI);
-      }
-    }
+    const numTargets = packAfarsSettingsIntoSharedArena(views, spec.items, targetIds);
+    Atomics.store(views.ctrl, POOL_CTRL_AFARS_MAX_ITERS, maxIters | 0);
+    Atomics.store(views.ctrl, POOL_CTRL_AFARS_NUM_CONTROLS, numControls | 0);
+    Atomics.store(views.ctrl, POOL_CTRL_AFARS_NUM_TARGETS, numTargets | 0);
     dispatchSharedShardCommand(
       views,
-      POOL_CMD_RUN_GRA_SHARDS,
+      POOL_CMD_RUN_AFARS_SHARDS,
       numTasks,
       totalFrames,
       strideBytes,
@@ -472,38 +512,60 @@ export function executeGraShardsInCoordinator(
       spec.tier,
       spec.isStereo,
       0,
-      outStride,
+      1,
     );
     for (let t = 0; t < numTasks; t += 1) {
-      const base = t * outStride;
-      perItemLosses[t] = views.shardOut[base] ?? Number.NaN;
-      adjVectors[t] = views.shardOut.slice(base + 1, base + 1 + GRA_ADJ_DIM);
+      const grasBase = t * AFARS_GRAS_WIRE_BYTES;
+      perItemLosses[t] = views.results[t] ?? Number.NaN;
+      grasCapsules[t] = views.shardGrasOut.slice(grasBase, grasBase + AFARS_GRAS_WIRE_BYTES);
     }
   } else {
     for (let t = 0; t < numTasks; t += 1) {
       const it = spec.items[t];
-      if (it !== undefined) {
-        const res = wasm.evalGraShard({
-          dbinBytes: spec.dbinBytes,
-          tier: spec.tier,
-          isStereo: spec.isStereo,
-          sampleRateHz: spec.sampleRateHz,
-          xi: it.xi,
-          dryL: it.dryL,
-          dryR: it.dryR,
-          wetL: it.wetL,
-          wetR: it.wetR,
-        });
-        perItemLosses[t] = res.loss;
-        adjVectors[t] = res.adjGra81;
+      if (!it) {
+        continue;
       }
+      const res = wasm.evalAfarsSettingShard({
+        dbinBytes: spec.dbinBytes,
+        tier: spec.tier,
+        isStereo: spec.isStereo,
+        sampleRateHz: spec.sampleRateHz,
+        stemIndex: it.stemIndex,
+        shardFlags: encodeAfarsShardFlags(it),
+        numControls,
+        maxIters,
+        uNorm: it.uNorm,
+        switchOpts: it.switchOpts ?? new Uint8Array(0),
+        targetIds,
+        dryL: it.dryL,
+        dryR: it.dryR,
+        wetL: it.wetL,
+        wetR: it.wetR,
+      });
+      perItemLosses[t] = res.loss;
+      grasCapsules[t] = res.grasBytes;
     }
   }
 
+  const packedGrasBytes = packGrasCapsulesCanonical(grasCapsules);
+  const updatedDbinBytes =
+    numTasks > 0
+      ? wasm.assembleAfarsFromGras({
+          dbinBytes: spec.dbinBytes,
+          tier: spec.tier,
+          numControls,
+          switchCtrlMask,
+          packedGrasBytes,
+        })
+      : spec.dbinBytes.slice();
+  const dbinSha256Hex = await sha256HexAsync(updatedDbinBytes);
   return {
     meanLoss: reduceMeanLossCanonical(perItemLosses),
     perItemLosses,
-    reducedAdjGra81: reduceShardVectorsCanonical(adjVectors, GRA_ADJ_DIM),
+    grasCapsules,
+    packedGrasBytes,
+    updatedDbinBytes,
+    dbinSha256Hex,
   };
 }
 
@@ -582,7 +644,7 @@ async function dispatchCoordinatorJobMessage(
     | CoordinatorSolveBatchMessage
     | CoordinatorEvalTasksMessage
     | CoordinatorRunBoosterShardStepMessage
-    | CoordinatorEvalGraShardsMessage,
+    | CoordinatorRunAfarsSettingShardsMessage,
   scope: WorkerPortLike,
 ): Promise<void> {
   const wasm = state.wasm;
@@ -612,9 +674,9 @@ async function dispatchCoordinatorJobMessage(
     scope.postMessage({ type: "booster-shard-step-done", jobId: msg.jobId, result });
     return;
   }
-  if (msg.type === "eval-gra-shards") {
-    const result = executeGraShardsInCoordinator(state, msg.spec);
-    scope.postMessage({ type: "gra-shards-done", jobId: msg.jobId, result });
+  if (msg.type === "run-afars-setting-shards") {
+    const result = await executeAfarsSettingShardsInCoordinator(state, msg.spec);
+    scope.postMessage({ type: "afars-setting-shards-done", jobId: msg.jobId, result });
     return;
   }
   const losses = executeEvalTasksInCoordinator(state, msg);

@@ -6,7 +6,12 @@
  * @module
  */
 
-import { GRA_MAX_XI, MAX_SHARD_OUT_F64 } from "./sharded-solver.js";
+import {
+  AFARS_GRAS_WIRE_BYTES,
+  AFARS_MAX_CONTROLS,
+  AFARS_MAX_TARGETS,
+  MAX_SHARD_OUT_F64,
+} from "./sharded-solver.js";
 
 /** Initial linear-memory pages for worker trainer WASM instances (`256` pages = `16 MiB`, accommodating the `4 MiB` shadow stack). */
 export const TRAINER_WASM_INITIAL_PAGES = 256;
@@ -53,7 +58,7 @@ export interface SimpleDnprSnapshot {
   readonly bestLoss: number;
 }
 
-/** Control `Int32Array` indices inside the shared pool arena header (`16` x `i32` = `64 B`). */
+/** Control `Int32Array` indices inside the shared pool arena header (`32` x `i32` = `128 B`). */
 export const POOL_CTRL_WAKE_EPOCH = 0;
 export const POOL_CTRL_COMMAND = 1;
 export const POOL_CTRL_NUM_TASKS = 2;
@@ -70,13 +75,16 @@ export const POOL_CTRL_TIER = 12;
 export const POOL_CTRL_IS_STEREO = 13;
 export const POOL_CTRL_CHUNK_FRAMES = 14;
 export const POOL_CTRL_SHARD_OUT_STRIDE = 15;
-export const POOL_CTRL_WORDS = 16;
+export const POOL_CTRL_AFARS_MAX_ITERS = 16;
+export const POOL_CTRL_AFARS_NUM_CONTROLS = 17;
+export const POOL_CTRL_AFARS_NUM_TARGETS = 18;
+export const POOL_CTRL_WORDS = 32;
 
 export const POOL_CMD_IDLE = 0;
 export const POOL_CMD_RUN_EVAL_TASKS = 1;
 export const POOL_CMD_SHUTDOWN = 2;
 export const POOL_CMD_RUN_BOOSTER_SHARDS = 3;
-export const POOL_CMD_RUN_GRA_SHARDS = 4;
+export const POOL_CMD_RUN_AFARS_SHARDS = 4;
 
 const SCRATCH_BUF = new ArrayBuffer(4);
 const SCRATCH_VIEW = new DataView(SCRATCH_BUF);
@@ -246,9 +254,12 @@ export interface SharedArenaLayout {
   readonly dbinPayloadsOffset: number;
   readonly shardAudioOffsetsOffset: number;
   readonly shardAudioLengthsOffset: number;
-  readonly shardXiLengthsOffset: number;
-  readonly shardXiPayloadsOffset: number;
+  readonly afarsTargetIdsOffset: number;
+  readonly shardStemMetaOffset: number;
+  readonly shardUNormOffset: number;
+  readonly shardSwitchOptsOffset: number;
   readonly shardOutOffset: number;
+  readonly shardGrasOutOffset: number;
 }
 
 export interface SharedArenaViews {
@@ -265,9 +276,12 @@ export interface SharedArenaViews {
   readonly dbinPayloads: Uint8Array;
   readonly shardAudioOffsets: Uint32Array;
   readonly shardAudioLengths: Uint32Array;
-  readonly shardXiLengths: Uint32Array;
-  readonly shardXiPayloads: Float64Array;
+  readonly afarsTargetIds: Uint16Array;
+  readonly shardStemMeta: Uint32Array;
+  readonly shardUNorm: Float32Array;
+  readonly shardSwitchOpts: Uint8Array;
   readonly shardOut: Float64Array;
+  readonly shardGrasOut: Uint8Array;
 }
 
 function align64(n: number): number {
@@ -298,10 +312,13 @@ export function computeSharedArenaLayout(
   const dbinPayloadsOffset = align64(dbinLengthsOffset + safeTasks * 4);
   const shardAudioOffsetsOffset = align64(dbinPayloadsOffset + safeTasks * safeStride);
   const shardAudioLengthsOffset = align64(shardAudioOffsetsOffset + safeTasks * 4);
-  const shardXiLengthsOffset = align64(shardAudioLengthsOffset + safeTasks * 4);
-  const shardXiPayloadsOffset = align64(shardXiLengthsOffset + safeTasks * 4);
-  const shardOutOffset = align64(shardXiPayloadsOffset + safeTasks * GRA_MAX_XI * 8);
-  const totalBytes = align64(shardOutOffset + safeTasks * MAX_SHARD_OUT_F64 * 8);
+  const afarsTargetIdsOffset = align64(shardAudioLengthsOffset + safeTasks * 4);
+  const shardStemMetaOffset = align64(afarsTargetIdsOffset + AFARS_MAX_TARGETS * 2);
+  const shardUNormOffset = align64(shardStemMetaOffset + safeTasks * 4);
+  const shardSwitchOptsOffset = align64(shardUNormOffset + safeTasks * AFARS_MAX_CONTROLS * 4);
+  const shardOutOffset = align64(shardSwitchOptsOffset + safeTasks * AFARS_MAX_CONTROLS);
+  const shardGrasOutOffset = align64(shardOutOffset + safeTasks * MAX_SHARD_OUT_F64 * 8);
+  const totalBytes = align64(shardGrasOutOffset + safeTasks * AFARS_GRAS_WIRE_BYTES);
 
   return {
     totalBytes,
@@ -316,9 +333,12 @@ export function computeSharedArenaLayout(
     dbinPayloadsOffset,
     shardAudioOffsetsOffset,
     shardAudioLengthsOffset,
-    shardXiLengthsOffset,
-    shardXiPayloadsOffset,
+    afarsTargetIdsOffset,
+    shardStemMetaOffset,
+    shardUNormOffset,
+    shardSwitchOptsOffset,
     shardOutOffset,
+    shardGrasOutOffset,
   };
 }
 
@@ -355,8 +375,19 @@ export function createSharedArenaViews(
     dbinPayloads: new Uint8Array(buffer, layout.dbinPayloadsOffset, safeTasks * safeStride),
     shardAudioOffsets: new Uint32Array(buffer, layout.shardAudioOffsetsOffset, safeTasks),
     shardAudioLengths: new Uint32Array(buffer, layout.shardAudioLengthsOffset, safeTasks),
-    shardXiLengths: new Uint32Array(buffer, layout.shardXiLengthsOffset, safeTasks),
-    shardXiPayloads: new Float64Array(buffer, layout.shardXiPayloadsOffset, safeTasks * GRA_MAX_XI),
+    afarsTargetIds: new Uint16Array(buffer, layout.afarsTargetIdsOffset, AFARS_MAX_TARGETS),
+    shardStemMeta: new Uint32Array(buffer, layout.shardStemMetaOffset, safeTasks),
+    shardUNorm: new Float32Array(buffer, layout.shardUNormOffset, safeTasks * AFARS_MAX_CONTROLS),
+    shardSwitchOpts: new Uint8Array(
+      buffer,
+      layout.shardSwitchOptsOffset,
+      safeTasks * AFARS_MAX_CONTROLS,
+    ),
     shardOut: new Float64Array(buffer, layout.shardOutOffset, safeTasks * MAX_SHARD_OUT_F64),
+    shardGrasOut: new Uint8Array(
+      buffer,
+      layout.shardGrasOutOffset,
+      safeTasks * AFARS_GRAS_WIRE_BYTES,
+    ),
   };
 }

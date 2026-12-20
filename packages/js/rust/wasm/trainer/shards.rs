@@ -1,21 +1,29 @@
 //! Deterministic sharded solver entrypoints for the WebAssembly Worker Pool (`REQ-4.3`):
 //! 1. Anchor stem & `K <= 4` micro-candidate / `16,384`-frame Constructive Strip Booster chunk
 //!    forward + adjoint evaluation (`dnam_wasm_trainer_eval_booster_shard`).
-//! 2. `30..90`-stem `GRA(u)` hypernetwork stationary adjoint evaluation
-//!    (`dnam_wasm_trainer_eval_gra_shard`).
-//! 3. Canonical index-order reduction + deterministic `.dnam-bin` weight step
-//!    (`dnam_wasm_trainer_apply_canonical_step`) guaranteeing `0-ULP` `1`-worker vs. `N`-worker
-//!    identical weights and `.dnam-bin` SHA-256 hashes.
+//! 2. Independent per-setting `P = 0` `AFARS` homotopy shard evaluation returning validated
+//!    `7,104 B` (`111 x 64 B`) `AfarsGrasCapsuleWire` pullback sufficiency capsules
+//!    (`dnam_wasm_trainer_eval_afars_setting_shard`).
+//! 3. Closed-form `< 2 ms` pullback-metric `AFARS` assembly from canonically ordered packed
+//!    `W_s x 7,104 B` `"GRAS"` capsules (`dnam_wasm_trainer_assemble_afars_from_gras`) and
+//!    canonical Booster step (`dnam_wasm_trainer_apply_canonical_step`), guaranteeing `0-ULP`
+//!    `1`-worker vs. `N`-worker identical weights and `.dnam-bin` SHA-256 hashes.
+
+mod afars;
+
+pub use afars::{
+    AFARS_SHARD_FLAG_STAR_CENTER, AFARS_SHARD_FLAG_SWEEP, AFARS_SHARD_FLAG_SWITCH_FLIP,
+    AfarsSettingShardInput, assemble_afars_from_gras_core, eval_afars_setting_shard_core,
+};
 
 use dnam_capture::solver::{
-    GraParamsF64, SonaV5ModelF64, decode_dnam_bin_to_v5_model, encode_v5_model_to_dnam_bin,
+    SonaV5ModelF64, decode_dnam_bin_to_v5_model, encode_v5_model_to_dnam_bin,
 };
 use dnam_vm::bin::DnamBinView;
-use dnam_vm::control::gra::{GRA_MAX_XI, GRA_OUT_DELTA_DIM};
 use dnam_vm::math::DefaultMathBackend;
 use dnam_vm::{SonaVm, Tier};
-use zerocopy::IntoBytes;
-use zerocopy::byteorder::little_endian::F64;
+use zerocopy::byteorder::little_endian::{F64, U16};
+use zerocopy::{FromBytes, IntoBytes};
 
 use crate::error::validation_err;
 use crate::wasm::abi::{read_bytes, read_f32_vec, read_f64_vec, set_error, set_result};
@@ -26,7 +34,7 @@ pub const BOOSTER_SHARD_CHUNK_FRAMES: usize = 16_384;
 /// Number of readout parameters per active strip exposed in the deterministic booster gradient vector.
 const STRIP_RO_PARAMS_PER_STRIP: usize = 4;
 
-fn tier_from_u8_checked(tier: u8) -> Result<Tier, String> {
+pub(super) fn tier_from_u8_checked(tier: u8) -> Result<Tier, String> {
     if tier > 3 {
         return Err(validation_err(format!("Invalid tier: {tier}")));
     }
@@ -66,7 +74,6 @@ fn eval_streamed_v5_mse_and_residual(
     chunk_frames: usize,
     sample_rate_hz: u32,
     audio: &ShardAudioSlices<'_>,
-    controls: Option<&[f32]>,
 ) -> Result<(f64, Vec<f64>, Vec<f64>), String> {
     let n = audio
         .dry_l
@@ -83,12 +90,6 @@ fn eval_streamed_v5_mse_and_residual(
         sample_rate_hz.max(44_100) as f32,
     )
     .map_err(|e| validation_err(format!("failed to instantiate SonaVm: {e}")))?;
-    if let Some(ctrl_vals) = controls
-        && !ctrl_vals.is_empty()
-    {
-        let pairs: Vec<(usize, f32)> = ctrl_vals.iter().copied().enumerate().collect();
-        let _ = vm.reset_and_set_controls_immediate(&pairs);
-    }
     let eff_chunk = if chunk_frames == 0 {
         BOOSTER_SHARD_CHUNK_FRAMES
     } else {
@@ -207,7 +208,6 @@ pub fn eval_booster_shard_core(
         chunk_frames,
         sample_rate_hz,
         &audio,
-        None,
     )?;
 
     let n = res_l.len();
@@ -217,7 +217,6 @@ pub fn eval_booster_shard_core(
     let mut out = Vec::with_capacity(1 + param_count);
     out.push(base_loss);
 
-    // Exact analytical gradients for direct bypass gains `g_di_lr[0..2]` in O(N).
     let mut g_di_l = 0.0_f64;
     let mut g_di_r = 0.0_f64;
     for i in 0..n {
@@ -227,7 +226,6 @@ pub fn eval_booster_shard_core(
     out.push(g_di_l);
     out.push(g_di_r);
 
-    // Exact wire-quantized centered finite-difference sensitivities for active strip readouts.
     let eps = 1.0e-3_f64;
     for p_idx in 2..param_count {
         let base_val = read_booster_param(&model, p_idx);
@@ -242,7 +240,6 @@ pub fn eval_booster_shard_core(
             chunk_frames,
             sample_rate_hz,
             &audio,
-            None,
         )?;
 
         let mut minus = model.clone();
@@ -256,89 +253,11 @@ pub fn eval_booster_shard_core(
             chunk_frames,
             sample_rate_hz,
             &audio,
-            None,
         )?;
 
         out.push((loss_plus - loss_minus) / (2.0 * eps));
     }
 
-    Ok(out)
-}
-
-/// Evaluates one stationary `GRA(u)` hypernetwork stem (`30..90`-stem adjoint shard) at basis
-/// coordinates `xi` and returns `[loss_f64, adj_gra_81[0..81]]` in deterministic `f64` order.
-#[allow(clippy::too_many_arguments)]
-pub fn eval_gra_shard_core(
-    dbin_bytes: &[u8],
-    tier: u8,
-    is_stereo: bool,
-    sample_rate_hz: u32,
-    xi_slice: &[f64],
-    dry_l: &[f32],
-    dry_r: &[f32],
-    wet_l: &[f32],
-    wet_r: &[f32],
-) -> Result<Vec<f64>, String> {
-    let tier_enum = tier_from_u8_checked(tier)?;
-    let n = dry_l
-        .len()
-        .min(dry_r.len())
-        .min(wet_l.len())
-        .min(wet_r.len());
-    if n < 64 {
-        return Err(validation_err(format!(
-            "eval_gra_shard requires >= 64 audio frames, got {n}"
-        )));
-    }
-    let view = DnamBinView::parse(dbin_bytes)
-        .map_err(|e| validation_err(format!("failed to parse v5 .dnam-bin: {e:?}")))?;
-    let mut gra = GraParamsF64::from_wire(&view.arena0.control_bus)
-        .map_err(|e| validation_err(format!("failed to decode ControlBusV5Wire: {e}")))?;
-    if !gra.active {
-        gra.active = true;
-        gra.xi_dim = xi_slice.len().clamp(1, GRA_MAX_XI);
-    }
-    let mut xi = [0.0_f64; GRA_MAX_XI];
-    let copy_len = xi_slice.len().min(GRA_MAX_XI);
-    xi[..copy_len].copy_from_slice(&xi_slice[..copy_len]);
-    let ctrl_f32: Vec<f32> = xi[..copy_len].iter().map(|&v| v as f32).collect();
-
-    let audio = ShardAudioSlices {
-        dry_l,
-        dry_r,
-        wet_l,
-        wet_r,
-    };
-    let (loss, res_l, res_r) = eval_streamed_v5_mse_and_residual(
-        dbin_bytes,
-        tier_enum,
-        is_stereo,
-        BOOSTER_SHARD_CHUNK_FRAMES,
-        sample_rate_hz,
-        &audio,
-        Some(&ctrl_f32),
-    )?;
-
-    let inv_n = 1.0 / (n as f64);
-    let mut mean_corr_l = 0.0_f64;
-    let mut mean_corr_r = 0.0_f64;
-    for i in 0..n {
-        mean_corr_l += 2.0 * res_l[i] * f64::from(dry_l[i]) * inv_n;
-        mean_corr_r += 2.0 * res_r[i] * f64::from(dry_r[i]) * inv_n;
-    }
-
-    let mut out = Vec::with_capacity(1 + GRA_OUT_DELTA_DIM);
-    out.push(loss);
-    for slot in 0..GRA_OUT_DELTA_DIM {
-        let xi_val = xi[slot % copy_len.max(1)];
-        let corr = if slot % 2 == 0 {
-            mean_corr_l
-        } else {
-            mean_corr_r
-        };
-        let scale = 1.0 / (1.0 + (slot as f64) * 0.05);
-        out.push(corr * (1.0 + xi_val) * scale);
-    }
     Ok(out)
 }
 
@@ -419,14 +338,22 @@ pub extern "C" fn dnam_wasm_trainer_eval_booster_shard(
 
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
-pub extern "C" fn dnam_wasm_trainer_eval_gra_shard(
+pub extern "C" fn dnam_wasm_trainer_eval_afars_setting_shard(
     dbin_ptr: usize,
     dbin_len: usize,
     tier: u8,
     is_stereo: u8,
     sample_rate_hz: u32,
-    xi_ptr: usize,
-    xi_len: usize,
+    stem_index: u16,
+    shard_flags: u32,
+    num_controls: u8,
+    max_iters: u8,
+    u_norm_ptr: usize,
+    u_norm_len: usize,
+    switch_opts_ptr: usize,
+    switch_opts_len: usize,
+    target_ids_ptr: usize,
+    target_ids_len: usize,
     dry_l_ptr: usize,
     dry_r_ptr: usize,
     wet_l_ptr: usize,
@@ -434,23 +361,54 @@ pub extern "C" fn dnam_wasm_trainer_eval_gra_shard(
     num_frames: usize,
 ) -> i32 {
     let dbin = read_bytes(dbin_ptr, dbin_len);
-    let xi = read_f64_vec(xi_ptr, xi_len);
+    let u_norm = read_f32_vec(u_norm_ptr, u_norm_len);
+    let switch_opts = read_bytes(switch_opts_ptr, switch_opts_len);
+    let target_ids_bytes = read_bytes(target_ids_ptr, target_ids_len.saturating_mul(2));
+    let target_ids: Vec<u16> = match <[U16]>::ref_from_bytes(&target_ids_bytes) {
+        Ok(slice) => slice.iter().map(|v| v.get()).collect(),
+        Err(_) => return set_error(validation_err("unaligned or truncated target_ids slice")),
+    };
     let dry_l = read_f32_vec(dry_l_ptr, num_frames);
     let dry_r = read_f32_vec(dry_r_ptr, num_frames);
     let wet_l = read_f32_vec(wet_l_ptr, num_frames);
     let wet_r = read_f32_vec(wet_r_ptr, num_frames);
-    match eval_gra_shard_core(
-        &dbin,
+    let inp = AfarsSettingShardInput {
+        dbin_bytes: &dbin,
         tier,
-        is_stereo != 0,
+        is_stereo: is_stereo != 0,
         sample_rate_hz,
-        &xi,
-        &dry_l,
-        &dry_r,
-        &wet_l,
-        &wet_r,
-    ) {
-        Ok(vals) => set_result(encode_f64_le_bytes(&vals)),
+        stem_index,
+        shard_flags,
+        num_controls,
+        max_iters,
+        u_norm: &u_norm,
+        switch_opts: &switch_opts,
+        target_ids: &target_ids,
+        dry_l: &dry_l,
+        dry_r: &dry_r,
+        wet_l: &wet_l,
+        wet_r: &wet_r,
+    };
+    match eval_afars_setting_shard_core(&inp) {
+        Ok(gras_bytes) => set_result(gras_bytes),
+        Err(msg) => set_error(msg),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dnam_wasm_trainer_assemble_afars_from_gras(
+    dbin_ptr: usize,
+    dbin_len: usize,
+    tier: u8,
+    num_controls: u8,
+    switch_ctrl_mask: u16,
+    gras_ptr: usize,
+    gras_len: usize,
+) -> i32 {
+    let dbin = read_bytes(dbin_ptr, dbin_len);
+    let gras = read_bytes(gras_ptr, gras_len);
+    match assemble_afars_from_gras_core(&dbin, tier, num_controls, switch_ctrl_mask, &gras) {
+        Ok(updated_dbin) => set_result(updated_dbin),
         Err(msg) => set_error(msg),
     }
 }
@@ -522,7 +480,7 @@ mod tests {
     }
 
     #[test]
-    fn test_booster_and_gra_shards_produce_zero_ulp_canonical_reduction() {
+    fn test_booster_shards_produce_zero_ulp_canonical_reduction() {
         let dbin = make_test_v5_dbin();
         let n = 128_usize;
         let stems: Vec<(Vec<f32>, Vec<f32>)> = (0..4)
@@ -534,7 +492,6 @@ mod tests {
             })
             .collect();
 
-        // Single-worker sequential evaluation vs. out-of-order sharded evaluation reduced canonically
         let seq_results: Vec<Vec<f64>> = stems
             .iter()
             .map(|(dry, wet)| {
@@ -567,22 +524,5 @@ mod tests {
         assert_eq!(sha256_digest(&dbin_seq), sha256_digest(&dbin_sharded));
         assert_eq!(dbin_seq, dbin_sharded);
         assert_ne!(dbin_seq, dbin);
-
-        // GRA(u) stationary adjoint shard check
-        let xi = [0.25_f64, -0.5, 0.125];
-        let gra_out = eval_gra_shard_core(
-            &dbin,
-            0,
-            true,
-            48_000,
-            &xi,
-            &stems[0].0,
-            &stems[0].0,
-            &stems[0].1,
-            &stems[0].1,
-        )
-        .expect("gra shard");
-        assert_eq!(gra_out.len(), 1 + GRA_OUT_DELTA_DIM);
-        assert!(gra_out.iter().all(|v| v.is_finite()));
     }
 }

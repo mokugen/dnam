@@ -11,14 +11,22 @@
  */
 
 import { instantiateWorkerTrainerWasm, type WorkerTrainerWasm } from "./cpu-fallback.js";
-import { GRA_MAX_XI } from "./sharded-solver.js";
+import {
+  AFARS_GRAS_WIRE_BYTES,
+  AFARS_MAX_CONTROLS,
+  AFARS_MAX_TARGETS,
+  encodeAfarsShardFlags,
+} from "./sharded-solver.js";
 import {
   createSharedArenaViews,
+  POOL_CMD_RUN_AFARS_SHARDS,
   POOL_CMD_RUN_BOOSTER_SHARDS,
   POOL_CMD_RUN_EVAL_TASKS,
-  POOL_CMD_RUN_GRA_SHARDS,
   POOL_CMD_SHUTDOWN,
   POOL_CTRL_ABORT_FLAG,
+  POOL_CTRL_AFARS_MAX_ITERS,
+  POOL_CTRL_AFARS_NUM_CONTROLS,
+  POOL_CTRL_AFARS_NUM_TARGETS,
   POOL_CTRL_CHUNK_FRAMES,
   POOL_CTRL_COMMAND,
   POOL_CTRL_COMPLETED_TASKS,
@@ -75,15 +83,23 @@ export interface ComputeWorkerEvalBoosterShardsMessage {
   }[];
 }
 
-export interface ComputeWorkerEvalGraShardsMessage {
-  readonly type: "eval-gra-shards";
+export interface ComputeWorkerEvalAfarsShardsMessage {
+  readonly type: "eval-afars-shards";
   readonly jobId: number;
   readonly dbinBytes: Uint8Array;
   readonly tier: 0 | 1 | 2 | 3;
   readonly isStereo: boolean;
   readonly sampleRateHz: number;
+  readonly numControls: number;
+  readonly maxIters: number;
+  readonly targetIds?: Uint16Array | undefined;
   readonly items: readonly {
-    readonly xi: Float64Array;
+    readonly stemIndex: number;
+    readonly isStarCenter?: boolean | undefined;
+    readonly isSweep?: boolean | undefined;
+    readonly isSwitchFlip?: boolean | undefined;
+    readonly uNorm: Float32Array;
+    readonly switchOpts?: Uint8Array | undefined;
     readonly dryL: Float32Array;
     readonly dryR: Float32Array;
     readonly wetL: Float32Array;
@@ -95,7 +111,7 @@ export type ComputeWorkerInboundMessage =
   | ComputeWorkerInitMessage
   | ComputeWorkerEvalBatchMessage
   | ComputeWorkerEvalBoosterShardsMessage
-  | ComputeWorkerEvalGraShardsMessage;
+  | ComputeWorkerEvalAfarsShardsMessage;
 
 export interface WorkerPortLike {
   onmessage: ((event: { readonly data: unknown }) => void) | null;
@@ -217,22 +233,31 @@ export function drainSharedBoosterShards(wasm: WorkerTrainerWasm, views: SharedA
 }
 
 /**
- * Executes all currently queued `POOL_CMD_RUN_GRA_SHARDS` items from `views` inside `wasm`'s
- * isolated `WebAssembly.Memory`, writing `[loss, adjGra81...]` into each task's canonical slot
- * `views.shardOut[taskIdx * outStride ..]`.
+ * Executes all currently queued `POOL_CMD_RUN_AFARS_SHARDS` per-setting `P = 0` homotopy items
+ * from `views` inside `wasm`'s isolated `WebAssembly.Memory`, writing each validated `7,104 B`
+ * `AfarsGrasCapsuleWire` into its canonical slot `views.shardGrasOut[taskIdx * 7104 ..]`.
  */
-export function drainSharedGraShards(wasm: WorkerTrainerWasm, views: SharedArenaViews): number {
+export function drainSharedAfarsShards(wasm: WorkerTrainerWasm, views: SharedArenaViews): number {
   const numTasks = Atomics.load(views.ctrl, POOL_CTRL_NUM_TASKS);
   const sampleRateHz = Atomics.load(views.ctrl, POOL_CTRL_SAMPLE_RATE_HZ);
   const tier = Atomics.load(views.ctrl, POOL_CTRL_TIER) as 0 | 1 | 2 | 3;
   const isStereo = Atomics.load(views.ctrl, POOL_CTRL_IS_STEREO) !== 0;
-  const outStride = Atomics.load(views.ctrl, POOL_CTRL_SHARD_OUT_STRIDE);
+  const maxIters = Math.max(1, Atomics.load(views.ctrl, POOL_CTRL_AFARS_MAX_ITERS));
+  const numControls = Math.max(
+    0,
+    Math.min(AFARS_MAX_CONTROLS, Atomics.load(views.ctrl, POOL_CTRL_AFARS_NUM_CONTROLS)),
+  );
+  const numTargets = Math.max(
+    0,
+    Math.min(AFARS_MAX_TARGETS, Atomics.load(views.ctrl, POOL_CTRL_AFARS_NUM_TARGETS)),
+  );
   const dbinLen = views.dbinLengths[0] ?? 0;
-  if (numTasks <= 0 || dbinLen <= 0 || outStride <= 1) {
+  if (numTasks <= 0 || dbinLen <= 0) {
     return 0;
   }
 
   const dbinCopy = views.dbinPayloads.slice(0, dbinLen);
+  const targetIds = views.afarsTargetIds.slice(0, numTargets);
   let executed = 0;
 
   while (true) {
@@ -243,7 +268,7 @@ export function drainSharedGraShards(wasm: WorkerTrainerWasm, views: SharedArena
     if (taskIdx >= numTasks) {
       break;
     }
-    const outBase = taskIdx * outStride;
+    const grasBase = taskIdx * AFARS_GRAS_WIRE_BYTES;
     try {
       const audioOff = views.shardAudioOffsets[taskIdx] ?? 0;
       const audioLen = views.shardAudioLengths[taskIdx] ?? 0;
@@ -251,27 +276,35 @@ export function drainSharedGraShards(wasm: WorkerTrainerWasm, views: SharedArena
       const dryR = views.dryR.slice(audioOff, audioOff + audioLen);
       const wetL = views.wetL.slice(audioOff, audioOff + audioLen);
       const wetR = views.wetR.slice(audioOff, audioOff + audioLen);
-      const xiLen = Math.min(GRA_MAX_XI, views.shardXiLengths[taskIdx] ?? 0);
-      const xiBase = taskIdx * GRA_MAX_XI;
-      const xi = views.shardXiPayloads.slice(xiBase, xiBase + xiLen);
-      const res = wasm.evalGraShard({
+      const metaWord = views.shardStemMeta[taskIdx] ?? 0;
+      const stemIndex = metaWord & 0xffff;
+      const shardFlags = (metaWord >>> 16) & 0xffff;
+      const ctrlBase = taskIdx * AFARS_MAX_CONTROLS;
+      const uNorm = views.shardUNorm.slice(ctrlBase, ctrlBase + AFARS_MAX_CONTROLS);
+      const switchOpts = views.shardSwitchOpts.slice(ctrlBase, ctrlBase + AFARS_MAX_CONTROLS);
+      const res = wasm.evalAfarsSettingShard({
         dbinBytes: dbinCopy,
         tier,
         isStereo,
         sampleRateHz,
-        xi,
+        stemIndex,
+        shardFlags,
+        numControls,
+        maxIters,
+        uNorm,
+        switchOpts,
+        targetIds,
         dryL,
         dryR,
         wetL,
         wetR,
       });
       views.results[taskIdx] = res.loss;
-      views.shardOut[outBase] = res.loss;
-      views.shardOut.set(res.adjGra81, outBase + 1);
+      views.shardGrasOut.set(res.grasBytes.subarray(0, AFARS_GRAS_WIRE_BYTES), grasBase);
       executed += 1;
     } catch {
       views.results[taskIdx] = Number.NaN;
-      views.shardOut[outBase] = Number.NaN;
+      views.shardGrasOut.fill(0, grasBase, grasBase + AFARS_GRAS_WIRE_BYTES);
       Atomics.add(views.ctrl, POOL_CTRL_FAILED_TASKS, 1);
     } finally {
       const doneCount = Atomics.add(views.ctrl, POOL_CTRL_COMPLETED_TASKS, 1) + 1;
@@ -305,8 +338,8 @@ export function runComputeWorkerAtomicsLoop(
       drainSharedEvalTasks(wasm, views);
     } else if (cmd === POOL_CMD_RUN_BOOSTER_SHARDS) {
       drainSharedBoosterShards(wasm, views);
-    } else if (cmd === POOL_CMD_RUN_GRA_SHARDS) {
-      drainSharedGraShards(wasm, views);
+    } else if (cmd === POOL_CMD_RUN_AFARS_SHARDS) {
+      drainSharedAfarsShards(wasm, views);
     }
     const waitStatus = Atomics.wait(views.ctrl, POOL_CTRL_WAKE_EPOCH, observedEpoch);
     if (waitStatus === "ok" || waitStatus === "not-equal") {
@@ -388,24 +421,31 @@ function handleComputeEvalBoosterShards(
   scope.postMessage({ type: "eval-booster-shards-done", jobId: msg.jobId, results });
 }
 
-function handleComputeEvalGraShards(
+function handleComputeEvalAfarsShards(
   wasm: WorkerTrainerWasm,
-  msg: ComputeWorkerEvalGraShardsMessage,
+  msg: ComputeWorkerEvalAfarsShardsMessage,
   scope: WorkerPortLike,
 ): void {
-  const results: { readonly loss: number; readonly adjGra81: Float64Array }[] = [];
+  const targetIds = msg.targetIds ?? new Uint16Array(0);
+  const results: { readonly loss: number; readonly grasBytes: Uint8Array }[] = [];
   for (let i = 0; i < msg.items.length; i += 1) {
     const item = msg.items[i];
     if (!item) {
       continue;
     }
     results.push(
-      wasm.evalGraShard({
+      wasm.evalAfarsSettingShard({
         dbinBytes: msg.dbinBytes,
         tier: msg.tier,
         isStereo: msg.isStereo,
         sampleRateHz: msg.sampleRateHz,
-        xi: item.xi,
+        stemIndex: item.stemIndex,
+        shardFlags: encodeAfarsShardFlags(item),
+        numControls: msg.numControls,
+        maxIters: msg.maxIters,
+        uNorm: item.uNorm,
+        switchOpts: item.switchOpts ?? new Uint8Array(0),
+        targetIds,
         dryL: item.dryL,
         dryR: item.dryR,
         wetL: item.wetL,
@@ -413,7 +453,7 @@ function handleComputeEvalGraShards(
       }),
     );
   }
-  scope.postMessage({ type: "eval-gra-shards-done", jobId: msg.jobId, results });
+  scope.postMessage({ type: "eval-afars-shards-done", jobId: msg.jobId, results });
 }
 
 function isComputeWasmPoisonedAfterError(
@@ -439,7 +479,7 @@ function dispatchComputeJobMessage(
   msg:
     | ComputeWorkerEvalBatchMessage
     | ComputeWorkerEvalBoosterShardsMessage
-    | ComputeWorkerEvalGraShardsMessage,
+    | ComputeWorkerEvalAfarsShardsMessage,
   scope: WorkerPortLike,
 ): void {
   if (!wasm) {
@@ -450,7 +490,7 @@ function dispatchComputeJobMessage(
   } else if (msg.type === "eval-booster-shards") {
     handleComputeEvalBoosterShards(wasm, msg, scope);
   } else {
-    handleComputeEvalGraShards(wasm, msg, scope);
+    handleComputeEvalAfarsShards(wasm, msg, scope);
   }
 }
 

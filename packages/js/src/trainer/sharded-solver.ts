@@ -1,8 +1,8 @@
 /**
- * Deterministic `0-ULP` sharded solver types, canonical index-order `f64` gradient/adjoint
- * reducers, and Web Crypto SHA-256 hashing shared across `WorkerTrainerWasm`,
- * `CoordinatorWorker`, `ComputeWorker`, `TrainerWorkerPool`, and `TrainerSession`
- * (`REQ-4.3`, `ref[sdk.ts.web-audio.realtime-bridge]`). Zero `node:*` imports.
+ * Deterministic `0-ULP` sharded solver types, canonical index-order `f64` gradient reducers,
+ * packed `7,104 B` `"GRAS"` capsule helpers, and Web Crypto SHA-256 hashing shared across
+ * `WorkerTrainerWasm`, `CoordinatorWorker`, `ComputeWorker`, `TrainerWorkerPool`, and
+ * `TrainerSession` (`REQ-4.3`, `ref[sdk.ts.web-audio.realtime-bridge]`). Zero `node:*` imports.
  *
  * @module
  */
@@ -10,14 +10,29 @@
 /** Canonical Constructive Strip Booster chunk length (`16,384` host frames). */
 export const BOOSTER_SHARD_CHUNK_FRAMES = 16_384;
 
-/** Number of `GRA(u)` stationary adjoint output channels (`GRA_OUT_DELTA_DIM = 81`). */
-export const GRA_ADJ_DIM = 81;
+/** Exact `64 B`-aligned byte length of one `AfarsGrasCapsuleWire` record (`111 x 64 B`). */
+export const AFARS_GRAS_WIRE_BYTES = 7_104;
 
-/** Maximum `GRA(u)` basis coordinates per stem (`GRA_MAX_XI = 64`). */
-export const GRA_MAX_XI = 64;
+/** Byte offset of `uatt_loss: f64le` inside `AfarsGrasCapsuleWire` (`106..114`). */
+export const AFARS_GRAS_UATT_LOSS_OFFSET = 106;
 
-/** Maximum `f64` outputs per shard (`1` loss + `max(81, 34)` = `82`, rounded to `84`). */
-export const MAX_SHARD_OUT_F64 = 84;
+/** Maximum controls encoded per `AFARS` setting shard (`16`). */
+export const AFARS_MAX_CONTROLS = 16;
+
+/** Maximum tier-sorted `AFARS` natural target coordinates (`128`). */
+export const AFARS_MAX_TARGETS = 128;
+
+/** Bit 0 of `AFARS` shard flags: setting is the active Reference Pivot (`StarCenter`). */
+export const AFARS_SHARD_FLAG_STAR_CENTER = 1 << 0;
+
+/** Bit 1 of `AFARS` shard flags: setting originated from a `MODE_A_SWEEP` trajectory. */
+export const AFARS_SHARD_FLAG_SWEEP = 1 << 1;
+
+/** Bit 2 of `AFARS` shard flags: discrete switch option differs from declared default. */
+export const AFARS_SHARD_FLAG_SWITCH_FLIP = 1 << 2;
+
+/** Maximum `f64` outputs per Booster shard (`1` loss + `34` Ultra grads = `35`, rounded to `40`). */
+export const MAX_SHARD_OUT_F64 = 40;
 
 /** One stereo stem, micro-candidate, or `<= 16,384`-frame Constructive Strip Booster chunk. */
 export interface BoosterShardItem {
@@ -47,29 +62,101 @@ export interface BoosterShardStepResult {
   readonly dbinSha256Hex: string;
 }
 
-/** One control-space stem (`30..90`-stem `GRA(u)` hypernetwork stationary adjoint shard). */
-export interface GraShardItem {
-  readonly xi: Float64Array;
+/** One independent per-setting `P = 0` `AFARS` homotopy shard (`>= 128` aligned frames). */
+export interface AfarsSettingShardItem {
+  readonly stemIndex: number;
+  readonly isStarCenter?: boolean | undefined;
+  readonly isSweep?: boolean | undefined;
+  readonly isSwitchFlip?: boolean | undefined;
+  readonly uNorm: Float32Array;
+  readonly switchOpts?: Uint8Array | undefined;
   readonly dryL: Float32Array;
   readonly dryR: Float32Array;
   readonly wetL: Float32Array;
   readonly wetR: Float32Array;
 }
 
-/** Input specification for sharded `30..90`-stem `GRA(u)` stationary adjoint evaluation. */
-export interface GraShardEvalSpec {
+/** Input specification for sharded per-setting `P = 0` `AFARS` homotopy + closed-form assembly. */
+export interface AfarsSettingShardSpec {
   readonly dbinBytes: Uint8Array;
   readonly tier: 0 | 1 | 2 | 3;
   readonly isStereo: boolean;
   readonly sampleRateHz: number;
-  readonly items: readonly GraShardItem[];
+  readonly numControls?: number | undefined;
+  readonly switchCtrlMask?: number | undefined;
+  readonly maxIters?: number | undefined;
+  readonly targetIds?: Uint16Array | undefined;
+  readonly items: readonly AfarsSettingShardItem[];
 }
 
-/** Output of canonically reduced sharded `GRA(u)` stationary adjoint evaluation (`0-ULP`). */
-export interface GraShardEvalResult {
+/** Output of sharded per-setting `P = 0` `AFARS` homotopy + deterministic `"GRAS"` assembly (`0-ULP`). */
+export interface AfarsSettingShardResult {
   readonly meanLoss: number;
   readonly perItemLosses: Float64Array;
-  readonly reducedAdjGra81: Float64Array;
+  readonly grasCapsules: readonly Uint8Array[];
+  readonly packedGrasBytes: Uint8Array;
+  readonly updatedDbinBytes: Uint8Array;
+  readonly dbinSha256Hex: string;
+}
+
+/**
+ * Validates that a `"GRAS"` byte buffer holds `W_s >= 1` contiguous `7,104 B`
+ * `AfarsGrasCapsuleWire` records (`W_s = 1` stationary, `W_s = 5` sweep knots).
+ */
+export function isValidPackedGrasBytes(bytes: Uint8Array): boolean {
+  return (
+    bytes.byteLength >= AFARS_GRAS_WIRE_BYTES && bytes.byteLength % AFARS_GRAS_WIRE_BYTES === 0
+  );
+}
+
+/**
+ * Encodes `AFARS` per-setting boolean flags into the canonical `AFARS_SHARD_FLAG_*` bitmask.
+ */
+export function encodeAfarsShardFlags(item: {
+  readonly isStarCenter?: boolean | undefined;
+  readonly isSweep?: boolean | undefined;
+  readonly isSwitchFlip?: boolean | undefined;
+}): number {
+  let flags = 0;
+  if (item.isStarCenter === true) {
+    flags |= AFARS_SHARD_FLAG_STAR_CENTER;
+  }
+  if (item.isSweep === true) {
+    flags |= AFARS_SHARD_FLAG_SWEEP;
+  }
+  if (item.isSwitchFlip === true) {
+    flags |= AFARS_SHARD_FLAG_SWITCH_FLIP;
+  }
+  return flags;
+}
+
+/**
+ * Reads `uatt_loss` (`f64le`) from record `recordIndex` inside a packed `W_s x 7,104 B` `"GRAS"`
+ * buffer (`ref[container.proj.stat-uplo-u]`).
+ */
+export function readGrasCapsuleUattLoss(grasBytes: Uint8Array, recordIndex = 0): number {
+  const base = recordIndex * AFARS_GRAS_WIRE_BYTES;
+  if (base < 0 || base + AFARS_GRAS_WIRE_BYTES > grasBytes.byteLength) {
+    return Number.NaN;
+  }
+  const view = new DataView(grasBytes.buffer, grasBytes.byteOffset + base, AFARS_GRAS_WIRE_BYTES);
+  return view.getFloat64(AFARS_GRAS_UATT_LOSS_OFFSET, true);
+}
+
+/**
+ * Concatenates per-setting `7,104 B` `"GRAS"` capsules strictly in canonical index order
+ * `0..capsules.length - 1`, preserving `0-ULP` worker-count invariance.
+ */
+export function packGrasCapsulesCanonical(capsules: readonly Uint8Array[]): Uint8Array {
+  const totalBytes = capsules.length * AFARS_GRAS_WIRE_BYTES;
+  const out = new Uint8Array(totalBytes);
+  for (let i = 0; i < capsules.length; i += 1) {
+    const cap = capsules[i];
+    if (cap && cap.byteLength === AFARS_GRAS_WIRE_BYTES) {
+      out.set(cap, i * AFARS_GRAS_WIRE_BYTES);
+    }
+  }
+  return out;
 }
 
 /**
