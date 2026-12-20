@@ -27,7 +27,10 @@ use super::super::stem::{AfarsControlStem, SweepWindowSlice};
 use super::lbfgs::run_lbfgs_coupled;
 use super::single_setting::{afars_target_trust_bounds, build_uatt_pullback_factors};
 use super::{AfarsHomotopyConfig, PerSettingSolveResult};
-use axis::{build_canonical_knots, prepare_sweep_windows};
+use axis::{
+    build_canonical_knots, estimate_closed_form_slot31_windows, prepare_sweep_windows,
+    seed_slot31_knots_from_windows,
+};
 
 const MAX_Z_HEAD_ABS_F64: f64 = 15.5;
 const LINEAR_L2_LAMBDA: f64 = 1.0e-4;
@@ -127,7 +130,22 @@ pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
         .collect();
 
     // Pass A: global linear tangent `theta(u) = c1 * (u - anchor_u)` jointly across all windows.
+    // For pure scalar output gain (`Slot31`-only) sweeps, compute exact closed-form per-window
+    // octave gain ratios `log2(dot(y_board, y_tgt) / dot(y_board, y_board))` to seed Pass A & B.
     let mut lin_x = vec![0.0_f64; per_knot_dim];
+    let mut closed_form_slot31_wins = if lock_z_head_zero {
+        estimate_closed_form_slot31_windows(
+            board_model,
+            &prep_windows,
+            &base_eval_cfg,
+            &target_kinds[..n_coords],
+            &bounds,
+            cfg.is_stereo,
+            &mut lin_x,
+        )
+    } else {
+        Vec::new()
+    };
     let mut lin_lo = Vec::with_capacity(per_knot_dim);
     let mut lin_hi = Vec::with_capacity(per_knot_dim);
     let mut lin_sp = Vec::with_capacity(per_knot_dim);
@@ -142,82 +160,85 @@ pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
         lin_sp.push(0.5);
     }
 
+    let exact_closed_form_slot31 = lock_z_head_zero && closed_form_slot31_wins.len() >= 2;
     let max_iters_a = cfg.max_iters_per_setting.clamp(1, 12);
-    let _ = run_lbfgs_coupled(
-        &mut lin_x,
-        &lin_lo,
-        &lin_hi,
-        &lin_sp,
-        max_iters_a,
-        |x_cur, grad_out| {
-            grad_out.fill(0.0);
-            let mut total_loss = 0.0_f64;
-            let mut theta_w = vec![0.0_f64; n_coords];
-            let mut z_w = [0.0_f64; AFARS_Z_HEAD_DIM];
-            for pw in &mut prep_windows {
-                for i in 0..n_coords {
-                    theta_w[i] = (x_cur[i] * pw.du).clamp(bounds[i].0, bounds[i].1);
+    if !exact_closed_form_slot31 {
+        let _ = run_lbfgs_coupled(
+            &mut lin_x,
+            &lin_lo,
+            &lin_hi,
+            &lin_sp,
+            max_iters_a,
+            |x_cur, grad_out| {
+                grad_out.fill(0.0);
+                let mut total_loss = 0.0_f64;
+                let mut theta_w = vec![0.0_f64; n_coords];
+                let mut z_w = [0.0_f64; AFARS_Z_HEAD_DIM];
+                for pw in &mut prep_windows {
+                    for i in 0..n_coords {
+                        theta_w[i] = (x_cur[i] * pw.du).clamp(bounds[i].0, bounds[i].1);
+                    }
+                    for m in 0..z_dim {
+                        z_w[m] = (x_cur[n_coords + m] * pw.du)
+                            .clamp(-MAX_Z_HEAD_ABS_F64, MAX_Z_HEAD_ABS_F64);
+                    }
+                    let applied = apply_afars_targets_to_model_f64(
+                        board_model,
+                        &base_eval_cfg,
+                        &target_kinds[..n_coords],
+                        &theta_w,
+                        &z_w,
+                    );
+                    let (fwd, _) = eval_v5_model_forward_carrying_state(
+                        &applied.model,
+                        pw.dry_l,
+                        pw.dry_r,
+                        &applied.eval_cfg,
+                        pw.carry_in.as_ref(),
+                    )?;
+                    let n = pw.dry_l.len();
+                    let mut adj_l = vec![0.0_f64; n];
+                    let mut adj_r = vec![0.0_f64; n];
+                    let bd = pw.uatt_eval.eval_and_adjoint(
+                        &fwd.out_l,
+                        &fwd.out_r,
+                        uatt_weights,
+                        Some(&mut adj_l),
+                        Some(&mut adj_r),
+                    )?;
+                    total_loss += pw.norm_weight * bd.total;
+                    let (bptt, _) = eval_v5_model_chunked_bptt_carrying_state(
+                        &applied.model,
+                        pw.dry_l,
+                        pw.dry_r,
+                        &adj_l,
+                        &adj_r,
+                        &applied.eval_cfg,
+                        pw.carry_in.as_ref(),
+                    )?;
+                    let (g_th, g_z) = pullback_afars_targets_f64(
+                        board_model,
+                        &applied,
+                        &bptt.grads,
+                        &target_kinds[..n_coords],
+                        &theta_w,
+                    );
+                    let scale = pw.norm_weight * pw.du;
+                    for i in 0..n_coords {
+                        grad_out[i] += scale * g_th[i];
+                    }
+                    for m in 0..z_dim {
+                        grad_out[n_coords + m] += scale * g_z[m];
+                    }
                 }
-                for m in 0..z_dim {
-                    z_w[m] = (x_cur[n_coords + m] * pw.du)
-                        .clamp(-MAX_Z_HEAD_ABS_F64, MAX_Z_HEAD_ABS_F64);
+                for i in 0..per_knot_dim {
+                    total_loss += 0.5 * LINEAR_L2_LAMBDA * x_cur[i] * x_cur[i];
+                    grad_out[i] += LINEAR_L2_LAMBDA * x_cur[i];
                 }
-                let applied = apply_afars_targets_to_model_f64(
-                    board_model,
-                    &base_eval_cfg,
-                    &target_kinds[..n_coords],
-                    &theta_w,
-                    &z_w,
-                );
-                let (fwd, _) = eval_v5_model_forward_carrying_state(
-                    &applied.model,
-                    pw.dry_l,
-                    pw.dry_r,
-                    &applied.eval_cfg,
-                    pw.carry_in.as_ref(),
-                )?;
-                let n = pw.dry_l.len();
-                let mut adj_l = vec![0.0_f64; n];
-                let mut adj_r = vec![0.0_f64; n];
-                let bd = pw.uatt_eval.eval_and_adjoint(
-                    &fwd.out_l,
-                    &fwd.out_r,
-                    uatt_weights,
-                    Some(&mut adj_l),
-                    Some(&mut adj_r),
-                )?;
-                total_loss += pw.norm_weight * bd.total;
-                let (bptt, _) = eval_v5_model_chunked_bptt_carrying_state(
-                    &applied.model,
-                    pw.dry_l,
-                    pw.dry_r,
-                    &adj_l,
-                    &adj_r,
-                    &applied.eval_cfg,
-                    pw.carry_in.as_ref(),
-                )?;
-                let (g_th, g_z) = pullback_afars_targets_f64(
-                    board_model,
-                    &applied,
-                    &bptt.grads,
-                    &target_kinds[..n_coords],
-                    &theta_w,
-                );
-                let scale = pw.norm_weight * pw.du;
-                for i in 0..n_coords {
-                    grad_out[i] += scale * g_th[i];
-                }
-                for m in 0..z_dim {
-                    grad_out[n_coords + m] += scale * g_z[m];
-                }
-            }
-            for i in 0..per_knot_dim {
-                total_loss += 0.5 * LINEAR_L2_LAMBDA * x_cur[i] * x_cur[i];
-                grad_out[i] += LINEAR_L2_LAMBDA * x_cur[i];
-            }
-            Ok(total_loss)
-        },
-    )?;
+                Ok(total_loss)
+            },
+        )?;
+    }
 
     // Pass B: coupled multi-knot smooth spline warm-started from Pass A's global linear tangent.
     let n_free = free_knot_idxs.len();
@@ -248,155 +269,206 @@ pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
         }
     }
 
-    let max_iters_b = cfg.max_iters_per_setting.clamp(1, 16);
-    let _ = run_lbfgs_coupled(
-        &mut sp_x,
-        &sp_lo,
-        &sp_hi,
-        &sp_spans,
-        max_iters_b,
-        |x_cur, grad_out| {
-            grad_out.fill(0.0);
-            let mut total_loss = 0.0_f64;
-            let mut theta_w = vec![0.0_f64; n_coords];
-            let mut z_w = [0.0_f64; AFARS_Z_HEAD_DIM];
-            let knot_val = |k_idx: usize, off: usize| -> f64 {
-                knot_to_free[k_idx].map_or(0.0, |fi| x_cur[fi * per_knot_dim + off])
-            };
-            for pw in &mut prep_windows {
-                let w0 = 1.0 - pw.seg_alpha;
-                let w1 = pw.seg_alpha;
-                for i in 0..n_coords {
-                    theta_w[i] = (w0 * knot_val(pw.seg_lo, i) + w1 * knot_val(pw.seg_hi, i))
-                        .clamp(bounds[i].0, bounds[i].1);
-                }
-                for m in 0..z_dim {
-                    let off = n_coords + m;
-                    z_w[m] = (w0 * knot_val(pw.seg_lo, off) + w1 * knot_val(pw.seg_hi, off))
-                        .clamp(-MAX_Z_HEAD_ABS_F64, MAX_Z_HEAD_ABS_F64);
-                }
-                let applied = apply_afars_targets_to_model_f64(
-                    board_model,
-                    &base_eval_cfg,
-                    &target_kinds[..n_coords],
-                    &theta_w,
-                    &z_w,
-                );
-                let (fwd, _) = eval_v5_model_forward_carrying_state(
-                    &applied.model,
-                    pw.dry_l,
-                    pw.dry_r,
-                    &applied.eval_cfg,
-                    pw.carry_in.as_ref(),
-                )?;
-                let n = pw.dry_l.len();
-                let mut adj_l = vec![0.0_f64; n];
-                let mut adj_r = vec![0.0_f64; n];
-                let bd = pw.uatt_eval.eval_and_adjoint(
-                    &fwd.out_l,
-                    &fwd.out_r,
-                    uatt_weights,
-                    Some(&mut adj_l),
-                    Some(&mut adj_r),
-                )?;
-                total_loss += pw.norm_weight * bd.total;
-                let (bptt, _) = eval_v5_model_chunked_bptt_carrying_state(
-                    &applied.model,
-                    pw.dry_l,
-                    pw.dry_r,
-                    &adj_l,
-                    &adj_r,
-                    &applied.eval_cfg,
-                    pw.carry_in.as_ref(),
-                )?;
-                let (g_th, g_z) = pullback_afars_targets_f64(
-                    board_model,
-                    &applied,
-                    &bptt.grads,
-                    &target_kinds[..n_coords],
-                    &theta_w,
-                );
-                if let Some(fi0) = knot_to_free[pw.seg_lo] {
-                    let base = fi0 * per_knot_dim;
-                    let s0 = pw.norm_weight * w0;
-                    for i in 0..n_coords {
-                        grad_out[base + i] += s0 * g_th[i];
-                    }
-                    for m in 0..z_dim {
-                        grad_out[base + n_coords + m] += s0 * g_z[m];
-                    }
-                }
-                if let Some(fi1) = knot_to_free[pw.seg_hi] {
-                    let base = fi1 * per_knot_dim;
-                    let s1 = pw.norm_weight * w1;
-                    for i in 0..n_coords {
-                        grad_out[base + i] += s1 * g_th[i];
-                    }
-                    for m in 0..z_dim {
-                        grad_out[base + n_coords + m] += s1 * g_z[m];
-                    }
-                }
-            }
+    // For pure `Slot31` sweeps, refine each free knot's initial value directly from the nearest
+    // closed-form window octave gain ratio (interpolated linearly between flanking windows),
+    // mirroring `ch 0` onto `ch 1` on mono rigs so `mono_4lane` remains active.
+    if lock_z_head_zero {
+        seed_slot31_knots_from_windows(
+            &mut closed_form_slot31_wins,
+            &knots,
+            &free_knot_idxs,
+            &target_kinds[..n_coords],
+            &bounds,
+            per_knot_dim,
+            &mut sp_x,
+            &mut sp_anchor,
+        );
+    }
 
-            // Bandwidth-weighted second-difference curvature smoothness regularizer: stiffens
-            // inversely with minimum knot bandwidth `knot_bw` so narrowband outer segments cannot
-            // bend HF filter/readout coordinates away from Pass A's broadband linear tangent.
-            for j in 1..n_knots.saturating_sub(1) {
-                let h0 = (knots[j] - knots[j - 1]).max(1.0e-3);
-                let h1 = (knots[j + 1] - knots[j]).max(1.0e-3);
-                let inv_h0 = 1.0 / h0;
-                let inv_h1 = 1.0 / h1;
-                let min_bw = knot_bw[j - 1].min(knot_bw[j]).min(knot_bw[j + 1]);
-                let curv_base = SPLINE_CURV_LAMBDA / min_bw.max(MIN_KNOT_BW_FLOOR);
-                for off in 0..per_knot_dim {
-                    let hf_sens = off >= n_coords
-                        || matches!(
-                            target_kinds[off],
-                            AfarsTargetKind::StripL { .. } | AfarsTargetKind::StripS { .. }
-                        );
-                    let lam = if hf_sens && min_bw < 0.35 {
-                        curv_base * 2.5
-                    } else {
-                        curv_base
-                    };
-                    let ym = knot_val(j - 1, off);
-                    let y0 = knot_val(j, off);
-                    let yp = knot_val(j + 1, off);
-                    let diff = (yp - y0) * inv_h1 - (y0 - ym) * inv_h0;
-                    total_loss += 0.5 * lam * diff * diff;
-                    let c = lam * diff;
-                    if let Some(fi) = knot_to_free[j + 1] {
-                        grad_out[fi * per_knot_dim + off] += c * inv_h1;
+    let max_iters_b = cfg.max_iters_per_setting.clamp(1, 16);
+    if !exact_closed_form_slot31 {
+        let _ = run_lbfgs_coupled(
+            &mut sp_x,
+            &sp_lo,
+            &sp_hi,
+            &sp_spans,
+            max_iters_b,
+            |x_cur, grad_out| {
+                grad_out.fill(0.0);
+                let mut total_loss = 0.0_f64;
+                let mut theta_w = vec![0.0_f64; n_coords];
+                let mut z_w = [0.0_f64; AFARS_Z_HEAD_DIM];
+                let knot_val = |k_idx: usize, off: usize| -> f64 {
+                    knot_to_free[k_idx].map_or(0.0, |fi| x_cur[fi * per_knot_dim + off])
+                };
+                for pw in &mut prep_windows {
+                    let w0 = 1.0 - pw.seg_alpha;
+                    let w1 = pw.seg_alpha;
+                    for i in 0..n_coords {
+                        theta_w[i] = (w0 * knot_val(pw.seg_lo, i) + w1 * knot_val(pw.seg_hi, i))
+                            .clamp(bounds[i].0, bounds[i].1);
                     }
-                    if let Some(fi) = knot_to_free[j] {
-                        grad_out[fi * per_knot_dim + off] += c * (-inv_h1 - inv_h0);
+                    for m in 0..z_dim {
+                        let off = n_coords + m;
+                        z_w[m] = (w0 * knot_val(pw.seg_lo, off) + w1 * knot_val(pw.seg_hi, off))
+                            .clamp(-MAX_Z_HEAD_ABS_F64, MAX_Z_HEAD_ABS_F64);
                     }
-                    if let Some(fi) = knot_to_free[j - 1] {
-                        grad_out[fi * per_knot_dim + off] += c * inv_h0;
+                    let applied = apply_afars_targets_to_model_f64(
+                        board_model,
+                        &base_eval_cfg,
+                        &target_kinds[..n_coords],
+                        &theta_w,
+                        &z_w,
+                    );
+                    let (fwd, _) = eval_v5_model_forward_carrying_state(
+                        &applied.model,
+                        pw.dry_l,
+                        pw.dry_r,
+                        &applied.eval_cfg,
+                        pw.carry_in.as_ref(),
+                    )?;
+                    let n = pw.dry_l.len();
+                    let mut adj_l = vec![0.0_f64; n];
+                    let mut adj_r = vec![0.0_f64; n];
+                    let bd = pw.uatt_eval.eval_and_adjoint(
+                        &fwd.out_l,
+                        &fwd.out_r,
+                        uatt_weights,
+                        Some(&mut adj_l),
+                        Some(&mut adj_r),
+                    )?;
+                    total_loss += pw.norm_weight * bd.total;
+                    let (bptt, _) = eval_v5_model_chunked_bptt_carrying_state(
+                        &applied.model,
+                        pw.dry_l,
+                        pw.dry_r,
+                        &adj_l,
+                        &adj_r,
+                        &applied.eval_cfg,
+                        pw.carry_in.as_ref(),
+                    )?;
+                    let (g_th, g_z) = pullback_afars_targets_f64(
+                        board_model,
+                        &applied,
+                        &bptt.grads,
+                        &target_kinds[..n_coords],
+                        &theta_w,
+                    );
+                    if let Some(fi0) = knot_to_free[pw.seg_lo] {
+                        let base = fi0 * per_knot_dim;
+                        let s0 = pw.norm_weight * w0;
+                        for i in 0..n_coords {
+                            grad_out[base + i] += s0 * g_th[i];
+                        }
+                        for m in 0..z_dim {
+                            grad_out[base + n_coords + m] += s0 * g_z[m];
+                        }
+                    }
+                    if let Some(fi1) = knot_to_free[pw.seg_hi] {
+                        let base = fi1 * per_knot_dim;
+                        let s1 = pw.norm_weight * w1;
+                        for i in 0..n_coords {
+                            grad_out[base + i] += s1 * g_th[i];
+                        }
+                        for m in 0..z_dim {
+                            grad_out[base + n_coords + m] += s1 * g_z[m];
+                        }
                     }
                 }
-            }
-            for (fi, &ki) in free_knot_idxs.iter().enumerate() {
-                let inv_bw = 1.0 / knot_bw[ki].max(MIN_KNOT_BW_FLOOR);
-                let anc_lam = SPLINE_ANCHOR_LAMBDA * inv_bw * inv_bw;
-                let base = fi * per_knot_dim;
-                for off in 0..per_knot_dim {
-                    let i = base + off;
-                    let d = x_cur[i] - sp_anchor[i];
-                    total_loss += 0.5 * anc_lam * d * d;
-                    grad_out[i] += anc_lam * d;
+
+                // Bandwidth-weighted second-difference curvature smoothness regularizer: stiffens
+                // inversely with minimum knot bandwidth `knot_bw` on frequency/harmonic-sensitive
+                // coordinates (`StripL`, `StripS`, `z_head`), leaving pure frequency-flat scalar gains
+                // (`Slot31`, `StripLog2Gain`) free to track nonlinear gain tapers on narrowband outer
+                // segments without HF nullspace overfitting.
+                for j in 1..n_knots.saturating_sub(1) {
+                    let h0 = (knots[j] - knots[j - 1]).max(1.0e-3);
+                    let h1 = (knots[j + 1] - knots[j]).max(1.0e-3);
+                    let inv_h0 = 1.0 / h0;
+                    let inv_h1 = 1.0 / h1;
+                    let min_bw = knot_bw[j - 1].min(knot_bw[j]).min(knot_bw[j + 1]);
+                    let curv_hf = SPLINE_CURV_LAMBDA / min_bw.max(MIN_KNOT_BW_FLOOR);
+                    for off in 0..per_knot_dim {
+                        let hf_sens = off >= n_coords
+                            || matches!(
+                                target_kinds[off],
+                                AfarsTargetKind::StripL { .. } | AfarsTargetKind::StripS { .. }
+                            );
+                        let lam = if hf_sens {
+                            if min_bw < 0.35 {
+                                curv_hf * 2.5
+                            } else {
+                                curv_hf
+                            }
+                        } else if lock_z_head_zero {
+                            SPLINE_CURV_LAMBDA * 0.25
+                        } else {
+                            SPLINE_CURV_LAMBDA
+                        };
+                        let ym = knot_val(j - 1, off);
+                        let y0 = knot_val(j, off);
+                        let yp = knot_val(j + 1, off);
+                        let diff = (yp - y0) * inv_h1 - (y0 - ym) * inv_h0;
+                        total_loss += 0.5 * lam * diff * diff;
+                        let c = lam * diff;
+                        if let Some(fi) = knot_to_free[j + 1] {
+                            grad_out[fi * per_knot_dim + off] += c * inv_h1;
+                        }
+                        if let Some(fi) = knot_to_free[j] {
+                            grad_out[fi * per_knot_dim + off] += c * (-inv_h1 - inv_h0);
+                        }
+                        if let Some(fi) = knot_to_free[j - 1] {
+                            grad_out[fi * per_knot_dim + off] += c * inv_h0;
+                        }
+                    }
                 }
-            }
-            Ok(total_loss)
-        },
-    )?;
+                for (fi, &ki) in free_knot_idxs.iter().enumerate() {
+                    let inv_bw = 1.0 / knot_bw[ki].max(MIN_KNOT_BW_FLOOR);
+                    let anc_hf = SPLINE_ANCHOR_LAMBDA * inv_bw * inv_bw;
+                    let base = fi * per_knot_dim;
+                    for off in 0..per_knot_dim {
+                        let hf_sens = off >= n_coords
+                            || matches!(
+                                target_kinds[off],
+                                AfarsTargetKind::StripL { .. } | AfarsTargetKind::StripS { .. }
+                            );
+                        let anc_lam = if hf_sens {
+                            anc_hf
+                        } else if lock_z_head_zero {
+                            SPLINE_ANCHOR_LAMBDA * 0.1
+                        } else {
+                            SPLINE_ANCHOR_LAMBDA
+                        };
+                        let i = base + off;
+                        let d = x_cur[i] - sp_anchor[i];
+                        total_loss += 0.5 * anc_lam * d * d;
+                        grad_out[i] += anc_lam * d;
+                    }
+                }
+                Ok(total_loss)
+            },
+        )?;
+    }
 
     // Emit canonical `AFARS` knot `PerSettingSolveResult`s with exact pullback factors evaluated
     // at each knot's nearest active sweep window.
     let mut results = Vec::with_capacity(n_free);
     for (fi, &ki) in free_knot_idxs.iter().enumerate() {
         let base = fi * per_knot_dim;
-        let theta_k: Vec<f64> = sp_x[base..base + n_coords].to_vec();
+        let mut theta_k: Vec<f64> = sp_x[base..base + n_coords].to_vec();
+        if lock_z_head_zero && !cfg.is_stereo {
+            let slot0 = target_kinds[..n_coords]
+                .iter()
+                .position(|k| matches!(k, AfarsTargetKind::Slot31 { ch: 0 }))
+                .map(|idx| theta_k[idx]);
+            if let Some(v0) = slot0 {
+                for (idx, k) in target_kinds[..n_coords].iter().enumerate() {
+                    if matches!(k, AfarsTargetKind::Slot31 { ch: 1 }) {
+                        theta_k[idx] = v0;
+                    }
+                }
+            }
+        }
         let mut z_k = [0.0_f64; AFARS_Z_HEAD_DIM];
         if z_dim > 0 {
             z_k.copy_from_slice(&sp_x[base + n_coords..base + per_knot_dim]);

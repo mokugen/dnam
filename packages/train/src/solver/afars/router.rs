@@ -133,7 +133,12 @@ fn classify_single_control(
         let sweep_eq_active =
             measure_sweep_spectral_shape_diff_db(ctrl_idx, star_stem, stems, meta, sr)
                 .is_none_or(|d| d >= SWEEP_POST_EQ_MIN_SHAPE_DB);
-        eff.pre_nonlinear = board.has_active_nonlinear;
+        eff.pre_nonlinear = board.has_active_nonlinear
+            || (!sweep_eq_active
+                && !board.has_active_dynamics
+                && !board.has_active_transport
+                && !board.has_active_pooled_p
+                && !board.has_active_quantizer);
         eff.post_nonlinear = sweep_eq_active;
         eff.dynamic = board.has_active_dynamics;
         eff.temporal = board.has_active_transport;
@@ -217,9 +222,9 @@ fn classify_single_control(
 
     eff.pre_nonlinear = max_d_nl > 0.04 || (board.has_active_nonlinear && max_d_gain > 3.0);
     eff.post_nonlinear = max_d_bla > 0.35 || max_d_gain > 0.5;
-    eff.dynamic = max_d_crest > 0.06 || (board.has_active_dynamics && max_d_nl > 0.03);
+    eff.dynamic = board.has_active_dynamics && (max_d_crest > 0.06 || max_d_nl > 0.03);
     eff.temporal = board.has_active_transport && (max_d_delay > 1.5 || max_d_bla > 1.0);
-    eff.carrier_lfo = max_d_lfo_hz > 0.15 || max_d_lfo_depth > 0.08;
+    eff.carrier_lfo = board.has_active_pooled_p && (max_d_lfo_hz > 0.15 || max_d_lfo_depth > 0.08);
     eff.quantizer = max_d_zoh > 0.04 || (board.has_active_quantizer && max_d_nl > 0.04);
     eff.parallel_dry = board.needs_parallel_gdi && max_d_dry > 0.10;
 
@@ -288,43 +293,45 @@ fn collect_targets_for_effect_mask(
                 );
             }
         }
-        for l in 0..4 {
-            push_kind(
-                out,
-                AfarsTargetKind::StripL {
-                    strip: 0,
-                    stage: 0,
-                    lane: l as u8,
-                    param: StripLParam::Log2Fc,
-                },
-            );
-            push_kind(
-                out,
-                AfarsTargetKind::StripL {
-                    strip: 0,
-                    stage: 0,
-                    lane: l as u8,
-                    param: StripLParam::CLp,
-                },
-            );
-            push_kind(
-                out,
-                AfarsTargetKind::StripL {
-                    strip: 0,
-                    stage: 0,
-                    lane: l as u8,
-                    param: StripLParam::CBp,
-                },
-            );
-            push_kind(
-                out,
-                AfarsTargetKind::StripL {
-                    strip: 0,
-                    stage: 0,
-                    lane: l as u8,
-                    param: StripLParam::CU,
-                },
-            );
+        if eff.post_nonlinear || eff.dynamic {
+            for l in 0..4 {
+                push_kind(
+                    out,
+                    AfarsTargetKind::StripL {
+                        strip: 0,
+                        stage: 0,
+                        lane: l as u8,
+                        param: StripLParam::Log2Fc,
+                    },
+                );
+                push_kind(
+                    out,
+                    AfarsTargetKind::StripL {
+                        strip: 0,
+                        stage: 0,
+                        lane: l as u8,
+                        param: StripLParam::CLp,
+                    },
+                );
+                push_kind(
+                    out,
+                    AfarsTargetKind::StripL {
+                        strip: 0,
+                        stage: 0,
+                        lane: l as u8,
+                        param: StripLParam::CBp,
+                    },
+                );
+                push_kind(
+                    out,
+                    AfarsTargetKind::StripL {
+                        strip: 0,
+                        stage: 0,
+                        lane: l as u8,
+                        param: StripLParam::CU,
+                    },
+                );
+            }
         }
     }
 

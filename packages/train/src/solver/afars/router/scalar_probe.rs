@@ -21,6 +21,10 @@ const PURE_GAIN_MAX_RES_RATIO_PEAK: f64 = 5.0e-6;
 const PURE_GAIN_MAX_AMP_DRIFT_REL: f64 = 2.0e-3;
 /// Minimum observed scalar gain excursion in dB required to confirm an active gain control.
 const PURE_GAIN_MIN_DELTA_DB: f64 = 0.15;
+/// Host frames skipped from stem onset (`frame 0`) during sweep scalar proportionality checks so
+/// warm-state `StarCenter` prefixes vs. cold-reset `MODE_A_SWEEP` filter transients cannot mask a
+/// pure post-circuit output gain control (`REQ-1.6`).
+const SWEEP_ONSET_WARMUP_FRAMES: usize = 256;
 /// Maximum allowed spectral-shape RMS deviation (dB, mean-removed) on broadband sweep windows
 /// before a sweep-only control requires post-nonlinear EQ (`StripL[4..=5]`).
 pub(super) const SWEEP_POST_EQ_MIN_SHAPE_DB: f64 = 0.45;
@@ -229,15 +233,22 @@ pub(super) fn detect_pure_scalar_output_gain(
             .sweep_windows
             .iter()
             .filter_map(|w| {
-                let st = w.start_frame.min(n_shared);
+                let raw_st = w.start_frame.min(n_shared);
                 let en = w.end_frame.min(n_shared);
+                let st = if raw_st < SWEEP_ONSET_WARMUP_FRAMES
+                    && en > raw_st + SWEEP_ONSET_WARMUP_FRAMES + 256
+                {
+                    SWEEP_ONSET_WARMUP_FRAMES
+                } else {
+                    raw_st
+                };
                 (en.saturating_sub(st) >= 256).then_some((st, en))
             })
             .collect();
         if spans.is_empty() {
-            let w_len = 1_536_usize.min(n_shared);
-            let mut pos = 0_usize;
-            while pos + w_len <= n_shared && spans.len() < 8 {
+            let w_len = 1_536_usize.min(n_shared.saturating_sub(SWEEP_ONSET_WARMUP_FRAMES));
+            let mut pos = SWEEP_ONSET_WARMUP_FRAMES.min(n_shared);
+            while w_len >= 256 && pos + w_len <= n_shared && spans.len() < 8 {
                 spans.push((pos, pos + w_len));
                 pos += (n_shared / 6).max(w_len);
             }
@@ -496,6 +507,30 @@ mod tests {
         assert!(
             detect_pure_scalar_output_gain(1, &stems[0], &stems, &meta, false),
             "exact multiplicative output trim sweep MUST route as pure scalar output gain"
+        );
+
+        // Warm-state StarCenter onset (first 64 samples differ from cold-reset sweep) must still
+        // classify exact output trim as pure scalar gain while rejecting cubic drive.
+        let mut y_star_warm = y_star.clone();
+        for (i, dst) in y_star_warm.iter_mut().take(64).enumerate() {
+            *dst += 0.15 * (-(i as f64) / 12.0).exp();
+        }
+        let stems_warm = [
+            AfarsControlStem {
+                target_l: &y_star_warm,
+                target_r: &y_star_warm,
+                ..stems[0]
+            },
+            stems[1],
+            stems[2],
+        ];
+        assert!(
+            detect_pure_scalar_output_gain(1, &stems_warm[0], &stems_warm, &meta, false),
+            "warm-vs-cold onset transient in frames 0..64 must not mask pure scalar trim"
+        );
+        assert!(
+            !detect_pure_scalar_output_gain(0, &stems_warm[0], &stems_warm, &meta, false),
+            "cubic drive sweep must remain rejected under onset warmup skip"
         );
     }
 }

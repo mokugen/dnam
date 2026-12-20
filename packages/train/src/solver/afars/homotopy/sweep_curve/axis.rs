@@ -1,6 +1,8 @@
 //! Single-axis `MODE_A_SWEEP` trajectory detection, canonical `AFARS` knot placement, and causal
 //! multi-window `UATT` / `Op-T` carry preparation (`ADR-0030`, `REQ-1.6`).
 
+use dnam_vm::bin::AfarsTargetKind;
+
 use crate::error::TrainError;
 use crate::losses::fft::{Radix2FftPlan, build_hann_window};
 use crate::perceptual::loss::{
@@ -113,8 +115,11 @@ pub(super) fn build_canonical_knots(u_lo: f64, anchor_u: f64, u_hi: f64) -> (Vec
 pub(super) struct PreparedSweepWindow<'a> {
     pub(super) opt_start: usize,
     pub(super) end: usize,
+    pub(super) win_lead: usize,
     pub(super) dry_l: &'a [f64],
     pub(super) dry_r: &'a [f64],
+    pub(super) tgt_l: &'a [f64],
+    pub(super) tgt_r: &'a [f64],
     pub(super) u_val: f64,
     pub(super) du: f64,
     pub(super) seg_lo: usize,
@@ -252,8 +257,11 @@ pub(super) fn prepare_sweep_windows<'a>(
         prep_windows.push(PreparedSweepWindow {
             opt_start,
             end,
+            win_lead: lead,
             dry_l,
             dry_r,
+            tgt_l,
+            tgt_r,
             u_val,
             du,
             seg_lo,
@@ -305,6 +313,183 @@ pub(super) fn prepare_sweep_windows<'a>(
     Ok(prep_windows)
 }
 
+/// Estimates closed-form per-window `Slot31` linear amplitude gain ratios `r = dot(y0, yt) / dot(y0, y0)`
+/// over each window's symmetric interior (`[win_lead + trim .. opt_len - trim]`, centered strictly
+/// at `pw.u_val` without asymmetric `settled_skip` bias) and seeds Pass A's global linear tangent.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn estimate_closed_form_slot31_windows(
+    board_model: &SonaV5ModelF64,
+    prep_windows: &[PreparedSweepWindow<'_>],
+    base_eval_cfg: &SonaV5EvalConfig,
+    target_kinds: &[AfarsTargetKind],
+    bounds: &[(f64, f64)],
+    is_stereo: bool,
+    lin_x: &mut [f64],
+) -> Vec<(f64, [f64; 2])> {
+    let mut wins = Vec::with_capacity(prep_windows.len());
+    let mut sum_du2 = 0.0_f64;
+    let mut sum_du_oct = [0.0_f64; 2];
+    for pw in prep_windows {
+        if let Ok((fwd0, _)) = eval_v5_model_forward_carrying_state(
+            board_model,
+            pw.dry_l,
+            pw.dry_r,
+            base_eval_cfg,
+            pw.carry_in.as_ref(),
+        ) {
+            let n_out = fwd0.out_l.len().min(pw.tgt_l.len());
+            let lead = pw.win_lead.min(n_out);
+            let win_len = n_out.saturating_sub(lead);
+            let trim = 64_usize.min(win_len / 6);
+            let i_lo = (lead + trim).min(n_out);
+            let i_hi = n_out.saturating_sub(trim).max(i_lo);
+            let mut r_lr = [1.0_f64; 2];
+            for ch in 0..2 {
+                let (y0, yt) = if ch == 0 || !is_stereo {
+                    (&fwd0.out_l[i_lo..i_hi], &pw.tgt_l[i_lo..i_hi])
+                } else {
+                    (&fwd0.out_r[i_lo..i_hi], &pw.tgt_r[i_lo..i_hi])
+                };
+                let mut num = 0.0_f64;
+                let mut den = 0.0_f64;
+                for (&a, &b) in y0.iter().zip(yt) {
+                    num += a * b;
+                    den += a * a;
+                }
+                if den > 1.0e-12 && num > 1.0e-12 {
+                    r_lr[ch] = (num / den).clamp(0.0625, 16.0);
+                }
+            }
+            wins.push((pw.u_val, r_lr));
+            sum_du2 += pw.norm_weight * pw.du * pw.du;
+            sum_du_oct[0] += pw.norm_weight * pw.du * r_lr[0].log2().clamp(-3.0, 3.0);
+            sum_du_oct[1] += pw.norm_weight * pw.du * r_lr[1].log2().clamp(-3.0, 3.0);
+        }
+    }
+    if sum_du2 > 1.0e-8 {
+        for (i, &kind) in target_kinds.iter().enumerate() {
+            if let AfarsTargetKind::Slot31 { ch } = kind {
+                let c = usize::from(ch).min(1);
+                lin_x[i] = (sum_du_oct[c] / sum_du2).clamp(bounds[i].0, bounds[i].1);
+            }
+        }
+    }
+    wins
+}
+
+/// Normalized linear-fit RMSE of `(u_i, y_i)` used to choose data-driven linear-amplitude vs.
+/// log2-octave interpolation/extrapolation for pure `Slot31` gain tapers (`REQ-1.6`).
+fn normalized_linear_fit_rmse(pts: &[(f64, f64)]) -> f64 {
+    let n = pts.len() as f64;
+    if pts.len() < 3 {
+        return 0.0;
+    }
+    let mu = pts.iter().map(|&(u, _)| u).sum::<f64>() / n;
+    let my = pts.iter().map(|&(_, y)| y).sum::<f64>() / n;
+    let mut sxx = 0.0_f64;
+    let mut sxy = 0.0_f64;
+    let (mut y_lo, mut y_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &(u, y) in pts {
+        sxx += (u - mu) * (u - mu);
+        sxy += (u - mu) * (y - my);
+        y_lo = y_lo.min(y);
+        y_hi = y_hi.max(y);
+    }
+    let span = (y_hi - y_lo).max(1.0e-6);
+    if sxx <= 1.0e-12 {
+        return 0.0;
+    }
+    let slope = sxy / sxx;
+    let mse = pts
+        .iter()
+        .map(|&(u, y)| {
+            let e = y - (my + slope * (u - mu));
+            e * e
+        })
+        .sum::<f64>()
+        / n;
+    mse.sqrt() / span
+}
+
+/// Computes Pass B's initial (and exact closed-form) `Slot31` free-knot octave gains from
+/// per-window linear amplitude ratios `(u_val, [r_l, r_r])`, selecting linear-amplitude vs.
+/// log2-octave taper interpolation strictly from observed-window collinearity (`REQ-1.6`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn seed_slot31_knots_from_windows(
+    wins: &mut [(f64, [f64; 2])],
+    knots: &[f64],
+    free_knot_idxs: &[usize],
+    target_kinds: &[AfarsTargetKind],
+    bounds: &[(f64, f64)],
+    per_knot_dim: usize,
+    sp_x: &mut [f64],
+    sp_anchor: &mut [f64],
+) {
+    if wins.len() < 2 {
+        return;
+    }
+    wins.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut use_linear_r = [true; 2];
+    for c in 0..2 {
+        if wins.len() >= 3 {
+            let pts_r: Vec<(f64, f64)> = wins.iter().map(|&(u, r)| (u, r[c])).collect();
+            let pts_o: Vec<(f64, f64)> = wins
+                .iter()
+                .map(|&(u, r)| (u, r[c].max(0.0625).log2()))
+                .collect();
+            use_linear_r[c] =
+                normalized_linear_fit_rmse(&pts_r) <= normalized_linear_fit_rmse(&pts_o);
+        }
+    }
+    for (fi, &ki) in free_knot_idxs.iter().enumerate() {
+        let uk = knots[ki];
+        let base = fi * per_knot_dim;
+        for (i, &kind) in target_kinds.iter().enumerate() {
+            if let AfarsTargetKind::Slot31 { ch } = kind {
+                let c = usize::from(ch).min(1);
+                let map_y = |r: f64| -> f64 {
+                    if use_linear_r[c] {
+                        r
+                    } else {
+                        r.max(0.0625).log2()
+                    }
+                };
+                let y_est = if uk <= wins[0].0 {
+                    let (u0, r0) = (wins[0].0, map_y(wins[0].1[c]));
+                    let (u1, r1) = (wins[1].0, map_y(wins[1].1[c]));
+                    r0 + ((r1 - r0) / (u1 - u0).max(1.0e-3)) * (uk - u0)
+                } else if let Some(&(ul, rl)) = wins.last()
+                    && uk >= ul
+                {
+                    let (up, rp) = (wins[wins.len() - 2].0, map_y(wins[wins.len() - 2].1[c]));
+                    let yl = map_y(rl[c]);
+                    yl + ((yl - rp) / (ul - up).max(1.0e-3)) * (uk - ul)
+                } else {
+                    let mut val = map_y(1.0);
+                    for w in wins.windows(2) {
+                        if uk >= w[0].0 && uk <= w[1].0 {
+                            let t = ((uk - w[0].0) / (w[1].0 - w[0].0).max(1.0e-6)).clamp(0.0, 1.0);
+                            let y0 = map_y(w[0].1[c]);
+                            let y1 = map_y(w[1].1[c]);
+                            val = y0 + t * (y1 - y0);
+                            break;
+                        }
+                    }
+                    val
+                };
+                let oct = if use_linear_r[c] {
+                    y_est.clamp(0.0625, 16.0).log2()
+                } else {
+                    y_est
+                };
+                let clamped = oct.clamp(bounds[i].0, bounds[i].1);
+                sp_x[base + i] = clamped;
+                sp_anchor[base + i] = clamped;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,5 +507,63 @@ mod tests {
         let (u_knots, u_anc) = build_canonical_knots(0.0, 0.0, 1.0);
         assert_eq!(u_knots, vec![0.0, 0.5, 1.0]);
         assert_eq!(u_anc, 0);
+
+        // Linear amplitude taper `(0.85 + 0.15 * u) / 0.85` must extrapolate to `u = +1.0` with
+        // `< 1e-6` octave error, while log2 taper `2^(0.4 * u)` must also recover `< 1e-6` error.
+        let mut lin_wins: Vec<(f64, [f64; 2])> = [-0.8333_f64, -0.5, -0.1667, 0.1667, 0.5, 0.8333]
+            .into_iter()
+            .map(|u| {
+                let r = (0.85 + 0.15 * u) / 0.85;
+                (u, [r, r])
+            })
+            .collect();
+        let kinds = [
+            AfarsTargetKind::Slot31 { ch: 0 },
+            AfarsTargetKind::Slot31 { ch: 1 },
+        ];
+        let bounds = [(-3.0, 3.0), (-3.0, 3.0)];
+        let free = [0_usize, 1, 3, 4];
+        let mut sp_x = vec![0.0_f64; 8];
+        let mut sp_anc = vec![0.0_f64; 8];
+        seed_slot31_knots_from_windows(
+            &mut lin_wins,
+            &knots,
+            &free,
+            &kinds,
+            &bounds,
+            2,
+            &mut sp_x,
+            &mut sp_anc,
+        );
+        let expected_hi = (1.0_f64 / 0.85).log2();
+        assert!(
+            (sp_x[6] - expected_hi).abs() < 1.0e-5,
+            "linear-r taper knot u=+1.0 mismatch: got {} vs {}",
+            sp_x[6],
+            expected_hi
+        );
+
+        let mut log_wins: Vec<(f64, [f64; 2])> = [-0.8333_f64, -0.5, -0.1667, 0.1667, 0.5, 0.8333]
+            .into_iter()
+            .map(|u| {
+                let r = (0.4 * u).exp2();
+                (u, [r, r])
+            })
+            .collect();
+        seed_slot31_knots_from_windows(
+            &mut log_wins,
+            &knots,
+            &free,
+            &kinds,
+            &bounds,
+            2,
+            &mut sp_x,
+            &mut sp_anc,
+        );
+        assert!(
+            (sp_x[6] - 0.4).abs() < 1.0e-5,
+            "log2-r taper knot u=+1.0 mismatch: got {} vs 0.4",
+            sp_x[6]
+        );
     }
 }

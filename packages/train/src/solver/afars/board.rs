@@ -372,22 +372,27 @@ pub(super) fn analyze_stem_physics_profile_with_pdc(
     let (peak_delay_48k, delay_strength) =
         constraints::detect_long_lag_transport_peak(dl, dr, tl, tr, ew, sample_rate_hz);
 
-    let ssm = seed_ssm_lfo_and_shimmer(dl, tl, sample_rate_hz);
-    let lfo_rate_hz = ssm.lfo_freqs_hz.first().copied().unwrap_or(0.0);
-    let max_depth = ssm
-        .lfo_depths
-        .iter()
-        .copied()
-        .fold(0.0_f64, |acc, d| acc.max(d.abs()));
-    let lfo_depth_score = if lfo_rate_hz > 0.05 {
-        max_depth.max(ssm.modulation_confidence).clamp(0.0, 1.0)
+    // Only run stationary LFO & Op-P carrier probes on stationary stems long enough (>= 256 ms)
+    // to resolve sub-4 Hz modulation without manual sweep ramps or short-clip leakage false alarms.
+    let (lfo_rate_hz, lfo_depth_score, has_pooled_p) = if !stem.is_sweep && n >= 12_288 {
+        let ssm = seed_ssm_lfo_and_shimmer(dl, tl, sample_rate_hz);
+        let rate = ssm.lfo_freqs_hz.first().copied().unwrap_or(0.0);
+        let max_depth = ssm
+            .lfo_depths
+            .iter()
+            .copied()
+            .fold(0.0_f64, |acc, d| acc.max(d.abs()));
+        let depth = if rate > 0.05 {
+            max_depth.max(ssm.modulation_confidence).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let op_p = run_cpu_op_p_probe(dl, tl, sample_rate_hz);
+        (rate, depth, op_p.recommend_op_p || depth > 0.15)
     } else {
-        0.0
+        (0.0, 0.0, false)
     };
-
     let zoh_staircase_score = compute_zoh_staircase_score(tl, dl);
-    let op_p = run_cpu_op_p_probe(dl, tl, sample_rate_hz);
-    let has_pooled_p = op_p.recommend_op_p || lfo_depth_score > 0.15;
 
     StemPhysicsProfile {
         stem_index: stem.stem_index,
@@ -567,12 +572,27 @@ pub fn build_simo_circuit_union_board(
 
     let series_constraints =
         probe_series_board_constraints(stems, meta, sr, cfg.is_stereo, cfg.target_pdc_samples);
-    // Wake S_c whenever incoherent harmonic/IMD energy exceeds -23 dB (`0.5%`, >10x above linear leakage).
-    let has_active_nonlinear = max_nl > 0.005;
+    // Wake S_c whenever incoherent harmonic/IMD energy exceeds -23 dB (`0.5%`, >10x above linear
+    // leakage) OR a converged Stage-B seed already uses active nonlinear `S_c` stages.
+    let seed_has_active_nl = base_seed.is_some_and(|m| {
+        let st = &m.strips[0];
+        let has_ro = st.w_ro_lr[0]
+            .iter()
+            .chain(&st.w_ro_lr[1])
+            .any(|&w| w.abs() > 1.0e-4);
+        has_ro
+            && st
+                .stages_s
+                .iter()
+                .any(|s| (0..4).any(|l| s.lin_mix[l] < 0.95 && s.drive[l] > 0.1))
+    });
+    let seed_has_active_p =
+        base_seed.is_some_and(|m| m.pooled_p.phasor_freq_hz.iter().any(|&f| f.abs() > 1.0e-6));
+    let has_active_nonlinear = max_nl > 0.005 || seed_has_active_nl;
     let has_active_dynamics = series_constraints.has_active_dynamics;
     let has_active_transport = max_delay_snr > 6.5 || series_constraints.has_active_transport;
     let has_active_quantizer = max_zoh > 0.08 || series_constraints.has_active_quantizer;
-    let has_active_pooled_p = enabled_profiles.iter().any(|p| p.has_pooled_p);
+    let has_active_pooled_p = enabled_profiles.iter().any(|p| p.has_pooled_p) || seed_has_active_p;
 
     // Orthogonal G_di vs Strip 0 dry-correlation lock:
     // On P >= 1 multi-setting captures, lock g_di_lr = [0.0, 0.0] unless cross-setting observables
