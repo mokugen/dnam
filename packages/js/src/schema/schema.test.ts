@@ -57,6 +57,21 @@ describe("schema & error parity", () => {
       expect(header.slimmableTiers.ultra.transportLines).toBe(16);
       expect(header.slimmableTiers.ultra.arenaEndByteOffset).toBe(35_264);
 
+      expect(header.controlBus).toEqual({
+        envelopes: 4,
+        lfoOscillators: 4,
+        maxTargets: 128,
+        maxSwitchRows: 9,
+        maxCurves1d: 20,
+        maxTerms1d: 128,
+        maxCliques: 4,
+        maxCliqueTerms: 32,
+        maxDynTerms: 80,
+        zHeadModes: 8,
+        kCtrl44k148k: 16,
+        microRampFrames: 4,
+      });
+
       const reencodedJson = encodeHeader(header);
       const rustJcs = canonicalJson(rustJson);
       const tsJcs = headerToJcs(header);
@@ -163,6 +178,19 @@ describe("schema & error parity", () => {
           const legacyRoot = JSON.parse(legacyRefJson) as Record<string, unknown>;
           legacyRoot[retiredRootField] = {};
           expect(() => decodeHeader(legacyRoot)).toThrow(DnamError);
+        }
+        for (const retiredControlBusField of [
+          "gra_hidden_dim",
+          "entmax_prototypes",
+          "head_trust_region_radius",
+          "fm_interaction_rank",
+          "modulation_bus_dim",
+        ]) {
+          const legacyBus = JSON.parse(legacyRefJson) as {
+            control_bus: Record<string, unknown>;
+          };
+          legacyBus.control_bus[retiredControlBusField] = 8;
+          expect(() => decodeHeader(legacyBus)).toThrow(DnamError);
         }
 
         // Canonical JCS edge cases & DEFAULT_ALLPASS_DELAYS

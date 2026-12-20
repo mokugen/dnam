@@ -8,18 +8,22 @@
  */
 
 /**
- * Control-Bus (`GRA(u)`) configuration (`header.controlBus`).
+ * Unified Arena 0 `AFARS` Control-Bus configuration (`header.controlBus`,
+ * `ref[container.dnam.cp1-profile]`, `ref[container.dnam.jcs-header-schema]`).
  */
 export interface ControlBusConfig {
   readonly envelopes: number;
   readonly lfoOscillators: number;
-  readonly fmInteractionRank: number;
-  readonly graHiddenDim: number;
-  readonly entmaxPrototypes: number;
-  readonly modulationBusDim: number;
+  readonly maxTargets: number;
+  readonly maxSwitchRows: number;
+  readonly maxCurves1d: number;
+  readonly maxTerms1d: number;
+  readonly maxCliques: number;
+  readonly maxCliqueTerms: number;
+  readonly maxDynTerms: number;
+  readonly zHeadModes: number;
   readonly kCtrl44k148k: number;
   readonly microRampFrames: number;
-  readonly headTrustRegionRadius: number;
 }
 
 /**

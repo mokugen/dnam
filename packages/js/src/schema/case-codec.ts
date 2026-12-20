@@ -13,6 +13,8 @@ const SPECIAL_SNAKE_TO_CAMEL: Readonly<Record<string, string>> = {
   arena_nonce_96: "arenaNonce96",
   g_audio_uplo_u_f64: "gAudioUploUF64",
   k_ctrl_44k1_48k: "kCtrl44k148k",
+  max_curves_1d: "maxCurves1d",
+  max_terms_1d: "maxTerms1d",
   spin_2d_db: "spin2dDb",
 };
 
@@ -20,6 +22,8 @@ const SPECIAL_CAMEL_TO_SNAKE: Readonly<Record<string, string>> = {
   arenaNonce96: "arena_nonce_96",
   gAudioUploUF64: "g_audio_uplo_u_f64",
   kCtrl44k148k: "k_ctrl_44k1_48k",
+  maxCurves1d: "max_curves_1d",
+  maxTerms1d: "max_terms_1d",
   spin2dDb: "spin_2d_db",
 };
 
