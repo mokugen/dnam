@@ -27,11 +27,13 @@ const SECOND_DIFF_MU_SPARSE: f64 = 1.0e-2;
 const SECOND_DIFF_MU_DENSE: f64 = 1.0e-4;
 
 /// Solves a single scalar channel (`theta[i]` or `z_head[m]`) via `uplo='U'` Cholesky in Helmert
-/// sum-to-zero gauge with adaptive second-difference smoothness penalty.
+/// sum-to-zero gauge with adaptive second-difference smoothness penalty and per-column sparsity
+/// masking (`active_cols[j] == false` pins `beta[j] === 0.0` cleanly with `0` cross-control leak).
 fn solve_helmert_scalar_channel(
     design: &HelmertDesign,
     values: &[f64],
     weights: &[f64],
+    active_cols: &[bool],
     anchor_default_zero: bool,
 ) -> Vec<f64> {
     let m = design.total_cols;
@@ -54,13 +56,16 @@ fn solve_helmert_scalar_channel(
         w_sum += w;
         max_w = max_w.max(w);
         for c in 0..m {
+            if !active_cols[c] {
+                continue;
+            }
             let wc = w * row[c];
             if wc == 0.0 {
                 continue;
             }
             rhs[c] += wc * y;
             for r in 0..=c {
-                if row[r] != 0.0 {
+                if active_cols[r] && row[r] != 0.0 {
                     gram[uplo_u_index(r, c)] += row[r] * wc;
                 }
             }
@@ -70,33 +75,23 @@ fn solve_helmert_scalar_channel(
         return vec![0.0_f64; m];
     }
 
-    // When `anchor_default_zero == true` (Path-1 zero-WAV GRAS re-solve on pre-shifted records),
-    // enforce `f(s_0, u_0) == 0` via heavy anchor weight so Arena 0..3 stay 0-ULP invariant.
-    if anchor_default_zero {
-        let w_anc = (max_w * 1.0e5).max(1.0e3);
-        let drow = &design.default_row;
-        for c in 0..m {
-            let wc = w_anc * drow[c];
-            if wc == 0.0 {
-                continue;
-            }
-            for r in 0..=c {
-                if drow[r] != 0.0 {
-                    gram[uplo_u_index(r, c)] += drow[r] * wc;
-                }
-            }
-        }
-    }
-
+    // Measure true data-term diagonals, apply adaptive second-difference smoothness penalty, and
+    // add tiny relative ridge BEFORE imposing any `anchor_default_zero` rank-1 constraint so
+    // `w_anc` cannot inflate `max_diag` and over-shrink active spline knots.
     let mean_w = (w_sum / (values.len().max(1) as f64)).max(1.0e-6);
     let mut max_diag = 0.0_f64;
     for j in 0..m {
-        max_diag = max_diag.max(gram[uplo_u_index(j, j)]);
+        if active_cols[j] {
+            max_diag = max_diag.max(gram[uplo_u_index(j, j)]);
+        }
     }
 
-    // Adaptive second-difference penalty per continuous control in Helmert coordinates.
+    // Adaptive second-difference penalty per active continuous control in Helmert coordinates.
     for cb in &design.cont_blocks {
         let cols = cb.knots.len() - 1;
+        if cols == 0 || !active_cols[cb.col_start] {
+            continue;
+        }
         let mut min_block_diag = f64::INFINITY;
         for j in 0..cols {
             min_block_diag =
@@ -116,11 +111,44 @@ fn solve_helmert_scalar_channel(
 
     let ridge = (max_diag * 1.0e-6).max(1.0e-10);
     for j in 1..m {
-        gram[uplo_u_index(j, j)] += ridge;
+        if active_cols[j] {
+            gram[uplo_u_index(j, j)] += ridge;
+        } else {
+            gram[uplo_u_index(j, j)] = 1.0;
+            rhs[j] = 0.0;
+        }
     }
     gram[uplo_u_index(0, 0)] += 1.0e-12;
 
-    solve_uplo_u_cholesky(&gram, &rhs, 0.0).unwrap_or_else(|_| vec![0.0_f64; m])
+    // When `anchor_default_zero == true` (default-centered solve or Path-1 zero-WAV GRAS re-solve
+    // on pre-shifted records), enforce `f(s_0, u_0) == 0` via rank-1 penalty AFTER computing
+    // data-only `max_diag` and `ridge` so Arena 0..3 stay 0-ULP invariant without knot shrinkage.
+    if anchor_default_zero {
+        let w_anc = (max_diag.max(max_w) * 1.0e4).max(1.0e2);
+        let drow = &design.default_row;
+        for c in 0..m {
+            if !active_cols[c] {
+                continue;
+            }
+            let wc = w_anc * drow[c];
+            if wc == 0.0 {
+                continue;
+            }
+            for r in 0..=c {
+                if active_cols[r] && drow[r] != 0.0 {
+                    gram[uplo_u_index(r, c)] += drow[r] * wc;
+                }
+            }
+        }
+    }
+
+    let mut sol = solve_uplo_u_cholesky(&gram, &rhs, 0.0).unwrap_or_else(|_| vec![0.0_f64; m]);
+    for j in 0..m {
+        if !active_cols[j] {
+            sol[j] = 0.0;
+        }
+    }
+    sol
 }
 
 /// Solved switch row `(match_mask, match_opts, deltas, z_head)` shifted so `sw(s_0) === 0`.
@@ -152,14 +180,18 @@ pub(super) struct JointCurve1DSolved {
     pub importance: Vec<f64>,
 }
 
-/// Computes median of positive finite values (`1.0` fallback) to bound cross-setting precision
-/// scale ratios in Joint Helmert-ANOVA so ERB-whitened `d / target_energy` on dark/quiet probes
-/// cannot overwhelm single-axis sweeps by `100x+`.
-fn median_positive(vals: &[f64]) -> f64 {
+/// Sentinel threshold separating unrouted `expand_subset_result` placeholder entries (`1.0e-4`)
+/// from genuinely routed Hessian diagonals (`> 1.5e-4`).
+const UNROUTED_PREC_THRESHOLD: f64 = 1.5e-4;
+
+/// Computes median of genuinely routed positive finite precisions (`v > UNROUTED_PREC_THRESHOLD`,
+/// `1.0` fallback) so unrouted `1.0e-4` placeholders never collapse the median or get lifted into
+/// fake zero anchors, while bounding cross-setting ERB-whitened `d / target_energy` scale ratios.
+fn median_routed(vals: &[f64]) -> f64 {
     let mut pos: Vec<f64> = vals
         .iter()
         .copied()
-        .filter(|&v| v.is_finite() && v > 1.0e-8)
+        .filter(|&v| v.is_finite() && v > UNROUTED_PREC_THRESHOLD)
         .collect();
     if pos.is_empty() {
         return 1.0;
@@ -198,6 +230,132 @@ fn level2_additive_setting_scale(
     if moved_cont >= 2 { 0.25 } else { 1.0 }
 }
 
+/// Groups 1D axis observation indices per control `c in 0..P` purely from `settings` (`0-ULP`
+/// identical across Path-2 direct assembly and Path-1 zero-WAV `"GRAS"` re-solve):
+/// - For continuous controls: every sweep group sharing constant companion controls & switches
+///   while varying strictly along `c` (including nonzero Halton companions) plus 1-knob stops.
+/// - For switch controls: 1-switch stationary anchors where only `c` departs from pivot/default.
+fn collect_1d_axis_observations(
+    settings: &[&OwnedSettingInput],
+    meta: &AfarsControlMeta,
+    pivot_sw: &[u8; 16],
+    pivot_u: &[f32; 16],
+) -> Vec<Vec<usize>> {
+    let p = meta.num_controls.min(16);
+    let mut obs = vec![Vec::new(); p];
+    // 1. Identify single-axis sweep groups (same switches + same companion u_norm, varying in `c`).
+    for (idx, s) in settings.iter().enumerate() {
+        if !s.is_sweep {
+            continue;
+        }
+        for c in 0..p {
+            if meta.is_switch(c) {
+                continue;
+            }
+            let has_axis_partner = settings.iter().enumerate().any(|(j, other)| {
+                j != idx
+                    && other.is_sweep
+                    && other.switch_opts == s.switch_opts
+                    && (other.u_norm[c] - s.u_norm[c]).abs() > 0.05
+                    && (0..p).all(|q| {
+                        q == c || meta.is_switch(q) || (other.u_norm[q] - s.u_norm[q]).abs() <= 1e-3
+                    })
+            });
+            if has_axis_partner {
+                obs[c].push(idx);
+            }
+        }
+    }
+    // 2. Include 1-control stationary settings differing from pivot strictly in `c`.
+    for (idx, s) in settings.iter().enumerate() {
+        if s.is_sweep || s.is_star_center {
+            continue;
+        }
+        let mut diff_c = None;
+        let mut count = 0_usize;
+        for c in 0..p {
+            let differs = if meta.is_switch(c) {
+                s.switch_opts[c] != pivot_sw[c]
+            } else {
+                (s.u_norm[c] - pivot_u[c]).abs() > 1.0e-3
+            };
+            if differs {
+                diff_c = Some(c);
+                count += 1;
+            }
+        }
+        if count == 1
+            && let Some(c) = diff_c
+        {
+            obs[c].push(idx);
+        }
+    }
+    for v in &mut obs {
+        v.sort_unstable();
+        v.dedup();
+    }
+    obs
+}
+
+/// Builds a per-channel column-activity mask for `design`, pinning a control block's Helmert
+/// columns to `0.0` whenever its 1D axis observations leave this channel unrouted (`max prec <=
+/// UNROUTED_PREC_THRESHOLD` and within-axis knot span `<= 1e-9`), preventing multi-knob probes
+/// (`dopt_probe_*`) from leaking residuals onto unrouted controls (e.g. `GDi`/`z_head` onto
+/// `PureOutputGain`).
+fn build_channel_active_cols(
+    design: &HelmertDesign,
+    axis_obs: &[Vec<usize>],
+    vals_buf: &[f64],
+    raw_prec: &[f64],
+) -> Vec<bool> {
+    let mut active = vec![true; design.total_cols];
+    for cb in &design.cont_blocks {
+        let obs = &axis_obs[cb.ctrl_idx];
+        if obs.is_empty() {
+            continue;
+        }
+        let mut max_p = 0.0_f64;
+        let mut vmin = f64::INFINITY;
+        let mut vmax = f64::NEG_INFINITY;
+        for &idx in obs {
+            max_p = max_p.max(raw_prec[idx]);
+            let v = vals_buf[idx];
+            vmin = vmin.min(v);
+            vmax = vmax.max(v);
+        }
+        let span = if vmin.is_finite() && vmax.is_finite() {
+            vmax - vmin
+        } else {
+            0.0
+        };
+        if max_p <= UNROUTED_PREC_THRESHOLD && span <= 1.0e-9 {
+            let cols = cb.knots.len() - 1;
+            for j in 0..cols {
+                active[cb.col_start + j] = false;
+            }
+        }
+    }
+    for sb in &design.sw_blocks {
+        let obs = &axis_obs[sb.ctrl_idx];
+        if obs.is_empty() {
+            continue;
+        }
+        let mut max_p = 0.0_f64;
+        let mut max_abs = 0.0_f64;
+        for &idx in obs {
+            max_p = max_p.max(raw_prec[idx]);
+            max_abs = max_abs.max(vals_buf[idx].abs());
+        }
+        if max_p <= UNROUTED_PREC_THRESHOLD && max_abs <= 1.0e-9 {
+            let cols = sb.opts.len() - 1;
+            for j in 0..cols {
+                active[sb.col_start + j] = false;
+            }
+        }
+    }
+    active
+}
+
 /// Runs Joint Sparse Functional-ANOVA in orthonormal Helmert sum-to-zero gauge across all enabled
 /// scattered settings (`< 2 ms`, `f64` `uplo='U'` Cholesky).
 #[must_use]
@@ -210,10 +368,13 @@ pub(super) fn solve_joint_helmert_anova(
     let design = build_helmert_design(settings, meta);
     let m = design.total_cols;
     let w_cnt = settings.len();
-    let pivot_u = settings
+    let (pivot_sw, pivot_u) = settings
         .iter()
         .find(|s| s.is_star_center)
-        .map_or(meta.default_u_norm, |s| s.u_norm);
+        .map_or((meta.default_switch_opts, meta.default_u_norm), |s| {
+            (s.switch_opts, s.u_norm)
+        });
+    let axis_obs = collect_1d_axis_observations(settings, meta, &pivot_sw, &pivot_u);
     let has_sweeps = settings.iter().any(|s| s.is_sweep);
     let setting_scales: Vec<f64> = settings
         .iter()
@@ -237,12 +398,17 @@ pub(super) fn solve_joint_helmert_anova(
             vals_buf[idx] = s.theta.get(i).copied().unwrap_or(0.0);
             raw_prec[idx] = s.diag_prec.get(i).copied().unwrap_or(1.0e-4).max(1.0e-4);
         }
-        let med = median_positive(&raw_prec);
-        let lo_p = (0.25 * med).max(1.0e-4);
+        let active_cols = build_channel_active_cols(&design, &axis_obs, &vals_buf, &raw_prec);
+        let med = median_routed(&raw_prec);
+        let lo_p = (0.25 * med).max(1.0e-3);
         let hi_p = (2.5 * med).max(lo_p);
         let mut p_sum = 0.0_f64;
         for (idx, s) in settings.iter().enumerate() {
-            let pr = raw_prec[idx].clamp(lo_p, hi_p);
+            let pr = if raw_prec[idx] > UNROUTED_PREC_THRESHOLD {
+                raw_prec[idx].clamp(lo_p, hi_p)
+            } else {
+                1.0e-4
+            };
             wts_buf[idx] = s.stem_weight * setting_scales[idx] * pr;
             p_sum += s.stem_weight * raw_prec[idx];
         }
@@ -251,6 +417,7 @@ pub(super) fn solve_joint_helmert_anova(
             &design,
             &vals_buf,
             &wts_buf,
+            &active_cols,
             anchor_default_zero,
         ));
     }
@@ -261,17 +428,23 @@ pub(super) fn solve_joint_helmert_anova(
             vals_buf[idx] = s.z_head[z_idx];
             raw_prec[idx] = f64::from(s.z_prec[z_idx]).max(1.0e-4);
         }
-        let med = median_positive(&raw_prec);
-        let lo_p = (0.25 * med).max(1.0e-4);
+        let active_cols = build_channel_active_cols(&design, &axis_obs, &vals_buf, &raw_prec);
+        let med = median_routed(&raw_prec);
+        let lo_p = (0.25 * med).max(1.0e-3);
         let hi_p = (2.5 * med).max(lo_p);
         for (idx, s) in settings.iter().enumerate() {
-            let pr = raw_prec[idx].clamp(lo_p, hi_p);
+            let pr = if raw_prec[idx] > UNROUTED_PREC_THRESHOLD {
+                raw_prec[idx].clamp(lo_p, hi_p)
+            } else {
+                1.0e-4
+            };
             wts_buf[idx] = s.stem_weight * setting_scales[idx] * pr;
         }
         beta_z.push(solve_helmert_scalar_channel(
             &design,
             &vals_buf,
             &wts_buf,
+            &active_cols,
             anchor_default_zero,
         ));
     }
