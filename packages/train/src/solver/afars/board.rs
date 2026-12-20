@@ -10,6 +10,10 @@
 //! is clean or dry, enforces the orthogonal `G_di` vs `Strip 0` dry-correlation lock, and seeds
 //! `Strip 0` `w_ro_head[0..8]` via `R_s^2`-weighted SVD + tap-mode-orthogonal complement.
 
+mod constraints;
+
+pub use constraints::{SeriesBoardConstraints, probe_series_board_constraints};
+
 use dnam_kernels::{SONA_V5_CELLS_PER_STRIP, SONA_V5_STAGES_L};
 use dnam_vm::Tier;
 use dnam_vm::bin::DNBN_FLAG_STEREO_OUT;
@@ -22,10 +26,7 @@ use crate::solver::booster::{
 use crate::solver::eval::SonaV5EvalConfig;
 use crate::solver::model::{MAX_LOG2_FC_HZ, MIN_LOG2_FC_HZ, SonaV5ModelF64};
 use crate::solver::pooled::is_op_t_quad_active;
-use crate::solver::seeders::{
-    detect_gcc_phat_cepstrum_peaks, run_cpu_op_p_probe, scaled_gcc_max_lag,
-    seed_ssm_lfo_and_shimmer,
-};
+use crate::solver::seeders::{run_cpu_op_p_probe, seed_ssm_lfo_and_shimmer};
 use crate::solver::vector_fit::{
     ErbSpectrum2048, ErbVectorFitConfig, NUM_ERB_VF_BINS, build_erb_frequency_grid,
     estimate_erb_bla_spectrum, fit_acoustic_erb_vector_fit, project_coupled_modal_into_strip_l45,
@@ -40,9 +41,9 @@ use super::stem::{AfarsControlMeta, AfarsControlStem, compute_board_digest};
 /// Minimum octave separation enforced between adjacent intra-stage filter lanes `0 < 1 < 2 < 3`.
 pub const MIN_LANE_CUTOFF_GAP_OCT: f64 = 0.25;
 /// Dry-wet linear correlation threshold (`R_dry^2 > 0.50`) needed before unlocking parallel `G_di`.
-const PARALLEL_GDI_MIN_DRY_R2: f64 = 0.50;
+pub(super) const PARALLEL_GDI_MIN_DRY_R2: f64 = 0.50;
 /// Minimum across-stem dry-correlation variation confirming a parallel dry/wet blend bus.
-const PARALLEL_GDI_MIN_DELTA_R2: f64 = 0.15;
+pub(super) const PARALLEL_GDI_MIN_DELTA_R2: f64 = 0.15;
 /// Minimum base `S_c` drive woken on `Theta_board` when any stem is nonlinear (`Log2Drive` headroom).
 const BOARD_WAKE_MIN_S_DRIVE: f64 = 0.75;
 /// Probe length cap for fast per-stem physics extraction (`32,768` frames = `0.68 s` at `48 kHz`).
@@ -109,7 +110,7 @@ impl Default for CircuitUnionBoardConfig {
             oversample_factor: 2,
             warmup_frames: 256,
             is_stereo: true,
-            ro_head_ridge_rel: 1.0e-3,
+            ro_head_ridge_rel: 1.0e-6,
             target_pdc_samples: 0,
         }
     }
@@ -298,7 +299,7 @@ pub fn analyze_stem_physics_profile(
     analyze_stem_physics_profile_with_pdc(stem, sample_rate_hz, is_stereo, 0)
 }
 
-fn analyze_stem_physics_profile_with_pdc(
+pub(super) fn analyze_stem_physics_profile_with_pdc(
     stem: &AfarsControlStem<'_>,
     sample_rate_hz: f64,
     is_stereo: bool,
@@ -368,48 +369,8 @@ fn analyze_stem_physics_profile_with_pdc(
     };
     let rms_gain_db = 20.0 * ((rms_w + 1.0e-9) / (rms_d + 1.0e-9)).log10();
 
-    let max_lag = scaled_gcc_max_lag(n, sample_rate_hz);
-    let mut peak_delay_48k = 0.0_f64;
-    let mut delay_strength = 0.0_f64;
-    // Strip blockwise zero-lag dry scaling (`512`-sample blocks) before GCC-PHAT so pure or
-    // time-varying gain sweeps on periodic signals cannot false-trigger Op-T while real echoes,
-    // combs, and delays remain at full contrast.
-    let mut res_l = vec![0.0_f64; n];
-    let mut res_r = vec![0.0_f64; n];
-    let mut e_res = 0.0_f64;
-    for blk in (0..n).step_by(512) {
-        let end = (blk + 512).min(n);
-        let (mut dl_dot, mut dl_e, mut dr_dot, mut dr_e) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
-        for i in blk..end {
-            dl_dot += dl[i] * tl[i];
-            dl_e += dl[i] * dl[i];
-            dr_dot += dr[i] * tr[i];
-            dr_e += dr[i] * dr[i];
-        }
-        let al = if dl_e > 1.0e-12 { dl_dot / dl_e } else { 0.0 };
-        let ar = if dr_e > 1.0e-12 { dr_dot / dr_e } else { 0.0 };
-        for i in blk..end {
-            let rl = tl[i] - al * dl[i];
-            let rr = tr[i] - ar * dr[i];
-            res_l[i] = rl;
-            res_r[i] = rr;
-            e_res += rl * rl + rr * rr;
-        }
-    }
-    if ew > 1.0e-12 && (e_res / ew) > 0.015 {
-        let gcc = detect_gcc_phat_cepstrum_peaks(dl, dr, &res_l, &res_r, 0, max_lag);
-        let scale_48k = 48_000.0 / sample_rate_hz.max(8_000.0);
-        for &(lag_samples, peak_strength) in &gcc.peaks {
-            if lag_samples >= 4.0 && peak_strength > delay_strength {
-                delay_strength = peak_strength;
-                peak_delay_48k = lag_samples * scale_48k;
-            }
-        }
-        if gcc.phat_z > delay_strength && gcc.top_lag >= 4 {
-            delay_strength = gcc.phat_z;
-            peak_delay_48k = (gcc.top_lag as f64) * scale_48k;
-        }
-    }
+    let (peak_delay_48k, delay_strength) =
+        constraints::detect_long_lag_transport_peak(dl, dr, tl, tr, ew, sample_rate_hz);
 
     let ssm = seed_ssm_lfo_and_shimmer(dl, tl, sample_rate_hz);
     let lfo_rate_hz = ssm.lfo_freqs_hz.first().copied().unwrap_or(0.0);
@@ -604,22 +565,25 @@ pub fn build_simo_circuit_union_board(
         .map(|p| p.dry_corr_r2)
         .fold(1.0_f64, f64::min);
 
+    let series_constraints =
+        probe_series_board_constraints(stems, meta, sr, cfg.is_stereo, cfg.target_pdc_samples);
     // Wake S_c whenever incoherent harmonic/IMD energy exceeds -23 dB (`0.5%`, >10x above linear leakage).
     let has_active_nonlinear = max_nl > 0.005;
-    let has_active_dynamics =
-        min_crest < 0.85 || max_crest > 1.18 || (max_crest - min_crest) > 0.12;
-    let has_active_transport = max_delay_snr > 6.5;
-    let has_active_quantizer = max_zoh > 0.08;
+    let has_active_dynamics = series_constraints.has_active_dynamics;
+    let has_active_transport = max_delay_snr > 6.5 || series_constraints.has_active_transport;
+    let has_active_quantizer = max_zoh > 0.08 || series_constraints.has_active_quantizer;
     let has_active_pooled_p = enabled_profiles.iter().any(|p| p.has_pooled_p);
 
     // Orthogonal G_di vs Strip 0 dry-correlation lock:
     // On P >= 1 multi-setting captures, lock g_di_lr = [0.0, 0.0] unless cross-setting observables
     // confirm an unclipped parallel dry blend bus (`R_dry^2 > 0.50` varying by `> 0.15` across stems
     // alongside nonlinear/ZOH wet processing).
-    let needs_parallel_gdi = meta.num_controls >= 1
-        && max_dry_r2 > PARALLEL_GDI_MIN_DRY_R2
-        && (max_dry_r2 - min_dry_r2) > PARALLEL_GDI_MIN_DELTA_R2
-        && (has_active_nonlinear || has_active_quantizer || has_active_transport);
+    let needs_parallel_gdi = series_constraints.needs_parallel_gdi
+        || (meta.num_controls >= 1
+            && max_dry_r2 > PARALLEL_GDI_MIN_DRY_R2
+            && (max_dry_r2 - min_dry_r2) > PARALLEL_GDI_MIN_DELTA_R2
+            && (has_active_nonlinear || has_active_quantizer || has_active_transport));
+    let _ = (min_crest, max_crest);
 
     let mut board = if let Some(seed) = base_seed {
         seed.clone()
@@ -651,10 +615,18 @@ pub fn build_simo_circuit_union_board(
     board.controls = meta.descriptors.clone();
 
     // Wake S_c whenever off-center stems are nonlinear (preventing `0 * 2^delta == 0` dead-zone).
+    // On a converged Stage-B `base_seed`, wake only pure-linear bypass lanes (`drive <= 1e-6 &&
+    // lin_mix >= 0.999`) so `StarCenter` stays 0-ULP bit-identical for `ro_head_svd` and `L1`.
     if has_active_nonlinear {
         for c in 0..SONA_V5_CELLS_PER_STRIP {
             for l in 0..4 {
-                if board.strips[0].stages_s[c].drive[l] < BOARD_WAKE_MIN_S_DRIVE {
+                if base_seed.is_some() {
+                    if board.strips[0].stages_s[c].drive[l] <= 1.0e-6
+                        && board.strips[0].stages_s[c].lin_mix[l] >= 0.999
+                    {
+                        board.strips[0].stages_s[c].drive[l] = BOARD_WAKE_MIN_S_DRIVE;
+                    }
+                } else if board.strips[0].stages_s[c].drive[l] < BOARD_WAKE_MIN_S_DRIVE {
                     board.strips[0].stages_s[c].drive[l] = BOARD_WAKE_MIN_S_DRIVE;
                 }
             }
@@ -733,8 +705,12 @@ pub fn build_simo_circuit_union_board(
         board.g_di_lr = [0.0, 0.0];
     }
 
-    // Enforce strict intra-stage lane cutoff ordering across L_0..L_5 before locking board.
-    enforce_strict_lane_cutoff_ordering(&mut board, cfg.tier);
+    // Enforce strict intra-stage lane cutoff ordering on cold-built boards; preserve converged
+    // Stage-B `base_seed` cutoffs untouched so `ro_head_svd` extracts residuals against the exact
+    // 0-ULP StarCenter backbone.
+    if base_seed.is_none() {
+        enforce_strict_lane_cutoff_ordering(&mut board, cfg.tier);
+    }
     board.clamp_stability_bounds();
 
     // Seed Strip 0 w_ro_head[0..8] via R_s^2-weighted off-center SVD + tap-mode-orthogonal basis.

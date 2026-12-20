@@ -6,6 +6,8 @@
 //! effect classes and synthesizes a strictly tier-sorted, deduplicated unaliased
 //! `AfarsTargetId` registry (`<= 128` targets) plus per-control active slot maps.
 
+mod scalar_probe;
+
 use dnam_kernels::{SONA_V5_CELLS_PER_STRIP, SONA_V5_STAGES_L};
 use dnam_vm::Tier;
 use dnam_vm::bin::{
@@ -17,6 +19,10 @@ use crate::solver::model::SonaV5ModelF64;
 
 use super::board::{CircuitUnionBoardResult, StemPhysicsProfile};
 use super::stem::{AfarsControlMeta, AfarsControlStem};
+use scalar_probe::{
+    SWEEP_POST_EQ_MIN_SHAPE_DB, detect_pure_scalar_output_gain,
+    measure_sweep_spectral_shape_diff_db,
+};
 
 /// Bitmask of audio-detected physical effect classes induced by moving one control (`REQ-1.6`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -35,6 +41,8 @@ pub struct ControlEffectMask {
     pub quantizer: bool,
     /// Parallel unclipped dry blend bus (`G_di`) variation.
     pub parallel_dry: bool,
+    /// Pure post-circuit multiplicative output scalar gain / trim (`Slot31` only, `z_head == 0`).
+    pub pure_output_gain: bool,
 }
 
 impl ControlEffectMask {
@@ -49,6 +57,7 @@ impl ControlEffectMask {
             || self.carrier_lfo
             || self.quantizer
             || self.parallel_dry
+            || self.pure_output_gain
     }
 }
 
@@ -85,9 +94,16 @@ fn classify_single_control(
     board: &CircuitUnionBoardResult,
     stems: &[AfarsControlStem<'_>],
     meta: &AfarsControlMeta,
+    is_stereo: bool,
 ) -> ControlEffectMask {
     let mut eff = ControlEffectMask::default();
     let star_prof = &board.stem_profiles[board.star_idx];
+    let star_stem = &stems[board.star_idx];
+
+    if detect_pure_scalar_output_gain(ctrl_idx, star_stem, stems, meta, is_stereo) {
+        eff.pure_output_gain = true;
+        return eff;
+    }
 
     // Collect stems where `ctrl_idx` moved (preferring pure 1-control ray/switch moves, falling
     // back to all stems where `ctrl_idx` differs from default).
@@ -111,14 +127,22 @@ fn classify_single_control(
         &any_idxs
     };
     if chosen.is_empty() {
-        // Fallback for sweep-only controls: inspect board-level flags.
+        // Sweep-only control: infer post-EQ authority from broadband sweep windows rather than
+        // unlocking all post-clip filters blindly on flat-EQ drive sweeps.
+        let sr = board.board_model.sample_rate_hz;
+        let sweep_eq_active =
+            measure_sweep_spectral_shape_diff_db(ctrl_idx, star_stem, stems, meta, sr)
+                .is_none_or(|d| d >= SWEEP_POST_EQ_MIN_SHAPE_DB);
         eff.pre_nonlinear = board.has_active_nonlinear;
-        eff.post_nonlinear = true;
+        eff.post_nonlinear = sweep_eq_active;
         eff.dynamic = board.has_active_dynamics;
         eff.temporal = board.has_active_transport;
         eff.carrier_lfo = board.has_active_pooled_p;
         eff.quantizer = board.has_active_quantizer;
         eff.parallel_dry = board.needs_parallel_gdi;
+        if !eff.any() {
+            eff.post_nonlinear = true;
+        }
         return eff;
     }
 
@@ -218,6 +242,12 @@ fn collect_targets_for_effect_mask(
     tier: Tier,
     out: &mut Vec<AfarsTargetKind>,
 ) {
+    if eff.pure_output_gain {
+        push_kind(out, AfarsTargetKind::Slot31 { ch: 0 });
+        push_kind(out, AfarsTargetKind::Slot31 { ch: 1 });
+        return;
+    }
+
     // Strip 0 output gain and master Slot31 L/R trim are compact, tier-invariant (`0-ULP` across
     // `Lite..Ultra`), and compose multiplicatively on unseen multi-knob corners (`L6`).
     push_kind(out, AfarsTargetKind::StripLog2Gain { strip: 0 });
@@ -300,6 +330,24 @@ fn collect_targets_for_effect_mask(
 
     if eff.post_nonlinear {
         for l in 0..4 {
+            push_kind(
+                out,
+                AfarsTargetKind::StripL {
+                    strip: 0,
+                    stage: 2,
+                    lane: l as u8,
+                    param: StripLParam::Log2Fc,
+                },
+            );
+            push_kind(
+                out,
+                AfarsTargetKind::StripL {
+                    strip: 0,
+                    stage: 2,
+                    lane: l as u8,
+                    param: StripLParam::K,
+                },
+            );
             push_kind(
                 out,
                 AfarsTargetKind::StripL {
@@ -565,8 +613,8 @@ pub fn route_controls_from_audio_observables(
     let mut all_kinds: Vec<AfarsTargetKind> = Vec::new();
 
     for c in 0..p {
-        let mut eff = classify_single_control(c, board, stems, meta);
-        if board.board_model.g_di_lr.iter().any(|&g| g.abs() > 1.0e-4) {
+        let mut eff = classify_single_control(c, board, stems, meta, is_stereo);
+        if !eff.pure_output_gain && board.board_model.g_di_lr.iter().any(|&g| g.abs() > 1.0e-4) {
             eff.parallel_dry = true;
         }
         let mut ck = Vec::new();

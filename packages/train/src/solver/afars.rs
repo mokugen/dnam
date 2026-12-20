@@ -24,9 +24,10 @@ pub use assemble::{
     resolve_afars_from_vault_gras_zero_wav,
 };
 pub use board::{
-    CircuitUnionBoardConfig, CircuitUnionBoardResult, MIN_LANE_CUTOFF_GAP_OCT, StemPhysicsProfile,
-    analyze_stem_physics_profile, build_simo_circuit_union_board,
-    enforce_strict_lane_cutoff_ordering,
+    CircuitUnionBoardConfig, CircuitUnionBoardResult, MIN_LANE_CUTOFF_GAP_OCT,
+    SeriesBoardConstraints, StemPhysicsProfile, analyze_stem_physics_profile,
+    build_simo_circuit_union_board, enforce_strict_lane_cutoff_ordering,
+    probe_series_board_constraints,
 };
 pub use ctrl_latch::{
     AppliedAfarsModelF64, apply_afars_targets_to_model_f64, eval_v5_afars_3khz_trajectory_forward,
