@@ -31,7 +31,9 @@ use crate::control::afars_bibo::{
 use crate::error::TrainError;
 use crate::solver::model::SonaV5ModelF64;
 
-use super::gras_capsule::{AfarsGrasCapsuleWire, GRAS_FLAG_ENABLED, GRAS_FLAG_STAR_CENTER};
+use super::gras_capsule::{
+    AfarsGrasCapsuleWire, GRAS_FLAG_ENABLED, GRAS_FLAG_MODE_A_SWEEP, GRAS_FLAG_STAR_CENTER,
+};
 use super::homotopy::PerSettingSolveResult;
 use super::homotopy::sweep_rollout::SweepDynamicSummary;
 use super::stem::{AfarsControlMeta, compute_board_digest};
@@ -84,6 +86,7 @@ pub struct AfarsAssemblyResult {
 
 /// Internal origin-shifted per-setting view shared between direct and `"GRAS"` zero-WAV assembly.
 pub(crate) struct ShiftedSettingView<'a> {
+    pub(crate) is_sweep: bool,
     pub(crate) switch_opts: [u8; 16],
     pub(crate) u_norm: [f32; 16],
     pub(crate) effective_weight: f64,
@@ -103,6 +106,7 @@ impl ShiftedSettingView<'_> {
 
 struct OwnedSettingInput {
     is_star_center: bool,
+    is_sweep: bool,
     enabled: bool,
     stem_weight: f64,
     switch_opts: [u8; 16],
@@ -180,6 +184,7 @@ fn assemble_from_owned_settings(
                 zh[m] = s.z_head[m] - shift.absorbed_z_head[m];
             }
             ShiftedSettingView {
+                is_sweep: s.is_sweep,
                 switch_opts: s.switch_opts,
                 u_norm: s.u_norm,
                 effective_weight: s.stem_weight,
@@ -322,6 +327,7 @@ pub fn assemble_afars_from_solved_settings(
             }
             OwnedSettingInput {
                 is_star_center: s.is_star_center,
+                is_sweep: s.is_sweep,
                 enabled: s.enabled,
                 stem_weight: s.stem_weight,
                 switch_opts: s.switch_opts,
@@ -388,6 +394,7 @@ pub fn resolve_afars_from_vault_gras_zero_wav(
             stem_weight = ov_w;
         }
         let is_star_center = (cap.flags.get() & GRAS_FLAG_STAR_CENTER) != 0;
+        let is_sweep = (cap.flags.get() & GRAS_FLAG_MODE_A_SWEEP) != 0;
         let mut u_norm = [0.0_f32; 16];
         for c in 0..16 {
             u_norm[c] = cap.u_norm[c].get();
@@ -412,6 +419,7 @@ pub fn resolve_afars_from_vault_gras_zero_wav(
         }
         owned.push(OwnedSettingInput {
             is_star_center,
+            is_sweep,
             enabled,
             stem_weight,
             switch_opts: cap.switch_opts,

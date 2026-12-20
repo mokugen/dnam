@@ -73,7 +73,7 @@ pub fn seed_strip_w_ro_head_orthogonal_fallback(strip: &mut SonaV5StripF64) {
         .flatten()
         .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
     let head_seed = if max_base_ro > 1.0e-6 {
-        (1.5 * max_base_ro).clamp(5.0e-2, 0.25)
+        (1.5 * max_base_ro).clamp(0.15, 0.40)
     } else {
         0.25
     };
@@ -457,7 +457,7 @@ pub fn seed_strip0_w_ro_head_from_off_center_svd(
         .flatten()
         .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
     let head_seed = if max_base_ro > 1.0e-6 {
-        (1.5 * max_base_ro).clamp(5.0e-2, 0.25)
+        (1.5 * max_base_ro).clamp(0.15, 0.40)
     } else {
         0.25
     };

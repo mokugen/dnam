@@ -1,0 +1,739 @@
+//! Coupled 2-pass smooth 1D spline curve solver for continuous single-axis `MODE_A_SWEEP` stems
+//! (`ADR-0030`, `REQ-1.6`, `ref[train.pipeline.control-projection-fit]`).
+//!
+//! Solves a shared global linear tangent (Pass A) followed by a second-difference curvature-
+//! regularized multi-knot spline (Pass B) jointly across all active windows of the sweep stem,
+//! preventing narrowband high-frequency nullspace overfitting on single-tone or two-tone sweep
+//! segments while emitting canonical `AFARS` knots covering the full audited control span.
+
+mod axis;
+
+pub(super) use axis::{SweepAxis1D, detect_1d_sweep_axis};
+
+use dnam_kernels::SONA_V5_MAX_STRIPS;
+use dnam_vm::Tier;
+use dnam_vm::bin::{AFARS_MAX_TARGETS, AFARS_Z_HEAD_DIM, AfarsTargetId, AfarsTargetKind};
+
+use crate::error::TrainError;
+use crate::perceptual::loss::UattLossWeights;
+use crate::solver::eval::{
+    SonaV5EvalConfig, eval_v5_model_chunked_bptt_carrying_state,
+    eval_v5_model_forward_carrying_state,
+};
+use crate::solver::model::SonaV5ModelF64;
+
+use super::super::ctrl_latch::{apply_afars_targets_to_model_f64, pullback_afars_targets_f64};
+use super::super::stem::{AfarsControlStem, SweepWindowSlice};
+use super::lbfgs::run_lbfgs_coupled;
+use super::single_setting::{afars_target_trust_bounds, build_uatt_pullback_factors};
+use super::{AfarsHomotopyConfig, PerSettingSolveResult};
+use axis::{build_canonical_knots, prepare_sweep_windows};
+
+const MAX_Z_HEAD_ABS_F64: f64 = 15.5;
+const LINEAR_L2_LAMBDA: f64 = 1.0e-4;
+const SPLINE_CURV_LAMBDA: f64 = 5.0e-3;
+const SPLINE_ANCHOR_LAMBDA: f64 = 5.0e-4;
+
+/// Solves a single-axis continuous `MODE_A_SWEEP` stem via 2-pass coupled smooth spline fitting
+/// (Pass A: global linear tangent across all windows -> Pass B: curvature-regularized canonical
+/// `AFARS` knots spanning `[u_lo, u_hi]`), returning exact knot [`PerSettingSolveResult`]s.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
+    board_model: &SonaV5ModelF64,
+    stem: &AfarsControlStem<'_>,
+    windows: &[SweepWindowSlice],
+    axis: &SweepAxis1D,
+    target_ids: &[AfarsTargetId],
+    target_kinds: &[AfarsTargetKind],
+    uatt_weights: &UattLossWeights,
+    cfg: &AfarsHomotopyConfig,
+) -> Result<Vec<PerSettingSolveResult>, TrainError> {
+    let n_coords = target_ids
+        .len()
+        .min(target_kinds.len())
+        .min(AFARS_MAX_TARGETS);
+    let (knots, anchor_idx) = build_canonical_knots(axis.u_lo, axis.anchor_u, axis.u_hi);
+    let n_knots = knots.len();
+    let free_knot_idxs: Vec<usize> = (0..n_knots).filter(|&k| k != anchor_idx).collect();
+    if free_knot_idxs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut knot_to_free = vec![None; n_knots];
+    for (fi, &ki) in free_knot_idxs.iter().enumerate() {
+        knot_to_free[ki] = Some(fi);
+    }
+
+    let mut base_eval_cfg = SonaV5EvalConfig {
+        tier: cfg.tier,
+        sample_rate_hz: cfg.sample_rate_hz,
+        oversample_factor: cfg.oversample_factor.max(1),
+        ..SonaV5EvalConfig::default()
+    };
+    if base_eval_cfg.tier == Tier::Lite && cfg.oversample_factor == 0 {
+        base_eval_cfg.oversample_factor = 2;
+    }
+
+    let mut prep_windows = prepare_sweep_windows(
+        board_model,
+        stem,
+        windows,
+        axis,
+        &knots,
+        &base_eval_cfg,
+        uatt_weights,
+        cfg,
+    )?;
+    if prep_windows.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let bounds: Vec<(f64, f64)> = target_kinds[..n_coords]
+        .iter()
+        .map(|&k| afars_target_trust_bounds(k))
+        .collect();
+    let per_knot_dim = n_coords + AFARS_Z_HEAD_DIM;
+
+    // Pass A: global linear tangent `theta(u) = c1 * (u - anchor_u)` jointly across all windows.
+    let mut lin_x = vec![0.0_f64; per_knot_dim];
+    let mut lin_lo = Vec::with_capacity(per_knot_dim);
+    let mut lin_hi = Vec::with_capacity(per_knot_dim);
+    let mut lin_sp = Vec::with_capacity(per_knot_dim);
+    for &(lo, hi) in &bounds {
+        lin_lo.push(lo);
+        lin_hi.push(hi);
+        lin_sp.push(0.25 * (hi - lo).abs().clamp(0.25, 2.0));
+    }
+    for _ in 0..AFARS_Z_HEAD_DIM {
+        lin_lo.push(-MAX_Z_HEAD_ABS_F64);
+        lin_hi.push(MAX_Z_HEAD_ABS_F64);
+        lin_sp.push(0.5);
+    }
+
+    let max_iters_a = cfg.max_iters_per_setting.clamp(6, 12);
+    let _ = run_lbfgs_coupled(
+        &mut lin_x,
+        &lin_lo,
+        &lin_hi,
+        &lin_sp,
+        max_iters_a,
+        |x_cur, grad_out| {
+            grad_out.fill(0.0);
+            let mut total_loss = 0.0_f64;
+            let mut theta_w = vec![0.0_f64; n_coords];
+            let mut z_w = [0.0_f64; AFARS_Z_HEAD_DIM];
+            for pw in &mut prep_windows {
+                for i in 0..n_coords {
+                    theta_w[i] = (x_cur[i] * pw.du).clamp(bounds[i].0, bounds[i].1);
+                }
+                for m in 0..AFARS_Z_HEAD_DIM {
+                    z_w[m] = (x_cur[n_coords + m] * pw.du)
+                        .clamp(-MAX_Z_HEAD_ABS_F64, MAX_Z_HEAD_ABS_F64);
+                }
+                let applied = apply_afars_targets_to_model_f64(
+                    board_model,
+                    &base_eval_cfg,
+                    &target_kinds[..n_coords],
+                    &theta_w,
+                    &z_w,
+                );
+                let (fwd, _) = eval_v5_model_forward_carrying_state(
+                    &applied.model,
+                    pw.dry_l,
+                    pw.dry_r,
+                    &applied.eval_cfg,
+                    pw.carry_in.as_ref(),
+                )?;
+                let n = pw.dry_l.len();
+                let mut adj_l = vec![0.0_f64; n];
+                let mut adj_r = vec![0.0_f64; n];
+                let bd = pw.uatt_eval.eval_and_adjoint(
+                    &fwd.out_l,
+                    &fwd.out_r,
+                    uatt_weights,
+                    Some(&mut adj_l),
+                    Some(&mut adj_r),
+                )?;
+                total_loss += pw.norm_weight * bd.total;
+                let (bptt, _) = eval_v5_model_chunked_bptt_carrying_state(
+                    &applied.model,
+                    pw.dry_l,
+                    pw.dry_r,
+                    &adj_l,
+                    &adj_r,
+                    &applied.eval_cfg,
+                    pw.carry_in.as_ref(),
+                )?;
+                let (g_th, g_z) = pullback_afars_targets_f64(
+                    board_model,
+                    &applied,
+                    &bptt.grads,
+                    &target_kinds[..n_coords],
+                    &theta_w,
+                );
+                let scale = pw.norm_weight * pw.du;
+                for i in 0..n_coords {
+                    grad_out[i] += scale * g_th[i];
+                }
+                for m in 0..AFARS_Z_HEAD_DIM {
+                    grad_out[n_coords + m] += scale * g_z[m];
+                }
+            }
+            for i in 0..per_knot_dim {
+                total_loss += 0.5 * LINEAR_L2_LAMBDA * x_cur[i] * x_cur[i];
+                grad_out[i] += LINEAR_L2_LAMBDA * x_cur[i];
+            }
+            Ok(total_loss)
+        },
+    )?;
+
+    // Pass B: coupled multi-knot smooth spline warm-started from Pass A's global linear tangent.
+    let n_free = free_knot_idxs.len();
+    let total_dim = n_free * per_knot_dim;
+    let mut sp_x = vec![0.0_f64; total_dim];
+    let mut sp_anchor = vec![0.0_f64; total_dim];
+    let mut sp_lo = Vec::with_capacity(total_dim);
+    let mut sp_hi = Vec::with_capacity(total_dim);
+    let mut sp_spans = Vec::with_capacity(total_dim);
+    for (fi, &ki) in free_knot_idxs.iter().enumerate() {
+        let du_k = knots[ki] - axis.anchor_u;
+        let base = fi * per_knot_dim;
+        for i in 0..n_coords {
+            let v = (lin_x[i] * du_k).clamp(bounds[i].0, bounds[i].1);
+            sp_x[base + i] = v;
+            sp_anchor[base + i] = v;
+            sp_lo.push(bounds[i].0);
+            sp_hi.push(bounds[i].1);
+            sp_spans.push(lin_sp[i]);
+        }
+        for m in 0..AFARS_Z_HEAD_DIM {
+            let v = (lin_x[n_coords + m] * du_k).clamp(-MAX_Z_HEAD_ABS_F64, MAX_Z_HEAD_ABS_F64);
+            sp_x[base + n_coords + m] = v;
+            sp_anchor[base + n_coords + m] = v;
+            sp_lo.push(-MAX_Z_HEAD_ABS_F64);
+            sp_hi.push(MAX_Z_HEAD_ABS_F64);
+            sp_spans.push(0.5);
+        }
+    }
+
+    let max_iters_b = cfg.max_iters_per_setting.clamp(8, 16);
+    let _ = run_lbfgs_coupled(
+        &mut sp_x,
+        &sp_lo,
+        &sp_hi,
+        &sp_spans,
+        max_iters_b,
+        |x_cur, grad_out| {
+            grad_out.fill(0.0);
+            let mut total_loss = 0.0_f64;
+            let mut theta_w = vec![0.0_f64; n_coords];
+            let mut z_w = [0.0_f64; AFARS_Z_HEAD_DIM];
+            let knot_val = |k_idx: usize, off: usize| -> f64 {
+                knot_to_free[k_idx].map_or(0.0, |fi| x_cur[fi * per_knot_dim + off])
+            };
+            for pw in &mut prep_windows {
+                let w0 = 1.0 - pw.seg_alpha;
+                let w1 = pw.seg_alpha;
+                for i in 0..n_coords {
+                    theta_w[i] = (w0 * knot_val(pw.seg_lo, i) + w1 * knot_val(pw.seg_hi, i))
+                        .clamp(bounds[i].0, bounds[i].1);
+                }
+                for m in 0..AFARS_Z_HEAD_DIM {
+                    let off = n_coords + m;
+                    z_w[m] = (w0 * knot_val(pw.seg_lo, off) + w1 * knot_val(pw.seg_hi, off))
+                        .clamp(-MAX_Z_HEAD_ABS_F64, MAX_Z_HEAD_ABS_F64);
+                }
+                let applied = apply_afars_targets_to_model_f64(
+                    board_model,
+                    &base_eval_cfg,
+                    &target_kinds[..n_coords],
+                    &theta_w,
+                    &z_w,
+                );
+                let (fwd, _) = eval_v5_model_forward_carrying_state(
+                    &applied.model,
+                    pw.dry_l,
+                    pw.dry_r,
+                    &applied.eval_cfg,
+                    pw.carry_in.as_ref(),
+                )?;
+                let n = pw.dry_l.len();
+                let mut adj_l = vec![0.0_f64; n];
+                let mut adj_r = vec![0.0_f64; n];
+                let bd = pw.uatt_eval.eval_and_adjoint(
+                    &fwd.out_l,
+                    &fwd.out_r,
+                    uatt_weights,
+                    Some(&mut adj_l),
+                    Some(&mut adj_r),
+                )?;
+                total_loss += pw.norm_weight * bd.total;
+                let (bptt, _) = eval_v5_model_chunked_bptt_carrying_state(
+                    &applied.model,
+                    pw.dry_l,
+                    pw.dry_r,
+                    &adj_l,
+                    &adj_r,
+                    &applied.eval_cfg,
+                    pw.carry_in.as_ref(),
+                )?;
+                let (g_th, g_z) = pullback_afars_targets_f64(
+                    board_model,
+                    &applied,
+                    &bptt.grads,
+                    &target_kinds[..n_coords],
+                    &theta_w,
+                );
+                if let Some(fi0) = knot_to_free[pw.seg_lo] {
+                    let base = fi0 * per_knot_dim;
+                    let s0 = pw.norm_weight * w0;
+                    for i in 0..n_coords {
+                        grad_out[base + i] += s0 * g_th[i];
+                    }
+                    for m in 0..AFARS_Z_HEAD_DIM {
+                        grad_out[base + n_coords + m] += s0 * g_z[m];
+                    }
+                }
+                if let Some(fi1) = knot_to_free[pw.seg_hi] {
+                    let base = fi1 * per_knot_dim;
+                    let s1 = pw.norm_weight * w1;
+                    for i in 0..n_coords {
+                        grad_out[base + i] += s1 * g_th[i];
+                    }
+                    for m in 0..AFARS_Z_HEAD_DIM {
+                        grad_out[base + n_coords + m] += s1 * g_z[m];
+                    }
+                }
+            }
+
+            // Second-difference curvature smoothness regularizer keeps unexcited high-frequency
+            // dimensions aligned to the broadband linear tangent across narrowband sweep segments.
+            for j in 1..n_knots.saturating_sub(1) {
+                let h0 = (knots[j] - knots[j - 1]).max(1.0e-3);
+                let h1 = (knots[j + 1] - knots[j]).max(1.0e-3);
+                let inv_h0 = 1.0 / h0;
+                let inv_h1 = 1.0 / h1;
+                for off in 0..per_knot_dim {
+                    let ym = knot_val(j - 1, off);
+                    let y0 = knot_val(j, off);
+                    let yp = knot_val(j + 1, off);
+                    let diff = (yp - y0) * inv_h1 - (y0 - ym) * inv_h0;
+                    total_loss += 0.5 * SPLINE_CURV_LAMBDA * diff * diff;
+                    let c = SPLINE_CURV_LAMBDA * diff;
+                    if let Some(fi) = knot_to_free[j + 1] {
+                        grad_out[fi * per_knot_dim + off] += c * inv_h1;
+                    }
+                    if let Some(fi) = knot_to_free[j] {
+                        grad_out[fi * per_knot_dim + off] += c * (-inv_h1 - inv_h0);
+                    }
+                    if let Some(fi) = knot_to_free[j - 1] {
+                        grad_out[fi * per_knot_dim + off] += c * inv_h0;
+                    }
+                }
+            }
+            for i in 0..total_dim {
+                let d = x_cur[i] - sp_anchor[i];
+                total_loss += 0.5 * SPLINE_ANCHOR_LAMBDA * d * d;
+                grad_out[i] += SPLINE_ANCHOR_LAMBDA * d;
+            }
+            Ok(total_loss)
+        },
+    )?;
+
+    // Emit canonical `AFARS` knot `PerSettingSolveResult`s with exact pullback factors evaluated
+    // at each knot's nearest active sweep window.
+    let mut results = Vec::with_capacity(n_free);
+    for (fi, &ki) in free_knot_idxs.iter().enumerate() {
+        let base = fi * per_knot_dim;
+        let theta_k: Vec<f64> = sp_x[base..base + n_coords].to_vec();
+        let mut z_k = [0.0_f64; AFARS_Z_HEAD_DIM];
+        z_k.copy_from_slice(&sp_x[base + n_coords..base + per_knot_dim]);
+
+        let u_k = knots[ki];
+        let nearest_idx = prep_windows
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| (a.u_val - u_k).abs().total_cmp(&(b.u_val - u_k).abs()))
+            .map_or(0, |(idx, _)| idx);
+        let pw = &mut prep_windows[nearest_idx];
+        let applied = apply_afars_targets_to_model_f64(
+            board_model,
+            &base_eval_cfg,
+            &target_kinds[..n_coords],
+            &theta_k,
+            &z_k,
+        );
+        let (fwd, _) = eval_v5_model_forward_carrying_state(
+            &applied.model,
+            pw.dry_l,
+            pw.dry_r,
+            &applied.eval_cfg,
+            pw.carry_in.as_ref(),
+        )?;
+        let bd = pw
+            .uatt_eval
+            .eval_and_adjoint(&fwd.out_l, &fwd.out_r, uatt_weights, None, None)?;
+        let (hess_diag, pullback_b_rows) = build_uatt_pullback_factors(
+            board_model,
+            &applied,
+            pw.dry_l,
+            pw.dry_r,
+            &fwd.out_l,
+            &fwd.out_r,
+            &mut pw.uatt_eval,
+            uatt_weights,
+            &target_kinds[..n_coords],
+            &theta_k,
+            pw.carry_in.as_ref(),
+            &[],
+        );
+
+        let mut u_norm = axis.base_u_norm;
+        u_norm[axis.ctrl_idx] = u_k as f32;
+        let mut z_head_hat_per_strip = [[0.0_f32; AFARS_Z_HEAD_DIM]; SONA_V5_MAX_STRIPS];
+        let mut z_head_prec = [[0.0_f32; AFARS_Z_HEAD_DIM]; SONA_V5_MAX_STRIPS];
+        for m in 0..AFARS_Z_HEAD_DIM {
+            z_head_hat_per_strip[0][m] = z_k[m] as f32;
+            z_head_prec[0][m] = 1.0;
+        }
+        results.push(PerSettingSolveResult {
+            stem_index: stem.stem_index,
+            is_star_center: false,
+            is_sweep: true,
+            is_switch_flip: false,
+            enabled: stem.enabled,
+            stem_weight: stem.stem_weight,
+            switch_opts: axis.switch_opts,
+            u_norm,
+            uatt_loss: bd.total,
+            target_ids: target_ids[..n_coords].to_vec(),
+            theta_hat_delta: theta_k,
+            z_head_hat_per_strip,
+            z_head_prec,
+            hess_diag,
+            pullback_b_rows,
+        });
+    }
+
+    Ok(results)
+}
+
+#[cfg(test)]
+mod tests {
+    use core::f64::consts::TAU;
+
+    use dnam_vm::bin::{ControlClampDescriptorWire, DNBN_FLAG_STEREO_OUT};
+    use dnam_vm::control::ControlClampDescriptor;
+
+    use super::super::super::stem::AfarsControlMeta;
+    use super::*;
+    use crate::solver::afars::assemble::{
+        AfarsAssemblyConfig, assemble_afars_from_solved_settings,
+    };
+    use crate::solver::afars::board::{CircuitUnionBoardConfig, build_simo_circuit_union_board};
+    use crate::solver::afars::ctrl_latch::eval_v5_afars_stationary_forward;
+    use crate::solver::afars::homotopy::solve_stems_two_wave_homotopy;
+    use crate::solver::afars::router::route_controls_from_audio_observables;
+    use crate::solver::booster::set_strip_unity_passthrough;
+
+    fn make_broadband_multisine(n: usize, sr: f64, seed: u64) -> Vec<f64> {
+        let mut out = vec![0.0_f64; n];
+        let mut state = seed;
+        let freqs = [
+            63.0, 110.0, 196.0, 330.0, 587.0, 1_046.0, 1_864.0, 3_322.0, 5_919.0, 10_548.0,
+            15_800.0,
+        ];
+        for &f in &freqs {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let phi = ((state >> 33) as f64 / (u32::MAX as f64)) * TAU;
+            for (i, dst) in out.iter_mut().enumerate() {
+                *dst += (0.045) * (TAU * f * (i as f64) / sr + phi).sin();
+            }
+        }
+        out
+    }
+
+    fn synth_parametric_drive(
+        dry: &[f64],
+        u0_fn: impl Fn(usize) -> f64,
+        u1_fn: impl Fn(usize) -> f64,
+        sw: u8,
+    ) -> Vec<f64> {
+        let pdc = crate::CORE_PDC_BYPASS_1X;
+        let mut out = vec![0.0_f64; dry.len()];
+        let pole = if sw == 1 { 0.45 } else { 0.0 };
+        let mut lp = 0.0_f64;
+        for (i, &x) in dry.iter().enumerate() {
+            let gain = 0.65 + 0.25 * u0_fn(i);
+            let trim = 0.85 + 0.15 * u1_fn(i);
+            let d = gain * x;
+            let nl = trim * (d - 0.04 * d * d * d);
+            lp = (1.0 - pole) * nl + pole * lp;
+            if i + pdc < out.len() {
+                out[i + pdc] = lp;
+            }
+        }
+        out
+    }
+
+    fn phase_lock_db(pred: &[f64], tgt: &[f64], warmup: usize) -> f64 {
+        let mut err = 0.0_f64;
+        let mut ref_e = 1.0e-12_f64;
+        for (&p, &t) in pred[warmup..].iter().zip(&tgt[warmup..]) {
+            let d = p - t;
+            err += d * d;
+            ref_e += t * t;
+        }
+        10.0 * (err / ref_e).max(1.0e-12).log10()
+    }
+
+    fn make_desc_wire(is_sw: bool) -> ControlClampDescriptorWire {
+        let d = if is_sw {
+            ControlClampDescriptor {
+                ctrl_kind: 1,
+                active_options_mask: 0b11,
+                default_val: 0.0,
+                safe_min_base: 0.0,
+                safe_max_base: 1.0,
+                scale_norm: 1.0,
+                offset_norm: 0.0,
+                ..ControlClampDescriptor::default()
+            }
+        } else {
+            ControlClampDescriptor {
+                ctrl_kind: 0,
+                lobatto_degree: 2,
+                safe_min_base: -1.0,
+                safe_max_base: 1.0,
+                scale_norm: 1.0,
+                offset_norm: 0.0,
+                ..ControlClampDescriptor::default()
+            }
+        };
+        d.to_wire()
+    }
+
+    #[test]
+    fn test_coupled_1d_sweep_prevents_narrowband_hf_overfit_and_fits_holdout() {
+        let sr = 48_000.0;
+        let n = 16_000;
+        // 4-regime dry excitation: broadband [0..10_000), chirp [10_000..13_000), narrowband 196/293 Hz [13_000..16_000).
+        let bb = make_broadband_multisine(n, sr, 0xCAFE_BABE_0001);
+        let mut dry = vec![0.0_f64; n];
+        for i in 0..n {
+            let t = (i as f64) / sr;
+            dry[i] = if i < 10_000 {
+                bb[i]
+            } else if i < 13_000 {
+                0.28 * (TAU * (220.0 + 1_200.0 * ((i - 10_000) as f64 / 3_000.0)) * t).sin()
+            } else {
+                0.25 * (TAU * 196.0 * t).sin() + 0.20 * (TAU * 293.0 * t).sin()
+            };
+        }
+
+        let y_star = synth_parametric_drive(&dry, |_| 0.0, |_| 0.0, 0);
+        let y_sw1 = synth_parametric_drive(&dry[..4_096], |_| 0.0, |_| 0.0, 1);
+        let y_swp0 = synth_parametric_drive(
+            &dry,
+            |i| -1.0 + 2.0 * (i as f64) / ((n - 1) as f64),
+            |_| 0.0,
+            0,
+        );
+        let y_swp1 = synth_parametric_drive(
+            &dry,
+            |_| 0.0,
+            |i| -1.0 + 2.0 * (i as f64) / ((n - 1) as f64),
+            0,
+        );
+
+        let mk_wins = |ctrl_idx: usize| -> Vec<SweepWindowSlice> {
+            let starts = [0_usize, 2_400, 5_000, 7_600, 11_000, 14_400];
+            starts
+                .into_iter()
+                .map(|s| {
+                    let e = (s + 1_536).min(n);
+                    let mid = (s + e) / 2;
+                    let u_val = (-1.0 + 2.0 * (mid as f64) / ((n - 1) as f64)) as f32;
+                    let mut u = [0.0_f32; 16];
+                    u[ctrl_idx] = u_val;
+                    SweepWindowSlice {
+                        start_frame: s,
+                        end_frame: e,
+                        switch_opts: [0; 16],
+                        u_norm: u,
+                        weight: 1.0,
+                    }
+                })
+                .collect()
+        };
+        let wins0 = mk_wins(0);
+        let wins1 = mk_wins(1);
+
+        let descs = vec![
+            make_desc_wire(false),
+            make_desc_wire(false),
+            make_desc_wire(true),
+        ];
+        let meta = AfarsControlMeta::from_descriptors(&descs);
+
+        // Converged StarCenter seed (exact linear direct dry `0.5525` + staggered Strip 0).
+        let mut seed = SonaV5ModelF64::new(sr);
+        seed.oversample_factor = 1;
+        seed.header_flags &= !DNBN_FLAG_STEREO_OUT;
+        set_strip_unity_passthrough(&mut seed.strips[0]);
+        seed.strips[0].w_ro_lr = [[0.0; 28]; 2];
+        seed.g_di_lr = [0.5525, 0.5525];
+        seed.controls = descs;
+
+        let stems = [
+            AfarsControlStem {
+                stem_index: 0,
+                is_star_center: true,
+                is_sweep: false,
+                enabled: true,
+                stem_weight: 1.0,
+                switch_opts: [0; 16],
+                u_norm: [0.0; 16],
+                dry_l: &dry[..4_096],
+                dry_r: &dry[..4_096],
+                target_l: &y_star[..4_096],
+                target_r: &y_star[..4_096],
+                sweep_windows: &[],
+                freeze_hold_window: None,
+            },
+            AfarsControlStem {
+                stem_index: 1,
+                is_star_center: false,
+                is_sweep: false,
+                enabled: true,
+                stem_weight: 1.0,
+                switch_opts: {
+                    let mut sw = [0_u8; 16];
+                    sw[2] = 1;
+                    sw
+                },
+                u_norm: [0.0; 16],
+                dry_l: &dry[..4_096],
+                dry_r: &dry[..4_096],
+                target_l: &y_sw1,
+                target_r: &y_sw1,
+                sweep_windows: &[],
+                freeze_hold_window: None,
+            },
+            AfarsControlStem {
+                stem_index: 2,
+                is_star_center: false,
+                is_sweep: true,
+                enabled: true,
+                stem_weight: 1.0,
+                switch_opts: [0; 16],
+                u_norm: [0.0; 16],
+                dry_l: &dry,
+                dry_r: &dry,
+                target_l: &y_swp0,
+                target_r: &y_swp0,
+                sweep_windows: &wins0,
+                freeze_hold_window: None,
+            },
+            AfarsControlStem {
+                stem_index: 3,
+                is_star_center: false,
+                is_sweep: true,
+                enabled: true,
+                stem_weight: 1.0,
+                switch_opts: [0; 16],
+                u_norm: [0.0; 16],
+                dry_l: &dry,
+                dry_r: &dry,
+                target_l: &y_swp1,
+                target_r: &y_swp1,
+                sweep_windows: &wins1,
+                freeze_hold_window: None,
+            },
+        ];
+
+        let board = build_simo_circuit_union_board(
+            Some(&seed),
+            &stems,
+            &meta,
+            CircuitUnionBoardConfig {
+                tier: Tier::Lite,
+                sample_rate_hz: sr,
+                oversample_factor: 1,
+                is_stereo: false,
+                target_pdc_samples: crate::CORE_PDC_BYPASS_1X,
+                ..CircuitUnionBoardConfig::default()
+            },
+        )
+        .unwrap();
+        let routing =
+            route_controls_from_audio_observables(&board, &stems, &meta, Tier::Lite, false);
+        let h_cfg = AfarsHomotopyConfig {
+            tier: Tier::Lite,
+            sample_rate_hz: sr,
+            oversample_factor: 1,
+            is_stereo: false,
+            max_iters_per_setting: 32,
+            ..AfarsHomotopyConfig::default()
+        };
+        let mut h_res =
+            solve_stems_two_wave_homotopy(&board.board_model, &stems, &meta, &routing, &h_cfg)
+                .unwrap();
+        for s in &mut h_res.settings {
+            if s.is_star_center {
+                s.theta_hat_delta.fill(0.0);
+                s.z_head_hat_per_strip = [[0.0; AFARS_Z_HEAD_DIM]; SONA_V5_MAX_STRIPS];
+            }
+        }
+        let asm = assemble_afars_from_solved_settings(
+            &board.board_model,
+            &h_res.settings,
+            &meta,
+            &h_res.sweep_summaries,
+            &AfarsAssemblyConfig {
+                tier: Tier::Lite,
+                verify_board_digest: true,
+                enable_cliques: true,
+                enable_origin_shift: false,
+            },
+        )
+        .unwrap();
+
+        // Evaluate unseen broadband holdout across L4 interior/corners, switch, and L6 corners.
+        let hold_dry = make_broadband_multisine(4_096, sr, 0xDEAD_BEEF_9999);
+        let eval_cfg = SonaV5EvalConfig {
+            tier: Tier::Lite,
+            sample_rate_hz: sr,
+            oversample_factor: 1,
+            ..SonaV5EvalConfig::default()
+        };
+        let cases: &[(&str, f32, f32, u8, f64)] = &[
+            ("l4_drive_hi", 0.57, 0.0, 0, -28.0),
+            ("l4_drive_corner", 1.0, 0.0, 0, -28.0),
+            ("l4_trim_hi", 0.0, 0.57, 0, -32.0),
+            ("l4_trim_corner", 0.0, 1.0, 0, -32.0),
+            ("l3_switch_1", 0.0, 0.0, 1, -23.0),
+            ("l6_same", 1.0, 1.0, 0, -24.0),
+            ("l6_opposed", 1.0, -1.0, 0, -24.0),
+        ];
+        let mut summary = String::new();
+        let mut any_fail = false;
+        for &(name, u0, u1, sw, gate_db) in cases {
+            let tgt = synth_parametric_drive(&hold_dry, |_| f64::from(u0), |_| f64::from(u1), sw);
+            let mut u = [0.0_f32; 16];
+            u[0] = u0;
+            u[1] = u1;
+            let mut sw_opts = [0_u8; 16];
+            sw_opts[2] = sw;
+            let fwd = eval_v5_afars_stationary_forward(
+                &asm.model, &sw_opts, &u, &hold_dry, &hold_dry, &eval_cfg,
+            )
+            .unwrap();
+            let pl = phase_lock_db(&fwd.out_l, &tgt, 256);
+            summary.push_str(&format!("{name}={pl:.2}dB (gate {gate_db:.1}dB); "));
+            if pl > gate_db {
+                any_fail = true;
+            }
+        }
+        assert!(!any_fail, "coupled 1D sweep holdout failed: {summary}");
+    }
+}

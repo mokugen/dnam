@@ -7,7 +7,9 @@
 //! `(\hat{\theta}^{(s)}, \hat{z}_{head}^{(s)}, d_s, B_s)` and `7,104 B` `"GRAS"` capsules with
 //! `0-ULP` `1`-worker == `N`-worker determinism.
 
+mod lbfgs;
 mod single_setting;
+mod sweep_curve;
 pub mod sweep_rollout;
 
 pub use single_setting::{afars_target_trust_bounds, solve_single_setting_with_carry};
@@ -165,6 +167,72 @@ pub struct TwoWaveHomotopyResult {
     pub sweep_summaries: Vec<SweepDynamicSummary>,
 }
 
+/// Collects sorted unique active target slot indices routed to the controls moved on a setting,
+/// falling back to all `0..n_coords` when `moved` is empty or has no routed slots.
+fn routed_slots_for_moved(
+    routing: &AfarsRoutingPlan,
+    moved: &[usize],
+    n_coords: usize,
+) -> Vec<usize> {
+    if moved.is_empty() {
+        return (0..n_coords).collect();
+    }
+    let mut slots = Vec::new();
+    for &c in moved {
+        if let Some(cs) = routing.per_ctrl_slots.get(c) {
+            slots.extend(cs.iter().copied().filter(|&s| s < n_coords));
+        }
+    }
+    slots.sort_unstable();
+    slots.dedup();
+    if slots.is_empty() {
+        (0..n_coords).collect()
+    } else {
+        slots
+    }
+}
+
+/// Scatters a setting result solved on a routed subset `slots` back onto the full `0..n_coords`
+/// target registry (leaving unrouted targets strictly `0.0`).
+fn expand_subset_result(
+    mut sub: PerSettingSolveResult,
+    slots: &[usize],
+    full_ids: &[AfarsTargetId],
+) -> PerSettingSolveResult {
+    let n_coords = full_ids.len();
+    if slots.len() == n_coords {
+        return sub;
+    }
+    let mut theta = vec![0.0_f64; n_coords];
+    let mut hess_diag = vec![1.0e-4_f64; n_coords];
+    for (sub_i, &full_i) in slots.iter().enumerate() {
+        if sub_i < sub.theta_hat_delta.len() && full_i < n_coords {
+            theta[full_i] = sub.theta_hat_delta[sub_i];
+        }
+        if sub_i < sub.hess_diag.len() && full_i < n_coords {
+            hess_diag[full_i] = sub.hess_diag[sub_i];
+        }
+    }
+    let pullback_b_rows: Vec<Vec<f32>> = sub
+        .pullback_b_rows
+        .into_iter()
+        .map(|row| {
+            let mut full_row = vec![0.0_f32; n_coords];
+            for (sub_i, &full_i) in slots.iter().enumerate() {
+                if sub_i < row.len() && full_i < n_coords {
+                    full_row[full_i] = row[sub_i];
+                }
+            }
+            full_row
+        })
+        .collect();
+    sub.target_ids = full_ids.to_vec();
+    sub.theta_hat_delta = theta;
+    sub.hess_diag = hess_diag;
+    sub.pullback_b_rows = pullback_b_rows;
+    sub
+}
+
 /// Solves all observed control settings via the 2-wave parallel star-ray homotopy schedule
 /// (`StarCenter` anchor -> inner ray knots & 1-switch flips -> outer endpoints & coupled 2D/3D
 /// corners + warm-state `MODE_A_SWEEP` rollout) with `0-ULP` `1`-worker == `N`-worker
@@ -267,21 +335,31 @@ pub fn solve_stems_two_wave_homotopy(
         }
     }
 
-    // Inner homotopy batch (parallel deterministic): warm-started from StarCenter.
+    // Inner homotopy batch (parallel deterministic): warm-started from StarCenter, masked strictly
+    // to the union of routed target slots for the moved control(s) (`REQ-1.6`).
     let inner_out = deterministic_map_ordered(inner_batch_idxs.len(), cfg.pool_cfg, |pos| {
         let (idx, is_sw) = inner_batch_idxs[pos];
+        let s = &stems[idx];
+        let moved = meta.moved_controls_from_default(&s.switch_opts, &s.u_norm);
+        let slots = routed_slots_for_moved(routing, &moved, n_coords);
+        let sub_ids: Vec<AfarsTargetId> = slots.iter().map(|&i| routing.target_ids[i]).collect();
+        let sub_kinds: Vec<_> = slots.iter().map(|&i| routing.target_kinds[i]).collect();
+        let sub_pred: Vec<f64> = slots.iter().map(|&i| star_theta[i]).collect();
         let (res, _) = solve_single_setting_with_carry(
             board_model,
-            &stems[idx],
-            &routing.target_ids,
-            &routing.target_kinds,
-            &star_theta,
+            s,
+            &sub_ids,
+            &sub_kinds,
+            &sub_pred,
             &star_z,
             None,
             is_sw,
             cfg,
         )?;
-        Ok((idx, res))
+        Ok((
+            idx,
+            expand_subset_result(res, &slots, &routing.target_ids[..n_coords]),
+        ))
     })?;
     for (idx, res) in inner_out {
         solved_by_idx[idx] = Some(res);
@@ -355,18 +433,27 @@ pub fn solve_stems_two_wave_homotopy(
     // Outer homotopy batch (parallel deterministic): outer ray knots & coupled corners.
     let outer_out = deterministic_map_ordered(outer_preds.len(), cfg.pool_cfg, |pos| {
         let (idx, is_sw, ref pred_th, pred_z) = outer_preds[pos];
+        let s = &stems[idx];
+        let moved = meta.moved_controls_from_default(&s.switch_opts, &s.u_norm);
+        let slots = routed_slots_for_moved(routing, &moved, n_coords);
+        let sub_ids: Vec<AfarsTargetId> = slots.iter().map(|&i| routing.target_ids[i]).collect();
+        let sub_kinds: Vec<_> = slots.iter().map(|&i| routing.target_kinds[i]).collect();
+        let sub_pred: Vec<f64> = slots.iter().map(|&i| pred_th[i]).collect();
         let (res, _) = solve_single_setting_with_carry(
             board_model,
-            &stems[idx],
-            &routing.target_ids,
-            &routing.target_kinds,
-            pred_th,
+            s,
+            &sub_ids,
+            &sub_kinds,
+            &sub_pred,
             &pred_z,
             None,
             is_sw,
             cfg,
         )?;
-        Ok((idx, res))
+        Ok((
+            idx,
+            expand_subset_result(res, &slots, &routing.target_ids[..n_coords]),
+        ))
     })?;
     for (idx, res) in outer_out {
         solved_by_idx[idx] = Some(res);
@@ -376,17 +463,33 @@ pub fn solve_stems_two_wave_homotopy(
     let mut sweep_summaries = Vec::with_capacity(sweep_idxs.len());
 
     for &sidx in &sweep_idxs {
+        let s = &stems[sidx];
+        let mut sweep_moved: Vec<usize> = s
+            .sweep_windows
+            .iter()
+            .flat_map(|w| meta.moved_controls_from_default(&w.switch_opts, &w.u_norm))
+            .collect();
+        sweep_moved.sort_unstable();
+        sweep_moved.dedup();
+        let slots = routed_slots_for_moved(routing, &sweep_moved, n_coords);
+        let sub_ids: Vec<AfarsTargetId> = slots.iter().map(|&i| routing.target_ids[i]).collect();
+        let sub_kinds: Vec<_> = slots.iter().map(|&i| routing.target_kinds[i]).collect();
+        let sub_pred: Vec<f64> = slots.iter().map(|&i| star_theta[i]).collect();
         let out = solve_mode_a_sweep_stem_warm_state(
             board_model,
-            &stems[sidx],
+            s,
             meta,
-            &routing.target_ids,
-            &routing.target_kinds,
-            &star_theta,
+            &sub_ids,
+            &sub_kinds,
+            &sub_pred,
             &star_z,
             cfg,
         )?;
-        settings.extend(out.window_results);
+        settings.extend(
+            out.window_results
+                .into_iter()
+                .map(|r| expand_subset_result(r, &slots, &routing.target_ids[..n_coords])),
+        );
         sweep_summaries.push(out.dynamic_summary);
     }
 
@@ -547,5 +650,152 @@ mod tests {
             cap.validate().unwrap();
             assert_eq!(zerocopy::IntoBytes::as_bytes(cap.as_ref()).len(), 7_104);
         }
+    }
+
+    #[test]
+    fn test_single_setting_1pole_lp_switch_convergence_depth() {
+        let sr = 48_000.0;
+        let n = 4_096;
+        let mut dry = vec![0.0_f64; n];
+        let freqs = [
+            63.0, 110.0, 196.0, 330.0, 587.0, 1_046.0, 1_864.0, 3_322.0, 5_919.0, 10_548.0,
+            15_800.0,
+        ];
+        for (idx, &f) in freqs.iter().enumerate() {
+            let phi = (idx as f64) * 1.13;
+            for (i, d) in dry.iter_mut().enumerate() {
+                *d += 0.045 * (TAU * f * (i as f64) / sr + phi).sin();
+            }
+        }
+        let pdc = crate::CORE_PDC_BYPASS_1X;
+        let mut y_star = vec![0.0_f64; n];
+        let mut y_sw1 = vec![0.0_f64; n];
+        let mut lp = 0.0_f64;
+        for i in 0..n {
+            let nl = 0.5525 * dry[i];
+            lp = 0.55 * nl + 0.45 * lp;
+            if i + pdc < n {
+                y_star[i + pdc] = nl;
+                y_sw1[i + pdc] = lp;
+            }
+        }
+        let mut seed = SonaV5ModelF64::new(sr);
+        seed.oversample_factor = 1;
+        seed.header_flags &= !dnam_vm::bin::DNBN_FLAG_STEREO_OUT;
+        crate::solver::booster::set_strip_unity_passthrough(&mut seed.strips[0]);
+        seed.strips[0].w_ro_lr = [[0.0; 28]; 2];
+        seed.g_di_lr = [0.5525, 0.5525];
+
+        let sw_desc = dnam_vm::control::ControlClampDescriptor {
+            ctrl_kind: 1,
+            active_options_mask: 0b11,
+            safe_max_base: 1.0,
+            ..dnam_vm::control::ControlClampDescriptor::default()
+        };
+        let descs = vec![sw_desc.to_wire()];
+        let meta = AfarsControlMeta::from_descriptors(&descs);
+        seed.controls = descs;
+
+        let stems = [
+            AfarsControlStem {
+                stem_index: 0,
+                is_star_center: true,
+                is_sweep: false,
+                enabled: true,
+                stem_weight: 1.0,
+                switch_opts: [0; 16],
+                u_norm: [0.0; 16],
+                dry_l: &dry,
+                dry_r: &dry,
+                target_l: &y_star,
+                target_r: &y_star,
+                sweep_windows: &[],
+                freeze_hold_window: None,
+            },
+            AfarsControlStem {
+                stem_index: 1,
+                is_star_center: false,
+                is_sweep: false,
+                enabled: true,
+                stem_weight: 1.0,
+                switch_opts: {
+                    let mut s = [0; 16];
+                    s[0] = 1;
+                    s
+                },
+                u_norm: [0.0; 16],
+                dry_l: &dry,
+                dry_r: &dry,
+                target_l: &y_sw1,
+                target_r: &y_sw1,
+                sweep_windows: &[],
+                freeze_hold_window: None,
+            },
+        ];
+        let board = build_simo_circuit_union_board(
+            Some(&seed),
+            &stems,
+            &meta,
+            CircuitUnionBoardConfig {
+                tier: Tier::Lite,
+                sample_rate_hz: sr,
+                oversample_factor: 1,
+                is_stereo: false,
+                target_pdc_samples: pdc,
+                ..CircuitUnionBoardConfig::default()
+            },
+        )
+        .unwrap();
+        let routing =
+            route_controls_from_audio_observables(&board, &stems, &meta, Tier::Lite, false);
+        let cfg = AfarsHomotopyConfig {
+            tier: Tier::Lite,
+            sample_rate_hz: sr,
+            oversample_factor: 1,
+            is_stereo: false,
+            max_iters_per_setting: 40,
+            ..AfarsHomotopyConfig::default()
+        };
+        let zero_th = vec![0.0_f64; routing.target_ids.len()];
+        let (res, _) = solve_single_setting_with_carry(
+            &board.board_model,
+            &stems[1],
+            &routing.target_ids,
+            &routing.target_kinds,
+            &zero_th,
+            &[0.0; AFARS_Z_HEAD_DIM],
+            None,
+            true,
+            &cfg,
+        )
+        .unwrap();
+        let eval_cfg = SonaV5EvalConfig {
+            tier: Tier::Lite,
+            sample_rate_hz: sr,
+            oversample_factor: 1,
+            ..SonaV5EvalConfig::default()
+        };
+        let z64 = res.z_head_hat_per_strip[0].map(f64::from);
+        let app = crate::solver::afars::ctrl_latch::apply_afars_targets_to_model_f64(
+            &board.board_model,
+            &eval_cfg,
+            &routing.target_kinds,
+            &res.theta_hat_delta,
+            &z64,
+        );
+        let fwd = eval_v5_model_forward(&app.model, &dry, &dry, &app.eval_cfg).unwrap();
+        let mut err = 0.0_f64;
+        let mut ref_e = 1.0e-12_f64;
+        for (&p, &t) in fwd.out_l[256..].iter().zip(&y_sw1[256..]) {
+            let d = p - t;
+            err += d * d;
+            ref_e += t * t;
+        }
+        let pl_db = 10.0 * (err / ref_e).max(1.0e-12).log10();
+        assert!(
+            pl_db <= -25.0,
+            "1-pole LP switch 40-iter convergence: pl_db={pl_db:.2}dB uatt={:.5}",
+            res.uatt_loss,
+        );
     }
 }

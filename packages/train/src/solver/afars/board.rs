@@ -726,8 +726,10 @@ pub fn build_simo_circuit_union_board(
         board.pooled_p.carrier_basis_w[0] = [0.5, 0.5, 0.5, 0.5];
     }
 
-    // Apply orthogonal G_di dry-correlation lock on P >= 1 multi-setting rigs.
-    if meta.num_controls >= 1 && !needs_parallel_gdi {
+    // Apply orthogonal G_di dry-correlation lock only when cold-building a board from scratch;
+    // when a converged Stage-B StarCenter seed is supplied, keep its `g_di_lr` intact so
+    // `ro_head_svd` residuals match the exact StarCenter baseline (and `AFARS` modulates `GDi`).
+    if base_seed.is_none() && meta.num_controls >= 1 && !needs_parallel_gdi {
         board.g_di_lr = [0.0, 0.0];
     }
 
@@ -756,8 +758,10 @@ pub fn build_simo_circuit_union_board(
         seed_strip_w_ro_head_orthogonal_fallback(&mut board.strips[0]);
         RoHeadSvdSeedReport::default()
     };
-    for s in 1..SonaV5ModelF64::tier_strip_count(cfg.tier) {
-        seed_strip_w_ro_head_orthogonal_fallback(&mut board.strips[s]);
+    // Keep `w_ro_head[0..8]` exclusively on Arena 0 (`Strip 0`) so broadcast `z_head[0..8]`
+    // delivers exact `0-ULP` parity across `Lite ⊂ Full ⊂ Pro ⊂ Ultra` (`REQ-5.5`, `REQ-5.6`).
+    for st in board.strips.iter_mut().skip(1) {
+        st.w_ro_head = [[[0.0; 28]; 2]; 8];
     }
 
     let board_digest = compute_board_digest(&board, cfg.tier);

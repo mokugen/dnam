@@ -154,6 +154,51 @@ struct StemEvalPack {
 struct StemModeScores {
     live: UattTierSummary,
     master: Option<UattTierSummary>,
+    rms_db_live: f64,
+    rms_db_master: Option<f64>,
+}
+
+fn signal_rms_db(l: &[f64], r: &[f64], is_stereo: bool) -> f64 {
+    let n = l.len().min(r.len());
+    if n == 0 {
+        return -120.0;
+    }
+    let mut e = 0.0_f64;
+    for i in 0..n {
+        e += l[i] * l[i];
+        if is_stereo {
+            e += r[i] * r[i];
+        }
+    }
+    let denom = if is_stereo {
+        2.0 * (n as f64)
+    } else {
+        n as f64
+    };
+    let rms = (e / denom).sqrt();
+    if rms > 1.0e-12 {
+        20.0 * rms.log10()
+    } else {
+        -120.0
+    }
+}
+
+fn tier_has_active_delta(model: &SonaV5ModelF64, tier: Tier) -> bool {
+    let strip_rng = tier_new_strip_range(tier);
+    let any_strip = strip_rng.into_iter().any(|s| {
+        s < SONA_V5_MAX_STRIPS
+            && (model.strips[s].w_ro_lr[0].iter().any(|&v| v.abs() > 1.0e-7)
+                || model.strips[s].w_ro_lr[1].iter().any(|&v| v.abs() > 1.0e-7))
+    });
+    let refl_rng = crate::solver::booster::tier_new_t_refl_range(tier);
+    let any_refl = model.t_reflections[refl_rng]
+        .iter()
+        .any(|t| t.gain_l.abs() + t.gain_r.abs() > 1.0e-7);
+    let quad_rng = crate::solver::booster::tier_new_transport_quad_range(tier);
+    let any_quad = quad_rng
+        .into_iter()
+        .any(|q| crate::solver::pooled::op_t_quad::is_op_t_quad_active(&model.transport_quads[q]));
+    any_strip || any_refl || any_quad
 }
 
 fn evaluate_all_stems_for_tier(
@@ -180,8 +225,10 @@ fn evaluate_all_stems_for_tier(
             .live_eval
             .evaluate(tier, &yl_live[pk.warmup..], &yr_live[pk.warmup..], false)
             .ok()?;
+        let rms_db_live =
+            signal_rms_db(&yl_live[pk.warmup..], &yr_live[pk.warmup..], cfg.is_stereo);
 
-        let master = if let Some(ref m_eval) = pk.master_eval {
+        let (master, rms_db_master) = if let Some(ref m_eval) = pk.master_eval {
             let master_spec = VmSettingSpec {
                 master_mode: true,
                 ..live_spec
@@ -189,29 +236,42 @@ fn evaluate_all_stems_for_tier(
             let (yl_m, yr_m, pdc_m) =
                 eval_vm_at_setting(&view, &master_spec, &pk.dry_l, &pk.dry_r)?;
             let n = pk.dry_l.len();
-            if pdc_m >= CORE_PDC_LIVE_2X && n > pdc_m {
+            if pdc_m >= CORE_PDC_LIVE_2X && n > pdc_m + pk.warmup {
                 let n_m4 = n - pdc_m;
-                m_eval
+                let ms = m_eval
                     .evaluate(
                         tier,
-                        &yl_m[pdc_m..pdc_m + n_m4],
-                        &yr_m[pdc_m..pdc_m + n_m4],
+                        &yl_m[pdc_m + pk.warmup..pdc_m + n_m4],
+                        &yr_m[pdc_m + pk.warmup..pdc_m + n_m4],
                         false,
                     )
-                    .ok()
+                    .ok();
+                let m_rms = ms.as_ref().map(|_| {
+                    signal_rms_db(
+                        &yl_m[pdc_m + pk.warmup..pdc_m + n_m4],
+                        &yr_m[pdc_m + pk.warmup..pdc_m + n_m4],
+                        cfg.is_stereo,
+                    )
+                });
+                (ms, m_rms)
             } else {
-                None
+                (None, None)
             }
         } else {
-            None
+            (None, None)
         };
-        out.push(StemModeScores { live, master });
+        out.push(StemModeScores {
+            live,
+            master,
+            rms_db_live,
+            rms_db_master,
+        });
     }
     Some(out)
 }
 
 /// Checks strict JND non-regression (`is_uatt_pair_monotone` + non-regressing composite score +
-/// `cross_mode_full_to_pro`) across EVERY evaluated stem (`StarCenter` + off-center stems).
+/// `cross_mode_full_to_pro` + `REQ-5.5` loudness parity `<= 0.045 dB`) across EVERY evaluated stem.
 fn all_stems_monotone_and_non_regressing(
     prev: &[StemModeScores],
     cand: &[StemModeScores],
@@ -221,36 +281,49 @@ fn all_stems_monotone_and_non_regressing(
     if prev.len() != cand.len() {
         return false;
     }
+    const MAX_TIER_RMS_STEP_DB: f64 = 0.045;
     for (p, c) in prev.iter().zip(cand) {
         if !is_uatt_pair_monotone(&p.live, &c.live) {
             return false;
         }
         let p_live_sc = p.live.composite_score(is_stereo, false);
         let c_live_sc = c.live.composite_score(is_stereo, false);
-        if c_live_sc > p_live_sc + 0.05 {
+        if c_live_sc > p_live_sc + 0.03 {
+            return false;
+        }
+        if (c.rms_db_live - p.rms_db_live).abs() > MAX_TIER_RMS_STEP_DB {
             return false;
         }
         match (tier, p.master.as_ref(), c.master.as_ref()) {
             (Tier::Pro, _, Some(cm)) => {
-                // Explicit `cross_mode_full_to_pro` check: `Pro` (`Master 4x`) must not regress
-                // relative to `Full` (`Live 2x`) OR `Full` (`Master 4x`).
                 if !is_uatt_pair_monotone(&p.live, cm) {
+                    return false;
+                }
+                if let Some(c_m_rms) = c.rms_db_master
+                    && (c_m_rms - p.rms_db_live).abs() > MAX_TIER_RMS_STEP_DB
+                {
                     return false;
                 }
                 if let Some(pm) = p.master.as_ref()
                     && (!is_uatt_pair_monotone(pm, cm)
                         || cm.composite_score(is_stereo, false)
-                            > pm.composite_score(is_stereo, false) + 0.05)
+                            > pm.composite_score(is_stereo, false) + 0.03)
                 {
                     return false;
                 }
             }
-            (Tier::Ultra, Some(pm), Some(cm))
+            (Tier::Ultra, Some(pm), Some(cm)) => {
                 if !is_uatt_pair_monotone(pm, cm)
                     || cm.composite_score(is_stereo, false)
-                        > pm.composite_score(is_stereo, false) + 0.05 =>
-            {
-                return false;
+                        > pm.composite_score(is_stereo, false) + 0.03
+                {
+                    return false;
+                }
+                if let (Some(p_m_rms), Some(c_m_rms)) = (p.rms_db_master, c.rms_db_master)
+                    && (c_m_rms - p_m_rms).abs() > MAX_TIER_RMS_STEP_DB
+                {
+                    return false;
+                }
             }
             _ => {}
         }
@@ -273,7 +346,66 @@ pub fn boost_afars_upper_tiers_monotone(
     let mut star_stem_opt: Option<&AfarsControlStem<'_>> = None;
 
     for s in stems {
-        if !s.enabled || s.is_sweep {
+        if !s.enabled {
+            continue;
+        }
+        if s.is_sweep {
+            // Also guard outer settled sweep windows against unmodulated upper-tier leakage.
+            for win in s.sweep_windows.iter().take(2) {
+                let st = win.start_frame.min(s.aligned_len());
+                let en = win.end_frame.min(s.aligned_len());
+                let n = en.saturating_sub(st);
+                let w = (n / 3).min(n.saturating_sub(256));
+                if n <= w + 256 || packs.len() >= 10 {
+                    continue;
+                }
+                let dl = s.dry_l[st..en].to_vec();
+                let dr = if cfg.is_stereo {
+                    s.dry_r[st..en].to_vec()
+                } else {
+                    s.dry_l[st..en].to_vec()
+                };
+                let tl = &s.target_l[st..en];
+                let tr = if cfg.is_stereo {
+                    &s.target_r[st..en]
+                } else {
+                    &s.target_l[st..en]
+                };
+                let guide = build_dry_guide_signal(&dl, &dr, !cfg.is_stereo);
+                if let Ok(live_eval) = UattEvaluator::new(
+                    &guide[w..n],
+                    &tl[w..n],
+                    &tr[w..n],
+                    cfg.sample_rate_hz,
+                    0.0,
+                    cfg.is_stereo,
+                ) {
+                    let master_eval = if use_master4x && n > SONA_V5_MASTER_4X_PDC + w + 256 {
+                        let n_m4 = n - SONA_V5_MASTER_4X_PDC;
+                        UattEvaluator::new(
+                            &guide[w..n_m4],
+                            &tl[CORE_PDC_LIVE_2X + w..CORE_PDC_LIVE_2X + n_m4],
+                            &tr[CORE_PDC_LIVE_2X + w..CORE_PDC_LIVE_2X + n_m4],
+                            cfg.sample_rate_hz,
+                            0.0,
+                            cfg.is_stereo,
+                        )
+                        .ok()
+                    } else {
+                        None
+                    };
+                    packs.push(StemEvalPack {
+                        is_star: false,
+                        switch_opts: win.switch_opts,
+                        u_norm: win.u_norm,
+                        dry_l: dl,
+                        dry_r: dr,
+                        warmup: w,
+                        live_eval,
+                        master_eval,
+                    });
+                }
+            }
             continue;
         }
         if s.is_star_center && star_stem_opt.is_none() {
@@ -310,12 +442,12 @@ pub fn boost_afars_upper_tiers_monotone(
             0.0,
             cfg.is_stereo,
         )?;
-        let master_eval = if use_master4x && n > SONA_V5_MASTER_4X_PDC + 256 {
+        let master_eval = if use_master4x && n > SONA_V5_MASTER_4X_PDC + w + 256 {
             let n_m4 = n - SONA_V5_MASTER_4X_PDC;
             Some(UattEvaluator::new(
-                &guide[..n_m4],
-                &tl[CORE_PDC_LIVE_2X..CORE_PDC_LIVE_2X + n_m4],
-                &tr[CORE_PDC_LIVE_2X..CORE_PDC_LIVE_2X + n_m4],
+                &guide[w..n_m4],
+                &tl[CORE_PDC_LIVE_2X + w..CORE_PDC_LIVE_2X + n_m4],
+                &tr[CORE_PDC_LIVE_2X + w..CORE_PDC_LIVE_2X + n_m4],
                 cfg.sample_rate_hz,
                 0.0,
                 cfg.is_stereo,
@@ -373,16 +505,45 @@ pub fn boost_afars_upper_tiers_monotone(
         };
         let locked_snapshot = model.clone();
 
-        // Check if already deeply converged across all stems -> 0-ULP W_ro,t = 0 pass-through.
-        let already_converged = !prev_scores.is_empty()
-            && prev_scores.iter().all(|sc| {
-                let s = match (tier, sc.master.as_ref()) {
-                    (Tier::Pro | Tier::Ultra, Some(m)) => m,
-                    _ => &sc.live,
-                };
-                s.meets_reference_profile
-                    && s.composite_score(cfg.is_stereo, false) <= cfg.converged_score_db
-            });
+        // If Stage B already populated this tier, verify it across StarCenter + all off-center
+        // stems first; keep it only when strictly monotone + LUFS-matched on every stem.
+        if tier_has_active_delta(model, tier)
+            && let Some(existing_sc) = evaluate_all_stems_for_tier(model, tier, meta, &packs, cfg)
+            && all_stems_monotone_and_non_regressing(
+                &prev_scores,
+                &existing_sc,
+                tier,
+                cfg.is_stereo,
+            )
+        {
+            let star_improved = packs
+                .iter()
+                .enumerate()
+                .find(|(_, pk)| pk.is_star)
+                .is_none_or(|(idx, _)| {
+                    let p_sc = prev_scores[idx].live.composite_score(cfg.is_stereo, false);
+                    let c_sc = existing_sc[idx].live.composite_score(cfg.is_stereo, false);
+                    c_sc < p_sc - 0.01
+                });
+            if star_improved {
+                prev_scores = existing_sc;
+                decisions[d_idx].accepted_boost = true;
+                continue;
+            }
+        }
+
+        // Check if StarCenter is already deeply converged -> 0-ULP W_ro,t = 0 pass-through.
+        let already_converged = packs.iter().enumerate().any(|(idx, pk)| {
+            if !pk.is_star {
+                return false;
+            }
+            let sc = &prev_scores[idx];
+            let s = match (tier, sc.master.as_ref()) {
+                (Tier::Pro | Tier::Ultra, Some(m)) => m,
+                _ => &sc.live,
+            };
+            s.meets_reference_profile && s.domains.phase_lock_db <= cfg.converged_score_db
+        });
 
         if already_converged || star_stem.is_none() {
             zero_init_additive_tier(model, tier);

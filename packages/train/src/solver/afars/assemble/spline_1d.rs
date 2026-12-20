@@ -242,6 +242,7 @@ fn fit_single_1d_curve(
     ctrl_idx: usize,
     cond_sw: Option<(u8, u16)>,
     ray_settings: &[&ShiftedSettingView<'_>],
+    _meta: &AfarsControlMeta,
     anchor_u: f32,
     n_coords: usize,
 ) -> Option<FittedCurve1D> {
@@ -461,7 +462,9 @@ pub(super) fn assemble_level2_1d_splines(
                 moved.len() == 1 && moved[0] == c
             })
             .collect();
-        if let Some(curve) = fit_single_1d_curve(c, None, &ray, meta.default_u_norm[c], n_coords) {
+        if let Some(curve) =
+            fit_single_1d_curve(c, None, &ray, meta, meta.default_u_norm[c], n_coords)
+        {
             uncond_curves.push(curve);
         }
     }
@@ -512,6 +515,7 @@ pub(super) fn assemble_level2_1d_splines(
                 .entry((knob_c, sw_c, sw_opt))
                 .or_default()
                 .push(ShiftedSettingView {
+                    is_sweep: s.is_sweep,
                     switch_opts: s.switch_opts,
                     u_norm: s.u_norm,
                     effective_weight: s.effective_weight,
@@ -532,6 +536,7 @@ pub(super) fn assemble_level2_1d_splines(
                 *knob_c,
                 Some((*sw_c as u8, 1_u16 << *sw_opt)),
                 &refs,
+                meta,
                 meta.default_u_norm[*knob_c],
                 n_coords,
             ) {

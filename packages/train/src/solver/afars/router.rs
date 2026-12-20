@@ -218,8 +218,11 @@ fn collect_targets_for_effect_mask(
     tier: Tier,
     out: &mut Vec<AfarsTargetKind>,
 ) {
-    // Strip 0 output gain is compact and universal across gain/mix/level/drive controls.
+    // Strip 0 output gain and master Slot31 L/R trim are compact, tier-invariant (`0-ULP` across
+    // `Lite..Ultra`), and compose multiplicatively on unseen multi-knob corners (`L6`).
     push_kind(out, AfarsTargetKind::StripLog2Gain { strip: 0 });
+    push_kind(out, AfarsTargetKind::Slot31 { ch: 0 });
+    push_kind(out, AfarsTargetKind::Slot31 { ch: 1 });
 
     if eff.pre_nonlinear {
         for c in 0..SONA_V5_CELLS_PER_STRIP {
@@ -283,49 +286,83 @@ fn collect_targets_for_effect_mask(
                     param: StripLParam::CBp,
                 },
             );
+            push_kind(
+                out,
+                AfarsTargetKind::StripL {
+                    strip: 0,
+                    stage: 0,
+                    lane: l as u8,
+                    param: StripLParam::CU,
+                },
+            );
         }
     }
 
     if eff.post_nonlinear {
-        for st in [4_u8, 5] {
-            for l in 0..4 {
-                push_kind(
-                    out,
-                    AfarsTargetKind::StripL {
-                        strip: 0,
-                        stage: st,
-                        lane: l as u8,
-                        param: StripLParam::Log2Fc,
-                    },
-                );
-                push_kind(
-                    out,
-                    AfarsTargetKind::StripL {
-                        strip: 0,
-                        stage: st,
-                        lane: l as u8,
-                        param: StripLParam::K,
-                    },
-                );
-                push_kind(
-                    out,
-                    AfarsTargetKind::StripL {
-                        strip: 0,
-                        stage: st,
-                        lane: l as u8,
-                        param: StripLParam::CLp,
-                    },
-                );
-                push_kind(
-                    out,
-                    AfarsTargetKind::StripL {
-                        strip: 0,
-                        stage: st,
-                        lane: l as u8,
-                        param: StripLParam::CBp,
-                    },
-                );
-            }
+        for l in 0..4 {
+            push_kind(
+                out,
+                AfarsTargetKind::StripL {
+                    strip: 0,
+                    stage: 4,
+                    lane: l as u8,
+                    param: StripLParam::Log2Fc,
+                },
+            );
+            push_kind(
+                out,
+                AfarsTargetKind::StripL {
+                    strip: 0,
+                    stage: 4,
+                    lane: l as u8,
+                    param: StripLParam::K,
+                },
+            );
+            push_kind(
+                out,
+                AfarsTargetKind::StripL {
+                    strip: 0,
+                    stage: 4,
+                    lane: l as u8,
+                    param: StripLParam::CLp,
+                },
+            );
+            push_kind(
+                out,
+                AfarsTargetKind::StripL {
+                    strip: 0,
+                    stage: 4,
+                    lane: l as u8,
+                    param: StripLParam::CBp,
+                },
+            );
+            push_kind(
+                out,
+                AfarsTargetKind::StripL {
+                    strip: 0,
+                    stage: 4,
+                    lane: l as u8,
+                    param: StripLParam::CU,
+                },
+            );
+            push_kind(
+                out,
+                AfarsTargetKind::StripL {
+                    strip: 0,
+                    stage: 5,
+                    lane: l as u8,
+                    param: StripLParam::Log2Fc,
+                },
+            );
+            push_kind(
+                out,
+                AfarsTargetKind::StripL {
+                    strip: 0,
+                    stage: 5,
+                    lane: l as u8,
+                    param: StripLParam::K,
+                },
+            );
         }
     }
 
@@ -476,16 +513,38 @@ fn collect_targets_for_effect_mask(
     }
 
     if eff.parallel_dry {
+        // Route both L/R channels even on mono rigs so `mono_fast` stays active and `0.5*(L+R)`
+        // folding preserves full direct-dry cancellation authority.
         push_kind(out, AfarsTargetKind::GDi { ch: 0 });
-        if is_stereo {
-            push_kind(out, AfarsTargetKind::GDi { ch: 1 });
-        }
+        push_kind(out, AfarsTargetKind::GDi { ch: 1 });
     }
 
     // Add tier-sorted upper-strip output gains so higher tiers can co-modulate gain cleanly.
     let n_strips = SonaV5ModelF64::tier_strip_count(tier);
     for s in 1..n_strips {
         push_kind(out, AfarsTargetKind::StripLog2Gain { strip: s as u8 });
+    }
+}
+
+fn target_priority_bucket(kind: AfarsTargetKind) -> u8 {
+    match kind {
+        AfarsTargetKind::StripLog2Gain { strip: 0 }
+        | AfarsTargetKind::GDi { .. }
+        | AfarsTargetKind::PooledQ { .. }
+        | AfarsTargetKind::OpTQuad { .. }
+        | AfarsTargetKind::PooledPPhasorRateOct
+        | AfarsTargetKind::LfoRateDelta { .. }
+        | AfarsTargetKind::LfoSkewDelta { .. }
+        | AfarsTargetKind::DynGateCh { .. }
+        | AfarsTargetKind::Slot31 { .. }
+        | AfarsTargetKind::D0SenseVcaLogBias
+        | AfarsTargetKind::GlobalReflGainMod
+        | AfarsTargetKind::ReflBankGain { .. } => 0,
+        AfarsTargetKind::StripS { .. } => 1,
+        AfarsTargetKind::StripD { .. } => 2,
+        AfarsTargetKind::StripL { lane, .. } if lane < 2 => 3,
+        AfarsTargetKind::StripL { .. } => 4,
+        _ => 5,
     }
 }
 
@@ -506,7 +565,10 @@ pub fn route_controls_from_audio_observables(
     let mut all_kinds: Vec<AfarsTargetKind> = Vec::new();
 
     for c in 0..p {
-        let eff = classify_single_control(c, board, stems, meta);
+        let mut eff = classify_single_control(c, board, stems, meta);
+        if board.board_model.g_di_lr.iter().any(|&g| g.abs() > 1.0e-4) {
+            eff.parallel_dry = true;
+        }
         let mut ck = Vec::new();
         collect_targets_for_effect_mask(eff, is_stereo, has_freeze, tier, &mut ck);
         for &k in &ck {
@@ -516,7 +578,8 @@ pub fn route_controls_from_audio_observables(
         per_ctrl_kinds.push(ck);
     }
 
-    // Encode, sort strictly by `(owner_tier(), raw_u16)`, deduplicate, and cap at 128.
+    // Encode, deduplicate, prioritize core operator targets before capping at `128`, then sort
+    // strictly by `(owner_tier(), raw_u16)` so Arena 0 prefix slicing is valid (`REQ-5.6`).
     let mut encoded: Vec<(u8, u16, AfarsTargetId, AfarsTargetKind)> = all_kinds
         .into_iter()
         .filter_map(|k| {
@@ -526,7 +589,11 @@ pub fn route_controls_from_audio_observables(
         .collect();
     encoded.sort_by_key(|&(t, raw, _, _)| (t, raw));
     encoded.dedup_by_key(|item| item.1);
-    encoded.truncate(AFARS_MAX_TARGETS);
+    if encoded.len() > AFARS_MAX_TARGETS {
+        encoded.sort_by_key(|&(t, raw, _, k)| (target_priority_bucket(k), t, raw));
+        encoded.truncate(AFARS_MAX_TARGETS);
+        encoded.sort_by_key(|&(t, raw, _, _)| (t, raw));
+    }
 
     let target_ids: Vec<AfarsTargetId> = encoded.iter().map(|e| e.2).collect();
     let target_kinds: Vec<AfarsTargetKind> = encoded.iter().map(|e| e.3).collect();

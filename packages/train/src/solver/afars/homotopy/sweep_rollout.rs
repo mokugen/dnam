@@ -17,6 +17,7 @@ use crate::solver::seeders::{detect_gcc_phat_cepstrum_peaks, scaled_gcc_max_lag}
 
 use super::super::ctrl_latch::apply_afars_targets_to_model_f64;
 use super::super::stem::{AfarsControlMeta, AfarsControlStem, SweepWindowSlice};
+use super::sweep_curve::{detect_1d_sweep_axis, solve_mode_a_sweep_coupled_1d_curve};
 use super::{AfarsHomotopyConfig, PerSettingSolveResult, solve_single_setting_with_carry};
 
 /// Default settled tail fraction scored on each `MODE_A_SWEEP` window (`65%`, skipping the first
@@ -287,6 +288,93 @@ pub fn detect_coherence_drop_freeze_mix(
     }
 }
 
+/// Checks whether `wet` contains genuine periodic AM/LFO modulation not explained by a smooth
+/// linear gain ramp applied to `dry`'s own transient envelope.
+fn has_differential_lfo_modulation(
+    dry_l: &[f64],
+    dry_r: &[f64],
+    wet_l: &[f64],
+    wet_r: &[f64],
+    sample_rate_hz: f64,
+) -> bool {
+    let n = dry_l
+        .len()
+        .min(dry_r.len())
+        .min(wet_l.len())
+        .min(wet_r.len());
+    let hop = ((sample_rate_hz.max(8_000.0) / 200.0).round() as usize).max(16);
+    let n_env = n / hop;
+    if n_env < 32 {
+        return false;
+    }
+    let mut ratios = Vec::with_capacity(n_env);
+    let mut max_dry = 0.0_f64;
+    let mut dry_e = vec![0.0_f64; n_env];
+    let mut wet_e = vec![0.0_f64; n_env];
+    for k in 0..n_env {
+        let s0 = k * hop;
+        let s1 = (s0 + hop).min(n);
+        let len = (s1 - s0) as f64;
+        let mut de = 0.0_f64;
+        let mut we = 0.0_f64;
+        for i in s0..s1 {
+            let d = 0.5 * (dry_l[i] + dry_r[i]);
+            let w = 0.5 * (wet_l[i] + wet_r[i]);
+            de += d * d;
+            we += w * w;
+        }
+        dry_e[k] = (de / len).sqrt();
+        wet_e[k] = (we / len).sqrt();
+        max_dry = max_dry.max(dry_e[k]);
+    }
+    if max_dry < 1.0e-5 {
+        return false;
+    }
+    let floor = 0.15 * max_dry;
+    for k in 0..n_env {
+        if dry_e[k] >= floor {
+            ratios.push((k as f64, wet_e[k] / dry_e[k]));
+        }
+    }
+    if ratios.len() < 16 {
+        return false;
+    }
+    // Remove linear trend (from continuous knob sweep) before measuring residual AM oscillation.
+    let m = ratios.len() as f64;
+    let mx = ratios.iter().map(|&(x, _)| x).sum::<f64>() / m;
+    let my = ratios.iter().map(|&(_, y)| y).sum::<f64>() / m;
+    if my.abs() < 1.0e-5 {
+        return false;
+    }
+    let mut sxx = 0.0_f64;
+    let mut sxy = 0.0_f64;
+    for &(x, y) in &ratios {
+        let dx = x - mx;
+        sxx += dx * dx;
+        sxy += dx * (y - my);
+    }
+    let slope = if sxx > 1.0e-9 { sxy / sxx } else { 0.0 };
+    let mut res = Vec::with_capacity(ratios.len());
+    let mut var = 0.0_f64;
+    for &(x, y) in &ratios {
+        let r = (y - (my + slope * (x - mx))) / my;
+        var += r * r;
+        res.push(r);
+    }
+    let rms_ac = (var / m).sqrt();
+    if rms_ac < 0.08 {
+        return false;
+    }
+    // Require genuine oscillatory sign reversals (`>= 4` zero crossings across active sweep).
+    let mut crossings = 0_usize;
+    for w in res.windows(2) {
+        if (w[0] < 0.0 && w[1] > 0.0) || (w[0] > 0.0 && w[1] < 0.0) {
+            crossings += 1;
+        }
+    }
+    crossings >= 4
+}
+
 /// Runs warm-state causal prefix rollout (`0` `reset()` calls between adjacent windows) across a
 /// `MODE_A_SWEEP` stem, optimizing each window's settled latter `65%` against `8-Domain UATT`
 /// (`w_mse == 0.0`) while tracking Hilbert rotary inertia, sliding GCC-PHAT Doppler delay, and
@@ -318,11 +406,21 @@ pub fn solve_mode_a_sweep_stem_warm_state(
         Vec::new()
     };
 
-    let (dom_hz, tau_up, tau_dn) = estimate_rotary_inertia_hilbert(
+    let (dom_hz, tau_up, tau_dn) = if has_differential_lfo_modulation(
+        &stem.dry_l[..n_total],
+        &stem.dry_r[..n_total],
         &stem.target_l[..n_total],
         &stem.target_r[..n_total],
         cfg.sample_rate_hz,
-    );
+    ) {
+        estimate_rotary_inertia_hilbert(
+            &stem.target_l[..n_total],
+            &stem.target_r[..n_total],
+            cfg.sample_rate_hz,
+        )
+    } else {
+        (0.0, 0.05, 0.05)
+    };
     let lfo_alpha_up_q8 = quantize_tau_sec_to_inertia_q8(tau_up);
     let lfo_alpha_dn_q8 = quantize_tau_sec_to_inertia_q8(tau_dn);
     let (has_freeze_hold, freeze_mix_detected) = detect_coherence_drop_freeze_mix(
@@ -355,6 +453,55 @@ pub fn solve_mode_a_sweep_stem_warm_state(
         w_mse: 0.0,
         ..cfg.uatt_weights
     };
+
+    if let Some(axis) = detect_1d_sweep_axis(&windows, meta) {
+        // Track sliding GCC-PHAT delay across all windows for BBD Doppler trajectory telemetry.
+        for win in &windows {
+            let start = win.start_frame.min(n_total);
+            let end = win.end_frame.min(n_total);
+            if end.saturating_sub(start) < 256 {
+                continue;
+            }
+            let tail_start = start + (((end - start) as f64) * 0.35).round() as usize;
+            let max_lag = scaled_gcc_max_lag(end.saturating_sub(tail_start), cfg.sample_rate_hz);
+            let gcc = detect_gcc_phat_cepstrum_peaks(
+                &stem.dry_l[tail_start..end],
+                &stem.dry_r[tail_start..end],
+                &stem.target_l[tail_start..end],
+                &stem.target_r[tail_start..end],
+                0,
+                max_lag,
+            );
+            if gcc.phat_z > 6.5 && gcc.top_lag >= 4 {
+                let scale_48k = 48_000.0 / cfg.sample_rate_hz.max(8_000.0);
+                doppler_delay_track_48k
+                    .push((win.u_norm[axis.ctrl_idx], (gcc.top_lag as f64) * scale_48k));
+            }
+        }
+        let window_results = solve_mode_a_sweep_coupled_1d_curve(
+            board_model,
+            stem,
+            &windows,
+            &axis,
+            target_ids,
+            target_kinds,
+            &uatt_weights,
+            cfg,
+        )?;
+        return Ok(SweepRolloutOutput {
+            window_results,
+            dynamic_summary: SweepDynamicSummary {
+                dominant_lfo_rate_hz: dom_hz,
+                tau_up_sec: tau_up,
+                tau_dn_sec: tau_dn,
+                lfo_alpha_up_q8,
+                lfo_alpha_dn_q8,
+                doppler_delay_track_48k,
+                freeze_mix_detected,
+                has_freeze_hold,
+            },
+        });
+    }
 
     for win in windows {
         let start = win.start_frame.min(n_total);
