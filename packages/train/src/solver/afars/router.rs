@@ -814,5 +814,58 @@ mod tests {
                 .iter()
                 .any(|k| matches!(k, AfarsTargetKind::PooledQ { .. }))
         );
+
+        // Exercise dynamics, transport/delay/freeze, carrier LFO/Op-P, and stereo G_di routing arms.
+        let mut rich_board = board.clone();
+        rich_board.has_active_dynamics = true;
+        rich_board.has_active_transport = true;
+        rich_board.has_active_pooled_p = true;
+        rich_board.needs_parallel_gdi = true;
+        rich_board.board_model.transport_quads[0].g_loop = 0.35;
+        rich_board.board_model.transport_quads[0].input_gains = [0.4; 4];
+        rich_board.board_model.transport_quads[0].delay_samples = [96.0; 4];
+        rich_board.board_model.pooled_p.phasor_freq_hz[0] = 2.5;
+        if let Some(p1) = rich_board.stem_profiles.get_mut(1) {
+            p1.crest_ratio += 0.45;
+            p1.peak_delay_48k = 240.0;
+            p1.delay_strength = 12.0;
+            p1.lfo_rate_hz = 3.5;
+            p1.lfo_depth_score = 0.45;
+            p1.has_pooled_p = true;
+        }
+        let mut rich_stems = stems;
+        rich_stems[1].freeze_hold_window = Some((1_024, 2_048));
+        let rich_plan = route_controls_from_audio_observables(
+            &rich_board,
+            &rich_stems,
+            &meta,
+            Tier::Ultra,
+            true,
+        );
+        assert!(rich_plan.target_ids.len() <= AFARS_MAX_TARGETS);
+        assert!(
+            rich_plan
+                .target_kinds
+                .iter()
+                .any(|k| matches!(k, AfarsTargetKind::StripD { .. }))
+        );
+        assert!(
+            rich_plan
+                .target_kinds
+                .iter()
+                .any(|k| matches!(k, AfarsTargetKind::OpTQuad { .. }))
+        );
+        assert!(
+            rich_plan
+                .target_kinds
+                .iter()
+                .any(|k| matches!(k, AfarsTargetKind::GDi { .. }))
+        );
+        assert!(
+            rich_plan
+                .target_kinds
+                .iter()
+                .any(|k| matches!(k, AfarsTargetKind::PooledPPhasorRateOct))
+        );
     }
 }

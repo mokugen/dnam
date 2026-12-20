@@ -705,5 +705,116 @@ mod tests {
             has_freeze && mix > 0.75,
             "has_freeze={has_freeze} mix={mix}"
         );
+
+        // Edge cases: auto-tail freeze detection (`None`), invalid inertia inputs, differential LFO.
+        let (auto_f, _) = detect_coherence_drop_freeze_mix(&dry, &wet_f, None);
+        assert!(auto_f);
+        assert!(!detect_coherence_drop_freeze_mix(&dry[..128], &wet_f[..128], None).0);
+        assert!(!detect_coherence_drop_freeze_mix(&dry, &wet_f, Some((10, 40))).0);
+        assert_eq!(quantize_tau_sec_to_inertia_q8(f64::NAN), 255);
+        assert_eq!(quantize_tau_sec_to_inertia_q8(0.0), 255);
+        let dry_lfo: Vec<f64> = (0..12_288)
+            .map(|i| 0.4 * (TAU * 330.0 * (i as f64) / sr).sin())
+            .collect();
+        let wet_lfo: Vec<f64> = dry_lfo
+            .iter()
+            .enumerate()
+            .map(|(i, &x)| x * (0.7 + 0.3 * (TAU * 12.0 * (i as f64) / sr).sin()))
+            .collect();
+        assert!(has_differential_lfo_modulation(
+            &dry_lfo, &dry_lfo, &wet_lfo, &wet_lfo, sr
+        ));
+        assert!(!has_differential_lfo_modulation(
+            &dry_lfo, &dry_lfo, &dry_lfo, &dry_lfo, sr
+        ));
+        assert!(!has_differential_lfo_modulation(
+            &dry_lfo[..256],
+            &dry_lfo[..256],
+            &wet_lfo[..256],
+            &wet_lfo[..256],
+            sr
+        ));
+
+        // Exercise fallback multi-control warm-state rollout (gap carry + opt_cap prefix carry +
+        // short window skip + sliding GCC-PHAT delay tracking).
+        let mut board = SonaV5ModelF64::new(sr);
+        crate::solver::booster::set_strip_unity_passthrough(&mut board.strips[0]);
+        board.strips[0].w_ro_lr[0][16] = 0.5;
+        board.strips[0].w_ro_lr[1][16] = 0.5;
+        let dry_sw: Vec<f64> = (0..3_200)
+            .map(|i| {
+                let t = (i as f64) / sr;
+                0.3 * (TAU * 220.0 * t).sin() + 0.2 * (TAU * 910.0 * t).cos()
+            })
+            .collect();
+        let tgt_sw: Vec<f64> = dry_sw.iter().map(|&x| 0.5 * x).collect();
+        let wins = [
+            SweepWindowSlice {
+                start_frame: 0,
+                end_frame: 120,
+                switch_opts: [0; 16],
+                u_norm: [0.0; 16],
+                weight: 1.0,
+            },
+            SweepWindowSlice {
+                start_frame: 128,
+                end_frame: 1_280,
+                switch_opts: [0; 16],
+                u_norm: [
+                    0.5, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                ],
+                weight: 1.0,
+            },
+            SweepWindowSlice {
+                start_frame: 1_600,
+                end_frame: 3_000,
+                switch_opts: [0; 16],
+                u_norm: [
+                    0.8, -0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                ],
+                weight: 1.0,
+            },
+        ];
+        let stem = AfarsControlStem {
+            stem_index: 1,
+            is_star_center: false,
+            is_sweep: true,
+            enabled: true,
+            stem_weight: 1.0,
+            switch_opts: [0; 16],
+            u_norm: [0.0; 16],
+            dry_l: &dry_sw,
+            dry_r: &dry_sw,
+            target_l: &tgt_sw,
+            target_r: &tgt_sw,
+            sweep_windows: &wins,
+            freeze_hold_window: None,
+        };
+        let meta = AfarsControlMeta {
+            num_controls: 2,
+            ..AfarsControlMeta::default()
+        };
+        let kinds = [AfarsTargetKind::Slot31 { ch: 0 }];
+        let ids = [AfarsTargetId::encode(kinds[0]).unwrap()];
+        let out = solve_mode_a_sweep_stem_warm_state(
+            &board,
+            &stem,
+            &meta,
+            &ids,
+            &kinds,
+            &[],
+            &[0.0; AFARS_Z_HEAD_DIM],
+            &AfarsHomotopyConfig {
+                tier: Tier::Lite,
+                sample_rate_hz: sr,
+                oversample_factor: 1,
+                max_iters_per_setting: 2,
+                max_eval_frames: 640,
+                ..AfarsHomotopyConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(out.window_results.len(), 2);
+        assert!(out.window_results.iter().all(|r| r.is_sweep));
     }
 }

@@ -773,5 +773,80 @@ mod tests {
                 );
             }
         }
+
+        // Exercise empirical R^2-weighted SVD seeding across stereo dual-mode off-center stems.
+        let sr = 48_000.0;
+        let n = 1_536;
+        let dry_l: Vec<f64> = (0..n)
+            .map(|i| {
+                let t = (i as f64) / sr;
+                0.35 * (core::f64::consts::TAU * 220.0 * t).sin()
+                    + 0.25 * (core::f64::consts::TAU * 1_100.0 * t).cos()
+            })
+            .collect();
+        let dry_r: Vec<f64> = (0..n)
+            .map(|i| {
+                let t = (i as f64) / sr;
+                0.35 * (core::f64::consts::TAU * 310.0 * t).cos()
+                    + 0.25 * (core::f64::consts::TAU * 1_650.0 * t).sin()
+            })
+            .collect();
+        let mut model = SonaV5ModelF64::new(sr);
+        model.oversample_factor = 2;
+        model.header_flags = DNBN_FLAG_STEREO_OUT;
+        crate::solver::booster::set_strip_unity_passthrough(&mut model.strips[0]);
+        model.strips[0].w_ro_lr[0][16] = 0.5;
+        model.strips[0].w_ro_lr[1][16] = 0.5;
+        let mut off_m = model.clone();
+        off_m.strips[0].w_ro_lr[0][16] = 0.9;
+        off_m.strips[0].w_ro_lr[1][16] = 0.2;
+        let cfg = SonaV5EvalConfig {
+            tier: dnam_vm::Tier::Lite,
+            sample_rate_hz: sr,
+            oversample_factor: 2,
+            ..SonaV5EvalConfig::default()
+        };
+        let y_star = eval_v5_model_forward(&model, &dry_l, &dry_r, &cfg).unwrap();
+        let y_off = eval_v5_model_forward(&off_m, &dry_l, &dry_r, &cfg).unwrap();
+        let stems = [
+            AfarsControlStem {
+                stem_index: 0,
+                is_star_center: true,
+                is_sweep: false,
+                enabled: true,
+                stem_weight: 1.0,
+                switch_opts: [0; 16],
+                u_norm: [0.0; 16],
+                dry_l: &dry_l,
+                dry_r: &dry_r,
+                target_l: &y_star.out_l,
+                target_r: &y_star.out_r,
+                sweep_windows: &[],
+                freeze_hold_window: None,
+            },
+            AfarsControlStem {
+                stem_index: 1,
+                is_star_center: false,
+                is_sweep: false,
+                enabled: true,
+                stem_weight: 1.0,
+                switch_opts: [0; 16],
+                u_norm: [
+                    1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                ],
+                dry_l: &dry_l,
+                dry_r: &dry_r,
+                target_l: &y_off.out_l,
+                target_r: &y_off.out_r,
+                sweep_windows: &[],
+                freeze_hold_window: None,
+            },
+        ];
+        let rep = seed_strip0_w_ro_head_from_off_center_svd(
+            &mut model, &stems, 0, &cfg, 64, true, 1.0e-6,
+        )
+        .unwrap();
+        assert_eq!(rep.accepted_stems, 1);
+        assert!(rep.empirical_heads >= 1 && rep.max_r2 > 0.5);
     }
 }

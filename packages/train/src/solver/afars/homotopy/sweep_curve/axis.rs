@@ -565,5 +565,101 @@ mod tests {
             "log2-r taper knot u=+1.0 mismatch: got {} vs 0.4",
             sp_x[6]
         );
+
+        // Exercise prepare_sweep_windows (active Op-T carry) and estimate_closed_form_slot31_windows.
+        let sr = 48_000.0;
+        let mut board = SonaV5ModelF64::new(sr);
+        crate::solver::booster::set_strip_unity_passthrough(&mut board.strips[0]);
+        board.strips[0].w_ro_lr[0][16] = 0.6;
+        board.strips[0].w_ro_lr[1][16] = 0.6;
+        board.transport_quads[0].g_loop = 0.25;
+        board.transport_quads[0].input_gains = [0.2; 4];
+        board.transport_quads[0].delay_samples = [32.0; 4];
+        let n = 2_048;
+        let dry: Vec<f64> = (0..n)
+            .map(|i| 0.3 * (core::f64::consts::TAU * 330.0 * (i as f64) / sr).sin())
+            .collect();
+        let eval_cfg = SonaV5EvalConfig {
+            tier: dnam_vm::Tier::Lite,
+            sample_rate_hz: sr,
+            oversample_factor: 1,
+            ..SonaV5EvalConfig::default()
+        };
+        let y0 = crate::solver::eval::eval_v5_model_forward(&board, &dry, &dry, &eval_cfg).unwrap();
+        let tgt: Vec<f64> = y0
+            .out_l
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| v * if i < 1_024 { 0.8 } else { 1.25 })
+            .collect();
+        let wins = [
+            SweepWindowSlice {
+                start_frame: 384,
+                end_frame: 1_024,
+                switch_opts: [0; 16],
+                u_norm: [
+                    -0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                ],
+                weight: 1.0,
+            },
+            SweepWindowSlice {
+                start_frame: 1_152,
+                end_frame: 2_048,
+                switch_opts: [0; 16],
+                u_norm: [
+                    0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                ],
+                weight: 1.0,
+            },
+        ];
+        let stem = AfarsControlStem {
+            stem_index: 1,
+            is_star_center: false,
+            is_sweep: true,
+            enabled: true,
+            stem_weight: 1.0,
+            switch_opts: [0; 16],
+            u_norm: [0.0; 16],
+            dry_l: &dry,
+            dry_r: &dry,
+            target_l: &tgt,
+            target_r: &tgt,
+            sweep_windows: &wins,
+            freeze_hold_window: None,
+        };
+        let axis = SweepAxis1D {
+            ctrl_idx: 0,
+            switch_opts: [0; 16],
+            base_u_norm: [0.0; 16],
+            u_lo: -1.0,
+            anchor_u: 0.0,
+            u_hi: 1.0,
+        };
+        let h_cfg = AfarsHomotopyConfig {
+            tier: dnam_vm::Tier::Lite,
+            sample_rate_hz: sr,
+            oversample_factor: 1,
+            max_eval_frames: 640,
+            ..AfarsHomotopyConfig::default()
+        };
+        let prep = prepare_sweep_windows(
+            &board,
+            &stem,
+            &wins,
+            &axis,
+            &knots,
+            &eval_cfg,
+            &UattLossWeights::default(),
+            &h_cfg,
+        )
+        .unwrap();
+        assert_eq!(prep.len(), 2);
+        assert!(prep[0].carry_in.is_some());
+        let mut lin_x = [0.0_f64; 2];
+        let est = estimate_closed_form_slot31_windows(
+            &board, &prep, &eval_cfg, &kinds, &bounds, false, &mut lin_x,
+        );
+        assert_eq!(est.len(), 2);
+        assert!(lin_x[0] > 0.3);
     }
 }

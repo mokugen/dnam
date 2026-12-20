@@ -532,5 +532,63 @@ mod tests {
             !detect_pure_scalar_output_gain(0, &stems_warm[0], &stems_warm, &meta, false),
             "cubic drive sweep must remain rejected under onset warmup skip"
         );
+
+        // Stereo scalar probe + broadband spectral shape deviation (`measure_control_max_spectral_shape_db`).
+        let mut rng = 0xCAFE_1234_5678_9ABC_u64;
+        let broadband: Vec<f64> = (0..n)
+            .map(|_| {
+                rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                (((rng >> 33) as f64) / ((1_u64 << 31) as f64) - 1.0) * 0.4
+            })
+            .collect();
+        let mut lp_state = 0.0_f64;
+        let broadband_lp: Vec<f64> = broadband
+            .iter()
+            .map(|&x| {
+                lp_state = 0.35 * x + 0.65 * lp_state;
+                lp_state
+            })
+            .collect();
+        let bb_stems = [
+            AfarsControlStem {
+                stem_index: 0,
+                is_star_center: true,
+                is_sweep: false,
+                enabled: true,
+                stem_weight: 1.0,
+                switch_opts: [0; 16],
+                u_norm: [0.0; 16],
+                dry_l: &broadband,
+                dry_r: &broadband,
+                target_l: &broadband,
+                target_r: &broadband,
+                sweep_windows: &[],
+                freeze_hold_window: None,
+            },
+            AfarsControlStem {
+                stem_index: 1,
+                is_star_center: false,
+                is_sweep: true,
+                enabled: true,
+                stem_weight: 1.0,
+                switch_opts: [0; 16],
+                u_norm: [0.0; 16],
+                dry_l: &broadband,
+                dry_r: &broadband,
+                target_l: &broadband_lp,
+                target_r: &broadband_lp,
+                sweep_windows: &w0,
+                freeze_hold_window: None,
+            },
+        ];
+        assert!(detect_pure_scalar_output_gain(
+            1, &stems[0], &stems, &meta, true
+        ));
+        let shape_db = measure_sweep_spectral_shape_diff_db(0, &bb_stems[0], &bb_stems, &meta, sr)
+            .expect("broadband spectral shape delta");
+        assert!(
+            shape_db > 1.5,
+            "LPF sweep must exhibit measurable spectral shape delta ({shape_db} dB)"
+        );
     }
 }

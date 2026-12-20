@@ -555,3 +555,110 @@ pub(super) fn assemble_level2_1d_splines(
 
     Ok(curve_cursor)
 }
+
+#[cfg(test)]
+mod tests {
+    use dnam_vm::bin::{AfarsTargetId, AfarsTargetKind, StripLParam};
+
+    use super::*;
+
+    #[test]
+    fn test_level2_1d_spline_merging_knot_reduction_pade_warp_term_cap_and_switch_cond() {
+        let mut meta = AfarsControlMeta {
+            num_controls: 3,
+            switch_ctrl_mask: 1 << 2,
+            ..AfarsControlMeta::default()
+        };
+        meta.default_u_norm[0] = 0.0;
+        meta.default_u_norm[1] = 0.0;
+        let n_coords = 2;
+
+        let mk_view = |u0: f32, u1: f32, sw2: u8, t0: f64, t1: f64, z0: f64| ShiftedSettingView {
+            is_sweep: false,
+            switch_opts: [0, 0, sw2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            u_norm: [
+                u0, u1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            ],
+            effective_weight: 1.0,
+            theta: vec![t0, t1],
+            z_head: [z0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            z_prec: [2.0; AFARS_Z_HEAD_DIM],
+            diag_prec: vec![4.0; n_coords],
+            _marker: core::marker::PhantomData,
+        };
+
+        // 7 distinct knots along knob 0 (including duplicate at 0.5 and anchor at 0.0) exercises
+        // merge_ray_samples, select_up_to_5_knot_indices, and choose_segment_pade_warp.
+        // Plus knob 0 + switch 2 moving jointly exercises switch-conditioned residual 1D curves.
+        let settings = vec![
+            mk_view(-1.0, 0.0, 0, -0.8, 0.0, -0.2),
+            mk_view(-0.65, 0.0, 0, -0.55, 0.0, -0.1),
+            mk_view(-0.35, 0.0, 0, -0.25, 0.0, -0.05),
+            mk_view(0.0, 0.0, 0, 0.0, 0.0, 0.0),
+            mk_view(0.35, 0.0, 0, 0.45, 0.0, 0.1),
+            mk_view(0.5, 0.0, 0, 0.65, 0.0, 0.15),
+            mk_view(0.5, 0.0, 0, 0.75, 0.0, 0.25),
+            mk_view(0.8, 0.0, 0, 0.90, 0.0, 0.3),
+            mk_view(1.0, 0.0, 0, 1.0, 0.0, 0.4),
+            mk_view(-1.0, 0.0, 1, -1.2, 0.4, -0.3),
+            mk_view(1.0, 0.0, 1, 1.5, -0.4, 0.6),
+            // 2 knobs moving jointly -> ignored by Level 2 switch-cond pass.
+            mk_view(0.5, 0.5, 0, 0.5, 0.5, 0.0),
+        ];
+
+        let mut wire = ControlBusAfarsV5Wire::active_empty();
+        wire.hdr.switch_ctrl_mask = U16::new(meta.switch_ctrl_mask);
+        wire.hdr.num_targets = 2;
+        for i in 0..2 {
+            wire.target_ids[i] = U16::new(
+                AfarsTargetId::encode(AfarsTargetKind::StripL {
+                    strip: 0,
+                    stage: 0,
+                    lane: i as u8,
+                    param: StripLParam::Log2Fc,
+                })
+                .unwrap()
+                .0,
+            );
+        }
+        wire.recompute_tier_target_ends().unwrap();
+
+        let n_curves = assemble_level2_1d_splines(&mut wire, &settings, &meta, n_coords).unwrap();
+        assert_eq!(
+            n_curves, 2,
+            "expected unconditional + switch-conditioned 1D curve"
+        );
+        assert_eq!(wire.curves_1d[0].num_knots, AFARS_MAX_KNOTS as u8);
+        assert_eq!(wire.curves_1d[1].cond_sw_ctrl, 2);
+
+        // Verify pack_fitted_1d_curves_into_wire term-budget pruning when terms > AFARS_MAX_TERMS_1D.
+        let mut big_wire = ControlBusAfarsV5Wire::active_empty();
+        let mut many_terms = Vec::new();
+        for s in 0..(AFARS_MAX_TERMS_1D + 8) {
+            many_terms.push((
+                (s % 128) as u8,
+                (s + 1) as f64,
+                [0.0_f32, 0.5, 0.0, 0.0, 0.0],
+                [0.5_f32, 0.5, 0.0, 0.0, 0.0],
+            ));
+        }
+        let mut curves = vec![FittedCurve1D {
+            ctrl_idx: 0,
+            cond_sw: None,
+            knots: vec![0.0, 1.0],
+            anchor_idx: 0,
+            pade_w: vec![1.0],
+            terms: many_terms,
+            z_y: [[0.0; AFARS_Z_HEAD_DIM]; AFARS_MAX_KNOTS],
+            z_s: [[0.0; AFARS_Z_HEAD_DIM]; AFARS_MAX_KNOTS],
+        }];
+        let (mut cc, mut tc) = (0, 0);
+        pack_fitted_1d_curves_into_wire(&mut big_wire, &mut curves, &mut cc, &mut tc).unwrap();
+        assert_eq!(cc, 1);
+        assert_eq!(tc, AFARS_MAX_TERMS_1D);
+        assert_eq!(
+            compute_fritsch_carlson_slopes(&[0.0], &[0.0], &[]),
+            [0.0; AFARS_MAX_KNOTS]
+        );
+    }
+}

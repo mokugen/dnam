@@ -529,5 +529,128 @@ mod tests {
         let mut bad_len = bytes.clone();
         bad_len.pop();
         assert!(AfarsGrasCapsuleWire::parse_and_validate(&bad_len).is_err());
+
+        // Dimension, non-finite, unsorted-tier, and non-zero tail rejections.
+        let mk_valid_inp = || AfarsGrasBuildInput {
+            stem_index: 0,
+            flags: GRAS_FLAG_ENABLED | GRAS_FLAG_STAR_CENTER,
+            num_controls: 1,
+            active_tier: 0,
+            switch_opts: [0; GRAS_MAX_CONTROLS],
+            u_norm,
+            stem_weight: 1.0,
+            uatt_loss: 0.1,
+            board_digest: digest,
+            target_ids: &tids,
+            theta_hat_delta: &theta,
+            z_head_hat_per_strip: [[0.0; AFARS_Z_HEAD_DIM]; SONA_V5_MAX_STRIPS],
+            z_head_prec: [[1.0; AFARS_Z_HEAD_DIM]; SONA_V5_MAX_STRIPS],
+            hess_diag: &hess,
+            pullback_b_rows: &b_rows,
+        };
+        let too_many_tids = vec![tids[0]; GRAS_MAX_COORDS + 1];
+        assert!(
+            AfarsGrasCapsuleWire::from_components(&AfarsGrasBuildInput {
+                target_ids: &too_many_tids,
+                ..mk_valid_inp()
+            })
+            .is_err()
+        );
+        assert!(
+            AfarsGrasCapsuleWire::from_components(&AfarsGrasBuildInput {
+                theta_hat_delta: &[0.0],
+                ..mk_valid_inp()
+            })
+            .is_err()
+        );
+        assert!(
+            AfarsGrasCapsuleWire::from_components(&AfarsGrasBuildInput {
+                hess_diag: &[1.0],
+                ..mk_valid_inp()
+            })
+            .is_err()
+        );
+        let too_many_rows: Vec<&[f32]> = vec![&b0; GRAS_MAX_RANK + 1];
+        assert!(
+            AfarsGrasCapsuleWire::from_components(&AfarsGrasBuildInput {
+                pullback_b_rows: &too_many_rows,
+                ..mk_valid_inp()
+            })
+            .is_err()
+        );
+        let short_row: [&[f32]; 1] = [&[1.0_f32]];
+        assert!(
+            AfarsGrasCapsuleWire::from_components(&AfarsGrasBuildInput {
+                pullback_b_rows: &short_row,
+                ..mk_valid_inp()
+            })
+            .is_err()
+        );
+        assert!(
+            AfarsGrasCapsuleWire::from_components(&AfarsGrasBuildInput {
+                theta_hat_delta: &[f64::NAN, 0.0],
+                ..mk_valid_inp()
+            })
+            .is_err()
+        );
+        assert!(
+            AfarsGrasCapsuleWire::from_components(&AfarsGrasBuildInput {
+                hess_diag: &[-1.0, 1.0],
+                ..mk_valid_inp()
+            })
+            .is_err()
+        );
+        assert!(
+            AfarsGrasCapsuleWire::from_components(&AfarsGrasBuildInput {
+                z_head_prec: [[-1.0; AFARS_Z_HEAD_DIM]; SONA_V5_MAX_STRIPS],
+                ..mk_valid_inp()
+            })
+            .is_err()
+        );
+        let nan_row: [&[f32]; 1] = [&[f32::NAN, 0.0]];
+        assert!(
+            AfarsGrasCapsuleWire::from_components(&AfarsGrasBuildInput {
+                pullback_b_rows: &nan_row,
+                ..mk_valid_inp()
+            })
+            .is_err()
+        );
+
+        let mut w_bad = *wire;
+        w_bad.stem_weight = F64::new(-1.0);
+        assert!(w_bad.validate().is_err());
+        let mut w_bad_u = *wire;
+        w_bad_u.u_norm[0] = F32::new(2.0);
+        assert!(w_bad_u.validate().is_err());
+        let mut w_bad_tid = *wire;
+        w_bad_tid.target_ids[0] = U16::new(u16::MAX);
+        assert!(w_bad_tid.validate().is_err());
+        let mut w_unsorted = *wire;
+        w_unsorted.target_ids[0] = U16::new(
+            AfarsTargetId::encode(AfarsTargetKind::StripL {
+                strip: 4,
+                stage: 0,
+                lane: 0,
+                param: StripLParam::Log2Fc,
+            })
+            .unwrap()
+            .0,
+        );
+        assert!(w_unsorted.validate().is_err());
+        let mut w_tail = *wire;
+        w_tail.target_ids[GRAS_MAX_COORDS - 1] = U16::new(1);
+        assert!(w_tail.validate().is_err());
+        let mut w_theta_nan = *wire;
+        w_theta_nan.theta_hat_delta[0] = F64::new(f64::NAN);
+        assert!(w_theta_nan.validate().is_err());
+        let mut w_hess_neg = *wire;
+        w_hess_neg.hess_diag[0] = F64::new(-0.5);
+        assert!(w_hess_neg.validate().is_err());
+        let mut w_zh_neg = *wire;
+        w_zh_neg.z_head_prec[0][0] = F32::new(-0.1);
+        assert!(w_zh_neg.validate().is_err());
+        let mut w_b_nan = *wire;
+        w_b_nan.pullback_b_factors[0][0] = F32::new(f32::NAN);
+        assert!(w_b_nan.validate().is_err());
     }
 }

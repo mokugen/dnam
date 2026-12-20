@@ -511,3 +511,287 @@ pub fn shift_board_origin_to_default_pose(
         dyn_gate_offset,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_shift_board_origin_covers_all_target_kinds_and_positive_base_clamps() {
+        let mut model = SonaV5ModelF64::new(48_000.0);
+        model.strips[0].w_ro_lr[0][0] = 0.5;
+        model.strips[0].w_ro_head[0][0][0] = 0.25;
+        model.strips[0].stages_s[0].drive[0] = 0.0;
+        model.strips[0].stages_d[0].tau_atk_inv_hz[0] = 20.0;
+        model.strips[0].stages_d[0].tau_rel_inv_hz[0] = 10.0;
+        model.t_reflections[0].gain_l = 0.25;
+        model.t_reflections[0].gain_r = 0.25;
+        model.t_reflections[0].damp_log2_fc_hz = 12.0;
+        model.transport_quads[0].delay_samples = [120.0; 4];
+        model.transport_quads[0].input_gains = [0.5; 4];
+        model.pooled_p.phasor_freq_hz = [1.5, 2.0, 0.0, 0.0];
+
+        let kinds = [
+            AfarsTargetKind::StripL {
+                strip: 0,
+                stage: 1,
+                lane: 0,
+                param: StripLParam::Log2Fc,
+            },
+            AfarsTargetKind::StripL {
+                strip: 0,
+                stage: 1,
+                lane: 0,
+                param: StripLParam::K,
+            },
+            AfarsTargetKind::StripL {
+                strip: 0,
+                stage: 1,
+                lane: 0,
+                param: StripLParam::CLp,
+            },
+            AfarsTargetKind::StripL {
+                strip: 0,
+                stage: 1,
+                lane: 0,
+                param: StripLParam::CBp,
+            },
+            AfarsTargetKind::StripL {
+                strip: 0,
+                stage: 1,
+                lane: 0,
+                param: StripLParam::CU,
+            },
+            AfarsTargetKind::StripL {
+                strip: 0,
+                stage: 1,
+                lane: 0,
+                param: StripLParam::EnvWG,
+            },
+            AfarsTargetKind::StripL {
+                strip: 0,
+                stage: 1,
+                lane: 0,
+                param: StripLParam::EnvWK,
+            },
+            AfarsTargetKind::StripL {
+                strip: 0,
+                stage: 0,
+                lane: 0,
+                param: StripLParam::PWG,
+            },
+            AfarsTargetKind::StripL {
+                strip: 0,
+                stage: 5,
+                lane: 0,
+                param: StripLParam::CLp,
+            },
+            AfarsTargetKind::StripL {
+                strip: 7,
+                stage: 0,
+                lane: 0,
+                param: StripLParam::Log2Fc,
+            },
+            AfarsTargetKind::StripS {
+                strip: 0,
+                cell: 0,
+                lane: 0,
+                param: StripSParam::Log2Drive,
+            },
+            AfarsTargetKind::StripS {
+                strip: 0,
+                cell: 0,
+                lane: 0,
+                param: StripSParam::GEven,
+            },
+            AfarsTargetKind::StripS {
+                strip: 0,
+                cell: 0,
+                lane: 0,
+                param: StripSParam::WfMix,
+            },
+            AfarsTargetKind::StripS {
+                strip: 0,
+                cell: 0,
+                lane: 0,
+                param: StripSParam::LinMix,
+            },
+            AfarsTargetKind::StripS {
+                strip: 7,
+                cell: 0,
+                lane: 0,
+                param: StripSParam::GEven,
+            },
+            AfarsTargetKind::StripD {
+                strip: 0,
+                cell: 0,
+                lane: 0,
+                param: StripDParam::VcaSlope,
+            },
+            AfarsTargetKind::StripD {
+                strip: 0,
+                cell: 0,
+                lane: 0,
+                param: StripDParam::VcaThreshold,
+            },
+            AfarsTargetKind::StripD {
+                strip: 0,
+                cell: 0,
+                lane: 0,
+                param: StripDParam::VcaBMakeup,
+            },
+            AfarsTargetKind::StripD {
+                strip: 0,
+                cell: 0,
+                lane: 0,
+                param: StripDParam::BDyn,
+            },
+            AfarsTargetKind::StripD {
+                strip: 0,
+                cell: 0,
+                lane: 0,
+                param: StripDParam::BetaSigned,
+            },
+            AfarsTargetKind::StripD {
+                strip: 0,
+                cell: 0,
+                lane: 0,
+                param: StripDParam::BetaRect,
+            },
+            AfarsTargetKind::StripD {
+                strip: 0,
+                cell: 0,
+                lane: 0,
+                param: StripDParam::StereoLink,
+            },
+            AfarsTargetKind::StripD {
+                strip: 0,
+                cell: 0,
+                lane: 0,
+                param: StripDParam::WP,
+            },
+            AfarsTargetKind::StripD {
+                strip: 0,
+                cell: 0,
+                lane: 0,
+                param: StripDParam::Log2TauAtk,
+            },
+            AfarsTargetKind::StripD {
+                strip: 0,
+                cell: 0,
+                lane: 0,
+                param: StripDParam::Log2TauRel,
+            },
+            AfarsTargetKind::StripD {
+                strip: 7,
+                cell: 0,
+                lane: 0,
+                param: StripDParam::BDyn,
+            },
+            AfarsTargetKind::StripLog2Gain { strip: 0 },
+            AfarsTargetKind::GDi { ch: 0 },
+            AfarsTargetKind::D0SenseVcaLogBias,
+            AfarsTargetKind::GlobalReflGainMod,
+            AfarsTargetKind::ReflBankGain { bank: 0 },
+            AfarsTargetKind::ReflTap {
+                bank: 0,
+                tap: 0,
+                param: ReflTapParam::GainL,
+            },
+            AfarsTargetKind::ReflTap {
+                bank: 0,
+                tap: 0,
+                param: ReflTapParam::GainR,
+            },
+            AfarsTargetKind::ReflTap {
+                bank: 0,
+                tap: 0,
+                param: ReflTapParam::DampLog2Fc,
+            },
+            AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::DelayOct,
+            },
+            AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::DelaySamp,
+            },
+            AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::GLoop,
+            },
+            AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::FbPsi,
+            },
+            AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::DampPole,
+            },
+            AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::AllpassG,
+            },
+            AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::FreezeMix,
+            },
+            AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::LfoRateHz,
+            },
+            AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::InputGainOct,
+            },
+            AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::WetScale,
+            },
+            AfarsTargetKind::PooledQ {
+                param: PooledQParam::GammaBc,
+            },
+            AfarsTargetKind::PooledQ {
+                param: PooledQParam::ZohHoldDepth,
+            },
+            AfarsTargetKind::PooledQ {
+                param: PooledQParam::BetaQ,
+            },
+            AfarsTargetKind::PooledPPhasorRateOct,
+            AfarsTargetKind::LfoRateDelta { lfo: 1 },
+            AfarsTargetKind::LfoSkewDelta { lfo: 2 },
+            AfarsTargetKind::DynGateCh { ch: 3 },
+            AfarsTargetKind::Slot31 { ch: 0 },
+        ];
+        let mut deltas = vec![0.25_f64; kinds.len()];
+        deltas[0] = f64::NAN;
+        deltas[1] = 0.0;
+        let mut z0 = [0.0_f64; AFARS_Z_HEAD_DIM];
+        z0[0] = 1.5;
+
+        let res = shift_board_origin_to_default_pose(&model, Tier::Lite, &kinds, &deltas, &z0);
+        assert!((res.absorbed_z_head[0] - 1.5).abs() < 1.0e-12);
+        assert!(
+            res.shifted_board.strips[0].stages_s[0].drive[0] >= ORIGIN_SHIFT_MIN_POSITIVE_DRIVE
+        );
+        assert!((res.lfo_rate_offset_hz[1] - 0.25).abs() < 1.0e-6);
+        assert!((res.lfo_skew_offset[2] - 0.25).abs() < 1.0e-6);
+        assert!((res.dyn_gate_offset[3] - 0.25).abs() < 1.0e-6);
+        assert!(res.shifted_board.pooled_q.zoh_rate_hz > 0.0);
+        assert!(res.shifted_board.pooled_p.phasor_freq_hz[0] > 1.5);
+
+        // Zero ZOH reset path when negative delta drives hold depth to 0.
+        let mut m2 = res.shifted_board.clone();
+        m2.pooled_q.zoh_rate_hz = 24_000.0;
+        let res2 = shift_board_origin_to_default_pose(
+            &m2,
+            Tier::Lite,
+            &[AfarsTargetKind::PooledQ {
+                param: PooledQParam::ZohHoldDepth,
+            }],
+            &[-0.95],
+            &[0.0; AFARS_Z_HEAD_DIM],
+        );
+        assert_eq!(res2.shifted_board.pooled_q.zoh_rate_hz, 0.0);
+    }
+}
