@@ -197,6 +197,8 @@ fn test_unlocked_7atom_reduced_manifold_and_envelope_varpro_central_fd_below_1e6
             tier: Tier::Lite,
             is_stereo,
             opt_acoustic: true,
+            opt_dynamics: true,
+            min_svf_k: 0.05,
         };
         let (x, lo, hi) = pack_tier_params(&model, mask);
         assert!(x.len() > 300);
@@ -270,6 +272,8 @@ fn test_unlocked_7atom_reduced_manifold_and_envelope_varpro_central_fd_below_1e6
         tier: Tier::Lite,
         is_stereo: true,
         opt_acoustic: false,
+        opt_dynamics: true,
+        min_svf_k: 0.05,
     };
     let (x_vp, _, _) = pack_tier_params(&vp_model, vp_mask);
     unpack_tier_params(&mut vp_model, vp_mask, &x_vp);
@@ -406,6 +410,8 @@ fn test_unlocked_7atom_reduced_manifold_and_envelope_varpro_central_fd_below_1e6
         tier: Tier::Full,
         is_stereo: true,
         opt_acoustic: true,
+        opt_dynamics: true,
+        min_svf_k: 0.05,
     };
     let n_f = 192_usize;
     let (xf, lof, hif) = pack_tier_params(&full_model, full_mask);

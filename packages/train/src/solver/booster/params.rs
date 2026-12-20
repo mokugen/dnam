@@ -25,6 +25,25 @@ pub struct TierParamMask {
     pub is_stereo: bool,
     /// Include active continuous-lag `[16..64]` `1x` `T` reflection delays & HF damping poles in this tier.
     pub opt_acoustic: bool,
+    /// Unlock bidirectional dynamic `D_0..D_3` and `L_1..L_5.{env_w_g, env_w_k}` ballistics (`true`
+    /// default; `false` locks `D_c = identity()` and `env_w_* = 0` on memoryless static circuits).
+    pub opt_dynamics: bool,
+    /// Minimum allowed TPT-SVF damping `k = 1 / Q` during reduced-manifold packing/unpacking
+    /// (`0.05` default for resonant/LTI targets; `0.35` on non-resonant parametric `Strip 0` to
+    /// prevent `Q = 20` Froissart-doublet pole-zero cancellations).
+    pub min_svf_k: f64,
+}
+
+impl Default for TierParamMask {
+    fn default() -> Self {
+        Self {
+            tier: Tier::Lite,
+            is_stereo: false,
+            opt_acoustic: false,
+            opt_dynamics: true,
+            min_svf_k: 0.05,
+        }
+    }
 }
 
 /// Block-Diagonal Empirical-Fisher preconditioned `L-BFGS` optimizer (`m = 7` history pairs)
@@ -194,6 +213,8 @@ mod tests {
                 tier: Tier::Lite,
                 is_stereo,
                 opt_acoustic: true,
+                opt_dynamics: true,
+                min_svf_k: 0.05,
             };
             let (mut x, lo, hi) = pack_tier_params(&model, mask);
             let g = pack_tier_grads(&model, &grads, mask);

@@ -34,6 +34,9 @@ pub struct VarProConfig {
     pub gauss_seidel_polish: bool,
     /// Unlock columns `>= unlock_from_col` (`0` for `Lite`; `tier_basis_dim(prev)` for incremental tiers).
     pub unlock_from_col: usize,
+    /// Lock direct-dry `G_di` (`col = 28`) strictly to `0.0` (used on series `P >= 1` circuits
+    /// so `Strip 0` carries 100% of the signal through post-clip `[L_4 -> M_4 -> L_5]`).
+    pub lock_g_di_zero: bool,
 }
 
 impl Default for VarProConfig {
@@ -45,6 +48,7 @@ impl Default for VarProConfig {
             alternating_rounds: 2,
             gauss_seidel_polish: true,
             unlock_from_col: 0,
+            lock_g_di_zero: false,
         }
     }
 }
@@ -220,6 +224,10 @@ pub fn solve_preweighted_varpro_uplo_u(
         }
     }
 
+    let mask_g_di = cfg.lock_g_di_zero
+        && start_col <= super::basis::SONA_V5_G_DI_COL
+        && super::basis::SONA_V5_G_DI_COL < dim;
+    let masked_local_col = mask_g_di.then(|| super::basis::SONA_V5_G_DI_COL - start_col);
     let w_free_l = solve_single_channel_uplo_u(
         &psi_w.cols_l,
         n,
@@ -229,6 +237,7 @@ pub fn solve_preweighted_varpro_uplo_u(
         cfg.warmup_frames,
         cfg.ridge_rel,
         cfg.gauss_seidel_polish,
+        masked_local_col,
     )?;
     let w_free_r = if psi_w.mono_4lane && res_l == res_r {
         w_free_l.clone()
@@ -242,6 +251,7 @@ pub fn solve_preweighted_varpro_uplo_u(
             cfg.warmup_frames,
             cfg.ridge_rel,
             cfg.gauss_seidel_polish,
+            masked_local_col,
         )?
     };
 
@@ -257,6 +267,10 @@ pub fn solve_preweighted_varpro_uplo_u(
     }
     w_l[start_col..].copy_from_slice(&w_free_l);
     w_r[start_col..].copy_from_slice(&w_free_r);
+    if cfg.lock_g_di_zero && super::basis::SONA_V5_G_DI_COL < dim {
+        w_l[super::basis::SONA_V5_G_DI_COL] = 0.0;
+        w_r[super::basis::SONA_V5_G_DI_COL] = 0.0;
+    }
 
     // Measure weighted relative residual energy.
     let mut err_e = 0.0_f64;
@@ -288,6 +302,7 @@ fn solve_single_channel_uplo_u(
     warmup: usize,
     ridge_rel: f64,
     gs_polish: bool,
+    masked_local_col: Option<usize>,
 ) -> Result<Vec<f64>, TrainError> {
     let w_start = warmup.min(n);
     let len = n - w_start;
@@ -296,6 +311,9 @@ fn solve_single_channel_uplo_u(
     let t_slice = &target[w_start..n];
 
     for c in 0..free_dim {
+        if masked_local_col == Some(c) {
+            continue;
+        }
         let col_c = &cols[(start_col + c) * n + w_start..(start_col + c) * n + n];
         let mut r_acc = [0.0_f64; 4];
         let (cc_chunks, cc_rem) = col_c.as_chunks::<4>();
@@ -315,6 +333,9 @@ fn solve_single_channel_uplo_u(
         let col_off = uplo_u_index(0, c);
         let g_col = &mut gram[col_off..col_off + c + 1];
         for (r, dst) in g_col.iter_mut().enumerate() {
+            if masked_local_col == Some(r) {
+                continue;
+            }
             let col_r = &cols[(start_col + r) * n + w_start..(start_col + r) * n + n];
             let mut acc = [0.0_f64; 4];
             let (rc_chunks, rc_rem) = col_r.as_chunks::<4>();
@@ -340,6 +361,9 @@ fn solve_single_channel_uplo_u(
     }
     let ridge = (dmax * ridge_rel).max(1.0e-12);
     let mut w = solve_uplo_u_cholesky(&gram, &rhs, ridge)?;
+    if let Some(mc) = masked_local_col {
+        w[mc] = 0.0;
+    }
 
     if gs_polish && free_dim > 1 {
         // Two cyclic Gauss–Seidel conditioning sweeps over (G + Lambda) maintaining exact residual
@@ -352,6 +376,9 @@ fn solve_single_channel_uplo_u(
             let gw = symv_uplo_u(free_dim, &g_reg, &w);
             let mut res: Vec<f64> = (0..free_dim).map(|i| gw[i] - rhs[i]).collect();
             for j in 0..free_dim {
+                if masked_local_col == Some(j) {
+                    continue;
+                }
                 let diag = g_reg[uplo_u_index(j, j)];
                 if diag <= 1.0e-18 {
                     continue;
@@ -570,15 +597,43 @@ mod tests {
         .unwrap();
         assert!(!sol_incoh.erb_whitening_active);
 
-        // 3. Fully locked (`free_dim == 0`) early-return path and odd-column mono weighting.
+        // 3. Fully locked (`free_dim == 0`) early-return path, upper-tier `lock_g_di_zero`
+        //    (`unlock_from_col >= SONA_V5_G_DI_COL`, verifying no subtraction underflow), and
+        //    odd-column mono weighting.
         let vp_locked = VarProConfig {
             unlock_from_col: tier_basis_dim(Tier::Lite),
+            lock_g_di_zero: true,
             ..VarProConfig::default()
         };
         let sol_locked =
             solve_preweighted_varpro_uplo_u(&phi, &target_l, &target_r, &vp_locked, None, None)
                 .unwrap();
         assert_eq!(sol_locked.w_l.len(), tier_basis_dim(Tier::Lite));
+        assert_eq!(sol_locked.w_l[super::super::basis::SONA_V5_G_DI_COL], 0.0);
+
+        let full_dim = tier_basis_dim(Tier::Full);
+        let full_basis = SonaV5BasisMatrix {
+            dim: full_dim,
+            num_frames: 128,
+            tier: Tier::Full,
+            mono_4lane: true,
+            cols_l: vec![0.1; full_dim * 128],
+            cols_r: vec![0.1; full_dim * 128],
+        };
+        let sol_upper_locked = solve_preweighted_varpro_uplo_u(
+            &full_basis,
+            &target_l[..128],
+            &target_l[..128],
+            &vp_locked,
+            Some(&vec![0.0; full_dim]),
+            Some(&vec![0.0; full_dim]),
+        )
+        .unwrap();
+        assert_eq!(sol_upper_locked.w_l.len(), full_dim);
+        assert_eq!(
+            sol_upper_locked.w_l[super::super::basis::SONA_V5_G_DI_COL],
+            0.0
+        );
 
         let odd_mono = SonaV5BasisMatrix {
             dim: 3,

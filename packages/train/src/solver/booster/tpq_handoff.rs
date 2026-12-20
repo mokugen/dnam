@@ -13,7 +13,9 @@ pub(super) use lite_pool::{LiteCandidatePoolInput, run_lite_candidate_pool};
 
 use crate::error::TrainError;
 use crate::perceptual::uatt::UattEvaluator;
-use crate::solver::eval::{PooledPParamsF64, SonaV5EvalConfig, eval_v5_model_forward};
+use crate::solver::eval::{
+    CORE_PDC_BYPASS_1X, CORE_PDC_LIVE_2X, PooledPParamsF64, SonaV5EvalConfig, eval_v5_model_forward,
+};
 use crate::solver::model::{SonaV5ModelF64, SonaV5StripF64, SparseErTapF64, StereoTrainingPairs};
 use crate::solver::pooled::{
     PooledRefineConfig, PooledTpqMask, has_wet_op_t_output, pack_pooled_tpq_params,
@@ -24,14 +26,18 @@ use crate::solver::varpro::{
 };
 use crate::solver::vector_fit::{
     ErbSpectrum2048, ErbVectorFitConfig, ErbVectorFitResult, NUM_ERB_VF_BINS,
-    estimate_erb_bla_spectrum_with_framing, fit_acoustic_erb_vector_fit,
+    WienerHammersteinSplitResult, estimate_erb_bla_spectrum_with_framing,
+    fit_acoustic_erb_vector_fit,
 };
 
 use super::ConstructiveBoosterConfig;
 use super::seeding::{
-    apply_post_modal_fit_to_model, seed_broadband_modulatable_strip, seed_strip_staggered_m_and_d,
+    Pass1AcousticSeedInput, apply_post_modal_fit_for_model, seed_broadband_modulatable_strip,
+    seed_pass1_acoustic_spectrum_and_model, seed_strip_staggered_m_and_d,
 };
-use super::wire_snap::{set_strip_unity_passthrough, snap_tier_to_exact_wire};
+use super::wire_snap::{
+    set_strip_unity_passthrough, snap_tier_to_exact_wire, zero_init_additive_tier,
+};
 
 /// Active `{T, P, Q}` handoff metadata produced by [`apply_and_refine_initial_physics_seed`].
 #[derive(Clone, Debug, Default)]
@@ -117,6 +123,7 @@ pub(super) fn apply_and_refine_initial_physics_seed(
         alternating_rounds: 1,
         gauss_seidel_polish: true,
         unlock_from_col: 0,
+        lock_g_di_zero: cfg.lock_g_di_zero,
     };
     let phi_init = extract_v5_basis_matrix_1x(model, pairs.in_l, pairs.in_r, &eval_cfg)?;
     let _ = solve_alternating_monic_varpro(model, &phi_init, pairs, &eval_cfg, &vp_cfg, false)?;
@@ -206,7 +213,7 @@ pub(super) fn fit_deconvolved_post_modal_over_active_tpq(
         bla_framing: cfg.bla_framing.clone(),
         ..ErbVectorFitConfig::default()
     };
-    let fit = fit_acoustic_erb_vector_fit(&res_spec, &vf_cfg)?;
+    let mut fit = fit_acoustic_erb_vector_fit(&res_spec, &vf_cfg)?;
     if !fit.modal_valid {
         return Ok(DeconvolvedPostModalFit {
             acoustic_spec: Some(res_spec),
@@ -218,7 +225,12 @@ pub(super) fn fit_deconvolved_post_modal_over_active_tpq(
 
     let mut ac_cand = model.clone();
     let saved_g_di = model.g_di_lr;
-    apply_post_modal_fit_to_model(&mut ac_cand, &fit);
+    apply_post_modal_fit_for_model(
+        &mut ac_cand,
+        &mut fit,
+        &res_spec,
+        !model.controls.is_empty(),
+    );
     if tpq.has_active_op_t {
         ac_cand.g_di_lr = saved_g_di;
     }
@@ -240,6 +252,7 @@ pub(super) fn fit_deconvolved_post_modal_over_active_tpq(
         alternating_rounds: 1,
         gauss_seidel_polish: true,
         unlock_from_col: 0,
+        lock_g_di_zero: cfg.lock_g_di_zero,
     };
     let phi = extract_v5_basis_matrix_1x(&ac_cand, pairs.in_l, pairs.in_r, &eval_cfg)?;
     let _ = solve_alternating_monic_varpro(&mut ac_cand, &phi, pairs, &eval_cfg, &vp_cfg, false)?;
@@ -267,6 +280,103 @@ pub(super) fn fit_deconvolved_post_modal_over_active_tpq(
             modal_valid: true,
         })
     }
+}
+
+/// Result of Pass-1 non-`{T, P, Q}` ERB Vector Fitting + Wiener-Hammerstein split bootstrap.
+pub(super) struct Pass1AcousticBootstrap {
+    pub acoustic_spec: Option<ErbSpectrum2048>,
+    pub wh_split: Option<WienerHammersteinSplitResult>,
+    pub er_pool: Vec<SparseErTapF64>,
+    pub fit_opt: Option<ErbVectorFitResult>,
+    pub modal_valid: bool,
+    pub is_pure_lti: bool,
+}
+
+/// Runs Pass-1 ERB Vector Fitting + Wiener-Hammerstein factorization + pure-LTI fast-path probe
+/// for [`super::run_constructive_strip_booster`].
+pub(super) fn run_pass1_non_tpq_acoustic_bootstrap(
+    model: &mut SonaV5ModelF64,
+    tpq: &TpqHandoffState,
+    pairs: StereoTrainingPairs<'_>,
+    cfg: &ConstructiveBoosterConfig,
+    uatt_eval: &UattEvaluator,
+) -> Result<Pass1AcousticBootstrap, TrainError> {
+    let n = pairs.aligned_len();
+    let (dl, dr, tl, tr) = (pairs.in_l, pairs.in_r, pairs.target_l, pairs.target_r);
+    let m_core = if cfg.oversample_factor >= 2
+        && (cfg.sample_rate_hz as f32) <= OS_RATE_THRESH_192K_352K8_HZ
+    {
+        2_usize
+    } else {
+        1_usize
+    };
+    let core_pdc_f = if m_core == 2 {
+        CORE_PDC_LIVE_2X as f64
+    } else {
+        CORE_PDC_BYPASS_1X as f64
+    };
+    let pdc_u = core_pdc_f as usize;
+    let (dl_ac, dr_ac, tl_ac, tr_ac) = if n > pdc_u + 256 {
+        (
+            &dl[..n - pdc_u],
+            &dr[..n - pdc_u],
+            &tl[pdc_u..n],
+            &tr[pdc_u..n],
+        )
+    } else {
+        (dl, dr, tl, tr)
+    };
+    let vf_lite_cfg = ErbVectorFitConfig {
+        num_modal_biquads: cfg.vf_num_modal_biquads.min(STRIP_POST_S3_MODAL_BIQUADS),
+        max_t_reflections: cfg.vf_max_t_reflections.min(16),
+        core_oversample_factor: m_core,
+        core_os_delay_samples: core_pdc_f,
+        bla_framing: cfg.bla_framing.clone(),
+        ..ErbVectorFitConfig::default()
+    };
+    let (spec, fit_lite, wh_res) = seed_pass1_acoustic_spectrum_and_model(
+        model,
+        &Pass1AcousticSeedInput {
+            precomputed_bla_spec: cfg.precomputed_bla_spec.as_ref(),
+            anchor_bla_spectra: &cfg.anchor_bla_spectra,
+            allow_unexcited_wh_split: !tpq.suppress_unexcited_wh_split,
+            full: pairs,
+            aligned: StereoTrainingPairs {
+                in_l: dl_ac,
+                in_r: dr_ac,
+                target_l: tl_ac,
+                target_r: tr_ac,
+            },
+            vf_lite_cfg: &vf_lite_cfg,
+        },
+    )?;
+    let modal_valid = fit_lite.modal_valid;
+    let er_pool = fit_lite.er_pool.clone();
+    for t in [Tier::Full, Tier::Pro, Tier::Ultra] {
+        zero_init_additive_tier(model, t);
+    }
+    let mut is_pure_lti = false;
+    if model.controls.is_empty() && !wh_res.split_active && modal_valid {
+        let mut seq_probe = model.clone();
+        snap_tier_to_exact_wire(&mut seq_probe, Tier::Lite)?;
+        let eval_l_cfg = SonaV5EvalConfig {
+            tier: Tier::Lite,
+            sample_rate_hz: cfg.sample_rate_hz,
+            oversample_factor: cfg.oversample_factor,
+            ..SonaV5EvalConfig::default()
+        };
+        let fwd_l = eval_v5_model_forward(&seq_probe, dl, dr, &eval_l_cfg)?;
+        let sum_l = uatt_eval.evaluate(Tier::Lite, &fwd_l.out_l, &fwd_l.out_r, false)?;
+        is_pure_lti = sum_l.domains.phase_lock_db <= -30.0;
+    }
+    Ok(Pass1AcousticBootstrap {
+        acoustic_spec: Some(spec),
+        wh_split: Some(wh_res),
+        er_pool,
+        fit_opt: Some(fit_lite),
+        modal_valid,
+        is_pure_lti,
+    })
 }
 
 fn seed_carrier_coupled_strip0(

@@ -128,14 +128,30 @@ fn eval_vm_at_setting(
     }
     let pdc = vm.get_latency_samples();
     let n = dry_l.len().min(dry_r.len());
-    let in_l: Vec<f32> = dry_l[..n].iter().map(|&v| v as f32).collect();
-    let in_r: Vec<f32> = dry_r[..n].iter().map(|&v| v as f32).collect();
-    let mut out_l = vec![0.0_f32; n];
-    let mut out_r = vec![0.0_f32; n];
+    let delta_pdc = if spec.master_mode && pdc >= CORE_PDC_LIVE_2X {
+        pdc - CORE_PDC_LIVE_2X
+    } else {
+        0
+    };
+    let n_pad = n + delta_pdc;
+    let mut in_l = Vec::with_capacity(n_pad);
+    let mut in_r = Vec::with_capacity(n_pad);
+    in_l.extend(dry_l[..n].iter().map(|&v| v as f32));
+    in_r.extend(dry_r[..n].iter().map(|&v| v as f32));
+    in_l.resize(n_pad, 0.0);
+    in_r.resize(n_pad, 0.0);
+    let mut out_l = vec![0.0_f32; n_pad];
+    let mut out_r = vec![0.0_f32; n_pad];
     vm.process_block(&in_l, &in_r, &mut out_l, &mut out_r)
         .ok()?;
-    let yl: Vec<f64> = out_l.into_iter().map(f64::from).collect();
-    let yr: Vec<f64> = out_r.into_iter().map(f64::from).collect();
+    let yl: Vec<f64> = out_l[delta_pdc..delta_pdc + n]
+        .iter()
+        .map(|&v| f64::from(v))
+        .collect();
+    let yr: Vec<f64> = out_r[delta_pdc..delta_pdc + n]
+        .iter()
+        .map(|&v| f64::from(v))
+        .collect();
     Some((yl, yr, pdc))
 }
 
@@ -147,7 +163,7 @@ struct StemEvalPack {
     dry_r: Vec<f64>,
     warmup: usize,
     live_eval: UattEvaluator,
-    master_eval: Option<UattEvaluator>,
+    eval_master: bool,
 }
 
 #[derive(Clone)]
@@ -228,31 +244,21 @@ fn evaluate_all_stems_for_tier(
         let rms_db_live =
             signal_rms_db(&yl_live[pk.warmup..], &yr_live[pk.warmup..], cfg.is_stereo);
 
-        let (master, rms_db_master) = if let Some(ref m_eval) = pk.master_eval {
+        let (master, rms_db_master) = if pk.eval_master {
             let master_spec = VmSettingSpec {
                 master_mode: true,
                 ..live_spec
             };
             let (yl_m, yr_m, pdc_m) =
                 eval_vm_at_setting(&view, &master_spec, &pk.dry_l, &pk.dry_r)?;
-            let n = pk.dry_l.len();
-            if pdc_m >= CORE_PDC_LIVE_2X && n > pdc_m + pk.warmup {
-                let n_m4 = n - pdc_m;
-                let ms = m_eval
-                    .evaluate(
-                        tier,
-                        &yl_m[pdc_m + pk.warmup..pdc_m + n_m4],
-                        &yr_m[pdc_m + pk.warmup..pdc_m + n_m4],
-                        false,
-                    )
+            if pdc_m >= CORE_PDC_LIVE_2X {
+                let ms = pk
+                    .live_eval
+                    .evaluate(tier, &yl_m[pk.warmup..], &yr_m[pk.warmup..], false)
                     .ok();
-                let m_rms = ms.as_ref().map(|_| {
-                    signal_rms_db(
-                        &yl_m[pdc_m + pk.warmup..pdc_m + n_m4],
-                        &yr_m[pdc_m + pk.warmup..pdc_m + n_m4],
-                        cfg.is_stereo,
-                    )
-                });
+                let m_rms = ms
+                    .as_ref()
+                    .map(|_| signal_rms_db(&yl_m[pk.warmup..], &yr_m[pk.warmup..], cfg.is_stereo));
                 (ms, m_rms)
             } else {
                 (None, None)
@@ -380,20 +386,7 @@ pub fn boost_afars_upper_tiers_monotone(
                     0.0,
                     cfg.is_stereo,
                 ) {
-                    let master_eval = if use_master4x && n > SONA_V5_MASTER_4X_PDC + w + 256 {
-                        let n_m4 = n - SONA_V5_MASTER_4X_PDC;
-                        UattEvaluator::new(
-                            &guide[w..n_m4],
-                            &tl[CORE_PDC_LIVE_2X + w..CORE_PDC_LIVE_2X + n_m4],
-                            &tr[CORE_PDC_LIVE_2X + w..CORE_PDC_LIVE_2X + n_m4],
-                            cfg.sample_rate_hz,
-                            0.0,
-                            cfg.is_stereo,
-                        )
-                        .ok()
-                    } else {
-                        None
-                    };
+                    let eval_master = use_master4x && n > SONA_V5_MASTER_4X_PDC + w + 256;
                     packs.push(StemEvalPack {
                         is_star: false,
                         switch_opts: win.switch_opts,
@@ -402,7 +395,7 @@ pub fn boost_afars_upper_tiers_monotone(
                         dry_r: dr,
                         warmup: w,
                         live_eval,
-                        master_eval,
+                        eval_master,
                     });
                 }
             }
@@ -442,19 +435,7 @@ pub fn boost_afars_upper_tiers_monotone(
             0.0,
             cfg.is_stereo,
         )?;
-        let master_eval = if use_master4x && n > SONA_V5_MASTER_4X_PDC + w + 256 {
-            let n_m4 = n - SONA_V5_MASTER_4X_PDC;
-            Some(UattEvaluator::new(
-                &guide[w..n_m4],
-                &tl[CORE_PDC_LIVE_2X + w..CORE_PDC_LIVE_2X + n_m4],
-                &tr[CORE_PDC_LIVE_2X + w..CORE_PDC_LIVE_2X + n_m4],
-                cfg.sample_rate_hz,
-                0.0,
-                cfg.is_stereo,
-            )?)
-        } else {
-            None
-        };
+        let eval_master = use_master4x && n > SONA_V5_MASTER_4X_PDC + w + 256;
         packs.push(StemEvalPack {
             is_star: s.is_star_center,
             switch_opts: s.switch_opts,
@@ -463,7 +444,7 @@ pub fn boost_afars_upper_tiers_monotone(
             dry_r: dr,
             warmup: w,
             live_eval,
-            master_eval,
+            eval_master,
         });
     }
 
@@ -521,9 +502,35 @@ pub fn boost_afars_upper_tiers_monotone(
                 .enumerate()
                 .find(|(_, pk)| pk.is_star)
                 .is_none_or(|(idx, _)| {
-                    let p_sc = prev_scores[idx].live.composite_score(cfg.is_stereo, false);
-                    let c_sc = existing_sc[idx].live.composite_score(cfg.is_stereo, false);
-                    c_sc < p_sc - 0.01
+                    let (p_s, c_s) = match (
+                        tier,
+                        prev_scores[idx].master.as_ref(),
+                        existing_sc[idx].master.as_ref(),
+                    ) {
+                        (Tier::Pro | Tier::Ultra, Some(pm), Some(cm)) => (pm, cm),
+                        _ => (&prev_scores[idx].live, &existing_sc[idx].live),
+                    };
+                    let p_ref = UattTierSummary::from_domains(
+                        tier,
+                        p_s.domains.clone(),
+                        p_s.phase_coherence,
+                        p_s.env_repeat_db,
+                        cfg.is_stereo,
+                        false,
+                    )
+                    .meets_reference_profile;
+                    let c_ref = UattTierSummary::from_domains(
+                        tier,
+                        c_s.domains.clone(),
+                        c_s.phase_coherence,
+                        c_s.env_repeat_db,
+                        cfg.is_stereo,
+                        false,
+                    )
+                    .meets_reference_profile;
+                    let p_sc = p_s.composite_score(cfg.is_stereo, false);
+                    let c_sc = c_s.composite_score(cfg.is_stereo, false);
+                    (c_ref && !p_ref) || c_sc < p_sc - 0.005
                 });
             if star_improved {
                 prev_scores = existing_sc;
@@ -532,7 +539,7 @@ pub fn boost_afars_upper_tiers_monotone(
             }
         }
 
-        // Check if StarCenter is already deeply converged -> 0-ULP W_ro,t = 0 pass-through.
+        // Check if StarCenter already satisfies target-tier reference ceilings -> 0-ULP W_ro,t = 0.
         let already_converged = packs.iter().enumerate().any(|(idx, pk)| {
             if !pk.is_star {
                 return false;
@@ -542,7 +549,20 @@ pub fn boost_afars_upper_tiers_monotone(
                 (Tier::Pro | Tier::Ultra, Some(m)) => m,
                 _ => &sc.live,
             };
-            s.meets_reference_profile && s.domains.phase_lock_db <= cfg.converged_score_db
+            let meets_target_tier = UattTierSummary::from_domains(
+                tier,
+                s.domains.clone(),
+                s.phase_coherence,
+                s.env_repeat_db,
+                cfg.is_stereo,
+                false,
+            )
+            .meets_reference_profile;
+            let cross_mode_ok = match (tier, sc.master.as_ref()) {
+                (Tier::Pro, Some(m)) => is_uatt_pair_monotone(&sc.live, m),
+                _ => true,
+            };
+            meets_target_tier && cross_mode_ok && s.domains.phase_lock_db <= cfg.converged_score_db
         });
 
         if already_converged || star_stem.is_none() {
@@ -638,23 +658,27 @@ pub fn boost_afars_upper_tiers_monotone(
         {
             if let Ok(phi_m4) = extract_v5_basis_matrix_master4x(&cand, dl, dr, &eval_cfg) {
                 let delta_pdc = SONA_V5_MASTER_4X_PDC.saturating_sub(CORE_PDC_LIVE_2X);
-                let n_m4 = n_star - delta_pdc;
+                let mut tl_shift = vec![0.0_f64; n_star];
+                let mut tr_shift = vec![0.0_f64; n_star];
+                tl_shift[delta_pdc..n_star].copy_from_slice(&tl[..n_star - delta_pdc]);
+                tr_shift[delta_pdc..n_star].copy_from_slice(&tr[..n_star - delta_pdc]);
                 let vp_cfg = VarProConfig {
-                    warmup_frames: w + SONA_V5_MASTER_4X_PDC,
+                    warmup_frames: w + delta_pdc,
                     ridge_rel: cfg.ridge_rel,
                     mean_gamma_phase_sq: 0.95,
                     alternating_rounds: 1,
                     gauss_seidel_polish: true,
                     unlock_from_col: unlock_col,
+                    lock_g_di_zero: false,
                 };
                 solve_alternating_monic_varpro(
                     &mut cand,
                     &phi_m4,
                     crate::solver::model::StereoTrainingPairs {
-                        in_l: &dl[..n_m4],
-                        in_r: &dr[..n_m4],
-                        target_l: &tl[delta_pdc..delta_pdc + n_m4],
-                        target_r: &tr[delta_pdc..delta_pdc + n_m4],
+                        in_l: dl,
+                        in_r: dr,
+                        target_l: &tl_shift,
+                        target_r: &tr_shift,
                     },
                     &eval_cfg,
                     &vp_cfg,
@@ -673,6 +697,7 @@ pub fn boost_afars_upper_tiers_monotone(
                 alternating_rounds: 1,
                 gauss_seidel_polish: true,
                 unlock_from_col: unlock_col,
+                lock_g_di_zero: false,
             };
             solve_alternating_monic_varpro(
                 &mut cand,
@@ -712,9 +737,35 @@ pub fn boost_afars_upper_tiers_monotone(
                     .enumerate()
                     .find(|(_, pk)| pk.is_star)
                     .is_none_or(|(idx, _)| {
-                        let p_sc = prev_scores[idx].live.composite_score(cfg.is_stereo, false);
-                        let c_sc = cand_scores[idx].live.composite_score(cfg.is_stereo, false);
-                        c_sc < p_sc - 0.02
+                        let (p_s, c_s) = match (
+                            tier,
+                            prev_scores[idx].master.as_ref(),
+                            cand_scores[idx].master.as_ref(),
+                        ) {
+                            (Tier::Pro | Tier::Ultra, Some(pm), Some(cm)) => (pm, cm),
+                            _ => (&prev_scores[idx].live, &cand_scores[idx].live),
+                        };
+                        let p_ref = UattTierSummary::from_domains(
+                            tier,
+                            p_s.domains.clone(),
+                            p_s.phase_coherence,
+                            p_s.env_repeat_db,
+                            cfg.is_stereo,
+                            false,
+                        )
+                        .meets_reference_profile;
+                        let c_ref = UattTierSummary::from_domains(
+                            tier,
+                            c_s.domains.clone(),
+                            c_s.phase_coherence,
+                            c_s.env_repeat_db,
+                            cfg.is_stereo,
+                            false,
+                        )
+                        .meets_reference_profile;
+                        let p_sc = p_s.composite_score(cfg.is_stereo, false);
+                        let c_sc = c_s.composite_score(cfg.is_stereo, false);
+                        (c_ref && !p_ref) || c_sc < p_sc - 0.01
                     });
                 if star_improved {
                     *model = cand;

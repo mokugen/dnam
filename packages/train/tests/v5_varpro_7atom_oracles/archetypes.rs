@@ -141,6 +141,8 @@ fn fit_reduced_varpro_strip(
         tier: Tier::Lite,
         is_stereo: false,
         opt_acoustic: false,
+        opt_dynamics: true,
+        min_svf_k: 0.05,
     };
     let (mut x, lo, hi) = pack_tier_params(model, mask);
     let dim = x.len();

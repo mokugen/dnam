@@ -17,8 +17,9 @@ use crate::solver::varpro::{PreweightedVarProContext, VarProConfig, tier_basis_d
 
 use super::params::TierParamMask;
 use super::seeding::{
-    dual_mode_score, eval_master4x_aligned_uatt, find_top_erb_residual_peaks,
-    seed_strip_at_erb_peak, solve_dual_mode_varpro_readout, solve_master4x_varpro_readout,
+    dual_mode_score, dual_mode_score_with_rms_guard, eval_master4x_aligned_uatt,
+    eval_master4x_aligned_uatt_and_rms, find_top_erb_residual_peaks, seed_strip_at_erb_peak,
+    signal_rms_db_slice, solve_dual_mode_varpro_readout, solve_master4x_varpro_readout,
 };
 use super::wire_snap::{
     enforce_lower_tier_lock, prepare_unfrozen_additive_t_reflections, snap_tier_to_exact_wire,
@@ -42,6 +43,9 @@ pub(super) struct TierCandidateCtx<'a> {
     pub warmup: usize,
     pub is_stereo: bool,
     pub opt_acoustic: bool,
+    pub lock_g_di_zero: bool,
+    pub lock_dynamics_dormant: bool,
+    pub min_svf_k: f64,
     pub lbfgs_steps: usize,
     pub ste_polish_steps: usize,
     pub ridge_rel: f64,
@@ -50,12 +54,31 @@ pub(super) struct TierCandidateCtx<'a> {
 
 /// Evaluates one candidate seed for `tier`, returning the wire-snapped model and its `UattTierSummary`.
 pub(super) fn optimize_single_tier_candidate(
-    mut cand: SonaV5ModelF64,
+    cand: SonaV5ModelF64,
     ctx: &TierCandidateCtx<'_>,
     uatt_eval: &UattEvaluator,
     prev_summary: Option<&UattTierSummary>,
     prev_master_summary: Option<&UattTierSummary>,
 ) -> Result<(SonaV5ModelF64, UattTierSummary), TrainError> {
+    let (m, s, _) = optimize_single_tier_candidate_scored(
+        cand,
+        ctx,
+        uatt_eval,
+        prev_summary,
+        prev_master_summary,
+    )?;
+    Ok((m, s))
+}
+
+/// Evaluates one candidate seed for `tier`, returning `(model, live_summary, dual_mode_selection_score)`
+/// so `Lite` candidate pools rank seeds consistently across `Live 2x` and `Master 4x` (`REQ-5.5`).
+pub(super) fn optimize_single_tier_candidate_scored(
+    mut cand: SonaV5ModelF64,
+    ctx: &TierCandidateCtx<'_>,
+    uatt_eval: &UattEvaluator,
+    prev_summary: Option<&UattTierSummary>,
+    prev_master_summary: Option<&UattTierSummary>,
+) -> Result<(SonaV5ModelF64, UattTierSummary, f64), TrainError> {
     let tier = ctx.eval_cfg.tier;
     if !ctx.is_stereo {
         for s in tier_new_strip_range(tier) {
@@ -68,9 +91,30 @@ pub(super) fn optimize_single_tier_candidate(
         }
     }
     let sr = ctx.eval_cfg.sample_rate_hz;
-    if should_suppress_unsettled_short_window_dynamics(ctx.dry_guide, ctx.warmup, sr) {
+    if ctx.lock_dynamics_dormant
+        || should_suppress_unsettled_short_window_dynamics(ctx.dry_guide, ctx.warmup, sr)
+    {
         for s in tier_new_strip_range(tier) {
             cand.strips[s].stages_d = [StripDStageF64::identity(); 4];
+            for i in 1..dnam_kernels::SONA_V5_STAGES_L {
+                cand.strips[s].stages_l[i].env_w_g = [0.0; 4];
+                cand.strips[s].stages_l[i].env_w_k = [0.0; 4];
+            }
+        }
+    }
+    if ctx.lock_g_di_zero && tier == Tier::Lite {
+        cand.g_di_lr = [0.0, 0.0];
+    }
+    let min_k = ctx.min_svf_k.clamp(0.05, 1.9);
+    if min_k > 0.05 {
+        for s in tier_new_strip_range(tier) {
+            for st in &mut cand.strips[s].stages_l {
+                for k in &mut st.k {
+                    if *k < min_k {
+                        *k = min_k;
+                    }
+                }
+            }
         }
     }
     let unlock_col = match tier {
@@ -94,7 +138,8 @@ pub(super) fn optimize_single_tier_candidate(
         ctx.ridge_rel.max(1.0e-6),
         ctx.mean_gamma_phase_sq,
         unlock_col,
-    )?;
+    )?
+    .with_lock_g_di_zero(ctx.lock_g_di_zero);
     let vp_cfg = VarProConfig {
         warmup_frames: ctx.warmup,
         ridge_rel: ctx.ridge_rel.max(1.0e-6),
@@ -102,6 +147,7 @@ pub(super) fn optimize_single_tier_candidate(
         alternating_rounds: 1,
         gauss_seidel_polish: true,
         unlock_from_col: unlock_col,
+        lock_g_di_zero: ctx.lock_g_di_zero,
     };
     refresh_closed_form_readouts(&mut cand, ctx, &vp_ctx, &vp_cfg)?;
     let cand_init_dual =
@@ -114,6 +160,8 @@ pub(super) fn optimize_single_tier_candidate(
         tier,
         is_stereo: ctx.is_stereo,
         opt_acoustic: ctx.opt_acoustic,
+        opt_dynamics: !ctx.lock_dynamics_dormant,
+        min_svf_k: min_k,
     };
     run_reduced_manifold_candidate_opt(&mut cand, ctx, &vp_ctx, &vp_cfg, mask)?;
 
@@ -155,33 +203,46 @@ pub(super) fn optimize_single_tier_candidate(
         raw_models.push(m);
     }
 
+    let pdc_live = crate::solver::eval::CORE_PDC_LIVE_2X;
     let mut candidates = Vec::with_capacity(raw_models.len());
     for m in raw_models {
         let fwd =
             eval_v5_model_forward_cached(&m, ctx.dry_l, ctx.dry_r, &ctx.eval_cfg, ctx.lower_cache)?;
         let s_live = uatt_eval.evaluate(tier, &fwd.out_l, &fwd.out_r, false)?;
-        let s_m4 = eval_master4x_aligned_uatt(
+        let n_out = fwd.out_l.len().min(fwd.out_r.len());
+        let live_rms_db = if n_out > pdc_live {
+            signal_rms_db_slice(
+                &fwd.out_l[pdc_live..n_out],
+                &fwd.out_r[pdc_live..n_out],
+                ctx.is_stereo,
+            )
+        } else {
+            signal_rms_db_slice(&fwd.out_l, &fwd.out_r, ctx.is_stereo)
+        };
+        let s_m4 = eval_master4x_aligned_uatt_and_rms(
             &m,
             tier,
-            ctx.dry_l,
-            ctx.dry_r,
+            (ctx.dry_l, ctx.dry_r),
             ctx.eval_cfg.sample_rate_hz,
             ctx.eval_cfg.oversample_factor,
             ctx.uatt_master,
+            ctx.is_stereo,
         );
-        candidates.push((m, s_live, s_m4));
+        let sel_sc =
+            dual_mode_score_with_rms_guard(&s_live, live_rms_db, s_m4.as_ref(), ctx.is_stereo);
+        candidates.push((m, s_live, s_m4, sel_sc));
     }
 
     if let Some(prev) = prev_summary {
         let mut best_dual: Option<(SonaV5ModelF64, UattTierSummary, f64)> = None;
         let mut best_live: Option<(SonaV5ModelF64, UattTierSummary, f64)> = None;
-        for (m, s, m4) in &candidates {
+        for (m, s, m4_pair, sel_sc) in &candidates {
             if !is_uatt_pair_monotone(prev, s) {
                 continue;
             }
-            let sc = dual_mode_score(s, m4.as_ref(), ctx.is_stereo);
-            let m4_ok = match (prev_master_summary, m4.as_ref()) {
-                (Some(pm), Some(cm)) => {
+            let sc = *sel_sc;
+            let m4_ok = match (prev_master_summary, m4_pair.as_ref()) {
+                (Some(pm), Some((cm, _))) => {
                     is_uatt_pair_monotone(pm, cm)
                         && cm.composite_score(ctx.is_stereo, false)
                             <= pm.composite_score(ctx.is_stereo, false) * 0.995
@@ -195,22 +256,16 @@ pub(super) fn optimize_single_tier_candidate(
                 best_live = Some((m.clone(), s.clone(), sc));
             }
         }
-        if let Some((m, s, _)) = best_dual {
-            return Ok((m, s));
+        if let Some((m, s, sc)) = best_dual {
+            return Ok((m, s, sc));
         }
-        if let Some((m, s, _)) = best_live {
-            return Ok((m, s));
+        if let Some((m, s, sc)) = best_live {
+            return Ok((m, s, sc));
         }
         let base_pick = candidates
             .iter()
-            .min_by(|(_, sa, ma), (_, sb, mb)| {
-                dual_mode_score(sa, ma.as_ref(), ctx.is_stereo).total_cmp(&dual_mode_score(
-                    sb,
-                    mb.as_ref(),
-                    ctx.is_stereo,
-                ))
-            })
-            .map(|(m, _, _)| m)
+            .min_by(|a, b| a.3.total_cmp(&b.3))
+            .map(|(m, _, _, _)| m)
             .unwrap_or(&cand);
         let new_strips = tier_new_strip_range(tier);
         for gamma in [0.75_f64, 0.50, 0.25] {
@@ -233,22 +288,17 @@ pub(super) fn optimize_single_tier_candidate(
             )?;
             let sd = uatt_eval.evaluate(tier, &fd.out_l, &fd.out_r, false)?;
             if is_uatt_pair_monotone(prev, &sd) {
-                return Ok((damped, sd));
+                let sc = sd.composite_score(ctx.is_stereo, false);
+                return Ok((damped, sd, sc));
             }
         }
     }
 
-    let (best_m, best_s, _) = candidates
+    let (best_m, best_s, _, best_sc) = candidates
         .into_iter()
-        .min_by(|(_, sa, ma), (_, sb, mb)| {
-            dual_mode_score(sa, ma.as_ref(), ctx.is_stereo).total_cmp(&dual_mode_score(
-                sb,
-                mb.as_ref(),
-                ctx.is_stereo,
-            ))
-        })
+        .min_by(|a, b| a.3.total_cmp(&b.3))
         .expect("non-empty candidates");
-    Ok((best_m, best_s))
+    Ok((best_m, best_s, best_sc))
 }
 
 /// Evaluates `K <= 4` residual-seeded candidates in parallel with exact `0-ULP` `1`-thread ==
@@ -500,6 +550,8 @@ mod tests {
                 tier: Tier::Lite,
                 is_stereo,
                 opt_acoustic: false,
+                opt_dynamics: true,
+                min_svf_k: 0.05,
             };
             let (x, _, _) = pack_tier_params(&model, mask);
             let fwd = eval_v5_model_forward(&model, dl, dr, &eval_cfg).unwrap();

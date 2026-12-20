@@ -365,6 +365,7 @@ fn test_single_strip_oracle_ceiling_master_4x_and_live_2x() {
             alternating_rounds: 1,
             gauss_seidel_polish: true,
             unlock_from_col: unlock,
+            lock_g_di_zero: false,
         };
         let _ = solve_alternating_monic_varpro(
             &mut model,

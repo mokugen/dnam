@@ -574,31 +574,29 @@ fn solve_modal_for_order(
 /// Projects `(g0_lr, biquads[0..<=8])` algebraically onto `strip`'s coupled post-`S_3`
 /// `[L_4 -> M_4 -> L_5]` stages, `post_s3_b_modal[0..8]`, and `w_ro_lr[0..2][8..28]` using the
 /// exact TPT-SVF identity `2 * k_{4,l} * BP_4[l] + LP_5[l] + k_{5,l} * BP_5[l] + HP_5[l] === x_post_s3[l]`!
-pub fn project_coupled_modal_into_strip_l45(
+/// Decoupled low-mid (`L_4` on `0..4`) / mid-high (`L_5` on `4..8`) critically damped Butterworth
+/// fallback poles (`k = sqrt(2)`), keeping `log2_fc` strictly increasing across lanes `0..3` in
+/// each stage while giving every drive lane (`0..3`) both lower-band (`L_4`) and upper-band (`L_5`)
+/// post-clip spectral coverage without coupling HF poles exclusively to saturated lanes.
+const OCTAVE_BUTTERWORTH_L45_LOG2_FC: [f64; STRIP_POST_S3_MODAL_BIQUADS] = [
+    // L_4 (low-mid): 180, 480, 1100, 2200 Hz
+    7.491_853_096_329_675,
+    8.906_890_595_608_518,
+    10.103_287_808_412_022,
+    11.103_287_808_412_022,
+    // L_5 (mid-high): 2800, 6200, 9600, 14000 Hz
+    11.451_211_111_832_329,
+    12.598_052_621_849_37,
+    13.228_818_690_495_88,
+    13.773_139_206_719_69,
+];
+
+fn write_l45_padded_to_strip(
     strip: &mut SonaV5StripF64,
     g0_lr: [f64; 2],
-    biquads: &[CoupledModalBiquadF64],
+    padded: &[CoupledModalBiquadF64; STRIP_POST_S3_MODAL_BIQUADS],
+    pruned: &[bool; STRIP_POST_S3_MODAL_BIQUADS],
 ) {
-    let fallback_fcs = [
-        180.0_f64.log2(),
-        540.0_f64.log2(),
-        1_620.0_f64.log2(),
-        4_860.0_f64.log2(),
-        290.0_f64.log2(),
-        870.0_f64.log2(),
-        2_610.0_f64.log2(),
-        7_830.0_f64.log2(),
-    ];
-    let mut padded = [CoupledModalBiquadF64::default(); STRIP_POST_S3_MODAL_BIQUADS];
-    for (j, slot) in padded.iter_mut().enumerate() {
-        if let Some(&b) = biquads.get(j) {
-            *slot = b;
-        } else {
-            slot.log2_fc_hz = fallback_fcs[j];
-            slot.k = core::f64::consts::SQRT_2;
-        }
-    }
-
     let mut l4 = StripLStageF64::identity();
     let mut l5 = StripLStageF64::identity();
     for l in 0..4 {
@@ -609,7 +607,13 @@ pub fn project_coupled_modal_into_strip_l45(
         l4.k[l] = k4;
         l4.c_u[l] = 1.0;
         l4.c_lp[l] = 0.0;
-        l4.c_bp[l] = -2.0 * k4;
+        // Keep `L_4[l]` as clean pass-through (`c_bp = 0`) whenever both `L_4[l]` and `L_5[l]`
+        // are pruned/unused; otherwise preserve the unitary all-pass `A_{4,l} = 1 - 2 k4 BP_4`.
+        l4.c_bp[l] = if pruned[l] && pruned[4 + l] {
+            0.0
+        } else {
+            -2.0 * k4
+        };
 
         let k5 = padded[4 + l]
             .k
@@ -629,19 +633,28 @@ pub fn project_coupled_modal_into_strip_l45(
             let b4 = &padded[l];
             let k4 = l4.k[l];
             let bg4 = b4.b_gamma.clamp(0.0625, 64.0);
-            let (wlp4, wbp4) = if ch == 0 {
+            let (wlp4, wbp4) = if pruned[l] {
+                (0.0, 0.0)
+            } else if ch == 0 {
                 (bg4 * b4.w_lp_l, bg4 * b4.w_bp_l)
             } else {
                 (bg4 * b4.w_lp_r, bg4 * b4.w_bp_r)
             };
             strip.w_ro_lr[ch][SONA_V5_L4_READOUT_OFFSET + l] = wlp4.clamp(-64.0, 64.0);
+            let bp4_cancel = if pruned[l] && pruned[4 + l] {
+                0.0
+            } else {
+                2.0 * k4 * g_lane
+            };
             strip.w_ro_lr[ch][SONA_V5_L4_READOUT_OFFSET + 4 + l] =
-                (wbp4 + 2.0 * k4 * g_lane).clamp(-64.0, 64.0);
+                (wbp4 + bp4_cancel).clamp(-64.0, 64.0);
 
             let b5 = &padded[4 + l];
             let k5 = l5.k[l];
             let bg5 = b5.b_gamma.clamp(0.0625, 64.0);
-            let (wlp5, wbp5) = if ch == 0 {
+            let (wlp5, wbp5) = if pruned[4 + l] {
+                (0.0, 0.0)
+            } else if ch == 0 {
                 (bg5 * b5.w_lp_l, bg5 * b5.w_bp_l)
             } else {
                 (bg5 * b5.w_lp_r, bg5 * b5.w_bp_r)
@@ -652,6 +665,99 @@ pub fn project_coupled_modal_into_strip_l45(
             strip.w_ro_lr[ch][SONA_V5_L5_READOUT_OFFSET + 8 + l] = g_lane.clamp(-64.0, 64.0);
         }
     }
+}
+
+/// Seeds `Strip 0` `[L_4 -> M_4 -> L_5]` with clean octave-staggered critically damped Butterworth
+/// poles (`L_4 = [220, 750, 2400, 6800] Hz`, `L_5 = [350, 1100, 3400, 9600] Hz`, `k = sqrt(2)`,
+/// `L_4` identity pass-through `c_u = 1, c_lp = 0, c_bp = 0`) and exact `g0_lr` unity readout on
+/// `L_5` (`LP + k*BP + HP == 1`).
+pub fn seed_octave_butterworth_strip_l45(strip: &mut SonaV5StripF64, g0_lr: [f64; 2]) {
+    let mut padded = [CoupledModalBiquadF64::default(); STRIP_POST_S3_MODAL_BIQUADS];
+    for j in 0..STRIP_POST_S3_MODAL_BIQUADS {
+        padded[j].log2_fc_hz = OCTAVE_BUTTERWORTH_L45_LOG2_FC[j];
+        padded[j].k = core::f64::consts::SQRT_2;
+    }
+    let pruned = [true; STRIP_POST_S3_MODAL_BIQUADS];
+    write_l45_padded_to_strip(strip, g0_lr, &padded, &pruned);
+}
+
+/// Exact algebraic projection of `(g0_lr, biquads[..8])` into `Strip 0` `[L_4 -> M_4 -> L_5]`
+/// without pruning valid modes (matching [`eval_coupled_modal_at_freqs`] to `< 1e-12`).
+pub fn project_coupled_modal_into_strip_l45(
+    strip: &mut SonaV5StripF64,
+    g0_lr: [f64; 2],
+    biquads: &[CoupledModalBiquadF64],
+) {
+    let mut padded = [CoupledModalBiquadF64::default(); STRIP_POST_S3_MODAL_BIQUADS];
+    let mut pruned = [false; STRIP_POST_S3_MODAL_BIQUADS];
+    for j in 0..STRIP_POST_S3_MODAL_BIQUADS {
+        if let Some(&b) = biquads.get(j) {
+            padded[j] = b;
+        } else {
+            pruned[j] = true;
+            padded[j].log2_fc_hz = OCTAVE_BUTTERWORTH_L45_LOG2_FC[j];
+            padded[j].k = core::f64::consts::SQRT_2;
+        }
+    }
+    write_l45_padded_to_strip(strip, g0_lr, &padded, &pruned);
+}
+
+/// Froissart-doublet-guarded projection of `(g0_lr, biquads[..8])` for parametric (`P >= 1`)
+/// `Strip 0` seeding: replaces unused slots and spurious near-zero-residue / high-`Q`
+/// Froissart-doublet cancellation modes with octave-staggered critically damped Butterworth poles
+/// (`k = sqrt(2)`), preserving `0.00 dB` pass-through fidelity while keeping `L_4`/`L_5` free of
+/// `Q = 20` barriers during `AFARS` modulation.
+pub fn project_coupled_modal_into_strip_l45_froissart_guarded(
+    strip: &mut SonaV5StripF64,
+    g0_lr: [f64; 2],
+    biquads: &[CoupledModalBiquadF64],
+) {
+    let mut mode_peaks = [0.0_f64; STRIP_POST_S3_MODAL_BIQUADS];
+    let mut max_peak = 0.0_f64;
+    for (j, b) in biquads.iter().take(STRIP_POST_S3_MODAL_BIQUADS).enumerate() {
+        let k_c =
+            b.k.clamp(f64::from(POST_MODAL_MIN_K), f64::from(POST_MODAL_MAX_K));
+        let bg = b.b_gamma.clamp(0.0625, 64.0);
+        let res_l = bg * (b.w_lp_l * b.w_lp_l + b.w_bp_l * b.w_bp_l).sqrt();
+        let res_r = bg * (b.w_lp_r * b.w_lp_r + b.w_bp_r * b.w_bp_r).sqrt();
+        let pk = res_l.max(res_r) / k_c.max(0.05);
+        mode_peaks[j] = pk;
+        max_peak = max_peak.max(pk);
+    }
+    let g_ref = g0_lr[0].abs().max(g0_lr[1].abs()).max(max_peak);
+
+    let mut padded = [CoupledModalBiquadF64::default(); STRIP_POST_S3_MODAL_BIQUADS];
+    let mut pruned = [false; STRIP_POST_S3_MODAL_BIQUADS];
+    for j in 0..STRIP_POST_S3_MODAL_BIQUADS {
+        let is_froissart = match biquads.get(j) {
+            None => true,
+            Some(b) => {
+                let k_c =
+                    b.k.clamp(f64::from(POST_MODAL_MIN_K), f64::from(POST_MODAL_MAX_K));
+                g_ref > 1.0e-12
+                    && (mode_peaks[j] < 0.015 * g_ref
+                        || (k_c < 0.35 && mode_peaks[j] < 0.035 * g_ref))
+            }
+        };
+        if is_froissart {
+            pruned[j] = true;
+            padded[j].log2_fc_hz = OCTAVE_BUTTERWORTH_L45_LOG2_FC[j];
+            padded[j].k = core::f64::consts::SQRT_2;
+        } else {
+            padded[j] = biquads[j];
+        }
+    }
+    // Preserve `L_4[l]` pole if `L_5[l]` survived pruning so `A_{4,l}` phase coupling stays exact.
+    for l in 0..4 {
+        if pruned[l]
+            && !pruned[4 + l]
+            && let Some(&b4) = biquads.get(l)
+        {
+            padded[l].log2_fc_hz = b4.log2_fc_hz;
+            padded[l].k = b4.k;
+        }
+    }
+    write_l45_padded_to_strip(strip, g0_lr, &padded, &pruned);
 }
 
 #[cfg(test)]

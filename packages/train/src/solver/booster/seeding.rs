@@ -4,13 +4,18 @@
 //! `ref[train.pipeline.joint-qat-monotone-and-stat]`).
 
 mod dual_mode;
+mod spec_probe;
 mod stagger_d;
 
 use core::f64::consts::{PI, TAU};
 
 pub(super) use dual_mode::{
-    dual_mode_score, eval_master4x_aligned_uatt, solve_dual_mode_varpro_readout,
+    dual_mode_score, dual_mode_score_with_rms_guard, eval_master4x_aligned_uatt,
+    eval_master4x_aligned_uatt_and_rms, signal_rms_db_slice, solve_dual_mode_varpro_readout,
     solve_master4x_varpro_readout,
+};
+pub(super) use spec_probe::{
+    apply_post_modal_fit_for_model, apply_post_modal_fit_to_model, spec_has_narrowband_resonance,
 };
 pub use stagger_d::{
     SEEDED_M_INTERIOR_DIAG, STAGGERED_D_DEFAULT_KNEE, STAGGERED_D_DEFAULT_L_SCALE,
@@ -30,7 +35,7 @@ use crate::solver::eval::{SonaV5EvalConfig, eval_v5_model_forward};
 use crate::solver::model::{SonaV5ModelF64, SonaV5StripF64, StereoTrainingPairs};
 use crate::solver::vector_fit::{
     ErbSpectrum2048, ErbVectorFitResult, WienerHammersteinSplitInput, WienerHammersteinSplitResult,
-    factorize_wiener_hammerstein_spectra, hz_to_erb, project_coupled_modal_into_strip_l45,
+    factorize_wiener_hammerstein_spectra, hz_to_erb,
 };
 
 use super::wire_snap::{set_strip_unity_passthrough, snap_tier_to_exact_wire};
@@ -254,11 +259,10 @@ pub(super) fn seed_strip_at_erb_peak(
 /// pass-through at `StarCenter` with octave-spaced `L_0..L_5` SVF basis poles and active
 /// `lin_mix = 0.0` multi-regime `PolyADAA1` `S_0` drives `[0.15, 0.45, 1.15, 2.60]`).
 ///
-/// Paired with Pass-1 `[L_4 -> M_4 -> L_5]` modal poles when present on parametric (`P > 0`) models
-/// whose `StarCenter` response is broadband or mildly nonlinear, this preserves step-0 full-band
-/// spectral fidelity while keeping `Atom S` (`z_stage_s_drive`), `Atom D` (`z_stage_d_bias`), and
-/// `L_2`/`L_4`/`L_5` `(LP, BP, HP)` SVF basis taps active for `Stage C` `GRA(u)` modulation
-/// (`ADR-0030`, `REQ-1.6`).
+/// Paired with Pass-1 `[L_4 -> M_4 -> L_5]` decoupled low-mid / mid-high Butterworth or modal
+/// poles on parametric (`P > 0`) models, this preserves step-0 multi-drive waveshaper fidelity
+/// while giving every active drive lane both low-mid (`L_4`) and high-frequency (`L_5`) post-clip
+/// SVF taps for `Stage C` `AFARS` modulation (`ADR-0030`, `REQ-1.6`).
 pub(super) fn seed_broadband_modulatable_strip(strip: &mut SonaV5StripF64, sample_rate_hz: f64) {
     *strip = SonaV5StripF64::identity();
     seed_strip_staggered_m_and_d(strip);
@@ -402,26 +406,6 @@ pub(super) fn seed_linear_svf_strip_from_spectrum(
     strip.w_ro_lr = [[0.0; SONA_V5_FEATURES_PER_STRIP]; 2];
 }
 
-/// Applies a valid Pass-1 [`ErbVectorFitResult`] onto `model`: configures `Strip 0` pre-clip
-/// `L_0..S_3` as unity pass-through, projects `(g0_lr, modal_biquads)` algebraically onto `Strip 0`
-/// `[L_4 -> M_4 -> L_5]` + `w_ro_lr[8..28]`, and populates `model.t_reflections`.
-pub(super) fn apply_post_modal_fit_to_model(model: &mut SonaV5ModelF64, fit: &ErbVectorFitResult) {
-    if !fit.modal_valid {
-        return;
-    }
-    set_strip_unity_passthrough(&mut model.strips[0]);
-    project_coupled_modal_into_strip_l45(&mut model.strips[0], fit.g0_lr, &fit.modal_biquads);
-    for (i, &t) in fit
-        .t_reflections
-        .iter()
-        .enumerate()
-        .take(model.t_reflections.len())
-    {
-        model.t_reflections[i] = t;
-    }
-    model.g_di_lr = [0.0, 0.0];
-}
-
 /// Divides `spec`'s complex `H_BLA` bins (`h_l`, `h_r`) by the exact PDC-aligned `1x` transfer
 /// function $H_{\text{core,unity}}(e^{j\omega})$ of a wire-snapped unity-passthrough `Strip 0`
 /// (`HB31_LIVE` + `ADAA1` linear bypass + `DECIM47_LIVE` + `fp16` `W_ro` partition of unity),
@@ -553,6 +537,7 @@ pub(super) fn seed_pass1_acoustic_spectrum_and_model(
     let sr = model.sample_rate_hz;
     let os = model.oversample_factor;
     let flags = model.header_flags;
+    let has_controls = !model.controls.is_empty();
     if let Some(pre_spec) = inp.precomputed_bla_spec {
         let wh = factorize_wiener_hammerstein_spectra(&WienerHammersteinSplitInput {
             star_bla_spec: pre_spec,
@@ -566,10 +551,10 @@ pub(super) fn seed_pass1_acoustic_spectrum_and_model(
             pre_spec
         };
         let comp_spec = compensate_spec_for_unity_core_response(target_post, sr, os, flags)?;
-        let fit =
+        let mut fit =
             crate::solver::vector_fit::fit_acoustic_erb_vector_fit(&comp_spec, inp.vf_lite_cfg)?;
         if fit.modal_valid {
-            apply_post_modal_fit_to_model(model, &fit);
+            apply_post_modal_fit_for_model(model, &mut fit, target_post, has_controls);
             Ok((comp_spec, fit, wh))
         } else {
             Ok((target_post.clone(), fit, wh))
@@ -592,14 +577,14 @@ pub(super) fn seed_pass1_acoustic_spectrum_and_model(
         })?;
         if wh.split_active {
             let comp_spec = compensate_spec_for_unity_core_response(&wh.post_spec, sr, os, flags)?;
-            let fit_comp = crate::solver::vector_fit::fit_acoustic_erb_vector_fit_with_audio(
+            let mut fit_comp = crate::solver::vector_fit::fit_acoustic_erb_vector_fit_with_audio(
                 &comp_spec,
                 Some(inp.aligned.in_l),
                 Some(inp.aligned.target_l),
                 inp.vf_lite_cfg,
             )?;
             if fit_comp.modal_valid {
-                apply_post_modal_fit_to_model(model, &fit_comp);
+                apply_post_modal_fit_for_model(model, &mut fit_comp, &wh.post_spec, has_controls);
                 return Ok((comp_spec, fit_comp, wh));
             }
             return Ok((wh.post_spec.clone(), fit_comp, wh));
@@ -624,10 +609,11 @@ pub(super) fn seed_pass1_acoustic_spectrum_and_model(
             if fit_comp.modal_valid {
                 fit_comp.op_t_delay_seeds_48k = fit.op_t_delay_seeds_48k;
                 fit_comp.ssm_lfo_seed = fit.ssm_lfo_seed;
-                apply_post_modal_fit_to_model(model, &fit_comp);
+                apply_post_modal_fit_for_model(model, &mut fit_comp, &raw_spec, has_controls);
                 fit = fit_comp;
                 return Ok((comp_spec, fit, wh));
             }
+            apply_post_modal_fit_for_model(model, &mut fit, &raw_spec, has_controls);
         }
         Ok((raw_spec, fit, wh))
     }

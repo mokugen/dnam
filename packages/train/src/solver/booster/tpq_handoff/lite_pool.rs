@@ -18,7 +18,7 @@ use super::super::ConstructiveBoosterConfig;
 use super::super::seeding::{
     seed_broadband_modulatable_strip, seed_linear_svf_strip_from_spectrum, seed_strip_at_erb_peak,
 };
-use super::super::tier_stage::{TierCandidateCtx, optimize_single_tier_candidate};
+use super::super::tier_stage::{TierCandidateCtx, optimize_single_tier_candidate_scored};
 use super::super::wire_snap::prepare_unfrozen_additive_t_reflections;
 use super::TpqHandoffState;
 
@@ -63,8 +63,11 @@ pub(in crate::solver::booster) fn run_lite_candidate_pool(
     let has_controls = !base_model.controls.is_empty();
 
     let add_unseeded_post = !zero_direct_tap && cfg.run_erb_vector_fit && !tpq.has_active_tpq;
-    let add_broadband_mod = has_controls && !zero_direct_tap && cfg.run_erb_vector_fit;
-    let add_pre_broadband_mod = add_broadband_mod && wh_active;
+    let cross_stem_wh = wh_active && !cfg.anchor_bla_spectra.is_empty();
+    let add_broadband_mod =
+        has_controls && !zero_direct_tap && cfg.run_erb_vector_fit && !cross_stem_wh;
+    let add_pre_broadband_mod =
+        has_controls && !zero_direct_tap && cfg.run_erb_vector_fit && wh_active;
     let add_tpq_carrier = tpq.carrier_strip0_seed.is_some();
 
     let idx_unseeded_post = k_lite;
@@ -169,15 +172,16 @@ pub(in crate::solver::booster) fn run_lite_candidate_pool(
                     lite_ctx.er_pool,
                 );
             }
-            optimize_single_tier_candidate(lite_seed, &cand_ctx, uatt_eval, None, None)
+            optimize_single_tier_candidate_scored(lite_seed, &cand_ctx, uatt_eval, None, None)
         })?;
 
     let mut iter = results.into_iter();
-    let (mut best_m, mut best_s) = iter.next().expect("total_lite >= 1");
-    for (m, s) in iter {
-        if s.composite_score(cfg.is_stereo, false) < best_s.composite_score(cfg.is_stereo, false) {
+    let (mut best_m, mut best_s, mut best_sc) = iter.next().expect("total_lite >= 1");
+    for (m, s, sc) in iter {
+        if sc < best_sc {
             best_m = m;
             best_s = s;
+            best_sc = sc;
         }
     }
     Ok((best_m, best_s))
@@ -206,6 +210,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::solver::booster::tier_stage::optimize_single_tier_candidate;
 
     fn synth_periodic_odd_multisine(sr: f64, n_per: usize) -> (Vec<f64>, BlaStimulusFraming) {
         let plan = Radix2FftPlan::new(n_per).unwrap();
@@ -442,6 +447,9 @@ mod tests {
             warmup: n_per,
             is_stereo: false,
             opt_acoustic: false,
+            lock_g_di_zero: false,
+            lock_dynamics_dormant: false,
+            min_svf_k: 0.05,
             lbfgs_steps: 6,
             ste_polish_steps: 1,
             ridge_rel: 1.0e-6,
@@ -529,6 +537,9 @@ mod tests {
             warmup: 64,
             is_stereo: false,
             opt_acoustic: true,
+            lock_g_di_zero: false,
+            lock_dynamics_dormant: false,
+            min_svf_k: 0.05,
             lbfgs_steps: 6,
             ste_polish_steps: 0,
             ridge_rel: 1.0e-6,

@@ -501,6 +501,9 @@ mod tests {
             warmup: 32,
             is_stereo: false,
             opt_acoustic: true,
+            lock_g_di_zero: false,
+            lock_dynamics_dormant: false,
+            min_svf_k: 0.05,
             lbfgs_steps: 5,
             ste_polish_steps: 1,
             ridge_rel: 1.0e-5,
@@ -527,6 +530,7 @@ mod tests {
             alternating_rounds: 1,
             gauss_seidel_polish: true,
             unlock_from_col: 0,
+            lock_g_di_zero: false,
         };
         refresh_closed_form_readouts(&mut cand, &ctx, &vp_ctx, &vp_cfg).unwrap();
         assert!(cand.t_reflections[0].gain_l.abs() > 0.05);
@@ -535,6 +539,8 @@ mod tests {
             tier: Tier::Lite,
             is_stereo: false,
             opt_acoustic: true,
+            opt_dynamics: true,
+            min_svf_k: 0.05,
         };
         run_reduced_manifold_candidate_opt(&mut cand, &ctx, &vp_ctx, &vp_cfg, mask).unwrap();
         let max_g = cand.t_reflections[..16]
@@ -601,6 +607,9 @@ mod tests {
             warmup: 32,
             is_stereo: false,
             opt_acoustic: false,
+            lock_g_di_zero: false,
+            lock_dynamics_dormant: false,
+            min_svf_k: 0.05,
             lbfgs_steps: 2,
             ste_polish_steps: 2,
             ridge_rel: 1.0e-5,
@@ -610,6 +619,8 @@ mod tests {
             tier: Tier::Full,
             is_stereo: false,
             opt_acoustic: false,
+            opt_dynamics: true,
+            min_svf_k: 0.05,
         };
         let (x, _, _) = pack_tier_params(&cand, mask);
         let (m_shadow, eval_m, ol, or) = eval_uatt_fwd(&cand, &ctx, mask, &x, true).unwrap();

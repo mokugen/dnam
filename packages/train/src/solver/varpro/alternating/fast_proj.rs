@@ -45,6 +45,8 @@ pub struct PreweightedVarProContext {
     pub yw_l: Vec<f64>,
     /// Pre-weighted Right target $\mathbf{D}_{\sqrt{w}} \mathbf{F}_{\mathrm{ERB}} \mathbf{y}_R$.
     pub yw_r: Vec<f64>,
+    /// Lock direct-dry `G_di` (`col = 28`) strictly to `0.0` during Cholesky projection.
+    pub lock_g_di_zero: bool,
 }
 
 /// Output of an exact Envelope-Theorem reduced-manifold `VarPro` projection at $\boldsymbol{\theta}$.
@@ -122,7 +124,16 @@ impl PreweightedVarProContext {
             erb_filter,
             yw_l,
             yw_r,
+            lock_g_di_zero: false,
         })
+    }
+
+    /// Configures whether direct-dry `G_di` (`col = 28`) is locked strictly to `0.0`.
+    #[inline]
+    #[must_use]
+    pub const fn with_lock_g_di_zero(mut self, lock: bool) -> Self {
+        self.lock_g_di_zero = lock;
+        self
     }
 
     /// Projects unlocked `[W_ro,t, G_di]` analytically onto the exact `uplo='U'` Cholesky normal
@@ -162,10 +173,15 @@ impl PreweightedVarProContext {
             extract_v5_basis_matrix_1x(model, &dry_l[..n], &dry_r[..n], eval_cfg)?
         };
         let psi = filter_basis_by_t_reflections(&phi, model, eval_cfg);
-        let psi_w =
+        let mut psi_w =
             weight_basis_columns(&psi, &self.sqrt_zone, &self.erb_filter, self.warmup_frames);
         let dim = psi_w.dim;
         let start_col = self.unlock_from_col.min(dim);
+        if self.lock_g_di_zero && start_col <= SONA_V5_G_DI_COL && SONA_V5_G_DI_COL < dim {
+            let g0 = SONA_V5_G_DI_COL * n;
+            psi_w.cols_l[g0..g0 + n].fill(0.0);
+            psi_w.cols_r[g0..g0 + n].fill(0.0);
+        }
         let (cur_wl, cur_wr) = pack_model_readout_weights(model, eval_cfg.tier);
         let stereo_out = (model.header_flags & DNBN_FLAG_STEREO_OUT) != 0;
 
@@ -192,6 +208,10 @@ impl PreweightedVarProContext {
         let mut w_r = cur_wr;
         w_l[start_col..dim].copy_from_slice(&w_free_l);
         w_r[start_col..dim].copy_from_slice(&w_free_r);
+        if self.lock_g_di_zero && SONA_V5_G_DI_COL < dim {
+            w_l[SONA_V5_G_DI_COL] = 0.0;
+            w_r[SONA_V5_G_DI_COL] = 0.0;
+        }
         apply_unclamped_readout_weights(model, eval_cfg.tier, &w_l, &w_r, start_col);
 
         let (out_l, out_r) = if nl_post || slot31_non_unit(eval_cfg) {
@@ -756,5 +776,71 @@ mod tests {
             .project_readout_exact_cholesky(&mut mono_m, &in_l, &in_l, &eval_cfg)
             .unwrap();
         assert_eq!(mono_proj.w_l, mono_proj.w_r);
+
+        // Verify `lock_g_di_zero` forces `g_di_lr == [0.0, 0.0]` while preserving Envelope-Theorem FD.
+        let locked_ctx = mono_ctx.with_lock_g_di_zero(true);
+        let mut locked_m = SonaV5ModelF64::new(sr);
+        locked_m.header_flags = DNBN_FLAG_SINGLE_INPUT;
+        locked_m.strips[0].w_in_mid = [1.0, 0.7, 0.5, 0.3];
+        locked_m.strips[0].stages_l[0].log2_fc_hz = [7.5, 8.8, 10.2, 11.6];
+        locked_m.strips[0].stages_s[0].drive = [1.8, 2.2, 1.4, 2.6];
+        locked_m.strips[0].stages_s[0].lin_mix = [0.2; 4];
+        let locked_proj = locked_ctx
+            .project_readout_exact_cholesky(&mut locked_m, &in_l, &in_l, &eval_cfg)
+            .unwrap();
+        assert_eq!(locked_m.g_di_lr, [0.0, 0.0]);
+        let mut adj_l = vec![0.0_f64; n];
+        let mut adj_r = vec![0.0_f64; n];
+        locked_ctx.compute_vp_output_adjoints(
+            &locked_proj.out_l,
+            &locked_proj.out_r,
+            &mut adj_l,
+            &mut adj_r,
+        );
+        let bptt_lk =
+            eval_v5_model_chunked_bptt(&locked_m, &in_l, &in_l, &adj_l, &adj_r, &eval_cfg).unwrap();
+        let max_out_diff = locked_proj
+            .out_l
+            .iter()
+            .zip(&bptt_lk.out_l)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_out_diff < 1.0e-11,
+            "locked G_di forward parity mismatch: max_out_diff={max_out_diff:.3e}"
+        );
+        for f in 0..dnam_kernels::SONA_V5_FEATURES_PER_STRIP {
+            let resid = bptt_lk.grads.strips[0].w_ro_lr[0][f]
+                + 2.0 * locked_ctx.fixed_ridge * locked_m.strips[0].w_ro_lr[0][f];
+            assert!(
+                resid.abs() < 1.0e-9,
+                "locked G_di mono W_ro[{f}] stationarity resid={resid:.3e} w={:.3e} g={:.3e}",
+                locked_m.strips[0].w_ro_lr[0][f],
+                bptt_lk.grads.strips[0].w_ro_lr[0][f],
+            );
+        }
+        let eps = 5.0e-7;
+        let mut mp = locked_m.clone();
+        let mut mm = locked_m.clone();
+        mp.strips[0].stages_l[0].log2_fc_hz[0] += eps;
+        mm.strips[0].stages_l[0].log2_fc_hz[0] -= eps;
+        let lp = locked_ctx
+            .project_readout_exact_cholesky(&mut mp, &in_l, &in_l, &eval_cfg)
+            .unwrap()
+            .vp_loss;
+        let lm = locked_ctx
+            .project_readout_exact_cholesky(&mut mm, &in_l, &in_l, &eval_cfg)
+            .unwrap()
+            .vp_loss;
+        let fd = (lp - lm) / (2.0 * eps);
+        let ana = bptt_lk.grads.strips[0].stages_l[0].log2_fc_hz[0];
+        let rel = (ana - fd).abs() / ana.abs().max(fd.abs()).max(1.0e-6);
+        assert!(
+            rel < 2.0e-7,
+            "locked G_di Envelope-Theorem FD mismatch: ana={ana:.10e} fd={fd:.10e} rel={rel:.3e} vp_loss={:.6e} lp-lm={:.6e} mono={}",
+            locked_proj.vp_loss,
+            lp - lm,
+            bptt_lk.used_mono_4lane,
+        );
     }
 }

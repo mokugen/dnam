@@ -37,18 +37,18 @@ const _: () = assert!(DUAL_MODE_LIVE_VARPRO_WEIGHT > 0.0 && DUAL_MODE_MASTER_VAR
 const _: () = assert!((DUAL_MODE_LIVE_VARPRO_WEIGHT + DUAL_MODE_MASTER_VARPRO_WEIGHT) == 1.0);
 
 /// Evaluates a wire-snapped `SonaV5ModelF64` at `tier` through `SonaVm` in `Master 4x`
-/// (`offline_bounce = true`, `REQ-5.5`), aligned to the unpadded physical target window
-/// (`[pdc_master..n]` vs `target[CORE_PDC_LIVE_2X..CORE_PDC_LIVE_2X + (n - pdc_master)]`) when
-/// `uatt_master` is provided, avoiding both pre-PDC ringing and trailing zero-padding edge bias.
-pub(in crate::solver::booster) fn eval_master4x_aligned_uatt(
+/// (`offline_bounce = true`, `REQ-5.5`), returning both its `delta_pdc`-aligned `UattTierSummary`
+/// and post-PDC RMS loudness in dB for `REQ-5.5` `< 0.06 dB` parity gating.
+pub(in crate::solver::booster) fn eval_master4x_aligned_uatt_and_rms(
     model: &SonaV5ModelF64,
     tier: Tier,
-    dry_l: &[f64],
-    dry_r: &[f64],
+    dry_lr: (&[f64], &[f64]),
     sample_rate_hz: f64,
     oversample_factor: u16,
     uatt_master: Option<&UattEvaluator>,
-) -> Option<UattTierSummary> {
+    is_stereo: bool,
+) -> Option<(UattTierSummary, f64)> {
+    let (dry_l, dry_r) = dry_lr;
     if oversample_factor < 2 {
         return None;
     }
@@ -63,22 +63,84 @@ pub(in crate::solver::booster) fn eval_master4x_aligned_uatt(
     if pdc_master < CORE_PDC_LIVE_2X || n <= pdc_master {
         return None;
     }
-    let n_m4 = n - pdc_master;
-    let in_l: Vec<f32> = dry_l[..n].iter().map(|&v| v as f32).collect();
-    let in_r: Vec<f32> = dry_r[..n].iter().map(|&v| v as f32).collect();
-    let mut out_l = vec![0.0_f32; n];
-    let mut out_r = vec![0.0_f32; n];
+    let delta_pdc = pdc_master - CORE_PDC_LIVE_2X;
+    let n_pad = n + delta_pdc;
+    let mut in_l = Vec::with_capacity(n_pad);
+    let mut in_r = Vec::with_capacity(n_pad);
+    in_l.extend(dry_l[..n].iter().map(|&v| v as f32));
+    in_r.extend(dry_r[..n].iter().map(|&v| v as f32));
+    in_l.resize(n_pad, 0.0);
+    in_r.resize(n_pad, 0.0);
+    let mut out_l = vec![0.0_f32; n_pad];
+    let mut out_r = vec![0.0_f32; n_pad];
     vm.process_block(&in_l, &in_r, &mut out_l, &mut out_r)
         .ok()?;
-    let yl: Vec<f64> = out_l[pdc_master..pdc_master + n_m4]
+    let yl: Vec<f64> = out_l[delta_pdc..delta_pdc + n]
         .iter()
         .map(|&v| f64::from(v))
         .collect();
-    let yr: Vec<f64> = out_r[pdc_master..pdc_master + n_m4]
+    let yr: Vec<f64> = out_r[delta_pdc..delta_pdc + n]
         .iter()
         .map(|&v| f64::from(v))
         .collect();
-    uatt.evaluate(tier, &yl, &yr, false).ok()
+    let sum = uatt.evaluate(tier, &yl, &yr, false).ok()?;
+    let rms_db = signal_rms_db_slice(&yl[CORE_PDC_LIVE_2X..], &yr[CORE_PDC_LIVE_2X..], is_stereo);
+    Some((sum, rms_db))
+}
+
+/// Evaluates a wire-snapped `SonaV5ModelF64` at `tier` through `SonaVm` in `Master 4x`
+/// (`offline_bounce = true`, `REQ-5.5`), aligned via `delta_pdc` trailing zero-padding onto the
+/// full `n`-sample `uatt_master` window (`[delta_pdc..delta_pdc + n]`).
+pub(in crate::solver::booster) fn eval_master4x_aligned_uatt(
+    model: &SonaV5ModelF64,
+    tier: Tier,
+    dry_l: &[f64],
+    dry_r: &[f64],
+    sample_rate_hz: f64,
+    oversample_factor: u16,
+    uatt_master: Option<&UattEvaluator>,
+) -> Option<UattTierSummary> {
+    eval_master4x_aligned_uatt_and_rms(
+        model,
+        tier,
+        (dry_l, dry_r),
+        sample_rate_hz,
+        oversample_factor,
+        uatt_master,
+        true,
+    )
+    .map(|(s, _)| s)
+}
+
+/// Computes post-alignment RMS level in dB across `(l, r)` for `REQ-5.5` mode-parity comparison.
+#[inline]
+pub(in crate::solver::booster) fn signal_rms_db_slice(
+    l: &[f64],
+    r: &[f64],
+    is_stereo: bool,
+) -> f64 {
+    let n = l.len().min(r.len());
+    if n == 0 {
+        return -120.0;
+    }
+    let mut e = 0.0_f64;
+    for i in 0..n {
+        e += l[i] * l[i];
+        if is_stereo {
+            e += r[i] * r[i];
+        }
+    }
+    let denom = if is_stereo {
+        2.0 * (n as f64)
+    } else {
+        n as f64
+    };
+    let rms = (e / denom).sqrt();
+    if rms > 1.0e-12 {
+        20.0 * rms.log10()
+    } else {
+        -120.0
+    }
 }
 
 /// Projects `src`'s newly unlocked linear readouts (`unlock_from_col..`) onto the exact
@@ -286,6 +348,33 @@ pub(in crate::solver::booster) fn dual_mode_score(
     }
 }
 
+/// Dual-mode score augmented with a soft `REQ-5.5` loudness-parity guard (`<= 0.04 dB` free
+/// band, steep penalty above `0.04 dB`) and cross-mode `Live 2x -> Master 4x` monotonicity
+/// preference so `Lite` candidate pools prefer `Master 4x`-monotone readouts over `Live 2x`-only
+/// overfits.
+#[inline]
+pub(in crate::solver::booster) fn dual_mode_score_with_rms_guard(
+    live: &UattTierSummary,
+    live_rms_db: f64,
+    master: Option<&(UattTierSummary, f64)>,
+    is_stereo: bool,
+) -> f64 {
+    let base = dual_mode_score(live, master.map(|(m, _)| m), is_stereo);
+    if let Some((m_sum, m_rms_db)) = master {
+        let excess = ((live_rms_db - *m_rms_db).abs() - 0.04).max(0.0);
+        let mono_pen = if crate::perceptual::uatt::is_uatt_pair_monotone(live, m_sum) {
+            0.0
+        } else {
+            let s_live = live.composite_score(is_stereo, false);
+            let s_master = m_sum.composite_score(is_stereo, false);
+            0.15 * base + 4.0 * (s_master - s_live).max(0.0)
+        };
+        base + 12.0 * excess + mono_pen
+    } else {
+        base
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core::f64::consts::TAU;
@@ -342,6 +431,7 @@ mod tests {
             alternating_rounds: 1,
             gauss_seidel_polish: true,
             unlock_from_col: 0,
+            lock_g_di_zero: false,
         };
         let dual = solve_dual_mode_varpro_readout(
             &probe,
@@ -362,24 +452,13 @@ mod tests {
         let dry_guide = build_dry_guide_signal(&dry, &dry, true);
         let uatt_live =
             UattEvaluator::new(&dry_guide, &y_truth.out_l, &y_truth.out_r, sr, 0.0, false).unwrap();
-        let pdc_m4 = SONA_V5_MASTER_4X_PDC;
-        let n_m4 = n - pdc_m4;
-        let uatt_m4 = UattEvaluator::new(
-            &dry_guide[..n_m4],
-            &y_truth.out_l[CORE_PDC_LIVE_2X..CORE_PDC_LIVE_2X + n_m4],
-            &y_truth.out_r[CORE_PDC_LIVE_2X..CORE_PDC_LIVE_2X + n_m4],
-            sr,
-            0.0,
-            false,
-        )
-        .unwrap();
 
         let fwd_dual = eval_v5_model_forward(&dual, &dry, &dry, &eval_cfg).unwrap();
         let sum_live = uatt_live
             .evaluate(Tier::Lite, &fwd_dual.out_l, &fwd_dual.out_r, false)
             .unwrap();
         let sum_m4 =
-            eval_master4x_aligned_uatt(&dual, Tier::Lite, &dry, &dry, sr, 2, Some(&uatt_m4))
+            eval_master4x_aligned_uatt(&dual, Tier::Lite, &dry, &dry, sr, 2, Some(&uatt_live))
                 .expect("master4x summary");
         assert!(
             sum_live.domains.phase_lock_db < -24.0 && sum_m4.domains.phase_lock_db < -24.0,

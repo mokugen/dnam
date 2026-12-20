@@ -108,6 +108,7 @@ mod tests {
             alternating_rounds: 1,
             gauss_seidel_polish: true,
             unlock_from_col: 0,
+            lock_g_di_zero: false,
         };
         let sol = solve_alternating_monic_varpro(
             &mut fit_model,
