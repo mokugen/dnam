@@ -721,4 +721,147 @@ mod tests {
         assert!(bases.quad_g_loop_base[0] + report.vm_report.total_max[0] <= 0.9991);
         assert!(wire.validate().is_ok());
     }
+
+    #[test]
+    fn test_afars_bibo_projects_k_damp_allpass_cliques_dyn_edges_and_z_head_limits() {
+        use dnam_vm::bin::{AfarsCliqueTermWire, AfarsDynTermWire};
+
+        let mk_rng = |obs_lo: f64, obs_hi: f64, uniq: usize| ControlSpec {
+            kind: ControlKindSpec::Range {
+                declared_min: 0.0,
+                declared_max: 1.0,
+                default_val: 0.5,
+                obs_min: obs_lo,
+                obs_max: obs_hi,
+                unique_values: uniq,
+                lobatto_anchors: [obs_lo as f32, 0.5, obs_hi as f32],
+            },
+        };
+        let specs = vec![
+            mk_rng(0.0, 1.0, 5),
+            mk_rng(0.0, 1.0, 5),
+            mk_rng(0.5, 0.5, 1),
+        ];
+        let p1 = audit_phase1_controls(&specs, &StageStabilityConstraint::default()).unwrap();
+
+        let mut wire = ControlBusAfarsV5Wire::active_empty();
+        wire.hdr.num_targets = 4;
+        let tids = [
+            AfarsTargetKind::StripL {
+                strip: 0,
+                stage: 0,
+                lane: 0,
+                param: StripLParam::K,
+            },
+            AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::DampPole,
+            },
+            AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::AllpassG,
+            },
+            AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::DelaySamp,
+            },
+        ];
+        for (i, kind) in tids.into_iter().enumerate() {
+            wire.target_ids[i] = U16::new(AfarsTargetId::encode(kind).unwrap().0);
+        }
+        wire.recompute_tier_target_ends().unwrap();
+
+        wire.hdr.num_curves_1d = 1;
+        wire.curves_1d[0] = ControlBusAfarsV5Wire::build_curve_1d_header(
+            0,
+            &[-1.0, 0.0, 1.0],
+            1,
+            &[1.0, 1.0],
+            None,
+            0,
+            1,
+        )
+        .unwrap();
+        wire.hdr.num_terms_1d = 1;
+        wire.terms_1d[0] = AfarsSpline1DTermWire {
+            target_slot: 3,
+            curve_idx: 0,
+            flags: 0,
+            reserved: 0,
+            y_knots_fp16: [
+                fp16_clean(-14.0),
+                U16::new(0),
+                fp16_clean(1.0),
+                U16::new(0),
+                U16::new(0),
+            ],
+            s_knots_fp16: [U16::new(0); 5],
+        };
+        wire.curve1d_z_head_fp16[0][0][0] = fp16_clean(120.0);
+
+        wire.hdr.num_cliques = 2;
+        wire.cliques[0] = ControlBusAfarsV5Wire::build_clique_header(
+            &[0, 1],
+            &[0.0, 0.0],
+            &[1.0, 1.0],
+            &[1.0, 1.0],
+            None,
+            0,
+            3,
+        )
+        .unwrap();
+        wire.cliques[1] = ControlBusAfarsV5Wire::build_clique_header(
+            &[0, 2],
+            &[0.0, 0.0],
+            &[1.0, 1.0],
+            &[1.0, 1.0],
+            None,
+            3,
+            1,
+        )
+        .unwrap();
+        wire.hdr.num_clique_terms = 4;
+        for (idx, (slot, ci, val)) in [(0, 0, -1.5_f32), (1, 0, 1.5), (2, 0, 1.5), (0, 1, 0.5)]
+            .into_iter()
+            .enumerate()
+        {
+            wire.clique_terms[idx] = AfarsCliqueTermWire {
+                target_slot: slot,
+                clique_idx: ci,
+                flags: 0,
+                reserved: 0,
+                coeffs_fp16: [fp16_clean(val); 8],
+            };
+        }
+        wire.clique_z_head_fp16[0][0][0] = fp16_clean(40.0);
+        wire.hdr.num_dyn_terms = 1;
+        wire.dyn_terms[0] = AfarsDynTermWire {
+            target_slot: 1,
+            dyn_ch: 0,
+            weight_fp16: fp16_clean(0.8),
+        };
+        wire.dyn_z_head_fp16[0][0] = fp16_clean(20.0);
+
+        let mut model = SonaV5ModelF64::new(48_000.0);
+        model.strips[0].stages_l[0].k[0] = 0.5;
+        model.transport_quads[0].g_loop = 0.4;
+        model.transport_quads[0].damp_pole = 0.7;
+        model.transport_quads[0].allpass_g = [0.6; 4];
+        model.transport_quads[0].input_gains = [0.5; 4];
+        model.transport_quads[0].delay_samples = [10.0; 4];
+        let bases = build_afars_physical_bases_from_model(&model);
+
+        let rep = project_afars_wire_bibo_in_place(
+            &mut wire,
+            &p1.wire_descriptors,
+            Tier::Lite,
+            5.0,
+            Some(&bases),
+        )
+        .unwrap();
+        assert!(rep.vm_report.is_bibo_safe);
+        assert_eq!(rep.clamped_cliques, 1);
+        assert!(rep.projected_targets >= 3);
+        assert!(rep.vm_report.z_head_max[0] <= AFARS_MAX_Z_HEAD_ABS_F32 + 1.0e-3);
+    }
 }

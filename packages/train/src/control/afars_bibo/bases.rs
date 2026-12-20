@@ -241,3 +241,80 @@ pub fn enforce_fritsch_carlson_slopes_f32(
         *slot = 0.0;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::solver::model::encode_v5_model_to_dnam_bin;
+
+    use super::*;
+
+    #[test]
+    fn test_physical_bases_from_model_and_view_all_tiers_and_fritsch_carlson_edge_cases() {
+        let mut model = SonaV5ModelF64::new(48_000.0);
+        model.strips[0].stages_l[0].k[0] = f64::NAN;
+        model.strips[0].stages_l[0].k[1] = 0.85;
+        for q in 0..4 {
+            model.transport_quads[q].g_loop = 0.45;
+            model.transport_quads[q].damp_pole = 0.35;
+            model.transport_quads[q].allpass_g = [0.25; 4];
+            model.transport_quads[q].input_gains = [0.5; 4];
+            model.transport_quads[q].delay_samples = [48.0 + (q as f64) * 16.0; 4];
+            model.transport_quads[q].lfo_depths = [2.0; 4];
+            model.transport_quads[q].ramp_spans_samples = [12.0; 4];
+        }
+        let b_standalone = build_afars_physical_bases_from_model(&model);
+        assert!(
+            (b_standalone.strip_l_k_base[0][0][0] - core::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6
+        );
+        assert_eq!(
+            b_standalone.quad_delay_floor[0],
+            MIN_DELAY_STANDALONE_SAMP as f32
+        );
+        assert!((b_standalone.quad_min_delay_48k[0] - 48.0).abs() < 1e-5);
+        assert!((b_standalone.quad_max_lfo_depth[0] - 2.0).abs() < 1e-5);
+        assert!((b_standalone.quad_max_ramp_span[0] - 12.0).abs() < 1e-5);
+
+        model.pooled_p.crossbar_op_gains[1] = 0.5;
+        model.temporal_route.opt_to_lr[0] = [0.3, 0.3];
+        model.strips[0].w_vt_mid = [0.25; 4];
+        let b_coupled = build_afars_physical_bases_from_model(&model);
+        assert_eq!(
+            b_coupled.quad_delay_floor[0],
+            MIN_DELAY_CROSSBAR_SAMP as f32
+        );
+
+        let mut model_valid = model.clone();
+        model_valid.strips[0].stages_l[0].k[0] = 0.707;
+        let bytes = encode_v5_model_to_dnam_bin(&model_valid, Tier::Ultra).unwrap();
+        let view = DnamBinView::parse(&bytes).unwrap();
+        let b_view = build_afars_physical_bases_from_view(&view, Tier::Ultra, true);
+        assert_eq!(b_view.quad_delay_floor[3], MIN_DELAY_CROSSBAR_SAMP as f32);
+        assert!((b_view.quad_min_delay_48k[3] - 96.0).abs() < 1e-3);
+        assert!((b_view.quad_g_loop_base[2] - 0.45).abs() < 1e-4);
+
+        let b_view_lite = build_afars_physical_bases_from_view(&view, Tier::Lite, false);
+        assert_eq!(
+            b_view_lite.quad_delay_floor[0],
+            MIN_DELAY_STANDALONE_SAMP as f32
+        );
+
+        // Exercise Fritsch-Carlson sign-reversal, r2 > 9.0 circle clamp, and flat segment zeroing.
+        let knots = [-1.0_f32, -0.5, 0.0, 0.5, 1.0];
+        let y = [0.0_f32, 1.0, 1.0, 2.0, 1.5];
+        let mut s = [-2.0_f32, 8.0, 8.0, -5.0, 4.0];
+        enforce_fritsch_carlson_slopes_f32(&knots, 5, &y, &mut s);
+        assert_eq!(s[0], 0.0);
+        assert_eq!(s[1], 0.0);
+        assert_eq!(s[2], 0.0);
+        assert_eq!(s[3], 0.0);
+        assert_eq!(s[4], 0.0);
+
+        let y_mono = [0.0_f32, 1.0, 2.0, 3.0, 4.0];
+        let mut s_big = [6.0_f32, 6.0, -1.0, 6.0, 6.0];
+        enforce_fritsch_carlson_slopes_f32(&knots, 5, &y_mono, &mut s_big);
+        assert_eq!(s_big[2], 0.0);
+        let alpha = s_big[0] / 2.0;
+        let beta = s_big[1] / 2.0;
+        assert!(alpha * alpha + beta * beta <= 9.001);
+    }
+}
