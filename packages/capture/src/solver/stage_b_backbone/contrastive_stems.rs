@@ -23,9 +23,8 @@ pub struct ContrastiveStemAudio {
     pub wet_lr: Vec<[f32; 2]>,
 }
 
-/// Owned `f64` target buffers for one valid off-center stem ready for `GraControlStem`.
+/// Owned `f64` target buffers for one valid off-center stem ready for `AfarsControlStem`.
 pub(super) struct ContrastiveStemF64 {
-    pub(super) stem_id: String,
     pub(super) phys_controls: Vec<f64>,
     pub(super) len: usize,
     pub(super) target_l: Vec<f64>,
@@ -141,7 +140,6 @@ pub(super) fn prepare_contrastive_stem_buffers(
             .map(|lr| f64::from(if mono_out { lr[0] } else { lr[1] }))
             .collect();
         out.push(ContrastiveStemF64 {
-            stem_id: stem.stem_id.clone(),
             phys_controls: stem.phys_controls.clone(),
             len: n,
             target_l,

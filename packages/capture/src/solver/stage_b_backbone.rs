@@ -20,14 +20,14 @@ pub use contrastive_stems::ContrastiveStemAudio;
 use dnam_engine::schema::DnamError;
 use dnam_train::perceptual::UattRepeatabilityBaseline;
 use dnam_train::{
-    AnchorCoTrainConfig, BlaStimulusFraming, GraControlStem, SonaV5EvalConfig,
-    apply_block_triangular_stat_to_model, contract_v5_stat_from_basis, decode_dnam_bin_to_v5_model,
-    extract_v5_basis_matrix_1x, filter_basis_by_t_reflections, run_anchor_co_training,
-    run_constructive_strip_booster, uplo_u_packed_len,
+    AfarsControlMeta, AfarsControlStem, BlaStimulusFraming, CircuitUnionBoardConfig,
+    SonaV5EvalConfig, apply_block_triangular_stat_to_model, build_simo_circuit_union_board,
+    contract_v5_stat_from_basis, decode_dnam_bin_to_v5_model, extract_v5_basis_matrix_1x,
+    filter_basis_by_t_reflections, run_constructive_strip_booster, uplo_u_packed_len,
 };
 use dnam_vm::SonaVm;
 use dnam_vm::Tier;
-use dnam_vm::bin::{DnamBinView, strip_dnam_bin_to_tier};
+use dnam_vm::bin::{ControlBusAfarsV5Wire, DnamBinView, strip_dnam_bin_to_tier};
 use dnam_vm::math::DefaultMathBackend;
 use eval_cert::{
     eval_all_four_tier_fast_cert_at_rate, eval_all_four_tier_phase_lock_db_at_rate,
@@ -55,7 +55,6 @@ use crate::solver::progress::{
 use crate::solver::stage_a_probe::{
     StageAPhysicsSeed, encode_v5_with_preserved_controls, has_populated_v5_backbone,
 };
-use crate::solver::stage_c_knobs::star_center_control_values;
 use crate::solver::stage_d_audit::compute_integrated_lufs;
 use crate::solver::{ComputeBackendPreference, SolverQualityMode, canonical_eval_warmup};
 
@@ -498,13 +497,16 @@ pub fn solve_stage_b_backbone_with_pass1(
         .map_err(map_stage_err)?;
         emit_stage_b_milestone(progress, &boosted.model, dry_lr, &mut anchor, 680, 2);
 
-        // If `P >= 1` and stationary off-center stems exist, run Anchor Co-Training on
-        // `{StarCenter} U K_anchor` before finalizing Stage B `STAT` (`ADR-0030`).
+        // If `P >= 1` and stationary off-center stems exist, prepare the SIMO Circuit-Union board
+        // (`Theta_board`): wake dormant off-center operators, seed `Strip 0` `w_ro_head[0..8]` via
+        // `R_s^2`-weighted SVD + tap-mode-orthogonal complement, and activate resting `AFARS`
+        // (`0-ULP` transparent at `StarCenter`; `ADR-0030`).
         if !manifest.base.controls_schema.is_empty()
             && !contrastive_stems.is_empty()
             && let Ok(descs) = manifest.base.compile_clamp_descriptors()
         {
             let wire_descs: Vec<_> = descs.iter().map(|d| d.to_wire()).collect();
+            let meta = AfarsControlMeta::from_descriptors(&wire_descs);
             boosted.model.controls = wire_descs;
             let anchor_len = if fast_threshold_stop {
                 fit_samples.min(2_048)
@@ -528,63 +530,87 @@ pub fn solve_stage_b_backbone_with_pass1(
                         )
                     })
                     .collect();
-                let star_phys: Vec<f64> = star_center_control_values(manifest)
-                    .into_iter()
-                    .map(f64::from)
-                    .collect();
+                let to_norm_and_sw = |phys: &[f64]| -> ([u8; 16], [f32; 16]) {
+                    let mut sw = meta.default_switch_opts;
+                    let mut u = meta.default_u_norm;
+                    let p = descs.len().min(16);
+                    let mut phys_f32 = [0.0_f32; 16];
+                    for c in 0..p {
+                        phys_f32[c] = phys.get(c).copied().unwrap_or(0.0) as f32;
+                    }
+                    let mut clamped_out = [0.0_f32; 16];
+                    let mut norm_out = [0.0_f32; 16];
+                    dnam_vm::control::ControlClampDescriptor::clamp_and_normalize_all(
+                        &descs[..p],
+                        p,
+                        &phys_f32[..p],
+                        &mut clamped_out[..p],
+                        &mut norm_out[..p],
+                        &mut sw[..p],
+                    );
+                    for c in 0..p {
+                        if !meta.is_switch(c) {
+                            u[c] = norm_out[c].clamp(-1.0, 1.0);
+                        }
+                    }
+                    (sw, u)
+                };
                 let mut stems = Vec::with_capacity(1 + off_bufs.len());
-                stems.push(GraControlStem {
-                    stem_id: "star_center",
+                stems.push(AfarsControlStem {
+                    stem_index: 0,
                     is_star_center: true,
                     is_sweep: false,
+                    enabled: true,
+                    stem_weight: 1.0,
+                    switch_opts: meta.default_switch_opts,
+                    u_norm: meta.default_u_norm,
                     dry_l: &in_l[..anchor_len],
                     dry_r: &in_r[..anchor_len],
                     target_l: &tgt_l[..anchor_len],
                     target_r: &tgt_r[..anchor_len],
-                    phys_controls: &star_phys,
-                    sweep_phys_ticks: None,
-                    stem_weight: 1.0,
+                    sweep_windows: &[],
+                    freeze_hold_window: None,
                 });
-                for (buf, (st_l, st_r)) in off_bufs.iter().zip(&shifted_off) {
+                for (idx, (buf, (st_l, st_r))) in off_bufs.iter().zip(&shifted_off).enumerate() {
                     let n_b = st_l.len();
-                    stems.push(GraControlStem {
-                        stem_id: &buf.stem_id,
+                    let (sw, u) = to_norm_and_sw(&buf.phys_controls);
+                    stems.push(AfarsControlStem {
+                        stem_index: (idx + 1) as u16,
                         is_star_center: false,
                         is_sweep: false,
+                        enabled: true,
+                        stem_weight: 1.0,
+                        switch_opts: sw,
+                        u_norm: u,
                         dry_l: &in_l[..n_b],
                         dry_r: &in_r[..n_b],
                         target_l: st_l,
                         target_r: st_r,
-                        phys_controls: &buf.phys_controls,
-                        sweep_phys_ticks: None,
-                        stem_weight: 1.0,
+                        sweep_windows: &[],
+                        freeze_hold_window: None,
                     });
                 }
-                let anchor_cfg = AnchorCoTrainConfig {
-                    sample_rate_hz: sr_hz,
-                    oversample_factor: 2,
-                    is_stereo: !mono_out,
-                    steps: if zero_polish_stop {
-                        4
-                    } else if fast_threshold_stop {
-                        12
-                    } else {
-                        20
+                if let Ok(board_res) = build_simo_circuit_union_board(
+                    Some(&boosted.model),
+                    &stems,
+                    &meta,
+                    CircuitUnionBoardConfig {
+                        tier: Tier::Lite,
+                        sample_rate_hz: sr_hz,
+                        oversample_factor: 2,
+                        warmup_frames: warmup.min(anchor_len / 4),
+                        is_stereo: !mono_out,
+                        target_pdc_samples: TRAIN_CORE_PDC_LIVE_2X,
+                        ..CircuitUnionBoardConfig::default()
                     },
-                    lr: 4.0e-2,
-                    ..AnchorCoTrainConfig::default()
-                };
-                if let Ok(co_res) = run_anchor_co_training(&boosted.model, &stems, &anchor_cfg) {
-                    // Preserve locked Arena 0..3 StarCenter core bit-identically (0-ULP) while
-                    // adopting the co-trained ControlBus and Strip-0 modulation sensitivities
-                    // (which vanish identically at StarCenter where z_stage == 0, z_head == 0).
-                    *boosted.model.control_bus = co_res.control_bus_wire;
-                    boosted.model.strips[0].z_stage_l_g = co_res.model.strips[0].z_stage_l_g;
-                    boosted.model.strips[0].z_stage_l_k = co_res.model.strips[0].z_stage_l_k;
-                    boosted.model.strips[0].z_stage_s_drive =
-                        co_res.model.strips[0].z_stage_s_drive;
-                    boosted.model.strips[0].z_stage_d_bias = co_res.model.strips[0].z_stage_d_bias;
-                    boosted.model.strips[0].w_ro_head = co_res.model.strips[0].w_ro_head;
+                ) {
+                    // Adopt `R_s^2`-weighted SVD `w_ro_head[0..8]` and active resting `AFARS`
+                    // while keeping locked Stage-B StarCenter strips 0-ULP invariant (`z_head == 0`).
+                    boosted.model.strips[0].w_ro_head = board_res.board_model.strips[0].w_ro_head;
+                    *boosted.model.control_bus = ControlBusAfarsV5Wire::active_empty();
+                    boosted.model.control_bus.hdr.switch_ctrl_mask =
+                        zerocopy::byteorder::little_endian::U16::new(meta.switch_ctrl_mask);
+                    boosted.model.control_bus.hdr.default_switch_opts = meta.default_switch_opts;
                 }
             }
         }

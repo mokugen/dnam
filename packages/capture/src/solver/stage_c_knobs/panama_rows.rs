@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
-//! Pass-4 `NW-PANAMA` `54-D` sample-row construction from unified Arena 0 `ControlBusV5Wire`
-//! (`81`-row `GRA(u)`, sorted ascending `(stem_id, window_idx)`, slot-`12` variance gating,
+//! Pass-4 `NW-PANAMA` `54-D` sample-row construction from unified Arena 0 `ControlBusAfarsV5Wire`
+//! (sorted ascending `(stem_id, window_idx)`, delay-slot variance gating,
 //! `ref[train.pipeline.dispatch-solve]`).
 
 use std::collections::BTreeMap;
@@ -8,10 +8,9 @@ use std::collections::BTreeMap;
 use dnam_engine::schema::DnamError;
 use dnam_train::control::DELAY_VARIANCE_GATE_SAMPLES2;
 use dnam_train::{PANAMA_TARGET_DIM, PanamaSampleRow, eval_static_control_bus_targets};
-use dnam_vm::bin::DnamBinView;
-use dnam_vm::control::gra::{GRA_OFF_G_STRIP, GRA_OFF_OP_T_Q, GRA_OFF_Z_HEAD, GRA_OFF_Z_STAGE};
-use dnam_vm::control::{ControlBus, STAGE_TARGET_SLOTS};
-use dnam_vm::math::DefaultMathBackend;
+use dnam_vm::bin::{
+    AFARS_MAX_TARGETS, AFARS_Z_HEAD_DIM, AfarsTargetId, AfarsTargetKind, DnamBinView, OpTQuadParam,
+};
 
 use super::sweep_windows::{build_mode_a_sweep_schedule, sample_synchronous_m_max_controls};
 use super::{map_stage_err, parse_stem_control_values, star_center_control_values};
@@ -19,71 +18,44 @@ use crate::proj::capsules::verify_proj_stmc_capsule;
 use crate::proj::schema::DnamProjManifest;
 use crate::proj::{STMC_FLAG_MODE_A_SWEEP, STMC_FLAG_STEREO};
 
-/// Builds a `54-D` (`PANAMA_TARGET_DIM`) feature row from `32` static `stage_targets` slots,
-/// `6` `g_strip` modulation gains (`bus.gra_cache.static_flat[GRA_OFF_G_STRIP..+6]`), and `16`
-/// `op_t_q` / `z_stage` + `z_head` dimensions (`38..54`).
+/// Packs static `AFARS` target deltas (`0..46`) and dense `SO(8)` `z_head[0..8]` (`46..54`) into
+/// one `54-D` (`PANAMA_TARGET_DIM`) feature row, mapping any `OpTQuad::DelaySamp` target into
+/// canonical slot `12` when inactive so delay-variance gating stays exact.
 #[inline]
 fn assemble_panama_54d_targets(
-    bus: &ControlBus<'_, DefaultMathBackend>,
-    st32: [f32; STAGE_TARGET_SLOTS],
+    view: &DnamBinView<'_>,
+    st_targets: &[f32; AFARS_MAX_TARGETS],
+    st_z_head: &[f32; AFARS_Z_HEAD_DIM],
 ) -> [f64; PANAMA_TARGET_DIM] {
     let mut out = [0.0_f64; PANAMA_TARGET_DIM];
-    for (dst, &src) in out[..STAGE_TARGET_SLOTS].iter_mut().zip(st32.iter()) {
-        let v = f64::from(src);
+    let n_targets = usize::from(view.arena0.control_bus.hdr.num_targets).min(AFARS_MAX_TARGETS);
+    let head_offset = PANAMA_TARGET_DIM - AFARS_Z_HEAD_DIM;
+    for slot in 0..n_targets.min(head_offset) {
+        let v = f64::from(st_targets[slot]);
         if v.is_finite() {
-            *dst = v;
+            out[slot] = v;
         }
     }
-    if bus.gra_cache.valid && bus.gra.active {
-        for (dst, &src) in out[STAGE_TARGET_SLOTS..38]
-            .iter_mut()
-            .zip(&bus.gra_cache.static_flat[GRA_OFF_G_STRIP..GRA_OFF_G_STRIP + 6])
-        {
-            let v = f64::from(src);
-            if v.is_finite() {
-                *dst = v;
-            }
+    // Fold any overflow targets (`46..n_targets`) deterministically into `0..46` so no active
+    // modulation axis is invisible to PANAMA active-corner ranking.
+    for slot in head_offset..n_targets {
+        let v = f64::from(st_targets[slot]);
+        if v.is_finite() {
+            out[slot % head_offset] += v;
         }
-        let mut op_t_nonzero = false;
-        for (dst, &src) in out[38..PANAMA_TARGET_DIM]
-            .iter_mut()
-            .zip(&bus.gra_cache.static_flat[GRA_OFF_OP_T_Q..GRA_OFF_OP_T_Q + 16])
-        {
-            let v = f64::from(src);
-            if v.is_finite() && v != 0.0 {
-                *dst = v;
-                op_t_nonzero = true;
-            }
-        }
-        if !op_t_nonzero {
-            for (idx, dst) in out[38..46].iter_mut().enumerate() {
-                let v = f64::from(bus.gra_cache.static_flat[GRA_OFF_Z_STAGE + idx]);
-                if v.is_finite() {
-                    *dst = v;
-                }
-            }
-            for (idx, dst) in out[46..54].iter_mut().enumerate() {
-                let v = f64::from(bus.gra_cache.static_flat[GRA_OFF_Z_HEAD + idx]);
-                if v.is_finite() {
-                    *dst = v;
-                }
-            }
-        }
-    } else {
-        let zs = bus.current_z_stage_16();
-        for (idx, dst) in out[38..54].iter_mut().enumerate() {
-            let v = f64::from(zs[idx]);
-            if v.is_finite() {
-                *dst = v;
-            }
+    }
+    for (m, &z) in st_z_head.iter().enumerate() {
+        let v = f64::from(z);
+        if v.is_finite() {
+            out[head_offset + m] = v;
         }
     }
     out
 }
 
 /// Assembles sorted Pass-4 `(stem_id, window_idx)` sample rows across all enabled stems
-/// (stationary + synchronous `M_max` `MODE_A_SWEEP`) from the fitted static `ControlBus`, zeroing
-/// slot `12` (`tank_delay_mod`) when its sample population variance falls below `0.2` samples².
+/// (stationary + synchronous `M_max` `MODE_A_SWEEP`) from the fitted static `ControlBusAfarsV5Wire`,
+/// zeroing `OpTQuad::DelaySamp` slots whose sample population variance falls below `0.2` samples².
 pub(super) fn build_panama_sample_rows_from_fitted_bus(
     manifest: &DnamProjManifest,
     dnam_bin: &[u8],
@@ -94,9 +66,7 @@ pub(super) fn build_panama_sample_rows_from_fitted_bus(
     if view.header.num_controls.get() == 0 || manifest.base.controls_schema.is_empty() {
         return Ok(Vec::new());
     }
-    let mut bus =
-        ControlBus::<DefaultMathBackend>::from_dnam_bin_owned(&view, view.retained_tier, 48_000.0)
-            .map_err(map_stage_err)?;
+    let tier = view.retained_tier;
     let base_ctrls = star_center_control_values(manifest);
     let mut rows = Vec::new();
 
@@ -127,9 +97,9 @@ pub(super) fn build_panama_sample_rows_from_fitted_bus(
             let sched = build_mode_a_sweep_schedule(&sv.windows, &base_meta);
             for (window_idx, ctrl_vec) in sample_synchronous_m_max_controls(&sched, n_active) {
                 let updates: Vec<(usize, f32)> = ctrl_vec.iter().copied().enumerate().collect();
-                let (st32, _) =
-                    eval_static_control_bus_targets(&mut bus, &updates).map_err(map_stage_err)?;
-                let targets = assemble_panama_54d_targets(&bus, st32);
+                let (st_t, st_z) = eval_static_control_bus_targets(&view, tier, &updates)
+                    .map_err(map_stage_err)?;
+                let targets = assemble_panama_54d_targets(&view, &st_t, &st_z);
                 rows.push(PanamaSampleRow {
                     stem_id: stem.stem_id.clone(),
                     window_idx,
@@ -139,9 +109,9 @@ pub(super) fn build_panama_sample_rows_from_fitted_bus(
             }
         } else {
             let updates: Vec<(usize, f32)> = base_meta.iter().copied().enumerate().collect();
-            let (st32, _) =
-                eval_static_control_bus_targets(&mut bus, &updates).map_err(map_stage_err)?;
-            let targets = assemble_panama_54d_targets(&bus, st32);
+            let (st_t, st_z) =
+                eval_static_control_bus_targets(&view, tier, &updates).map_err(map_stage_err)?;
+            let targets = assemble_panama_54d_targets(&view, &st_t, &st_z);
             rows.push(PanamaSampleRow {
                 stem_id: stem.stem_id.clone(),
                 window_idx: 0,
@@ -153,15 +123,28 @@ pub(super) fn build_panama_sample_rows_from_fitted_bus(
 
     if !rows.is_empty() {
         let n_f = rows.len() as f64;
-        let mean12 = rows.iter().map(|r| r.stage_targets[12]).sum::<f64>() / n_f;
-        let var12 = rows
-            .iter()
-            .map(|r| (r.stage_targets[12] - mean12).powi(2))
-            .sum::<f64>()
-            / n_f;
-        if var12 < DELAY_VARIANCE_GATE_SAMPLES2 {
-            for r in &mut rows {
-                r.stage_targets[12] = 0.0;
+        let head_offset = PANAMA_TARGET_DIM - AFARS_Z_HEAD_DIM;
+        let n_targets = usize::from(view.arena0.control_bus.hdr.num_targets).min(head_offset);
+        for slot in 0..n_targets {
+            let is_delay_samp = matches!(
+                AfarsTargetId(view.arena0.control_bus.target_ids[slot].get()).decode(),
+                Some(AfarsTargetKind::OpTQuad {
+                    param: OpTQuadParam::DelaySamp,
+                    ..
+                })
+            );
+            if is_delay_samp {
+                let mean = rows.iter().map(|r| r.stage_targets[slot]).sum::<f64>() / n_f;
+                let var = rows
+                    .iter()
+                    .map(|r| (r.stage_targets[slot] - mean).powi(2))
+                    .sum::<f64>()
+                    / n_f;
+                if var < DELAY_VARIANCE_GATE_SAMPLES2 {
+                    for r in &mut rows {
+                        r.stage_targets[slot] = 0.0;
+                    }
+                }
             }
         }
     }

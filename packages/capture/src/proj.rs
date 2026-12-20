@@ -6,10 +6,10 @@
 //! - Front-loaded `64 B` Preamble + `64 B * N` Chunk Directory (`crc32c` + `sha256`) + RFC 8785 JCS
 //!   `DnamProjManifest` at byte `0` for `HTTP Range: bytes=0-65535` inspection (`parse_proj_manifest_range`).
 //! - `CALB`, `SPCM`, `INPC` (`384,640 B` / `768,640 B`), `STMC` (`388,800 B` / `772,800 B`), `STAT`
-//!   (`267,264 B` `StarCenter` `uplo='U'` Block-Triangular), `GRAS` (`15,808 B` per-stem `81-D`
-//!   Gauss-Newton `GRA` summary), `WGHT` (`v5.0` `"sona"` `.dnam` wrapping `.dnam-bin`), and `AUTH` chunks.
+//!   (`267,264 B` `StarCenter` `uplo='U'` Block-Triangular), `GRAS` (`7,104 B` per-stem `AFARS`
+//!   pullback sufficiency capsule), `WGHT` (`v5.0` `"sona"` `.dnam` wrapping `.dnam-bin`), and `AUTH` chunks.
 //! - `< 1 ms` `compact_to_capsules`, `< 0.2 ms` `export_runtime_dnam` & zero-WAV `STAT` re-solve,
-//!   `< 10 ms` zero-WAV `GRAS` stem-toggle / corner-append re-solve, and Two-Path Capture Vault
+//!   `< 2 ms` zero-WAV `GRAS` stem-toggle / corner-append re-solve, and Two-Path Capture Vault
 //!   editing (`add_capture`, `remove_capture`, `replace_capture`, `set_capture_enabled`).
 //!
 //! Canonical Reference: `docs/specs/containers/project_container_format.md` (`ref[container.proj.preamble-and-directory]`).
@@ -41,7 +41,7 @@ pub use directory::{
     verify_proj_auth_chunk, verify_proj_inpc_capsule, verify_proj_stat_uplo_u,
     verify_proj_stmc_capsule,
 };
-pub use dnam_train::{GRAS_CHUNK_MAGIC, GRAS_WIRE_BYTES, GrasVaultSummaryWire};
+pub use dnam_train::{AfarsGrasCapsuleWire, GRAS_CHUNK_MAGIC, GRAS_WIRE_BYTES};
 pub use schema::{
     AuditReport, CalibrationSummary, DnamProjManifest, ExtractedPhysics, ProjectMeta,
     RigRoutingConfig, SolverTelemetrySummary, StemProvenance, StemRegistryEntry,

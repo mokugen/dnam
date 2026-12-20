@@ -45,7 +45,7 @@ pub enum ProjChunkKind {
     Stmc,
     /// `b"STAT"`: `StarCenter` `uplo='U'` `G_0` + `C_0` Block-Triangular sufficient statistics (`267,264 B` at `Ultra`).
     Stat,
-    /// `b"GRAS"`: Per-stem `64 B`-aligned `81-D` Gauss-Newton `GRA` summary (`15,808 B`, `chunk_id == stem_index`).
+    /// `b"GRAS"`: Per-stem `64 B`-aligned `AFARS` pullback sufficiency capsule (`7,104 B`, `chunk_id == stem_index`).
     Gras,
     /// `b"WGHT"`: Latest solved `v5.0` (`"sona"`) runtime `.dnam` weights (`< 0.2 ms` direct export).
     Wght,

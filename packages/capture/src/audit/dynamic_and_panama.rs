@@ -1,12 +1,12 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs, missing_debug_implementations)]
-//! Phase-3 `[CLAMP-DYNAMIC]` extreme-corner auditing, `< 5 us` `O(P + M)` `81`-row `GRA` BIBO
+//! Phase-3 `[CLAMP-DYNAMIC]` extreme-corner auditing, `< 1.5 µs` cubic-Bernstein `AFARS` BIBO
 //! projection, `256`-frame `[STAB-ZERO-DC]` verification, and deterministic `< 10 ms` `PANAMA`
 //! corner prescriptions (`dnam_capture::audit::dynamic_and_panama`).
 
+mod afars_bibo;
 mod contract;
 mod corners;
-mod gra_bibo;
 mod panama;
 
 use contract::{contract_all_control_excursions, project_v5_control_bus_bibo};
@@ -15,13 +15,11 @@ pub use panama::append_panama_prescriptions;
 
 use dnam_engine::schema::DnamError;
 use dnam_train::{
-    check_corner_dynamic_stability, compute_dynamic_excursion_bounds_32_for_tier,
+    check_corner_dynamic_stability, compute_dynamic_excursion_bounds_afars_for_tier,
     eval_static_control_bus_targets, verify_extreme_corners_zero_dc_256,
 };
 use dnam_vm::Tier;
 use dnam_vm::bin::DnamBinView;
-use dnam_vm::control::ControlBus;
-use dnam_vm::math::DefaultMathBackend;
 
 use crate::proj::schema::DnamProjManifest;
 
@@ -49,7 +47,7 @@ fn push_unique_tag(tags: &mut Vec<String>, tag: &str) {
     }
 }
 
-/// Runs closed-form `O(P + M)` `[CLAMP-DYNAMIC]` convex-hull BIBO projection and extreme-corner
+/// Runs closed-form `< 1.5 µs` `[CLAMP-DYNAMIC]` cubic-Bernstein BIBO projection and extreme-corner
 /// excursion verification (`0-ULP StarCenter` invariance), followed by `256`-frame extreme-corner
 /// `[STAB-ZERO-DC]` runtime certification across `Lite` and (when present) `Ultra`
 /// (`ref[train.audit.phase3.clamp-dynamic]`, `ref[train.audit.phase3.numeric-envelope]`).
@@ -67,21 +65,17 @@ pub fn audit_dynamic_corners_and_zero_dc(
         let mut all_violations = Vec::new();
         let mut extra_bad_rows = Vec::new();
         for tier in checked_tiers(view.retained_tier) {
-            if let Some(gra_res) = gra_bibo::audit_v5_gra_hull_if_active(dnam_bin, &view, tier)? {
-                all_violations.extend(gra_res.all_violations);
-                extra_bad_rows.extend(gra_res.extra_violating_rows);
+            if let Some(afars_res) = afars_bibo::audit_v5_afars_if_active(dnam_bin, &view, tier)? {
+                all_violations.extend(afars_res.all_violations);
+                extra_bad_rows.extend(afars_res.extra_violating_rows);
                 continue;
             }
-            let delta_32 = compute_dynamic_excursion_bounds_32_for_tier(&view, tier);
-            let mut bus =
-                ControlBus::<DefaultMathBackend>::from_dnam_bin_owned(&view, tier, 48_000.0)
-                    .map_err(map_err)?;
+            let delta_afars = compute_dynamic_excursion_bounds_afars_for_tier(&view, tier);
             for corner in &corners {
-                let (static_t, static_z) =
-                    eval_static_control_bus_targets(&mut bus, corner).map_err(map_err)?;
-                let rep = check_corner_dynamic_stability(
-                    &view, tier, &static_t, &static_z, &delta_32, true,
-                );
+                let (static_t, _static_z) =
+                    eval_static_control_bus_targets(&view, tier, corner).map_err(map_err)?;
+                let rep =
+                    check_corner_dynamic_stability(&view, tier, &static_t, &delta_afars, true);
                 if !rep.passed() {
                     all_violations.extend(rep.violations);
                 }
@@ -157,9 +151,15 @@ pub fn audit_dynamic_corners_and_zero_dc(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dnam_train::{GraParamsF64, SonaV5ModelF64, encode_v5_model_to_dnam_bin};
+    use dnam_train::{SonaV5ModelF64, encode_v5_model_to_dnam_bin};
     use dnam_vm::SonaVm;
+    use dnam_vm::bin::{
+        AfarsSpline1DTermWire, AfarsTargetId, AfarsTargetKind, ControlBusAfarsV5Wire, OpTQuadParam,
+    };
     use dnam_vm::control::ControlClampDescriptor;
+    use dnam_vm::math::{DefaultMathBackend, f32_to_fp16};
+    use zerocopy::FromZeros;
+    use zerocopy::byteorder::little_endian::U16;
 
     fn render_star_impulse(bin: &[u8]) -> Vec<[f32; 2]> {
         let mut vm =
@@ -182,18 +182,38 @@ mod tests {
         d.safe_min_base = 0.0;
         d.safe_max_base = 1.0;
 
-        let mut gra = GraParamsF64::zeros(1);
-        gra.active = true;
-        gra.mat.w_in[0][0] = 2.0;
-        gra.mat.w_g[0][0] = 2.0;
-        gra.mat.w_v[0][0] = 2.0;
-        gra.mat.w_o[0][0] = 2.0;
-        gra.mat.w_num[1][0] = 4.0;
-        gra.mat.v_proto[1][30] = 12.0; // Exceeds admissible GRA BIBO hull bound
+        let mut cb = ControlBusAfarsV5Wire::active_empty();
+        let tid = AfarsTargetId::encode(AfarsTargetKind::OpTQuad {
+            quad: 0,
+            param: OpTQuadParam::GLoop,
+        })
+        .unwrap();
+        cb.hdr.num_targets = 1;
+        cb.target_ids[0] = U16::new(tid.0);
+        cb.recompute_tier_target_ends().unwrap();
+        cb.hdr.num_curves_1d = 1;
+        cb.hdr.num_terms_1d = 1;
+        cb.curves_1d[0] = ControlBusAfarsV5Wire::build_curve_1d_header(
+            0,
+            &[-1.0, 0.0, 1.0],
+            1,
+            &[1.0, 1.0],
+            None,
+            0,
+            1,
+        )
+        .unwrap();
+        let mut term = AfarsSpline1DTermWire::new_zeroed();
+        term.target_slot = 0;
+        term.curve_idx = 0;
+        term.y_knots_fp16[0] = U16::new(f32_to_fp16(-4.0));
+        term.y_knots_fp16[1] = U16::new(0);
+        term.y_knots_fp16[2] = U16::new(f32_to_fp16(4.0)); // Exceeds TANK_MAX_G_LIN
+        cb.terms_1d[0] = term;
 
         let mut model = SonaV5ModelF64::new(48_000.0);
         model.controls = vec![d.to_wire()];
-        *model.control_bus = gra.to_wire().unwrap();
+        *model.control_bus = cb;
         let mut dbin = encode_v5_model_to_dnam_bin(&model, Tier::Ultra).unwrap();
 
         let star_before = render_star_impulse(&dbin);
@@ -227,7 +247,6 @@ mod tests {
         push_unique_tag(&mut tags, "CLAMP-STABILITY");
         assert_eq!(tags.len(), 2);
 
-        // Inactive ControlBus exercises non-GRA static corner sweep cleanly on Lite-only binary.
         let mut d = ControlClampDescriptor::empty();
         d.ctrl_kind = 0;
         d.lobatto_degree = 2;

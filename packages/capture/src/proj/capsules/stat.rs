@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
-//! `SONA v5.0` Block-Triangular `STAT` (`uplo='U'`, `< 0.2 ms`) and Per-Stem `81-D` `"GRAS"`
-//! (`< 10 ms`) Zero-WAV Vault Summary Verifiers & Re-Solvers (`proj::capsules::stat`).
+//! `SONA v5.0` Block-Triangular `STAT` (`uplo='U'`, `< 0.2 ms`) and Per-Stem `7,104 B` `"GRAS"`
+//! (`< 2 ms`) Zero-WAV `AFARS` Vault Sufficiency Verifiers & Re-Solvers (`proj::capsules::stat`).
 //!
 //! Canonical References:
 //! - `docs/specs/containers/project_container_format.md` (`ref[container.proj.stat-uplo-u]`)
@@ -9,10 +9,10 @@
 use dnam_engine::Tier;
 use dnam_engine::schema::DnamError;
 use dnam_train::{
-    BlockTriangularStatPayload, GraBiboProjectionBounds, GrasResolveConfig, GrasResolveResult,
-    GrasVaultSummaryWire, STAT_SONA_V5_BLOCK_DIMS, StatStemSufficientStats,
+    AfarsAssemblyConfig, AfarsAssemblyResult, AfarsControlMeta, AfarsGrasCapsuleWire,
+    BlockTriangularStatPayload, STAT_SONA_V5_BLOCK_DIMS, StatStemSufficientStats,
     apply_block_triangular_stat_to_model, decode_dnam_bin_to_v5_model, encode_v5_model_to_arenas,
-    merge_stat_stems_and_solve, resolve_gra_from_vault_gras_zero_wav, stat_block_dims_for_tier,
+    merge_stat_stems_and_solve, resolve_afars_from_vault_gras_zero_wav, stat_block_dims_for_tier,
     unpack_readout_weights_into_model, uplo_u_index, uplo_u_packed_len,
 };
 use dnam_vm::bin::{DnamBinBuildInput, DnamBinView, encode_dnam_bin};
@@ -28,10 +28,11 @@ fn map_train_err(err: impl core::fmt::Display) -> DnamError {
     DnamError::SchemaValidationError(format!("{err}"))
 }
 
-/// Validates a `64 B`-aligned `15,808 B` `"GRAS"` per-stem `81-D` Gauss-Newton `GRA` summary chunk
-/// (`ref[container.proj.stat-uplo-u]`), returning a zero-copy reference to [`GrasVaultSummaryWire`].
-pub fn verify_proj_gras_chunk(bytes: &[u8]) -> Result<&GrasVaultSummaryWire, DnamError> {
-    GrasVaultSummaryWire::parse_and_validate(bytes).map_err(map_train_err)
+/// Validates a `64 B`-aligned `7,104 B` (`111 × 64 B`) `"GRAS"` per-stem `AFARS` pullback
+/// sufficiency capsule (`ref[container.proj.stat-uplo-u]`), returning a zero-copy reference to
+/// [`AfarsGrasCapsuleWire`].
+pub fn verify_proj_gras_chunk(bytes: &[u8]) -> Result<&AfarsGrasCapsuleWire, DnamError> {
+    AfarsGrasCapsuleWire::parse_and_validate(bytes).map_err(map_train_err)
 }
 
 const fn tier_for_stat_dim(stat_dim: usize) -> Option<Tier> {
@@ -236,50 +237,43 @@ pub fn resolve_proj_stat_stems_zero_wav(
     Ok((merged_bytes, updated_dbin))
 }
 
-/// Re-solves unified Arena 0 `ControlBusV5Wire` directly from cached `"GRAS"` Vault chunks under
-/// updated `(enabled, weight)` overrides in `< 10 ms` with **zero WAV access** and **0-ULP**
-/// invariance on all nonlinear strip, `1x` `T` reflection, and `Op-T` arenas
+/// Re-solves unified Arena 0 `ControlBusAfarsV5Wire` directly from cached `7,104 B` `"GRAS"`
+/// Vault capsules under updated `(enabled, weight)` overrides in `< 2 ms` with **zero WAV access**
+/// and **0-ULP** invariance on all nonlinear strip, `1x` `T` reflection, and `Op-T` arenas
 /// (`REQ-5.3`, `ref[train.resume.two-tier-execution]`, `ref[container.proj.stat-uplo-u]`).
 pub fn resolve_proj_gras_zero_wav(
     gras_chunks: &[(&[u8], bool, f64)],
     dnam_bin_bytes: &[u8],
-    config: &GrasResolveConfig,
-) -> Result<(Vec<u8>, GrasResolveResult), DnamError> {
+    config: &AfarsAssemblyConfig,
+) -> Result<(Vec<u8>, AfarsAssemblyResult), DnamError> {
     let view = DnamBinView::parse(dnam_bin_bytes).map_err(map_train_err)?;
-    let mut summaries = Vec::with_capacity(gras_chunks.len());
-    let mut weights = Vec::with_capacity(gras_chunks.len());
+    let mut capsules = Vec::with_capacity(gras_chunks.len());
+    let mut overrides = Vec::with_capacity(gras_chunks.len());
     for &(raw, enabled, weight) in gras_chunks {
-        summaries.push(verify_proj_gras_chunk(raw)?);
-        weights.push(if enabled { weight.max(0.0) } else { 0.0 });
+        let cap = verify_proj_gras_chunk(raw)?;
+        overrides.push((cap.stem_index.get(), enabled, weight.max(0.0)));
+        capsules.push(cap);
     }
     let model = decode_dnam_bin_to_v5_model(dnam_bin_bytes).map_err(map_train_err)?;
-    let bounds = GraBiboProjectionBounds::from_v5_model(&model);
-    let mut init_bus = view.arena0.control_bus;
-    if (init_bus.flags & dnam_vm::bin::CTRL_BUS_V5_FLAG_ACTIVE) == 0 && !summaries.is_empty() {
-        let inferred_xi = summaries
-            .iter()
-            .map(|s| usize::from(s.xi_dim))
-            .max()
-            .unwrap_or(1)
-            .clamp(1, dnam_vm::control::gra::GRA_MAX_XI);
-        let mut g = dnam_train::GraParamsF64::identity_conditioned(inferred_xi);
-        g.active = true;
-        g.has_rat_direct = true;
-        init_bus = g.to_wire().map_err(map_train_err)?;
-    }
-    let resolved = resolve_gra_from_vault_gras_zero_wav(
-        &init_bus,
-        &summaries,
-        Some(&weights),
-        &bounds,
-        Some(view.control_descriptors),
-        config,
+    let meta = AfarsControlMeta::from_descriptors(view.control_descriptors);
+    let mut resolve_cfg = *config;
+    resolve_cfg.tier = view.retained_tier;
+    // Persisted GRAS capsules are already origin-shifted relative to WGHT, keeping StarCenter
+    // arenas 0-ULP invariant across Path-1 Studio stem toggles.
+    resolve_cfg.enable_origin_shift = false;
+    let resolved = resolve_afars_from_vault_gras_zero_wav(
+        &model,
+        &capsules,
+        Some(&overrides),
+        &meta,
+        &[],
+        &resolve_cfg,
     )
     .map_err(map_train_err)?;
 
     let mut arena0_updated = *view.arena0;
-    arena0_updated.control_bus = resolved.control_bus_wire;
-    if (resolved.control_bus_wire.flags & dnam_vm::bin::CTRL_BUS_V5_FLAG_ACTIVE) != 0 {
+    arena0_updated.control_bus = *resolved.wire;
+    if resolved.wire.is_active() {
         let f = arena0_updated.meta_and_pooled_pq.sona_meta_flags.get()
             | dnam_vm::bin::SONA_META_GRA_CONTROL_BUS;
         arena0_updated.meta_and_pooled_pq.sona_meta_flags =
@@ -311,9 +305,10 @@ const _: () = assert!(
 mod tests {
     use super::*;
     use dnam_train::{
-        GRAS_FLAG_ENABLED, GRAS_UPLO_U_81_LEN, SonaV5ModelF64, encode_v5_model_to_dnam_bin,
+        AfarsGrasBuildInput, GRAS_FLAG_ENABLED, SonaV5ModelF64, compute_board_digest,
+        encode_v5_model_to_dnam_bin,
     };
-    use dnam_vm::control::gra::{GRA_MAX_XI, GRA_OUT_DELTA_DIM};
+    use dnam_vm::bin::{AFARS_Z_HEAD_DIM, AfarsTargetId, AfarsTargetKind, StripLParam};
     use std::time::Instant;
 
     fn make_synthetic_stat(
@@ -396,67 +391,76 @@ mod tests {
         ];
         let dbin = encode_v5_model_to_dnam_bin(&model, Tier::Ultra).unwrap();
         let orig_view = DnamBinView::parse(&dbin).unwrap();
-
-        let mut xi1 = [0.0_f64; GRA_MAX_XI];
-        xi1[0] = 1.0;
-        let mut xi2 = [0.0_f64; GRA_MAX_XI];
-        xi2[0] = -1.0;
-        let y_ref = [0.0_f64; GRA_OUT_DELTA_DIM];
-        let mut grad1 = [0.0_f64; GRA_OUT_DELTA_DIM];
-        grad1[0] = -0.4;
-        grad1[1] = 0.25;
-        let mut grad2 = [0.0_f64; GRA_OUT_DELTA_DIM];
-        grad2[0] = 0.35;
-        grad2[1] = -0.2;
-        let mut hess = [0.0_f64; GRAS_UPLO_U_81_LEN];
-        for i in 0..GRA_OUT_DELTA_DIM {
-            hess[uplo_u_index(i, i)] = 2.0;
-        }
-        let g1 = GrasVaultSummaryWire::from_components(
-            1,
-            GRAS_FLAG_ENABLED,
-            1,
-            1.0,
-            0.5,
-            [0x11; 32],
-            &xi1,
-            &y_ref,
-            &grad1,
-            &hess,
-            1,
-        )
+        let digest = compute_board_digest(&model, Tier::Ultra);
+        let tids = [
+            AfarsTargetId::encode(AfarsTargetKind::StripL {
+                strip: 0,
+                stage: 4,
+                lane: 0,
+                param: StripLParam::Log2Fc,
+            })
+            .unwrap(),
+            AfarsTargetId::encode(AfarsTargetKind::StripLog2Gain { strip: 0 }).unwrap(),
+        ];
+        let mut u1 = [0.0_f32; 16];
+        u1[0] = 1.0;
+        let mut u2 = [0.0_f32; 16];
+        u2[0] = -1.0;
+        let row1 = [1.0_f32, 0.5];
+        let row2 = [0.8_f32, 0.6];
+        let g1 = AfarsGrasCapsuleWire::from_components(&AfarsGrasBuildInput {
+            stem_index: 1,
+            flags: GRAS_FLAG_ENABLED,
+            num_controls: 1,
+            active_tier: Tier::Ultra.index() as u8,
+            switch_opts: [0; 16],
+            u_norm: u1,
+            stem_weight: 1.0,
+            uatt_loss: 0.05,
+            board_digest: digest,
+            target_ids: &tids,
+            theta_hat_delta: &[0.4, -0.25],
+            z_head_hat_per_strip: [[0.0; AFARS_Z_HEAD_DIM]; 8],
+            z_head_prec: [[1.0; AFARS_Z_HEAD_DIM]; 8],
+            hess_diag: &[4.0, 4.0],
+            pullback_b_rows: &[&row1],
+        })
         .unwrap();
-        let g2 = GrasVaultSummaryWire::from_components(
-            2,
-            GRAS_FLAG_ENABLED,
-            1,
-            1.0,
-            0.4,
-            [0x11; 32],
-            &xi2,
-            &y_ref,
-            &grad2,
-            &hess,
-            1,
-        )
+        let g2 = AfarsGrasCapsuleWire::from_components(&AfarsGrasBuildInput {
+            stem_index: 2,
+            flags: GRAS_FLAG_ENABLED,
+            num_controls: 1,
+            active_tier: Tier::Ultra.index() as u8,
+            switch_opts: [0; 16],
+            u_norm: u2,
+            stem_weight: 1.0,
+            uatt_loss: 0.04,
+            board_digest: digest,
+            target_ids: &tids,
+            theta_hat_delta: &[-0.35, 0.2],
+            z_head_hat_per_strip: [[0.0; AFARS_Z_HEAD_DIM]; 8],
+            z_head_prec: [[1.0; AFARS_Z_HEAD_DIM]; 8],
+            hess_diag: &[4.0, 4.0],
+            pullback_b_rows: &[&row2],
+        })
         .unwrap();
 
         let (updated_all, res_all) = resolve_proj_gras_zero_wav(
             &[(g1.as_bytes(), true, 1.0), (g2.as_bytes(), true, 1.0)],
             &dbin,
-            &GrasResolveConfig::default(),
+            &AfarsAssemblyConfig::default(),
         )
         .unwrap();
-        assert_eq!(res_all.active_stem_count, 2);
-        assert!(res_all.bibo_report.vm_audit_safe);
+        assert_eq!(res_all.num_active_settings, 2);
+        assert!(res_all.bibo_report.vm_report.is_bibo_safe);
 
         let (updated_toggled, res_toggled) = resolve_proj_gras_zero_wav(
             &[(g1.as_bytes(), true, 1.0), (g2.as_bytes(), false, 1.0)],
             &dbin,
-            &GrasResolveConfig::default(),
+            &AfarsAssemblyConfig::default(),
         )
         .unwrap();
-        assert_eq!(res_toggled.active_stem_count, 1);
+        assert_eq!(res_toggled.num_active_settings, 1);
         assert_ne!(updated_all, updated_toggled);
 
         let view_toggled = DnamBinView::parse(&updated_toggled).unwrap();

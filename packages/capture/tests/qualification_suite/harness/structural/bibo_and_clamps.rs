@@ -8,18 +8,13 @@ use dnam_capture::proj::{DnamProjView, export_runtime_dnam};
 use dnam_engine::container::strip_container_to_tier;
 use dnam_engine::provenance::DefaultCryptoProvider;
 use dnam_engine::{DnamEngine, Tier};
-use dnam_kernels::fp16_to_f32;
-use dnam_train::control::gra_bibo::GraBiboProjectionBounds;
 use dnam_train::{
-    check_corner_dynamic_stability, decode_dnam_bin_to_v5_model, verify_extreme_corners_zero_dc_256,
+    MIN_DELAY_CROSSBAR_SAMP, MIN_DELAY_STANDALONE_SAMP, build_afars_physical_bases_from_view,
+    decode_dnam_bin_to_v5_model, verify_extreme_corners_zero_dc_256,
 };
 use dnam_vm::bin::DnamBinView;
-use dnam_vm::control::gra::bibo::{audit_gra_bibo_hull_12ch_f32, quad_lfo_q2_bounds};
-use dnam_vm::control::gra::{
-    GRA_MAX_D, GRA_MAX_H, GRA_MAX_M, GRA_MAX_R_PADE, GRA_OFF_Z_STAGE, GRA_OUT_DELTA_DIM,
-    GRA_Z_STAGE_DIM, GraWeights,
-};
-use dnam_vm::control::{GraTierProfile, STAGE_TARGET_SLOTS};
+use dnam_vm::control::ControlClampDescriptor;
+use dnam_vm::control::afars::audit_afars_bibo_with_bases_f32;
 use dnam_vm::math::DefaultMathBackend;
 
 pub(super) fn check_gra_bibo_81_and_corners(
@@ -32,66 +27,42 @@ pub(super) fn check_gra_bibo_81_and_corners(
         return true;
     }
     let Ok(view) = DnamBinView::parse(dbin_bytes) else {
-        failures.push("structural GRA BIBO: DnamBinView parse failed".to_string());
+        failures.push("structural AFARS BIBO: DnamBinView parse failed".to_string());
         return false;
     };
-    let mut gra =
-        GraWeights::<GRA_MAX_D, GRA_MAX_H, GRA_MAX_M, GRA_MAX_R_PADE>::zeros(GraTierProfile::Ultra);
-    if view.arena0.control_bus.decode_into(&mut gra).is_err() || !gra.active {
+    if !view.arena0.control_bus.is_active() {
         return check_out_of_box_clamp_and_rail_safety(proj_bytes, num_controls, failures);
     }
     let Ok(model) = decode_dnam_bin_to_v5_model(dbin_bytes) else {
-        failures.push("structural GRA BIBO: decode_dnam_bin_to_v5_model failed".to_string());
+        failures.push("structural AFARS BIBO: decode_dnam_bin_to_v5_model failed".to_string());
         return false;
     };
-    let bounds = GraBiboProjectionBounds::from_v5_model(&model);
-    let skew = [
-        fp16_to_f32(view.arena0.control_bus.lfo_skew_fp16[0].get()),
-        fp16_to_f32(view.arena0.control_bus.lfo_skew_fp16[1].get()),
-        gra.dyn_gate.lfo_skew_ext[0],
-        gra.dyn_gate.lfo_skew_ext[1],
-    ];
-    let (q2_01, q2_23) = quad_lfo_q2_bounds(skew);
-    let hull = audit_gra_bibo_hull_12ch_f32(&gra, &bounds.stage_bounds, q2_01, q2_23, [1.0; 4]);
-    let mut bad_rows = Vec::new();
-    for r in 0..GRA_OUT_DELTA_DIM {
-        let lo = hull.total_min[r];
-        let hi = hull.total_max[r];
-        if !lo.is_finite() || !hi.is_finite() || lo < bounds.min[r] || hi > bounds.max[r] {
-            bad_rows.push(r);
-        }
-    }
-    if !bad_rows.is_empty() {
-        failures.push(format!(
-            "structural 81-row GRA BIBO hull violated on rows {bad_rows:?}"
-        ));
-        return false;
-    }
-
-    let t_min: [f32; STAGE_TARGET_SLOTS] = core::array::from_fn(|i| hull.total_min[i]);
-    let t_max: [f32; STAGE_TARGET_SLOTS] = core::array::from_fn(|i| hull.total_max[i]);
-    let z_min: [f32; GRA_Z_STAGE_DIM] =
-        core::array::from_fn(|i| hull.total_min[GRA_OFF_Z_STAGE + i]);
-    let z_max: [f32; GRA_Z_STAGE_DIM] =
-        core::array::from_fn(|i| hull.total_max[GRA_OFF_Z_STAGE + i]);
     let coupled = model.is_temporal_crossbar_coupled();
+    let min_tau = if coupled {
+        MIN_DELAY_CROSSBAR_SAMP as f32
+    } else {
+        MIN_DELAY_STANDALONE_SAMP as f32
+    };
+    let descs: Vec<ControlClampDescriptor> = view
+        .control_descriptors
+        .iter()
+        .map(ControlClampDescriptor::from_wire)
+        .collect();
     for tier in [Tier::Lite, Tier::Ultra] {
-        for (tv, zv) in [(&t_min, &z_min), (&t_max, &z_max)] {
-            let rep = check_corner_dynamic_stability(
-                &view,
-                tier,
-                tv,
-                zv,
-                &[0.0; STAGE_TARGET_SLOTS],
-                coupled,
-            );
-            if !rep.passed() {
-                failures.push(format!(
-                    "structural 3-Phase corner dynamic stability failed on {tier:?}: {:?}",
-                    rep.violations.first()
-                ));
-                return false;
-            }
+        let bases = build_afars_physical_bases_from_view(&view, tier, coupled);
+        let rep = audit_afars_bibo_with_bases_f32(
+            &view.arena0.control_bus,
+            &descs,
+            tier,
+            min_tau,
+            Some(&bases),
+        );
+        if !rep.is_bibo_safe {
+            failures.push(format!(
+                "structural AFARS cubic-Bernstein BIBO violated on {tier:?}: violating_count={}",
+                rep.violating_count
+            ));
+            return false;
         }
         match verify_extreme_corners_zero_dc_256(dbin_bytes, tier, 48_000.0) {
             Ok(zdc) if zdc.passed => {}

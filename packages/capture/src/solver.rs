@@ -12,12 +12,15 @@ pub use crate::stimulus::pipeline::{
     build_v3_causal_probe_excitation, estimate_v3_causal_deadtime_and_polarity,
 };
 pub use dnam_train::{
-    BlockTriangularStatPayload, ConstructiveBoosterConfig, ConstructiveBoosterResult, CpuRunner,
-    GraParamsF64, GraTrainConfig, GraTrainResult, SonaV5ModelF64, TrainRunner, Wide192Accum,
-    accumulate_uplo_u_wide192, contract_256d_gram_tiled_wide192, decode_dnam_bin_to_v5_model,
-    encode_v5_model_to_dnam_bin, run_anchor_co_training, run_constructive_strip_booster,
-    solve_uplo_u_cholesky, solve_uplo_u_cholesky_2ch, train_gra_hypernetwork_end_to_end,
-    uplo_u_index, uplo_u_packed_len,
+    AfarsAssemblyConfig, AfarsAssemblyResult, AfarsControlMeta, AfarsControlStem,
+    AfarsGrasCapsuleWire, AfarsHomotopyConfig, BlockTriangularStatPayload, CircuitUnionBoardConfig,
+    ConstructiveBoosterConfig, ConstructiveBoosterResult, CpuRunner, SonaV5ModelF64, TrainRunner,
+    Wide192Accum, accumulate_uplo_u_wide192, assemble_afars_from_solved_settings,
+    boost_afars_upper_tiers_monotone, build_simo_circuit_union_board,
+    contract_256d_gram_tiled_wide192, decode_dnam_bin_to_v5_model, encode_v5_model_to_dnam_bin,
+    resolve_afars_from_vault_gras_zero_wav, route_controls_from_audio_observables,
+    run_constructive_strip_booster, solve_stems_two_wave_homotopy, solve_uplo_u_cholesky,
+    solve_uplo_u_cholesky_2ch, uplo_u_index, uplo_u_packed_len,
 };
 pub use progress::{
     AtomicTrainerProgress, PROGRESS_MAGIC_DNPR, PROGRESS_WIRE_BYTES, PROGRESS_WIRE_WORDS,

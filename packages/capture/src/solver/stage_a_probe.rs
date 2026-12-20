@@ -212,9 +212,7 @@ pub(crate) fn encode_v5_with_preserved_controls(
         if model.tsyn.is_empty() && !prev.tsyn.is_empty() {
             model.tsyn = prev.tsyn;
         }
-        if (model.control_bus.flags & dnam_vm::bin::CTRL_BUS_V5_FLAG_ACTIVE) == 0
-            && (prev.control_bus.flags & dnam_vm::bin::CTRL_BUS_V5_FLAG_ACTIVE) != 0
-        {
+        if !model.control_bus.is_active() && prev.control_bus.is_active() {
             model.control_bus = prev.control_bus;
         }
         let model_trims_default = model

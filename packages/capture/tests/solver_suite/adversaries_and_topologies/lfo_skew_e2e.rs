@@ -20,7 +20,6 @@ use dnam_fixtures::{
     Chain01SymmetricOd, Chain07StereoChorusAndRotary, Chain09La2aOpticalCompressor,
 };
 use dnam_kernels::fp16_to_f32;
-use dnam_train::GraParamsF64;
 use dnam_vm::bin::DnamBinView;
 
 use super::{BlackBoxDistillationAdapter, manifest_for_fixture};
@@ -80,8 +79,8 @@ fn test_quad_lfo_skew_and_static_ti_fast_contract() {
     );
     let dbin_bytes = export_runtime_dnam_bin(&solved.proj_bytes, Some(Tier::Ultra)).unwrap();
     let dbin = DnamBinView::parse(&dbin_bytes).unwrap();
-    assert!(dbin.arena0.control_bus.lfo_base_hz[0].get() > 0.0);
-    let wire_skew = fp16_to_f32(dbin.arena0.control_bus.lfo_skew_fp16[0].get());
+    assert!(dbin.arena0.control_bus.hdr.lfo_base_hz[0].get() > 0.0);
+    let wire_skew = fp16_to_f32(dbin.arena0.control_bus.hdr.lfo_skew_fp16[0].get());
     assert!(
         wire_skew < 0.0,
         "expected negative lfo_skew_fp16[0], got {wire_skew}"
@@ -138,8 +137,8 @@ fn test_t2_leslie122_control_bus_plumbing_fast() {
     );
     let dbin_bytes = export_runtime_dnam_bin(&solved.proj_bytes, Some(Tier::Ultra)).unwrap();
     let dbin = DnamBinView::parse(&dbin_bytes).unwrap();
-    assert!(dbin.arena0.control_bus.lfo_base_hz[0].get() > 0.0);
-    assert!(dbin.arena0.control_bus.lfo_base_hz[1].get() > 0.0);
+    assert!(dbin.arena0.control_bus.hdr.lfo_base_hz[0].get() > 0.0);
+    assert!(dbin.arena0.control_bus.hdr.lfo_base_hz[1].get() > 0.0);
 }
 
 #[test]
@@ -189,10 +188,9 @@ fn test_t2_chain07_polyrhythm_and_inertia_plumbing_fast() {
     );
     let dbin_bytes = export_runtime_dnam_bin(&solved.proj_bytes, Some(Tier::Ultra)).unwrap();
     let dbin = DnamBinView::parse(&dbin_bytes).unwrap();
-    assert!(dbin.arena0.control_bus.lfo_base_hz[0].get() > 0.0);
-    let gra = GraParamsF64::from_wire(&dbin.arena0.control_bus).unwrap();
-    assert!(gra.lfo_base_hz[2] > 0.0);
-    assert!(gra.mat.dyn_gate.lfo_active_mask != 0);
+    assert!(dbin.arena0.control_bus.hdr.lfo_base_hz[0].get() > 0.0);
+    assert!(dbin.arena0.control_bus.hdr.lfo_base_hz[2].get() > 0.0);
+    assert!(dbin.arena0.control_bus.hdr.lfo_active_mask != 0);
 }
 
 #[test]
@@ -243,8 +241,8 @@ fn test_t2_chain01_chain09_static_ti_zero_lfo_plumbing_fast() {
         assert!(ep.lfo_freqs_hz.is_empty(), "got {:?}", ep.lfo_freqs_hz);
         let dbin_bytes = export_runtime_dnam_bin(&solved.proj_bytes, Some(Tier::Ultra)).unwrap();
         let dbin = DnamBinView::parse(&dbin_bytes).unwrap();
-        assert_eq!(dbin.arena0.control_bus.lfo_base_hz[0].get(), 0.0);
-        assert_eq!(dbin.arena0.control_bus.lfo_base_hz[1].get(), 0.0);
+        assert_eq!(dbin.arena0.control_bus.hdr.lfo_base_hz[0].get(), 0.0);
+        assert_eq!(dbin.arena0.control_bus.hdr.lfo_base_hz[1].get(), 0.0);
     }
     assert_static(
         &crypto,

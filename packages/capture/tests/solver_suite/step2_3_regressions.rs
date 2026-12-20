@@ -25,14 +25,11 @@ use dnam_engine::container::{
 use dnam_engine::provenance::DefaultCryptoProvider;
 use dnam_engine::schema::{ControlSchemaDef, DnamJsonHeader};
 use dnam_engine::{DnamEngine, Tier};
-use dnam_train::{
-    GraParamsF64, SonaV5ModelF64, decode_dnam_bin_to_v5_model, encode_v5_model_to_dnam_bin,
-};
+use dnam_train::{SonaV5ModelF64, decode_dnam_bin_to_v5_model, encode_v5_model_to_dnam_bin};
+use dnam_vm::bin::ControlBusAfarsV5Wire;
 use dnam_vm::bin::{DNBN_FLAG_STEREO_OUT, DnamBinView};
 use dnam_vm::math::DefaultMathBackend;
 use zerocopy::IntoBytes;
-
-use super::oracles::inject_controls_and_gra_into_dbin;
 
 pub(super) fn make_range_ctrl(id: &str, lo: f32, hi: f32, def: f32) -> ControlSchemaDef {
     serde_json::from_value(serde_json::json!({
@@ -188,11 +185,8 @@ fn test_engine_immediate_control_sync_reload_reset_and_tier_gain_trim() {
     let mut man_a = DnamProjManifest::default_reference();
     man_a.base = hdr.clone();
 
-    let mut gra_a = GraParamsF64::identity_conditioned(2);
-    gra_a.mat.w_rat_direct[31][0] = 1.5;
-    gra_a.mat.w_rat_direct[32][0] = 1.5;
-    gra_a.enforce_anchor_invariant();
-    let dbin_a = inject_controls_and_gra_into_dbin(&base_dbin, &man_a, &gra_a);
+    let afars_a = super::oracles::build_linear_strip_gain_afars_wire(&[(0, 1.5), (1, 1.5)], 0.0);
+    let dbin_a = super::oracles::inject_controls_and_afars_into_dbin(&base_dbin, &man_a, &afars_a);
     let dnam_a = build_dnam_container_from_dnam_bin(&mut hdr.clone(), &dbin_a).unwrap();
 
     // 1. Pre-tick immediate sync (before sample 16's first 3 kHz control tick)
@@ -231,7 +225,11 @@ fn test_engine_immediate_control_sync_reload_reset_and_tier_gain_trim() {
     }
 
     // 2. reload_model_in_place must clear stale control state
-    let dbin_b = inject_controls_and_gra_into_dbin(&base_dbin, &man_a, &GraParamsF64::zeros(0));
+    let dbin_b = super::oracles::inject_controls_and_afars_into_dbin(
+        &base_dbin,
+        &man_a,
+        &ControlBusAfarsV5Wire::inactive_default(),
+    );
     let dnam_b = build_dnam_container_from_dnam_bin(&mut hdr.clone(), &dbin_b).unwrap();
     eng_hi
         .reload_model_in_place(&dnam_b, Tier::Ultra, 48_000)

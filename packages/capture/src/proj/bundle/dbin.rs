@@ -373,7 +373,11 @@ pub(crate) fn compile_arena_with_tsyn_to_dnam_bin(
 mod tests {
     use super::*;
     use dnam_kernels::f32_to_fp16;
-    use dnam_train::GraParamsF64;
+    use dnam_vm::bin::{
+        AfarsSpline1DTermWire, AfarsTargetId, AfarsTargetKind, ControlBusAfarsV5Wire, StripLParam,
+    };
+    use dnam_vm::math::fp16_to_f32;
+    use zerocopy::FromZeros;
     use zerocopy::byteorder::little_endian::{F32, U16};
 
     #[test]
@@ -426,14 +430,45 @@ mod tests {
             clamp_only: true,
         })
         .expect("tsyn row builds");
-        let mut gra = GraParamsF64::zeros(1);
-        gra.active = true;
-        gra.mat.v_proto[1][4] = 0.25;
-        gra.mat.v_proto[1][10] = -0.5;
-        a0.control_bus = gra.to_wire().expect("GRA encodes");
+        let mut cb = ControlBusAfarsV5Wire::active_empty();
+        let tid0 = AfarsTargetId::encode(AfarsTargetKind::StripL {
+            strip: 0,
+            stage: 4,
+            lane: 0,
+            param: StripLParam::Log2Fc,
+        })
+        .unwrap();
+        let tid1 = AfarsTargetId::encode(AfarsTargetKind::StripLog2Gain { strip: 0 }).unwrap();
+        cb.hdr.num_targets = 2;
+        cb.target_ids[0] = U16::new(tid0.0);
+        cb.target_ids[1] = U16::new(tid1.0);
+        cb.recompute_tier_target_ends().unwrap();
+        cb.hdr.num_curves_1d = 1;
+        cb.hdr.num_terms_1d = 2;
+        cb.curves_1d[0] = ControlBusAfarsV5Wire::build_curve_1d_header(
+            0,
+            &[-1.0, 0.0, 1.0],
+            1,
+            &[1.0, 1.0],
+            None,
+            0,
+            2,
+        )
+        .unwrap();
+        let mut t0 = AfarsSpline1DTermWire::new_zeroed();
+        t0.target_slot = 0;
+        t0.curve_idx = 0;
+        t0.y_knots_fp16[2] = U16::new(f32_to_fp16(0.25));
+        let mut t1 = AfarsSpline1DTermWire::new_zeroed();
+        t1.target_slot = 1;
+        t1.curve_idx = 0;
+        t1.y_knots_fp16[2] = U16::new(f32_to_fp16(-0.5));
+        cb.terms_1d[0] = t0;
+        cb.terms_1d[1] = t1;
+        a0.control_bus = cb;
 
         let dbin = compile_arena_with_tsyn_to_dnam_bin(&manifest, a0.as_bytes(), &[tsyn_row])
-            .expect("compile with tsyn + gra should succeed");
+            .expect("compile with tsyn + afars should succeed");
 
         let dbin_schema_tsyn = compile_arena_to_dnam_bin(&manifest, a0.as_bytes())
             .expect("compile with schema tsyn should succeed");
@@ -449,10 +484,10 @@ mod tests {
         assert_eq!(view.runtime_meta.ext_ring_pow2_frames, 8);
         assert_eq!(view.tsyn_entries.len(), 1);
         assert_eq!(view.tsyn_entries[0].ctrl_idx.get(), 0);
-        let dec_gra = GraParamsF64::from_wire(&view.arena0.control_bus).expect("GRA decodes");
-        assert!(dec_gra.active);
-        assert!((dec_gra.mat.v_proto[1][4] - 0.25).abs() < 1.0e-3);
-        assert!((dec_gra.mat.v_proto[1][10] + 0.5).abs() < 1.0e-3);
+        let dec_cb = view.arena0.control_bus;
+        assert!(dec_cb.is_active());
+        assert!((fp16_to_f32(dec_cb.terms_1d[0].y_knots_fp16[2].get()) - 0.25).abs() < 1.0e-3);
+        assert!((fp16_to_f32(dec_cb.terms_1d[1].y_knots_fp16[2].get()) + 0.5).abs() < 1.0e-3);
 
         let mut hdr = manifest.base.clone();
         sync_manifest_transport_delay_history(&mut hdr, &dbin);

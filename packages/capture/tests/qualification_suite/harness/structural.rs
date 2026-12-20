@@ -39,7 +39,7 @@ use dnam_engine::provenance::{
     sha256_digest,
 };
 use dnam_engine::{DnamEngine, Tier};
-use dnam_train::{GrasResolveConfig, SonaV5ModelF64, apply_block_triangular_stat_to_model};
+use dnam_train::{AfarsAssemblyConfig, SonaV5ModelF64, apply_block_triangular_stat_to_model};
 use dnam_vm::SonaVm;
 use dnam_vm::bin::{ARENA_TIER_BYTES, DnamBinView, strip_dnam_bin_to_tier};
 use dnam_vm::math::DefaultMathBackend;
@@ -252,7 +252,7 @@ fn check_stat_and_gras_zero_wav(
         .map(|&(cid, raw)| (raw, Some(cid) != toggle_target, 1.0))
         .collect();
 
-    let cfg = GrasResolveConfig::default();
+    let cfg = AfarsAssemblyConfig::default();
     let _ = resolve_proj_gras_zero_wav(&gras_inputs, dbin_bytes, &cfg);
     let t_g0 = Instant::now();
     let gras_res = resolve_proj_gras_zero_wav(&gras_inputs, dbin_bytes, &cfg);
@@ -265,7 +265,7 @@ fn check_stat_and_gras_zero_wav(
                     "structural REQ-5.3: zero-WAV GRAS stem-toggle took {gras_ms:.3} ms >= {GRAS_MAX_RESOLVE_MS:.2} ms"
                 ));
             }
-            if !resolved.bibo_report.vm_audit_safe {
+            if !resolved.bibo_report.vm_report.is_bibo_safe {
                 ok = false;
                 failures.push(
                     "structural REQ-5.3: zero-WAV GRAS stem-toggle produced non-BIBO ControlBus"

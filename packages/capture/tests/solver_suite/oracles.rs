@@ -23,16 +23,18 @@ use dnam_engine::provenance::{
 };
 use dnam_engine::schema::{ControlSchemaDef, DnamJsonHeader};
 use dnam_engine::{DnamEngine, Tier};
-use dnam_train::{
-    GraParamsF64, SonaV5ModelF64, decode_dnam_bin_to_v5_model, encode_v5_model_to_dnam_bin,
-};
+use dnam_train::{SonaV5ModelF64, decode_dnam_bin_to_v5_model, encode_v5_model_to_dnam_bin};
 use dnam_vm::bin::{
     ARENA_TIER_BYTES, Arena0LiteWire, Arena1FullDeltaWire, Arena2ProDeltaWire,
     Arena3UltraDeltaWire, DNBN_FLAG_STEREO_OUT, DnamBinBuildInput, DnamBinView, encode_dnam_bin,
 };
+use dnam_vm::bin::{AfarsSpline1DTermWire, AfarsTargetId, AfarsTargetKind, ControlBusAfarsV5Wire};
 use dnam_vm::math::DefaultMathBackend;
+use dnam_vm::math::f32_to_fp16;
 use sha2::{Digest, Sha256};
 use zerocopy::FromBytes;
+use zerocopy::FromZeros;
+use zerocopy::byteorder::little_endian::U16;
 
 pub(super) fn clear_output_readout_weights(m: &mut SonaV5ModelF64) {
     m.g_di_lr = [0.0; 2];
@@ -86,15 +88,65 @@ fn reencode_dbin_with_arena(base_dbin: &[u8], arena_bytes: &[u8]) -> Vec<u8> {
     .unwrap()
 }
 
-pub(super) fn inject_controls_and_gra_into_dbin(
+pub(super) fn build_linear_strip_gain_afars_wire(
+    strip_gains_oct: &[(u8, f32)],
+    anchor_u_norm: f32,
+) -> ControlBusAfarsV5Wire {
+    let mut cb = ControlBusAfarsV5Wire::active_empty();
+    let n = strip_gains_oct.len().min(8);
+    cb.hdr.num_targets = n as u8;
+    for (slot, &(strip, _)) in strip_gains_oct.iter().take(n).enumerate() {
+        let tid = AfarsTargetId::encode(AfarsTargetKind::StripLog2Gain { strip }).unwrap();
+        cb.target_ids[slot] = U16::new(tid.0);
+    }
+    cb.recompute_tier_target_ends().unwrap();
+    cb.hdr.num_curves_1d = 1;
+    cb.hdr.num_terms_1d = n as u8;
+    let knots = [-1.0_f32, 0.0, 1.0];
+    let anchor_idx = if anchor_u_norm <= -0.5 {
+        0
+    } else if anchor_u_norm >= 0.5 {
+        2
+    } else {
+        1
+    };
+    cb.curves_1d[0] = ControlBusAfarsV5Wire::build_curve_1d_header(
+        0,
+        &knots,
+        anchor_idx,
+        &[1.0, 1.0],
+        None,
+        0,
+        n as u8,
+    )
+    .unwrap();
+    for (slot, &(_, slope)) in strip_gains_oct.iter().take(n).enumerate() {
+        let mut term = AfarsSpline1DTermWire::new_zeroed();
+        term.target_slot = slot as u8;
+        term.curve_idx = 0;
+        for (k, &uk) in knots.iter().enumerate() {
+            let y = if k == usize::from(anchor_idx) {
+                0.0
+            } else {
+                slope * (uk - knots[usize::from(anchor_idx)])
+            };
+            term.y_knots_fp16[k] = U16::new(f32_to_fp16(y));
+            term.s_knots_fp16[k] = U16::new(f32_to_fp16(slope));
+        }
+        cb.terms_1d[slot] = term;
+    }
+    cb
+}
+
+pub(super) fn inject_controls_and_afars_into_dbin(
     base_dbin: &[u8],
     manifest: &DnamProjManifest,
-    gra: &GraParamsF64,
+    afars_wire: &ControlBusAfarsV5Wire,
 ) -> Vec<u8> {
     let mut model = decode_dnam_bin_to_v5_model(base_dbin).unwrap();
     let compiled = manifest.base.compile_clamp_descriptors().unwrap();
     model.controls = compiled.iter().map(|d| d.to_wire()).collect();
-    *model.control_bus = gra.to_wire().unwrap();
+    *model.control_bus = *afars_wire;
     encode_v5_model_to_dnam_bin(&model, Tier::Ultra).unwrap()
 }
 

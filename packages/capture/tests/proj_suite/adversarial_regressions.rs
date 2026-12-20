@@ -534,10 +534,7 @@ fn test_compacted_star_center_mute_promote_and_all_muted() {
     .unwrap();
     let (a0_muted, _) =
         Arena0LiteWire::ref_from_prefix(wght_muted.arena_storage.as_bytes()).unwrap();
-    assert_eq!(
-        a0_muted.control_bus.flags & dnam_vm::bin::CTRL_BUS_V5_FLAG_ACTIVE,
-        0
-    );
+    assert!(!a0_muted.control_bus.is_active());
 
     // 3. Re-enabling "star_0" promotes it back to active StarCenter and restores STAT; then re-enable "sweep_1"
     let p_star_back =

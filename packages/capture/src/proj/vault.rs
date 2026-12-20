@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use dnam_engine::Tier;
 use dnam_engine::schema::DnamError;
-use dnam_train::{GrasResolveConfig, SonaV5ModelF64, encode_v5_model_to_dnam_bin};
+use dnam_train::{AfarsAssemblyConfig, SonaV5ModelF64, encode_v5_model_to_dnam_bin};
 use dnam_vm::bin::DnamBinView;
 use zerocopy::FromBytes;
 use zerocopy::byteorder::little_endian::{U16, U32};
@@ -477,7 +477,7 @@ pub(super) fn rebuild_vault_container_with_progress(
             }
         }
         let (updated_dbin, resolved) =
-            resolve_proj_gras_zero_wav(&gras_inputs, &dnam_bin, &GrasResolveConfig::default())?;
+            resolve_proj_gras_zero_wav(&gras_inputs, &dnam_bin, &AfarsAssemblyConfig::default())?;
         dnam_bin = updated_dbin;
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -501,6 +501,7 @@ pub(super) fn rebuild_vault_container_with_progress(
                 active_frames_hint: active_frames,
                 clear_dynamic_w_ctrl: need_path2 && options.clear_dynamic_w_ctrl,
                 fast_mode: fast_stage_c,
+                preserve_backbone_0ulp: !need_path2,
                 rep_profiles: options.rep_profiles,
             },
         )?;
@@ -555,6 +556,23 @@ pub(super) fn rebuild_vault_container_with_progress(
             panama_sample_rows: &panama_sample_rows,
         },
     )?;
+    if !can_zero_wav_gras_resume
+        && !state.gras_by_id.is_empty()
+        && let Ok(final_model) = dnam_train::decode_dnam_bin_to_v5_model(&dnam_bin)
+    {
+        let final_digest = dnam_train::compute_board_digest(&final_model, Tier::Ultra);
+        for (raw_gras, cached_dig) in state.gras_by_id.values_mut() {
+            if let Ok(cap) =
+                <dnam_train::AfarsGrasCapsuleWire as zerocopy::FromBytes>::mut_from_bytes(
+                    raw_gras.as_mut_slice(),
+                )
+                && cap.board_digest != final_digest
+            {
+                cap.board_digest = final_digest;
+                *cached_dig = None;
+            }
+        }
+    }
 
     let mut chunks = Vec::new();
     if let Some((calb, calb_dig)) = state.calb {

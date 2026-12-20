@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! `ControlBusV5Wire` resting reset, physical/switch stem coordinate parsing, `<f4` coreset PCM
+//! `ControlBusAfarsV5Wire` resting reset, physical/switch stem coordinate parsing, `<f4` coreset PCM
 //! decoding, and `StarCenter` Quad-LFO physics projection helpers (`solver::stage_c_knobs::bus_helpers`).
 
 use std::collections::BTreeMap;
@@ -7,7 +7,10 @@ use std::collections::BTreeMap;
 use dnam_engine::schema::{ControlKind, DnamError};
 use dnam_kernels::f32_to_fp16;
 use dnam_train::control::PanamaSampleRow;
-use dnam_vm::bin::{ControlBusV5Wire, DnamBinBuildInput, DnamBinView, encode_dnam_bin};
+use dnam_vm::bin::{
+    AFARS_FLAG_LOG_INERTIA, AFARS_FLAG_QUAD_LFO, ControlBusAfarsV5Wire, DnamBinBuildInput,
+    DnamBinView, encode_dnam_bin,
+};
 use zerocopy::FromBytes;
 use zerocopy::byteorder::little_endian::{F32, U16};
 
@@ -15,12 +18,12 @@ use super::map_stage_err;
 use super::panama_rows::build_panama_sample_rows_from_fitted_bus;
 use crate::proj::schema::DnamProjManifest;
 
-/// Clears unified Arena 0 `ControlBusV5Wire` back to resting inactive default while preserving
+/// Clears unified Arena 0 `ControlBusAfarsV5Wire` back to resting inactive default while preserving
 /// every other arena byte bit-for-bit.
 pub(crate) fn clear_dnam_bin_control_bus_state(dnam_bin: &mut Vec<u8>) -> Result<(), DnamError> {
     let view = DnamBinView::parse(dnam_bin).map_err(map_stage_err)?;
     let mut a0 = *view.arena0;
-    a0.control_bus = ControlBusV5Wire::inactive_default();
+    a0.control_bus = ControlBusAfarsV5Wire::inactive_default();
     *dnam_bin = encode_dnam_bin(&DnamBinBuildInput {
         reference_sample_rate_hz: view.header.reference_sample_rate_hz.get(),
         header_flags: view.header.flags.get(),
@@ -137,11 +140,11 @@ pub(crate) fn parse_stem_control_values(
 }
 
 /// Projects data-driven `StarCenter` extracted Quad-LFO rates, skews, active bitmask, and
-/// brake/inertia slew coefficients from `manifest.stems_registry` onto `ControlBusV5Wire`
+/// brake/inertia slew coefficients from `manifest.stems_registry` onto `ControlBusAfarsV5Wire`
 /// (`REQ-1.6`, `REQ-1.9`).
 pub(super) fn apply_extracted_lfo_physics_to_control_bus(
     manifest: &DnamProjManifest,
-    bus: &mut ControlBusV5Wire,
+    bus: &mut ControlBusAfarsV5Wire,
 ) -> bool {
     let Some(star) = manifest
         .stems_registry
@@ -161,7 +164,7 @@ pub(super) fn apply_extracted_lfo_physics_to_control_bus(
     for j in 0..4 {
         let hz = ep.lfo_freqs_hz.get(j).copied().unwrap_or(0.0);
         if hz.is_finite() && hz > 0.0 {
-            bus.lfo_base_hz[j] = F32::new(hz.clamp(0.01, 40.0));
+            bus.hdr.lfo_base_hz[j] = F32::new(hz.clamp(0.01, 16.0));
             active_mask |= 1_u8 << j;
             let key = format!("phys_lfo_skew_{j}");
             let skew = star
@@ -174,16 +177,17 @@ pub(super) fn apply_extracted_lfo_physics_to_control_bus(
             } else {
                 0.0
             };
-            bus.lfo_skew_fp16[j] = U16::new(f32_to_fp16(skew_f32));
+            bus.hdr.lfo_skew_fp16[j] = U16::new(f32_to_fp16(skew_f32));
         } else {
-            bus.lfo_base_hz[j] = F32::new(0.0);
-            bus.lfo_skew_fp16[j] = U16::new(0);
+            bus.hdr.lfo_base_hz[j] = F32::new(0.0);
+            bus.hdr.lfo_skew_fp16[j] = U16::new(0);
         }
     }
     if active_mask == 0 {
         return false;
     }
-    bus.lfo_active_mask = active_mask & 0x0F;
+    bus.hdr.lfo_active_mask = active_mask & 0x0F;
+    bus.hdr.flags |= AFARS_FLAG_QUAD_LFO | AFARS_FLAG_LOG_INERTIA;
     let brake_detected = star
         .user_metadata
         .get("phys_lfo_brake")
@@ -191,14 +195,14 @@ pub(super) fn apply_extracted_lfo_physics_to_control_bus(
         .is_some_and(|v| v > 0.5);
     for j in 0..4 {
         if brake_detected {
-            bus.lfo_alpha_up_q8[j] = 144;
-            bus.lfo_alpha_dn_q8[j] = 128;
+            bus.hdr.lfo_alpha_up_q8[j] = 144;
+            bus.hdr.lfo_alpha_dn_q8[j] = 128;
         } else {
-            if bus.lfo_alpha_up_q8[j] == 0 {
-                bus.lfo_alpha_up_q8[j] = 239;
+            if bus.hdr.lfo_alpha_up_q8[j] == 0 {
+                bus.hdr.lfo_alpha_up_q8[j] = 239;
             }
-            if bus.lfo_alpha_dn_q8[j] == 0 {
-                bus.lfo_alpha_dn_q8[j] = 239;
+            if bus.hdr.lfo_alpha_dn_q8[j] == 0 {
+                bus.hdr.lfo_alpha_dn_q8[j] = 239;
             }
         }
     }

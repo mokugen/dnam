@@ -23,15 +23,13 @@ use dnam_capture::stimulus::{compute_stmc_psd_88_and_spectral_4096, encode_cores
 use dnam_engine::container::build_dnam_container_from_dnam_bin;
 use dnam_engine::schema::ControlSchemaDef;
 use dnam_engine::{DnamEngine, Tier};
-use dnam_train::{
-    GraParamsF64, SonaV5ModelF64, decode_dnam_bin_to_v5_model, encode_v5_model_to_dnam_bin,
-};
+use dnam_train::{SonaV5ModelF64, decode_dnam_bin_to_v5_model, encode_v5_model_to_dnam_bin};
 use dnam_vm::bin::DnamBinView;
 use dnam_vm::math::DefaultMathBackend;
 use zerocopy::FromBytes;
 use zerocopy::byteorder::little_endian::{F32, F64};
 
-use super::oracles::{clear_output_readout_weights, inject_controls_and_gra_into_dbin};
+use super::oracles::clear_output_readout_weights;
 
 #[path = "step2_3_correctness_audit/brickwall_sr_monotone.rs"]
 mod brickwall_sr_monotone;
@@ -232,10 +230,9 @@ fn test_non_centered_star_control_and_dynamic_w_ctrl_isomorphism_and_repool() {
 
     let mut gt_manifest = manifest.clone();
     gt_manifest.base.controls_schema[0].safe_clamped_range = Some([6.0, 8.0]);
-    let mut gt_gra = GraParamsF64::identity_conditioned(2);
-    gt_gra.mat.w_rat_direct[31][0] = 0.25;
-    gt_gra.enforce_anchor_invariant();
-    let gt_dbin = inject_controls_and_gra_into_dbin(&base_gt_dbin, &gt_manifest, &gt_gra);
+    let gt_afars = super::oracles::build_linear_strip_gain_afars_wire(&[(0, 0.25)], 1.0);
+    let gt_dbin =
+        super::oracles::inject_controls_and_afars_into_dbin(&base_gt_dbin, &gt_manifest, &gt_afars);
     let mut gt_hdr = gt_manifest.base.clone();
     let gt_dnam = build_dnam_container_from_dnam_bin(&mut gt_hdr, &gt_dbin).expect("valid gt dnam");
     let mut gt_eng =

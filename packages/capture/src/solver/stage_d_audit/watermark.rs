@@ -26,10 +26,10 @@ use dnam_engine::provenance::{
     STAGE3_KAUTZ_BLOCKS_PER_TIER, SUITE_SIG_MLDSA87_ECDSA_P384_SHA384, TARDOS_CASCADE_WEIGHTS,
     WatermarkSeedScope, apply_phase_coding_watermark, apply_so8_buyer_gauge_watermark,
     apply_sona_signed_permutation_gauge, apply_tardos_watermark_7680_envelopes,
-    apply_z_stage_sign_gauge, compute_emr_masked_tardos_envelopes, derive_so8_buyer_gauge,
-    derive_sona_sign_gauge_128, derive_sona_strip_pair_perm_8, derive_watermark_seed_hmac_sha256,
-    derive_z_stage_sign_gauge_16, generate_tardos_codebook_7680, kautz_soa_byte_offset,
-    mask_tardos_stage_latent_active_coords, sha256_digest, synthesize_dnam_preview,
+    compute_emr_masked_tardos_envelopes, derive_so8_buyer_gauge, derive_sona_sign_gauge_128,
+    derive_sona_strip_pair_perm_8, derive_watermark_seed_hmac_sha256,
+    generate_tardos_codebook_7680, kautz_soa_byte_offset, mask_tardos_stage_latent_active_coords,
+    sha256_digest, synthesize_dnam_preview,
 };
 use dnam_engine::schema::DnamError;
 use dnam_engine::{DnamEngine, Tier};
@@ -340,9 +340,6 @@ pub fn export_runtime_dnam_watermarked(
     let signs_128 = derive_sona_sign_gauge_128(&phase_seed);
     let pair_perms_8 = derive_sona_strip_pair_perm_8(&phase_seed);
     apply_sona_signed_permutation_gauge(&mut arena, &signs_128, Some(&pair_perms_8))?;
-
-    let z_stage_signs = derive_z_stage_sign_gauge_16(&phase_seed);
-    apply_z_stage_sign_gauge(&mut arena, &z_stage_signs)?;
 
     let (kappa, q_buyer_8x8) = derive_buyer_so8_gauge(cfg);
     apply_so8_buyer_gauge_watermark(&mut arena, &kappa, &q_buyer_8x8)?;
@@ -708,18 +705,44 @@ mod tests {
 
     #[test]
     fn test_watermarked_export_masks_active_g_strip_and_synthesizes_preview() {
-        use dnam_engine::provenance::TARDOS_GRA_V_PROTO_START;
+        use dnam_engine::provenance::TARDOS_AFARS_SW_Z_HEAD_START;
         use dnam_kernels::f32_to_fp16;
-        use dnam_vm::control::gra::{GRA_OFF_G_STRIP, GRA_OFF_Z_HEAD};
+        use dnam_vm::bin::{
+            AfarsSpline1DTermWire, AfarsTargetId, AfarsTargetKind, ControlBusAfarsV5Wire,
+        };
+        use zerocopy::FromZeros;
         use zerocopy::byteorder::little_endian::U16;
 
         let base = build_modal_populated_v5_bin();
         let bv = DnamBinView::parse(&base).unwrap();
         let mut a0 = *bv.arena0;
         let active_val = U16::new(f32_to_fp16(0.25));
-        a0.control_bus.v_proto_fp16[0][GRA_OFF_G_STRIP] = active_val;
-        a0.control_bus.w_rat_direct_fp16[GRA_OFF_G_STRIP + 1][0] = active_val;
-        a0.control_bus.v_proto_fp16[0][GRA_OFF_Z_HEAD] = U16::new(f32_to_fp16(0.125));
+        let mut cb = ControlBusAfarsV5Wire::active_empty();
+        let tid = AfarsTargetId::encode(AfarsTargetKind::StripLog2Gain { strip: 0 }).unwrap();
+        cb.hdr.num_targets = 1;
+        cb.target_ids[0] = U16::new(tid.0);
+        cb.recompute_tier_target_ends().unwrap();
+        cb.hdr.num_curves_1d = 1;
+        cb.hdr.num_terms_1d = 1;
+        cb.curves_1d[0] = ControlBusAfarsV5Wire::build_curve_1d_header(
+            0,
+            &[-1.0, 0.0, 1.0],
+            1,
+            &[1.0, 1.0],
+            None,
+            0,
+            1,
+        )
+        .unwrap();
+        let mut term = AfarsSpline1DTermWire::new_zeroed();
+        term.target_slot = 0;
+        term.curve_idx = 0;
+        term.y_knots_fp16[0] = active_val;
+        term.y_knots_fp16[2] = active_val;
+        cb.terms_1d[0] = term;
+        cb.curve1d_z_head_fp16[0][1][0] = U16::new(f32_to_fp16(0.0));
+        cb.curve1d_z_head_fp16[0][2][0] = U16::new(f32_to_fp16(0.125));
+        a0.control_bus = cb;
 
         let mut arena = assemble_arena_bytes_from_view(&bv);
         arena[..ARENA_TIER_BYTES[0]].copy_from_slice(a0.as_bytes());
@@ -727,20 +750,20 @@ mod tests {
 
         let mut manifest = DnamProjManifest::default_reference();
         let proj = build_dnam_proj_container_with_dnam_bin(&mut manifest, &[], &dnam_bin).unwrap();
-        let cfg = BuyerWatermarkConfig::new([0x42; 32], "test_v5_gra", "lic_02", [0x22; 16]);
+        let cfg = BuyerWatermarkConfig::new([0x42; 32], "test_v5_afars", "lic_02", [0x22; 16]);
         let wm_dnam = export_runtime_dnam_watermarked(&proj, &cfg, Some(Tier::Ultra)).unwrap();
         let master_dnam = export_runtime_dnam(&proj, Some(Tier::Ultra)).unwrap();
         let mv = DnamBinView::parse(extract_dnam_bin(&master_dnam).unwrap()).unwrap();
         let wv = DnamBinView::parse(extract_dnam_bin(&wm_dnam).unwrap()).unwrap();
         assert_eq!(
-            wv.arena0.control_bus.v_proto_fp16[0][GRA_OFF_G_STRIP],
-            mv.arena0.control_bus.v_proto_fp16[0][GRA_OFF_G_STRIP]
+            wv.arena0.control_bus.terms_1d[0].y_knots_fp16[0],
+            mv.arena0.control_bus.terms_1d[0].y_knots_fp16[0]
         );
         assert_eq!(
-            wv.arena0.control_bus.w_rat_direct_fp16[GRA_OFF_G_STRIP + 1][0],
-            mv.arena0.control_bus.w_rat_direct_fp16[GRA_OFF_G_STRIP + 1][0]
+            wv.arena0.control_bus.curve1d_z_head_fp16[0][1][0],
+            mv.arena0.control_bus.curve1d_z_head_fp16[0][1][0]
         );
-        const { assert!(TARDOS_GRA_V_PROTO_START > 0) };
+        const { assert!(TARDOS_AFARS_SW_Z_HEAD_START > 0) };
 
         let prev = export_runtime_dnam_preview(&proj, &[0x77; 32]).unwrap();
         let prev_bin = extract_dnam_bin(&prev).unwrap();

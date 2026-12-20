@@ -653,10 +653,9 @@ mod tests {
         let l0_single = pre_l0_dip_db(&dbin_no_anc);
         let l0_common = pre_l0_dip_db(&dbin_with_anc);
         let m_with_anc = decode_dnam_bin_to_v5_model(&dbin_with_anc).unwrap();
-        assert_ne!(
-            m_with_anc.control_bus.flags & dnam_vm::bin::CTRL_BUS_V5_FLAG_ACTIVE,
-            0,
-            "Anchor Co-Training must activate ControlBusV5Wire when contrastive_stems are supplied"
+        assert!(
+            m_with_anc.control_bus.is_active(),
+            "Circuit-Union Stage B handoff must activate ControlBusAfarsV5Wire when contrastive_stems are supplied"
         );
         assert!(
             l0_common < l0_single - 6.0,

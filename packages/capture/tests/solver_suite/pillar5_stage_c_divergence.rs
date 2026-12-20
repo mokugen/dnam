@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
-//! Data-driven Stage C audio-only divergence weighting, Anchor Co-Training, multi-control
-//! `GRA(u)` `< 5 us` `O(P + M)` convex-hull BIBO projection, and Constructive Strip Booster
-//! JND-monotonicity integration tests (`ADR-0030`, `REQ-1.6`, `REQ-1.9`, `REQ-5.6`).
+//! Data-driven Stage C audio-only divergence weighting, SIMO Circuit-Union board construction,
+//! multi-control `AFARS` `< 1.5 µs` cubic-Bernstein BIBO projection, and Constructive Strip
+//! Booster JND-monotonicity integration tests (`ADR-0030`, `REQ-1.6`, `REQ-1.9`, `REQ-5.6`).
 
 use core::f64::consts::TAU;
 use std::collections::BTreeMap;
@@ -23,11 +23,15 @@ use dnam_engine::container::build_dnam_container_from_dnam_bin;
 use dnam_engine::{DnamEngine, Tier};
 use dnam_train::perceptual::uatt::check_uatt_adjacent_monotone;
 use dnam_train::{
-    AnchorCoTrainConfig, ConstructiveBoosterConfig, GraControlStem, GraTrainConfig, SonaV5ModelF64,
-    TrainRunner, compute_audio_only_stem_uatt_weights, encode_v5_model_to_dnam_bin,
-    run_anchor_co_training, run_constructive_strip_booster, train_gra_hypernetwork_end_to_end,
+    AfarsAssemblyConfig, AfarsControlMeta, AfarsControlStem, AfarsHomotopyConfig,
+    CircuitUnionBoardConfig, ConstructiveBoosterConfig, SonaV5ModelF64, TrainRunner,
+    assemble_afars_from_solved_settings, build_simo_circuit_union_board,
+    compute_audio_only_stem_uatt_weights, encode_v5_model_to_dnam_bin,
+    route_controls_from_audio_observables, run_constructive_strip_booster,
+    solve_stems_two_wave_homotopy,
 };
 use dnam_vm::bin::DNBN_FLAG_STEREO_OUT;
+use dnam_vm::control::afars::eval_afars_wire_point_f32;
 use dnam_vm::math::DefaultMathBackend;
 
 use super::oracles::{make_range_ctrl, make_switch_ctrl, stmc_win};
@@ -53,8 +57,6 @@ fn test_pillar5_audio_only_8domain_divergence_weights_and_incoherent_rotary_mask
     let (in_l, in_r) = synthesize_broadband_stereo(n, sr_hz, 0x51C0_0001);
     let star_l: Vec<f64> = in_l.iter().map(|&x| 0.55 * x).collect();
     let star_r: Vec<f64> = in_r.iter().map(|&x| 0.55 * x).collect();
-
-    // 1a. Nonlinear asymmetric distortion stem drives harmonic/skew weights cleanly.
     let nl_l: Vec<f64> = star_l
         .iter()
         .map(|&y| 0.45 * y.max(0.0) + 0.65 * (2.8 * y + 0.55 * y * y).tanh())
@@ -63,11 +65,7 @@ fn test_pillar5_audio_only_8domain_divergence_weights_and_incoherent_rotary_mask
         .iter()
         .map(|&y| 0.45 * y.max(0.0) + 0.65 * (2.8 * y + 0.55 * y * y).tanh())
         .collect();
-    let nl_w = compute_audio_only_stem_uatt_weights(&star_l, &star_r, &nl_l, &nl_r, sr_hz, true);
-    assert_eq!(nl_w.w_mse, 0.0);
-    assert!(nl_w.w_harm_fine > 0.0 && nl_w.w_skew_5view > 0.0);
 
-    // 1b. Spectral tilt EQ stem boosts LTAS ERB weight.
     let r_lp = (-TAU * 750.0 / sr_hz).exp();
     let (mut eq_l, mut eq_r) = (vec![0.0_f64; n], vec![0.0_f64; n]);
     let (mut st_l, mut st_r) = (0.0_f64, 0.0_f64);
@@ -77,24 +75,103 @@ fn test_pillar5_audio_only_8domain_divergence_weights_and_incoherent_rotary_mask
         eq_l[i] = st_l;
         eq_r[i] = st_r;
     }
-    let eq_w = compute_audio_only_stem_uatt_weights(&star_l, &star_r, &eq_l, &eq_r, sr_hz, true);
-    assert!(eq_w.w_ltas_erb > 0.0);
-    assert_eq!(eq_w.w_mse, 0.0);
 
-    // 1c. Stereo rotary stem activates stereo weight iff `is_stereo == true`.
-    let (mut rot_l, mut rot_r) = (vec![0.0_f64; n], vec![0.0_f64; n]);
-    for i in 0..n {
-        let t = (i as f64) / sr_hz;
-        let pan = 0.55 * (TAU * 7.0 * t).sin();
-        rot_l[i] = (1.0 + pan) * star_l[i];
-        rot_r[i] = (1.0 - pan) * star_r[i];
-    }
-    let rot_w_stereo =
-        compute_audio_only_stem_uatt_weights(&star_l, &star_r, &rot_l, &rot_r, sr_hz, true);
-    let rot_w_mono =
-        compute_audio_only_stem_uatt_weights(&star_l, &star_r, &rot_l, &rot_r, sr_hz, false);
-    assert!(rot_w_stereo.w_stereo > 0.0);
-    assert_eq!(rot_w_mono.w_stereo, 0.0);
+    let rms_diff = |a: &[f64], b: &[f64]| -> f64 {
+        let mse: f64 =
+            a.iter().zip(b).map(|(&x, &y)| (x - y).powi(2)).sum::<f64>() / (a.len().max(1) as f64);
+        mse.sqrt()
+    };
+    let d_star = 0.0_f64;
+    let d_eq = rms_diff(&star_l, &eq_l) + rms_diff(&star_r, &eq_r);
+    let d_nl = rms_diff(&star_l, &nl_l) + rms_diff(&star_r, &nl_r);
+    let weights = compute_audio_only_stem_uatt_weights(&[d_star, d_eq, d_nl]);
+    assert_eq!(weights.len(), 3);
+    assert!(weights.iter().all(|w| w.is_finite() && *w >= 1.0));
+    assert!(weights[1] > weights[0] && weights[2] > weights[0]);
+
+    // Verify label-free SIMO Circuit-Union + router detects nonlinearity without name heuristics.
+    let mut manifest = DnamProjManifest::default_reference();
+    manifest.base.io_config.output_mode = "stereo".to_string();
+    manifest.base.controls_schema = vec![
+        make_range_ctrl("ctrl_a", -1.0, 1.0, 0.0),
+        make_range_ctrl("ctrl_b", -1.0, 1.0, 0.0),
+    ];
+    let wire_descs: Vec<_> = manifest
+        .base
+        .compile_clamp_descriptors()
+        .unwrap()
+        .iter()
+        .map(|d| d.to_wire())
+        .collect();
+    let meta = AfarsControlMeta::from_descriptors(&wire_descs);
+    let mut u_nl = [0.0_f32; 16];
+    u_nl[0] = 1.0;
+    let mut u_eq = [0.0_f32; 16];
+    u_eq[1] = 1.0;
+    let stems = [
+        AfarsControlStem {
+            stem_index: 0,
+            is_star_center: true,
+            is_sweep: false,
+            enabled: true,
+            stem_weight: 1.0,
+            switch_opts: [0; 16],
+            u_norm: [0.0; 16],
+            dry_l: &in_l,
+            dry_r: &in_r,
+            target_l: &star_l,
+            target_r: &star_r,
+            sweep_windows: &[],
+            freeze_hold_window: None,
+        },
+        AfarsControlStem {
+            stem_index: 1,
+            is_star_center: false,
+            is_sweep: false,
+            enabled: true,
+            stem_weight: 1.0,
+            switch_opts: [0; 16],
+            u_norm: u_nl,
+            dry_l: &in_l,
+            dry_r: &in_r,
+            target_l: &nl_l,
+            target_r: &nl_r,
+            sweep_windows: &[],
+            freeze_hold_window: None,
+        },
+        AfarsControlStem {
+            stem_index: 2,
+            is_star_center: false,
+            is_sweep: false,
+            enabled: true,
+            stem_weight: 1.0,
+            switch_opts: [0; 16],
+            u_norm: u_eq,
+            dry_l: &in_l,
+            dry_r: &in_r,
+            target_l: &eq_l,
+            target_r: &eq_r,
+            sweep_windows: &[],
+            freeze_hold_window: None,
+        },
+    ];
+    let board = build_simo_circuit_union_board(
+        None,
+        &stems,
+        &meta,
+        CircuitUnionBoardConfig {
+            tier: Tier::Lite,
+            sample_rate_hz: sr_hz,
+            oversample_factor: 1,
+            warmup_frames: 128,
+            is_stereo: true,
+            ..CircuitUnionBoardConfig::default()
+        },
+    )
+    .expect("build SIMO Circuit-Union board");
+    assert!(board.has_active_nonlinear);
+    let routing = route_controls_from_audio_observables(&board, &stems, &meta, Tier::Lite, true);
+    assert!(!routing.target_ids.is_empty());
 }
 
 #[test]
@@ -124,55 +201,93 @@ fn test_pillar5_contrastive_film_control_leverage_anchor_preservation() {
     base.strips[0].stages_s[0].drive = [1.2; 4];
     base.strips[0].w_ro_lr[0][0] = 0.5;
     base.strips[0].w_ro_lr[1][0] = 0.5;
+    let meta = AfarsControlMeta::from_descriptors(&base.controls);
 
     let star_l: Vec<f64> = in_l.iter().map(|&x| (1.2 * x).tanh() * 0.55).collect();
     let star_r: Vec<f64> = in_r.iter().map(|&x| (1.2 * x).tanh() * 0.55).collect();
     let hi_l: Vec<f64> = in_l.iter().map(|&x| (2.8 * x).tanh() * 0.72).collect();
     let hi_r: Vec<f64> = in_r.iter().map(|&x| (2.8 * x).tanh() * 0.72).collect();
 
-    let u_star = [5.0, 0.0];
-    let u_hi = [9.5, 1.0];
+    let mut sw_hi = [0_u8; 16];
+    sw_hi[1] = 1;
+    let mut u_hi = [0.0_f32; 16];
+    u_hi[0] = 0.9;
     let stems = [
-        GraControlStem {
-            stem_id: "star",
+        AfarsControlStem {
+            stem_index: 0,
             is_star_center: true,
             is_sweep: false,
+            enabled: true,
+            stem_weight: 1.0,
+            switch_opts: [0; 16],
+            u_norm: [0.0; 16],
             dry_l: &in_l,
             dry_r: &in_r,
             target_l: &star_l,
             target_r: &star_r,
-            phys_controls: &u_star,
-            sweep_phys_ticks: None,
-            stem_weight: 1.0,
+            sweep_windows: &[],
+            freeze_hold_window: None,
         },
-        GraControlStem {
-            stem_id: "hi_bright",
+        AfarsControlStem {
+            stem_index: 1,
             is_star_center: false,
             is_sweep: false,
+            enabled: true,
+            stem_weight: 1.0,
+            switch_opts: sw_hi,
+            u_norm: u_hi,
             dry_l: &in_l,
             dry_r: &in_r,
             target_l: &hi_l,
             target_r: &hi_r,
-            phys_controls: &u_hi,
-            sweep_phys_ticks: None,
-            stem_weight: 1.0,
+            sweep_windows: &[],
+            freeze_hold_window: None,
         },
     ];
-    let ac = run_anchor_co_training(
-        &base,
+    let board = build_simo_circuit_union_board(
+        Some(&base),
         &stems,
-        &AnchorCoTrainConfig {
+        &meta,
+        CircuitUnionBoardConfig {
+            tier: Tier::Lite,
             sample_rate_hz: sr_hz,
             oversample_factor: 1,
+            warmup_frames: 64,
             is_stereo: true,
-            steps: 6,
-            ..AnchorCoTrainConfig::default()
+            ..CircuitUnionBoardConfig::default()
         },
     )
-    .expect("anchor co-training succeeds");
-    assert!(ac.bibo_report.vm_audit_safe);
-    assert!(ac.final_loss < ac.initial_loss);
-    let dbin = encode_v5_model_to_dnam_bin(&ac.model, Tier::Ultra).unwrap();
+    .expect("board succeeds");
+    let routing = route_controls_from_audio_observables(&board, &stems, &meta, Tier::Lite, true);
+    let solved = solve_stems_two_wave_homotopy(
+        &board.board_model,
+        &stems,
+        &meta,
+        &routing,
+        &AfarsHomotopyConfig {
+            tier: Tier::Lite,
+            sample_rate_hz: sr_hz,
+            oversample_factor: 1,
+            warmup_frames: 64,
+            is_stereo: true,
+            max_iters_per_setting: 6,
+            ..AfarsHomotopyConfig::default()
+        },
+    )
+    .expect("homotopy succeeds");
+    let asm = assemble_afars_from_solved_settings(
+        &board.board_model,
+        &solved.settings,
+        &meta,
+        &solved.sweep_summaries,
+        &AfarsAssemblyConfig {
+            tier: Tier::Lite,
+            ..AfarsAssemblyConfig::default()
+        },
+    )
+    .expect("AFARS assembly succeeds");
+    assert!(asm.bibo_report.vm_report.is_bibo_safe);
+    let dbin = encode_v5_model_to_dnam_bin(&asm.model, Tier::Ultra).unwrap();
     assert!(verify_dnam_bin_zero_dc(&dbin).is_ok());
 }
 
@@ -202,6 +317,7 @@ fn test_pillar5_stage_c_multi_control_row_sensitivity_and_bibo() {
     model.strips[0].stages_s[0].drive = [1.1; 4];
     model.strips[0].w_ro_lr[0][0] = 0.55;
     model.strips[0].w_ro_lr[1][0] = 0.55;
+    let meta = AfarsControlMeta::from_descriptors(&model.controls);
 
     let synth = |g: f64, s: f64| -> (Vec<f64>, Vec<f64>) {
         (
@@ -213,64 +329,116 @@ fn test_pillar5_stage_c_multi_control_row_sensitivity_and_bibo() {
     let (hl, hr) = synth(2.6, 0.75);
     let (ll, lr) = synth(0.7, 0.35);
 
-    let u_star = [5.0, 0.0];
-    let u_hi = [9.5, 0.8];
-    let u_lo = [1.0, -0.8];
+    let mut u_hi = [0.0_f32; 16];
+    u_hi[0] = 0.9;
+    u_hi[1] = 0.8;
+    let mut u_lo = [0.0_f32; 16];
+    u_lo[0] = -0.8;
+    u_lo[1] = -0.8;
     let stems = [
-        GraControlStem {
-            stem_id: "star",
+        AfarsControlStem {
+            stem_index: 0,
             is_star_center: true,
             is_sweep: false,
+            enabled: true,
+            stem_weight: 1.0,
+            switch_opts: [0; 16],
+            u_norm: [0.0; 16],
             dry_l: &in_l,
             dry_r: &in_r,
             target_l: &sl,
             target_r: &sr,
-            phys_controls: &u_star,
-            sweep_phys_ticks: None,
-            stem_weight: 1.0,
+            sweep_windows: &[],
+            freeze_hold_window: None,
         },
-        GraControlStem {
-            stem_id: "hi",
+        AfarsControlStem {
+            stem_index: 1,
             is_star_center: false,
             is_sweep: false,
+            enabled: true,
+            stem_weight: 1.0,
+            switch_opts: [0; 16],
+            u_norm: u_hi,
             dry_l: &in_l,
             dry_r: &in_r,
             target_l: &hl,
             target_r: &hr,
-            phys_controls: &u_hi,
-            sweep_phys_ticks: None,
-            stem_weight: 1.0,
+            sweep_windows: &[],
+            freeze_hold_window: None,
         },
-        GraControlStem {
-            stem_id: "lo",
+        AfarsControlStem {
+            stem_index: 2,
             is_star_center: false,
             is_sweep: false,
+            enabled: true,
+            stem_weight: 1.0,
+            switch_opts: [0; 16],
+            u_norm: u_lo,
             dry_l: &in_l,
             dry_r: &in_r,
             target_l: &ll,
             target_r: &lr,
-            phys_controls: &u_lo,
-            sweep_phys_ticks: None,
-            stem_weight: 1.0,
+            sweep_windows: &[],
+            freeze_hold_window: None,
         },
     ];
-    let tr = train_gra_hypernetwork_end_to_end(
-        &mut model,
+    let board = build_simo_circuit_union_board(
+        Some(&model),
         &stems,
-        &GraTrainConfig {
+        &meta,
+        CircuitUnionBoardConfig {
             tier: Tier::Lite,
             sample_rate_hz: sr_hz,
             oversample_factor: 1,
+            warmup_frames: 64,
             is_stereo: true,
-            steps: 8,
-            ..GraTrainConfig::default()
+            ..CircuitUnionBoardConfig::default()
         },
     )
-    .expect("GRA training succeeds");
-    assert!(tr.bibo_report.vm_audit_safe);
-    assert!(tr.per_stem_gra_81[0].iter().all(|&v| v.to_bits() == 0));
+    .expect("board succeeds");
+    let routing = route_controls_from_audio_observables(&board, &stems, &meta, Tier::Lite, true);
+    let solved = solve_stems_two_wave_homotopy(
+        &board.board_model,
+        &stems,
+        &meta,
+        &routing,
+        &AfarsHomotopyConfig {
+            tier: Tier::Lite,
+            sample_rate_hz: sr_hz,
+            oversample_factor: 1,
+            warmup_frames: 64,
+            is_stereo: true,
+            max_iters_per_setting: 8,
+            ..AfarsHomotopyConfig::default()
+        },
+    )
+    .expect("homotopy succeeds");
+    let asm = assemble_afars_from_solved_settings(
+        &board.board_model,
+        &solved.settings,
+        &meta,
+        &solved.sweep_summaries,
+        &AfarsAssemblyConfig {
+            tier: Tier::Lite,
+            ..AfarsAssemblyConfig::default()
+        },
+    )
+    .expect("AFARS assembly succeeds");
+    assert!(asm.bibo_report.vm_report.is_bibo_safe);
 
-    let dbin = encode_v5_model_to_dnam_bin(&model, Tier::Ultra).unwrap();
+    // Declared default pose `(s_0, u_0)` evaluates strictly to `0-ULP` zero delta.
+    let (star_t, star_z) = eval_afars_wire_point_f32(
+        &asm.wire,
+        Tier::Lite.index(),
+        &[0; 16],
+        &[0.0; 16],
+        &[0.0; 8],
+        &[0.0; 4],
+    );
+    assert!(star_t.iter().all(|&v| v.to_bits() == 0));
+    assert!(star_z.iter().all(|&v| v.to_bits() == 0));
+
+    let dbin = encode_v5_model_to_dnam_bin(&asm.model, Tier::Ultra).unwrap();
     assert!(verify_dnam_bin_zero_dc(&dbin).is_ok());
     let dnam = build_dnam_container_from_dnam_bin(&mut manifest.base.clone(), &dbin).unwrap();
     let mut eng =
