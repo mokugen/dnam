@@ -14,9 +14,12 @@ export function ControlBusVisualizer({ nodes = 4, onNodesChange }: ControlBusVis
     <Card data-testid="visualizer-control-bus">
       <CardHeader className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:justify-between">
         <div>
-          <CardTitle>SONA Control Bus: Lobatto HDMR-FM &amp; 3 kHz Order-Statistic LFO</CardTitle>
+          <CardTitle>
+            SONA v5.0 AFARS Control Bus: Möbius Padé-[1/1] &amp; 3 kHz Skewed LFO
+          </CardTitle>
           <CardDescription>
-            Cardinality-Bounded Newton/Lobatto Basis K_p = min(U_p - 1, 3) & Rank-4 FM
+            Unified Arena 0 AFARS (128 targets · 20 1D curves · 4 cliques · 8 z_head) · K_p =
+            min(U_p - 1, 3)
           </CardDescription>
         </div>
         <Badge variant="control">K_p = {metrics.degreeKp}</Badge>
@@ -47,8 +50,8 @@ export function ControlBusVisualizer({ nodes = 4, onNodesChange }: ControlBusVis
             <div className="mt-0.5 text-cyan-300">{metrics.degreeKp}</div>
           </div>
           <div className="rounded border border-slate-800 bg-slate-950/60 p-2">
-            <div className="text-xs text-slate-400">FM Interaction Rank</div>
-            <div className="mt-0.5 text-emerald-300">R = {metrics.rankFm}</div>
+            <div className="text-xs text-slate-400">AFARS Cliques</div>
+            <div className="mt-0.5 text-emerald-300">C = {metrics.rankFm}</div>
           </div>
         </div>
       </CardContent>

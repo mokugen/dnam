@@ -17,9 +17,9 @@ export function KroneckerResumeVisualizer({
     <Card data-testid="visualizer-kronecker-resume">
       <CardHeader className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:justify-between">
         <div>
-          <CardTitle>Capture: Surrogate Delay &amp; STAT .dnam-proj Resume</CardTitle>
+          <CardTitle>Capture: Surrogate Delay &amp; STAT / GRAS .dnam-proj Resume</CardTitle>
           <CardDescription>
-            Envelope-Guided Convex Delay Basin & Rank-1 Sufficient-Statistic Stem Resume
+            Envelope-Guided Convex Delay Basin &amp; 7,104 B AFARS GRAS Pullback Resume
           </CardDescription>
         </div>
         <Badge variant="safe">Old-Stem Drift: {metrics.oldStemDriftDb.toFixed(2)} dB</Badge>

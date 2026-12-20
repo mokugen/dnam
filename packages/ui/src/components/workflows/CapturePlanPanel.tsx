@@ -22,7 +22,7 @@ export function CapturePlanPanel({ modelId, steps, onCaptureStep }: CapturePlanP
         <div>
           <CardTitle>Interactive Re-Amp Capture Schedule ({modelId})</CardTitle>
           <CardDescription>
-            Star Center + Lobatto Axis Sweeps + Switch States + Prescribed Corners
+            Reference Pivot (StarCenter) + Axis Sweeps + Switch States + Prescribed Corners
           </CardDescription>
         </div>
         <Badge variant={capturedCount === totalCount && totalCount > 0 ? "safe" : "core2"}>

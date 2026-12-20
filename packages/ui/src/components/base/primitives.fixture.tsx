@@ -29,7 +29,7 @@ function ButtonAndBadgeShowcase() {
           </Button>
           <Badge variant="core1">Core 1</Badge>
           <Badge variant="core2">Core 2</Badge>
-          <Badge variant="control">Control Bus</Badge>
+          <Badge variant="control">AFARS Control Bus</Badge>
           <Badge variant="safe">3-Phase Safe</Badge>
           <Badge variant="warn">Trust Region</Badge>
           <Badge variant="danger">Clip Guard</Badge>
@@ -56,11 +56,17 @@ function ProgressAndTabsShowcase() {
           <TabsList aria-label="Core selector">
             <TabsTrigger value="core1">Core 1</TabsTrigger>
             <TabsTrigger value="core2">Core 2</TabsTrigger>
-            <TabsTrigger value="control">Control Bus</TabsTrigger>
+            <TabsTrigger value="control">AFARS Control Bus</TabsTrigger>
           </TabsList>
-          <TabsContent value="core1">12-Layer PolyADAA + Radial-Polar RG-LRU</TabsContent>
-          <TabsContent value="core2">Modulated Unitary Feedback Delay Network</TabsContent>
-          <TabsContent value="control">3 kHz Lobatto HDMR + Rank-4 FM</TabsContent>
+          <TabsContent value="core1">
+            SONA v5.0 7-Atom Strip-Highway (L -&gt; M -&gt; D -&gt; S)
+          </TabsContent>
+          <TabsContent value="core2">
+            Unified 1x Pooled Op-T Reflections &amp; FDN Quads
+          </TabsContent>
+          <TabsContent value="control">
+            3 kHz AFARS Control Plane (128 targets · 20 1D curves · 4 cliques)
+          </TabsContent>
         </Tabs>
       </CardContent>
     </Card>
