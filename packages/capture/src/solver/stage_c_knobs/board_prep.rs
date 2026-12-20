@@ -53,26 +53,58 @@ pub(super) fn normalize_phys_controls_to_sw_and_u(
     (sw, u)
 }
 
+fn tail_energy_and_centroid(dry_lr: &[[f32; 2]], start: usize, end: usize) -> (f64, usize) {
+    let win_len = end.saturating_sub(start);
+    let tail_off = (win_len * 7) / 20;
+    let tail_s = (start + tail_off).min(end);
+    if tail_s >= end {
+        return (0.0, start);
+    }
+    let mut e_sum = 0.0_f64;
+    let mut t_sum = 0.0_f64;
+    for (idx, &[l, r]) in dry_lr[tail_s..end].iter().enumerate() {
+        let e = f64::from(l) * f64::from(l) + f64::from(r) * f64::from(r);
+        e_sum += e;
+        t_sum += e * ((tail_s + idx) as f64);
+    }
+    let rms = (e_sum / ((end - tail_s) as f64)).sqrt();
+    let centroid = if e_sum > 1.0e-12 {
+        (t_sum / e_sum).round() as usize
+    } else {
+        start + (win_len * 27) / 40
+    };
+    (rms, centroid.clamp(start, end.saturating_sub(1)))
+}
+
 pub(super) fn build_sweep_window_slices(
     windows: &[StmcTrajectoryWindow],
     phys_f32: &[f32],
+    dry_lr: &[[f32; 2]],
     n_s: usize,
     descs: &[ControlClampDescriptor],
     meta: &AfarsControlMeta,
 ) -> Vec<SweepWindowSlice> {
     let sched = build_mode_a_sweep_schedule(windows, phys_f32);
-    // Place `4` compact causal windows across `[0..n_s)` (`~0%`, `30%`, `70%`, `100%`) so
-    // `4` sweep windows + `1` StarCenter anchor = exact `5` evenly spaced `AFARS` knots, with each
-    // window's `u_norm` evaluated at the exact midpoint of its settled scored tail (`35%..100%`).
-    let win_w = (n_s / 6).clamp(512, 2_048).min(n_s);
-    if n_s < 1_024 || win_w * 2 > n_s {
-        let mid = n_s / 2;
-        let spans = [(0, mid), (mid, n_s)];
+    let avail = dry_lr.len().min(n_s);
+    // Exclude any trailing literal-zero settle pad so the outer sweep knot always sees live audio.
+    let active_end = dry_lr[..avail]
+        .iter()
+        .rposition(|&[l, r]| l.abs().max(r.abs()) > 1.0e-4)
+        .map_or(avail, |i| (i + 1).min(avail));
+    let span_len = active_end.max(avail.min(1_024));
+
+    // Place `6` compact causal windows across `[0..span_len)` (`0%..100%`) so the coupled 1D
+    // sweep curve solver spans all broadband and dynamic regimes while shifting any window that
+    // lands on a silent gap onto the nearest active-energy segment.
+    let win_w = (span_len / 8).clamp(512, 1_536).min(span_len);
+    if span_len < 1_024 || win_w * 2 > span_len {
+        let mid = span_len / 2;
+        let spans = [(0, mid), (mid, span_len)];
         return spans
             .into_iter()
             .filter(|&(s, e)| e > s)
             .map(|(start_frame, end_frame)| {
-                let sample_frame = start_frame + ((end_frame - start_frame) * 2) / 3;
+                let (_, sample_frame) = tail_energy_and_centroid(dry_lr, start_frame, end_frame);
                 let phys_at_win = eval_sweep_schedule_at_frame(&sched, sample_frame, n_s);
                 let (switch_opts, u_norm) =
                     normalize_phys_controls_to_sw_and_u(descs, meta, &phys_at_win);
@@ -86,25 +118,78 @@ pub(super) fn build_sweep_window_slices(
             })
             .collect();
     }
-    let c1 = (n_s * 3) / 10;
-    let c2 = (n_s * 7) / 10;
-    let w1_start = c1.saturating_sub(win_w / 2).max(win_w);
-    let w1_end = (w1_start + win_w).min(n_s - win_w);
-    let w2_start = c2.saturating_sub(win_w / 2).max(w1_end);
-    let w2_end = (w2_start + win_w).min(n_s - win_w);
-    let spans = [
-        (0, win_w),
-        (w1_start, w1_end),
-        (w2_start, w2_end),
-        (n_s - win_w, n_s),
+
+    let max_s = span_len.saturating_sub(win_w);
+    let probe_step = (win_w / 2).max(128);
+    let mut peak_rms = 0.0_f64;
+    let mut pos = 0_usize;
+    while pos <= max_s {
+        let (r, _) = tail_energy_and_centroid(dry_lr, pos, pos + win_w);
+        peak_rms = peak_rms.max(r);
+        if pos == max_s {
+            break;
+        }
+        pos = (pos + probe_step).min(max_s);
+    }
+    let rms_floor = 0.15 * peak_rms;
+
+    let targets = [
+        0_usize,
+        (max_s * 18) / 100,
+        (max_s * 36) / 100,
+        (max_s * 54) / 100,
+        (max_s * 75) / 100,
+        max_s,
     ];
-    let mut slices = Vec::with_capacity(4);
-    for (start_frame, end_frame) in spans {
+    let search_rad = (span_len / 10).max(win_w);
+    let step = (win_w / 4).max(64);
+    let mut chosen_starts: Vec<usize> = Vec::with_capacity(targets.len());
+    for (idx, &tgt) in targets.iter().enumerate() {
+        let min_s = chosen_starts
+            .last()
+            .map_or(0, |&prev| (prev + win_w / 2).min(max_s));
+        let lo = tgt.saturating_sub(search_rad).max(min_s);
+        let hi = tgt.saturating_add(search_rad).min(max_s);
+        let mut best_s = tgt.clamp(min_s, max_s);
+        let mut best_ok = false;
+        let mut best_dist = usize::MAX;
+        let mut best_rms = -1.0_f64;
+        let mut cand = lo;
+        while cand <= hi {
+            let (rms, _) = tail_energy_and_centroid(dry_lr, cand, cand + win_w);
+            let dist = cand.abs_diff(tgt);
+            let ok = rms >= rms_floor;
+            let better = if ok && !best_ok {
+                true
+            } else if ok == best_ok {
+                if ok { dist < best_dist } else { rms > best_rms }
+            } else {
+                false
+            };
+            if better {
+                best_s = cand;
+                best_ok = ok;
+                best_dist = dist;
+                best_rms = rms;
+            }
+            if cand == hi {
+                break;
+            }
+            cand = (cand + step).min(hi);
+        }
+        if idx + 1 == targets.len() && best_s < min_s {
+            continue;
+        }
+        chosen_starts.push(best_s);
+    }
+
+    let mut slices = Vec::with_capacity(chosen_starts.len());
+    for start_frame in chosen_starts {
+        let end_frame = (start_frame + win_w).min(avail);
         if end_frame <= start_frame + 255 {
             continue;
         }
-        // Evaluate `u_norm` at the exact midpoint of the settled scored tail (`35%..100%` -> `67.5%`).
-        let sample_frame = start_frame + ((end_frame - start_frame) * 27) / 40;
+        let (_, sample_frame) = tail_energy_and_centroid(dry_lr, start_frame, end_frame);
         let phys_at_win = eval_sweep_schedule_at_frame(&sched, sample_frame, n_s);
         let (switch_opts, u_norm) = normalize_phys_controls_to_sw_and_u(descs, meta, &phys_at_win);
         slices.push(SweepWindowSlice {
@@ -118,6 +203,7 @@ pub(super) fn build_sweep_window_slices(
     slices
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn detect_active_tier(model: &SonaV5ModelF64) -> Tier {
     let strip_active = |s: usize| -> bool {
         let st = &model.strips[s];
@@ -153,12 +239,13 @@ pub(super) fn detect_active_tier(model: &SonaV5ModelF64) -> Tier {
 pub(super) fn prepare_board_preserving_star_center(
     seed_model: &SonaV5ModelF64,
     board_res: &CircuitUnionBoardResult,
-    active_tier: Tier,
 ) -> (SonaV5ModelF64, bool) {
     let mut board = seed_model.clone();
-    let n_strips = SonaV5ModelF64::tier_strip_count(active_tier);
-    for s in 0..n_strips {
-        board.strips[s].w_ro_head = board_res.board_model.strips[s].w_ro_head;
+    // Keep `w_ro_head[0..8]` exclusively on Arena 0 (`Strip 0`) so broadcast `z_head[0..8]`
+    // delivers identical `0-ULP` control response across `Lite ⊂ Full ⊂ Pro ⊂ Ultra` (`REQ-5.5`).
+    board.strips[0].w_ro_head = board_res.board_model.strips[0].w_ro_head;
+    for st in board.strips.iter_mut().skip(1) {
+        st.w_ro_head = [[[0.0; 28]; 2]; 8];
     }
 
     // Wake S_c drive on pure-linear bypass lanes (`lin_mix >= 0.999` -> 0-ULP at StarCenter).

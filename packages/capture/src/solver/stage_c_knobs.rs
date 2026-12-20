@@ -30,7 +30,7 @@ use dnam_vm::Tier;
 use dnam_vm::bin::AFARS_Z_HEAD_DIM;
 
 use self::board_prep::{
-    build_sweep_window_slices, detect_active_tier, normalize_phys_controls_to_sw_and_u,
+    build_sweep_window_slices, normalize_phys_controls_to_sw_and_u,
     prepare_board_preserving_star_center, serialize_gras_capsules_by_chunk_id,
 };
 use self::bus_helpers::apply_extracted_lfo_physics_to_control_bus;
@@ -266,7 +266,14 @@ pub(crate) fn solve_stage_c_knobs_with_options(
         let (switch_opts, u_norm) =
             normalize_phys_controls_to_sw_and_u(&compiled_descs, &meta, &phys_f32);
         let sweep_windows = if is_sweep {
-            build_sweep_window_slices(&sv.windows, &phys_f32, n_s, &compiled_descs, &meta)
+            build_sweep_window_slices(
+                &sv.windows,
+                &phys_f32,
+                &dry_lr[..n_s.min(avail)],
+                n_s,
+                &compiled_descs,
+                &meta,
+            )
         } else {
             Vec::new()
         };
@@ -294,7 +301,6 @@ pub(crate) fn solve_stage_c_knobs_with_options(
 
     let has_non_star = owned_stems.iter().any(|s| !s.is_star_center);
     let mut gras_chunks_by_id = BTreeMap::new();
-    let active_tier = detect_active_tier(&model);
 
     if has_non_star {
         let afars_stems: Vec<AfarsControlStem<'_>> = owned_stems
@@ -319,14 +325,12 @@ pub(crate) fn solve_stage_c_knobs_with_options(
             })
             .collect();
 
-        let solve_tier = if options.fast_mode {
-            Tier::Lite
-        } else {
-            active_tier
-        };
+        // Solve `AFARS` on Arena 0 (`Tier::Lite`) so all four tiers (`Lite ⊂ Full ⊂ Pro ⊂ Ultra`)
+        // share the exact same `0-ULP` control law (`REQ-5.5`, `REQ-5.6`).
+        let solve_tier = Tier::Lite;
         let warmup_fit = 256_usize.min(stationary_fit_len / 4);
 
-        let board_res = build_simo_circuit_union_board(
+        let mut board_res = build_simo_circuit_union_board(
             Some(&model),
             &afars_stems,
             &meta,
@@ -345,16 +349,14 @@ pub(crate) fn solve_stage_c_knobs_with_options(
         let (board_for_homotopy, needs_origin_shift) = if options.preserve_backbone_0ulp {
             // Path 1 edit: physical backbone (`meta_and_pooled_pq`, strips `L/M/D/S/w_ro_lr`,
             // `t_reflections`, `transport_quads`) MUST stay 0-ULP bit-identical; adopt only
-            // control-only `w_ro_head` and `ControlBusAfarsV5Wire`.
+            // control-only `Strip 0` `w_ro_head` and `ControlBusAfarsV5Wire`.
             let mut b = model.clone();
-            let n_strips = dnam_train::SonaV5ModelF64::tier_strip_count(solve_tier);
-            for s in 0..n_strips {
-                b.strips[s].w_ro_head = board_res.board_model.strips[s].w_ro_head;
-            }
+            b.strips[0].w_ro_head = board_res.board_model.strips[0].w_ro_head;
             (b, false)
         } else {
-            prepare_board_preserving_star_center(&model, &board_res, solve_tier)
+            prepare_board_preserving_star_center(&model, &board_res)
         };
+        board_res.board_model.g_di_lr = board_for_homotopy.g_di_lr;
         let routing = route_controls_from_audio_observables(
             &board_res,
             &afars_stems,
@@ -369,7 +371,7 @@ pub(crate) fn solve_stage_c_knobs_with_options(
             oversample_factor: 2,
             warmup_frames: warmup_fit,
             is_stereo: !mono_out,
-            max_iters_per_setting: if options.fast_mode { 6 } else { 14 },
+            max_iters_per_setting: if options.fast_mode { 6 } else { 32 },
             max_eval_frames: stationary_fit_len,
             ..AfarsHomotopyConfig::default()
         };
@@ -408,9 +410,10 @@ pub(crate) fn solve_stage_c_knobs_with_options(
 
         let _ = apply_extracted_lfo_physics_to_control_bus(manifest, &mut asm.model.control_bus);
 
-        // When upper tiers have not yet been populated by Stage B, run mode-matched progressive
-        // strip boosting (`Live 2x` Full / `Master 4x` Pro & Ultra) with cross-stem JND guard.
-        if !options.fast_mode && !options.preserve_backbone_0ulp && active_tier == Tier::Lite {
+        // Audit existing Stage B upper tiers and progressively boost (`Live 2x` Full / `Master 4x`
+        // Pro & Ultra) with strict cross-stem JND & LUFS non-regression, falling back to `0-ULP`
+        // `W_ro,t = 0` whenever any upper tier regresses `StarCenter` or an off-center stem.
+        if !options.fast_mode && !options.preserve_backbone_0ulp {
             let _ = boost_afars_upper_tiers_monotone(
                 &mut asm.model,
                 &afars_stems,
