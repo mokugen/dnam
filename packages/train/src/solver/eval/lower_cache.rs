@@ -7,7 +7,7 @@
 //! `ref[train.pipeline.isomorphism-parity]`, `ref[train.pipeline.nested-varpro-schur]`).
 
 mod basis_cached;
-mod replay_bptt;
+pub(crate) mod replay_bptt;
 
 pub use basis_cached::extract_v5_basis_matrix_1x_cached;
 pub use replay_bptt::{eval_v5_model_chunked_bptt_cached, eval_v5_model_forward_cached};

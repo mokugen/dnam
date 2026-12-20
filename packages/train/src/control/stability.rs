@@ -8,9 +8,9 @@ use core::f64::consts::PI;
 mod rail_and_arena;
 
 pub use rail_and_arena::{
-    RailBurstReport, check_preact_occupancy, enforce_all_v5_arenas_stability_invariants,
-    enforce_arena0_stability_invariants, enforce_post_quant_transport_delay_floor,
-    run_phase2_rail_burst, run_phase2_rail_burst_reuse,
+    AfarsLatchedTargets, RailBurstReport, check_preact_occupancy,
+    enforce_all_v5_arenas_stability_invariants, enforce_arena0_stability_invariants,
+    enforce_post_quant_transport_delay_floor, run_phase2_rail_burst, run_phase2_rail_burst_reuse,
 };
 
 use dnam_kernels::{
@@ -18,7 +18,7 @@ use dnam_kernels::{
     MAX_PARALRU_R_F32, MIN_SAG_GAIN, MIN_TPT_G, OP_N_PRE_MAX_BETA_Q, OP_N_PRE_MAX_ZOH_HOLD_DEPTH,
     OP_N_PRE_MIN_RHO_EFF, TANK_MAX_G_LIN_F32, TANK_MAX_SIGMA_SAT_F32, TANK_MAX_V_CEIL_F32,
 };
-use dnam_vm::control::STAGE_TARGET_SLOTS;
+use dnam_vm::control::bus::dispatch::STAGE_TARGET_SLOTS;
 
 /// Minimum causal delay in samples inside top-of-frame crossbar blocks (`ref[dsp.op-t.ring.declaration]`).
 pub const MIN_DELAY_CROSSBAR_SAMP: f64 = 5.0;

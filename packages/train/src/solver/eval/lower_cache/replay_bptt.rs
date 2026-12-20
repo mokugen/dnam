@@ -29,7 +29,7 @@ use super::super::{SonaV5EvalConfig, SonaV5EvalGrads, SonaV5EvalState};
 use super::LowerTierStripCache;
 
 #[derive(Clone)]
-struct CachedFrameTape {
+pub(crate) struct CachedFrameTape {
     tops: [Option<OpTTopRead>; 4],
     vt_t_raw_cum: [f64; 2],
     strip_tapes: [[StripStepTapeF64; 2]; 4],
@@ -50,18 +50,32 @@ struct CachedFrameTape {
 }
 
 #[derive(Clone)]
-struct CachedChunkCheckpoint {
-    vt_up_t: Hb31UpStateF64,
-    hb31_dn: Hb31DownStateF64,
-    sharp3: Sharp3StateF64,
-    strips: [StripStateF64; 4],
-    t_refl: super::super::t_refl_bptt::TReflStateF64,
-    q_post_held: [f64; 2],
-    op_t_ckpts: [Option<OpTQuadChunkCheckpoint>; 4],
+pub(crate) struct CachedChunkCheckpoint {
+    pub(crate) vt_up_t: Hb31UpStateF64,
+    pub(crate) hb31_dn: Hb31DownStateF64,
+    pub(crate) sharp3: Sharp3StateF64,
+    pub(crate) strips: [StripStateF64; 4],
+    pub(crate) t_refl: super::super::t_refl_bptt::TReflStateF64,
+    pub(crate) q_post_held: [f64; 2],
+    pub(crate) op_t_ckpts: [Option<OpTQuadChunkCheckpoint>; 4],
+}
+
+impl Default for CachedChunkCheckpoint {
+    fn default() -> Self {
+        Self {
+            vt_up_t: Hb31UpStateF64::default(),
+            hb31_dn: Hb31DownStateF64::default(),
+            sharp3: Sharp3StateF64::default(),
+            strips: [StripStateF64::default(); 4],
+            t_refl: super::super::t_refl_bptt::TReflStateF64::default(),
+            q_post_held: [0.0; 2],
+            op_t_ckpts: [const { None }; 4],
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn step_cached_frame_forward(
+pub(crate) fn step_cached_frame_forward(
     t: usize,
     model: &SonaV5ModelF64,
     cfg: &SonaV5EvalConfig,
@@ -510,7 +524,7 @@ pub fn eval_v5_model_chunked_bptt_cached(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn step_cached_reverse_post_sum(
+pub(crate) fn step_cached_reverse_post_sum(
     adj_out_lr: [f64; 2],
     model: &SonaV5ModelF64,
     cfg: &SonaV5EvalConfig,
@@ -592,7 +606,7 @@ fn step_cached_reverse_post_sum(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn step_cached_reverse_core(
+pub(crate) fn step_cached_reverse_core(
     t: usize,
     u_front: [f64; 2],
     adj_sum_pre_q: [f64; 2],

@@ -5,9 +5,8 @@
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
-use dnam_vm::bin::DnamBinView;
-use dnam_vm::control::{ControlBus, ControlClampDescriptor, STAGE_TARGET_SLOTS};
-use dnam_vm::math::DefaultMathBackend;
+use dnam_vm::bin::{AFARS_MAX_TARGETS, DnamBinView};
+use dnam_vm::control::ControlClampDescriptor;
 
 use crate::control::clamp::dynamic::{
     DynamicCornerViolation, check_corner_dynamic_stability, eval_static_control_bus_targets,
@@ -360,7 +359,7 @@ pub(super) struct ExclusionCtx<'a> {
     pub axes: &'a [VaryingAxis],
     pub fixed_stars: &'a [f64],
     pub sample_var_rows: &'a [Vec<f64>],
-    pub delta_32: &'a [f64; STAGE_TARGET_SLOTS],
+    pub dyn_excursion: &'a [f64; AFARS_MAX_TARGETS],
 }
 
 /// Checks `PANAMA` exclusions `(a)` (`d_inf <= 1e-3`), `(b)` (`conditional_bounds`), and
@@ -368,7 +367,6 @@ pub(super) struct ExclusionCtx<'a> {
 pub(super) fn candidate_passes_exclusions(
     ctx: &ExclusionCtx<'_>,
     cand_var: &[f64],
-    bus: &mut ControlBus<'_, DefaultMathBackend>,
 ) -> Result<bool, TrainError> {
     if ctx
         .sample_var_rows
@@ -411,13 +409,13 @@ pub(super) fn candidate_passes_exclusions(
         .enumerate()
         .map(|(idx, c)| (c.wire_ctrl_idx, all_vals[idx] as f32))
         .collect();
-    let (static_targets, static_z_stage) = eval_static_control_bus_targets(bus, &updates)?;
+    let (static_targets, _static_z_head) =
+        eval_static_control_bus_targets(ctx.view, ctx.view.retained_tier, &updates)?;
     let report = check_corner_dynamic_stability(
         ctx.view,
         ctx.view.retained_tier,
         &static_targets,
-        &static_z_stage,
-        ctx.delta_32,
+        ctx.dyn_excursion,
         true,
     );
     Ok(!report

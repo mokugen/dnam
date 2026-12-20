@@ -1,5 +1,5 @@
 //! SONA v5.0 `Arena 0..3` invariant clamping (`SonaV5AtomicStripWire`,
-//! `TransportReflectionBank16Wire`, `TransportQuadWire`, `ControlBusV5Wire`) and Phase-2
+//! `TransportReflectionBank16Wire`, `TransportQuadWire`, `ControlBusAfarsV5Wire`) and Phase-2
 //! 2,048-sample differential stereo `[CLAMP-RAIL]` lockup burst (`ADR-0030`,
 //! `ref[train.audit.phase2.clamp-rail]`).
 
@@ -9,11 +9,11 @@ use dnam_kernels::{
     TANK_MAX_G_LIN_F32, TANK_MAX_SIGMA_SAT_F32, TANK_MAX_SIGMA_SAT_FP16, f32_to_fp16, fp16_to_f32,
 };
 use dnam_vm::bin::{
-    Arena0LiteWire, Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire,
-    DNBN_FLAG_STEREO_OUT, DnamBinView, STRIP_RECT_SIGN_MASK_VALID, SonaV5AtomicStripWire,
-    T_REFL_BANK_TAPS, TRANSPORT_FLAG_EXT_F32, TransportQuadWire, TransportReflectionBank16Wire,
+    AFARS_Z_HEAD_DIM, AfarsTargetKind, Arena0LiteWire, Arena1FullDeltaWire, Arena2ProDeltaWire,
+    Arena3UltraDeltaWire, DNBN_FLAG_STEREO_OUT, DnamBinView, STRIP_RECT_SIGN_MASK_VALID,
+    SonaV5AtomicStripWire, T_REFL_BANK_TAPS, TRANSPORT_FLAG_EXT_F32, TransportQuadWire,
+    TransportReflectionBank16Wire,
 };
-use dnam_vm::control::STAGE_TARGET_SLOTS;
 use dnam_vm::math::{DefaultMathBackend, TANK_DC_BLOCKER_48K_F32};
 use dnam_vm::{SonaVm, Tier};
 use zerocopy::byteorder::little_endian::{F32, U16};
@@ -322,13 +322,16 @@ pub struct RailBurstReport {
     pub safe_scale: f64,
 }
 
+/// Borrowed latched `AFARS` target deltas and `SO(8)` `z_head[0..8]` pair for [`run_phase2_rail_burst_reuse`].
+pub type AfarsLatchedTargets<'a> = (&'a [(AfarsTargetKind, f32)], &'a [f32; AFARS_Z_HEAD_DIM]);
+
 /// Runs the normative Phase-2 `[CLAMP-RAIL]` 2,048-sample differential stereo `[+x[n], -x[n]]`
 /// stability burst on an existing persistent `SonaVm` (`ref[train.audit.phase2.clamp-rail]`).
 pub fn run_phase2_rail_burst_reuse(
     vm: &mut SonaVm<'_, DefaultMathBackend>,
     is_stereo: bool,
     d_corner: f64,
-    stage_targets: Option<&[f32; STAGE_TARGET_SLOTS]>,
+    latched_afars: Option<AfarsLatchedTargets<'_>>,
 ) -> Result<RailBurstReport, TrainError> {
     let eff_drive = if d_corner.is_finite() {
         d_corner.clamp(0.1, 64.0)
@@ -345,8 +348,8 @@ pub fn run_phase2_rail_burst_reuse(
     }
 
     let mut eval_polarity = |sign_r: f32| -> Result<(usize, f32, bool), TrainError> {
-        if let Some(st) = stage_targets {
-            vm.reset_with_latched_stage_targets(st, &[0.0; 16]);
+        if let Some((targets, z_head)) = latched_afars {
+            vm.reset_with_latched_afars_targets(targets, z_head);
         } else {
             vm.reset_and_set_controls_immediate(&[])?;
         }

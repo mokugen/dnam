@@ -33,8 +33,8 @@ use super::t_refl_bptt::{
     HydratedReflBankF64, TReflChunkTapeF64, TReflReverseCarryF64, pullback_t_refl_chunk_f64,
 };
 use super::{SonaV5EvalConfig, SonaV5EvalGrads, SonaV5EvalState};
-pub(crate) use frame_step::{
-    ChunkFrameTape, step_host_frame_forward, step_host_frame_reverse_core_and_front,
+use frame_step::{
+    step_host_frame_forward, step_host_frame_reverse_core_and_front,
     step_host_frame_reverse_post_sum,
 };
 

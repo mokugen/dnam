@@ -1,14 +1,14 @@
-//! SONA v5.0 unified Arena 0 `ControlBusV5Wire` dynamic excursion bounds, corner dynamic
+//! SONA v5.0 unified Arena 0 `ControlBusAfarsV5Wire` dynamic excursion bounds, corner dynamic
 //! stability auditing (`NW-PANAMA` exclusion checks), and `256`-frame extreme-corner zero-DC
 //! verification (`ADR-0030`, `ref[train.audit.phase3.clamp-dynamic]`,
 //! `ref[train.audit.phase2.clamp-rail]`).
 
 use dnam_kernels::TANK_MAX_G_LIN_F32;
-use dnam_vm::bin::{DnamBinView, TransportQuadWire, strip_dnam_bin_to_tier};
-use dnam_vm::control::gra::{
-    GRA_MAX_D, GRA_MAX_H, GRA_MAX_M, GRA_MAX_R_PADE, GRA_Z_STAGE_DIM, GraWeights,
+use dnam_vm::bin::{
+    AFARS_MAX_TARGETS, AFARS_Z_HEAD_DIM, AfarsTargetId, AfarsTargetKind, DnamBinView, OpTQuadParam,
+    TransportQuadWire, strip_dnam_bin_to_tier,
 };
-use dnam_vm::control::{ControlBus, GraTierProfile, STAGE_TARGET_SLOTS};
+use dnam_vm::control::{ControlClampDescriptor, audit_afars_bibo_f32, eval_afars_wire_point_f32};
 use dnam_vm::math::DefaultMathBackend;
 use dnam_vm::{SonaVm, Tier};
 
@@ -106,71 +106,91 @@ pub struct ExtremeCornerDcReport {
     pub passed: bool,
 }
 
-/// Computes worst-case `O(P + M)` excursion bounds `[delta_i; 32]` (max `|delta|`) over the 32
-/// `stage_targets` slots from the unified Arena 0 `ControlBusV5Wire`.
+/// Computes worst-case per-target dynamic excursion bounds `[delta_i; 128]` from unified Arena 0
+/// `ControlBusAfarsV5Wire` at `view.retained_tier`.
 #[must_use]
-pub fn compute_dynamic_excursion_bounds_32(view: &DnamBinView<'_>) -> [f64; STAGE_TARGET_SLOTS] {
-    compute_dynamic_excursion_bounds_32_for_tier(view, view.retained_tier)
+pub fn compute_dynamic_excursion_bounds_afars(view: &DnamBinView<'_>) -> [f64; AFARS_MAX_TARGETS] {
+    compute_dynamic_excursion_bounds_afars_for_tier(view, view.retained_tier)
 }
 
-/// Computes worst-case excursion bounds `[delta_i; 32]` (max `|delta|`) for a requested [`Tier`]
-/// from unified Arena 0 `ControlBusV5Wire` (shared identically across all tiers in SONA v5.0).
+/// Computes worst-case per-target dynamic excursion bounds `[delta_i; 128]` for a requested
+/// [`Tier`] from unified Arena 0 `ControlBusAfarsV5Wire` via `< 1.5 us` Bernstein BIBO audit.
 #[must_use]
-pub fn compute_dynamic_excursion_bounds_32_for_tier(
+pub fn compute_dynamic_excursion_bounds_afars_for_tier(
     view: &DnamBinView<'_>,
-    _tier: Tier,
-) -> [f64; STAGE_TARGET_SLOTS] {
-    let mut bounds = [0.0_f64; STAGE_TARGET_SLOTS];
-    let mut gra =
-        GraWeights::<GRA_MAX_D, GRA_MAX_H, GRA_MAX_M, GRA_MAX_R_PADE>::zeros(GraTierProfile::Ultra);
-    if view.arena0.control_bus.decode_into(&mut gra).is_err() || !gra.active {
+    tier: Tier,
+) -> [f64; AFARS_MAX_TARGETS] {
+    let mut bounds = [0.0_f64; AFARS_MAX_TARGETS];
+    let wire = &view.arena0.control_bus;
+    if !wire.is_active() {
         return bounds;
     }
-    let active_protos = usize::from(view.arena0.control_bus.active_protos).min(GRA_MAX_M);
-    for (slot, dst) in bounds.iter_mut().enumerate() {
-        let mut max_abs = 0.0_f64;
-        for m in 1..active_protos {
-            let v = f64::from(gra.v_proto[m][slot]);
-            if v.is_finite() {
-                max_abs = max_abs.max(v.abs());
-            }
-        }
-        if gra.has_rat_direct {
-            for k in 0..GRA_MAX_M {
-                let w = f64::from(gra.w_rat_direct[slot][k]);
-                if w.is_finite() {
-                    max_abs += w.abs();
-                }
-            }
-        }
-        for c in 0..8 {
-            let w = f64::from(gra.dyn_gate.dyn_to_out[slot][c]);
-            if w.is_finite() {
-                max_abs += w.abs();
-            }
-        }
-        if gra.dyn_gate.quad_lfo_active {
-            for c in 0..4 {
-                let w = f64::from(gra.dyn_gate.dyn_to_out_lfo_ext[slot][c]);
-                if w.is_finite() {
-                    max_abs += w.abs();
-                }
-            }
-        }
-        *dst = max_abs;
+    let descs: Vec<ControlClampDescriptor> = view
+        .control_descriptors
+        .iter()
+        .map(ControlClampDescriptor::from_wire)
+        .collect();
+    let rep = audit_afars_bibo_f32(wire, &descs, tier, MIN_DELAY_STANDALONE_SAMP as f32);
+    for slot in 0..rep.active_targets.min(AFARS_MAX_TARGETS) {
+        let dyn_hi = (f64::from(rep.total_max[slot]) - f64::from(rep.stat_max[slot])).max(0.0);
+        let dyn_lo = (f64::from(rep.stat_min[slot]) - f64::from(rep.total_min[slot])).max(0.0);
+        let d = dyn_hi.max(dyn_lo);
+        bounds[slot] = if d.is_finite() { d } else { 0.0 };
     }
     bounds
 }
 
-/// Evaluates static (`q2 = q3 = 0`) `ControlBus` targets `(stage_targets[32], z_stage[16])`
-/// after applying `updates = &[(wire_ctrl_idx, phys_val)]`.
+/// Evaluates pure static (`q2 = q3 = 0`) `AFARS` targets `(targets[128], z_head[8])`
+/// after `3-Phase` clamping `updates = &[(wire_ctrl_idx, phys_val)]`.
 pub fn eval_static_control_bus_targets(
-    bus: &mut ControlBus<'_, DefaultMathBackend>,
+    view: &DnamBinView<'_>,
+    tier: Tier,
     updates: &[(usize, f32)],
-) -> Result<([f32; STAGE_TARGET_SLOTS], [f32; GRA_Z_STAGE_DIM]), TrainError> {
-    bus.set_controls_batch(updates)?;
-    bus.eval_static_and_snap_if_dirty();
-    Ok((bus.stage_targets, bus.current_z_stage_16()))
+) -> Result<([f32; AFARS_MAX_TARGETS], [f32; AFARS_Z_HEAD_DIM]), TrainError> {
+    let n_wire = view.control_descriptors.len();
+    let p = n_wire.min(16);
+    let mut descs = [ControlClampDescriptor::default(); 16];
+    let mut raw = [0.0_f32; 16];
+    for i in 0..p {
+        descs[i] = ControlClampDescriptor::from_wire(&view.control_descriptors[i]);
+        raw[i] = descs[i].default_val;
+    }
+    for &(idx, val) in updates {
+        if idx >= n_wire {
+            return Err(TrainError::InvalidControlSpec {
+                context: "eval_static_control_bus_targets",
+                detail: "control index out of range",
+            });
+        }
+        if idx < p {
+            raw[idx] = val;
+        }
+    }
+    let mut clamped = [0.0_f32; 16];
+    let mut u_norm = [0.0_f32; 16];
+    let mut sw_opts = [0_u8; 16];
+    if p > 0 {
+        ControlClampDescriptor::clamp_and_normalize_all(
+            &descs[..p],
+            p,
+            &raw[..p],
+            &mut clamped[..p],
+            &mut u_norm[..p],
+            &mut sw_opts[..p],
+        );
+    }
+    let wire = &view.arena0.control_bus;
+    if !wire.is_active() {
+        return Ok(([0.0; AFARS_MAX_TARGETS], [0.0; AFARS_Z_HEAD_DIM]));
+    }
+    Ok(eval_afars_wire_point_f32(
+        wire,
+        tier.index(),
+        &sw_opts,
+        &u_norm,
+        &[0.0; 8],
+        &[0.0; 4],
+    ))
 }
 
 fn collect_active_transport_quads<'a>(
@@ -202,9 +222,8 @@ fn collect_active_transport_quads<'a>(
 pub fn check_corner_dynamic_stability(
     view: &DnamBinView<'_>,
     tier: Tier,
-    static_targets: &[f32; STAGE_TARGET_SLOTS],
-    _static_z_stage: &[f32; GRA_Z_STAGE_DIM],
-    delta_32: &[f64; STAGE_TARGET_SLOTS],
+    static_targets: &[f32; AFARS_MAX_TARGETS],
+    dyn_excursion: &[f64; AFARS_MAX_TARGETS],
     crossbar_coupled: bool,
 ) -> DynamicCornerAuditReport {
     let mut violations = Vec::new();
@@ -214,20 +233,70 @@ pub fn check_corner_dynamic_stability(
         MIN_DELAY_STANDALONE_SAMP
     };
     let quads = collect_active_transport_quads(view, tier);
-    let t12 = f64::from(static_targets[12]);
-    let d12 = delta_32[12].abs();
-    let t13 = f64::from(static_targets[13]);
-    let d13 = delta_32[13].abs();
-    let t17 = f64::from(static_targets[17]);
-    let d17 = delta_32[17].abs();
-    let t21 = f64::from(static_targets[21]);
-    let d21 = delta_32[21].abs();
+    let wire = &view.arena0.control_bus;
+    let n_targets = usize::from(wire.hdr.tier_target_end[tier.index()]).min(AFARS_MAX_TARGETS);
 
-    let min_scale = 2.0_f64.powf((t17 - d17).clamp(-4.0, 4.0));
+    let mut q_g_stat = [0.0_f64; 4];
+    let mut q_g_dyn = [0.0_f64; 4];
+    let mut q_damp_stat = [0.0_f64; 4];
+    let mut q_damp_dyn = [0.0_f64; 4];
+    let mut q_doct_stat = [0.0_f64; 4];
+    let mut q_doct_dyn = [0.0_f64; 4];
+    let mut q_dsamp_stat = [0.0_f64; 4];
+    let mut q_dsamp_dyn = [0.0_f64; 4];
+    let mut q_lfo_oct_stat = [0.0_f64; 4];
+    let mut q_lfo_oct_dyn = [0.0_f64; 4];
+    let mut q_span_oct_stat = [0.0_f64; 4];
+    let mut q_span_oct_dyn = [0.0_f64; 4];
+
+    if wire.is_active() {
+        for slot in 0..n_targets {
+            let Some(AfarsTargetKind::OpTQuad { quad, param }) =
+                AfarsTargetId(wire.target_ids[slot].get()).decode()
+            else {
+                continue;
+            };
+            let q = usize::from(quad);
+            if q >= 4 {
+                continue;
+            }
+            let st = f64::from(static_targets[slot]);
+            let dy = dyn_excursion[slot].abs();
+            match param {
+                OpTQuadParam::GLoop => {
+                    q_g_stat[q] += st;
+                    q_g_dyn[q] += dy;
+                }
+                OpTQuadParam::DampPole => {
+                    q_damp_stat[q] += st;
+                    q_damp_dyn[q] += dy;
+                }
+                OpTQuadParam::DelayOct => {
+                    q_doct_stat[q] += st;
+                    q_doct_dyn[q] += dy;
+                }
+                OpTQuadParam::DelaySamp => {
+                    q_dsamp_stat[q] += st;
+                    q_dsamp_dyn[q] += dy;
+                }
+                OpTQuadParam::LfoDepthOct => {
+                    q_lfo_oct_stat[q] += st;
+                    q_lfo_oct_dyn[q] += dy;
+                }
+                OpTQuadParam::RampSpanOct => {
+                    q_span_oct_stat[q] += st;
+                    q_span_oct_dyn[q] += dy;
+                }
+                _ => {}
+            }
+        }
+    }
 
     for (q_idx, tq) in quads.iter().enumerate() {
         let g_base = f64::from(tq.g_loop.get());
-        let g_eff = (g_base.abs() + t13.abs() + d13).max(0.0);
+        let g_hi = (g_base + q_g_stat[q_idx] + q_g_dyn[q_idx]).abs();
+        let g_lo = (g_base + q_g_stat[q_idx] - q_g_dyn[q_idx]).abs();
+        let g_eff = g_hi.max(g_lo);
         if g_eff > DYNAMIC_G_LOOP_MAX {
             violations.push(DynamicCornerViolation::TransportLoopGain {
                 quad_index: q_idx,
@@ -237,7 +306,7 @@ pub fn check_corner_dynamic_stability(
         }
 
         let damp_base = f64::from(tq.damp_pole.get());
-        let damp_eff = damp_base + t21 + d21;
+        let damp_eff = damp_base + q_damp_stat[q_idx] + q_damp_dyn[q_idx];
         if damp_eff > DYNAMIC_DAMP_POLE_MAX {
             violations.push(DynamicCornerViolation::TransportDampPole {
                 quad_index: q_idx,
@@ -254,10 +323,18 @@ pub fn check_corner_dynamic_stability(
         if !is_active {
             continue;
         }
+        let min_scale = 2.0_f64.powf((q_doct_stat[q_idx] - q_doct_dyn[q_idx]).clamp(-3.0, 3.0));
+        let lfo_scale =
+            2.0_f64.powf((q_lfo_oct_stat[q_idx] + q_lfo_oct_dyn[q_idx]).clamp(-4.0, 4.0));
+        let span_scale =
+            2.0_f64.powf((q_span_oct_stat[q_idx] + q_span_oct_dyn[q_idx]).clamp(-2.0, 2.0));
         for lane in 0..4 {
             let base_d = f64::from(tq.delay_samples[lane].get());
-            let lfo_d = f64::from(dnam_kernels::fp16_to_f32(tq.lfo_depths_fp16[lane].get())).abs();
-            let tau_min = base_d * min_scale + (t12 - d12) - lfo_d;
+            let lfo_d = f64::from(dnam_kernels::fp16_to_f32(tq.lfo_depths_fp16[lane].get())).abs()
+                * lfo_scale;
+            let span_d = 0.5 * f64::from(tq.ramp_spans_samples[lane].get()).abs() * span_scale;
+            let tau_min =
+                base_d * min_scale + (q_dsamp_stat[q_idx] - q_dsamp_dyn[q_idx]) - lfo_d - span_d;
             if tau_min < tau_floor {
                 violations.push(DynamicCornerViolation::TransportDelayFloor {
                     quad_index: q_idx,
@@ -336,20 +413,36 @@ pub fn verify_extreme_corners_zero_dc_256(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dnam_vm::bin::{ControlBusV5Wire, DnamBinBuildInput, encode_dnam_bin};
+    use dnam_kernels::f32_to_fp16;
+    use dnam_vm::bin::{
+        AfarsDynTermWire, ControlBusAfarsV5Wire, DnamBinBuildInput, encode_dnam_bin,
+    };
+    use zerocopy::byteorder::little_endian::{F32, U16};
 
     #[test]
-    fn test_v5_dynamic_bounds_and_zero_dc_corner_audit() {
+    fn test_v5_afars_dynamic_bounds_and_zero_dc_corner_audit() {
         let mut a0 = DnamBinBuildInput::default_arena0_lite();
-        let mut gra = GraWeights::<GRA_MAX_D, GRA_MAX_H, GRA_MAX_M, GRA_MAX_R_PADE>::zeros(
-            GraTierProfile::Ultra,
+        let mut wire = ControlBusAfarsV5Wire::active_empty();
+        wire.hdr.num_targets = 1;
+        wire.target_ids[0] = U16::new(
+            AfarsTargetId::encode(AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::DelaySamp,
+            })
+            .unwrap()
+            .0,
         );
-        gra.active = true;
-        gra.xi_dim = 1;
-        gra.v_proto[1][12] = -2.5;
-        gra.v_proto[2][12] = 3.0;
-        gra.enforce_anchor_invariant();
-        a0.control_bus = ControlBusV5Wire::from_gra_weights(&gra, [0.0; 4], [0.0; 4]).unwrap();
+        wire.hdr.lfo_active_mask = 1;
+        wire.hdr.lfo_base_hz[0] = F32::new(2.0);
+        wire.hdr.dyn_gate_base_fp16[0] = U16::new(f32_to_fp16(1.0));
+        wire.hdr.num_dyn_terms = 1;
+        wire.dyn_terms[0] = AfarsDynTermWire {
+            target_slot: 0,
+            dyn_ch: 0,
+            weight_fp16: U16::new(f32_to_fp16(2.5)),
+        };
+        wire.recompute_tier_target_ends().unwrap();
+        a0.control_bus = wire;
 
         let bin = encode_dnam_bin(&DnamBinBuildInput {
             reference_sample_rate_hz: 48_000,
@@ -371,17 +464,14 @@ mod tests {
         })
         .unwrap();
         let view = DnamBinView::parse(&bin).unwrap();
-        let b = compute_dynamic_excursion_bounds_32(&view);
-        assert!((b[12] - 3.0).abs() < 1.0e-3);
+        let b = compute_dynamic_excursion_bounds_afars(&view);
+        assert!((b[0] - 2.5).abs() < 1.0e-2);
 
-        let mut bus =
-            ControlBus::<DefaultMathBackend>::from_dnam_bin_owned(&view, Tier::Lite, 48_000.0)
-                .unwrap();
-        let (st, zs) = eval_static_control_bus_targets(&mut bus, &[]).unwrap();
+        let (st, zh) = eval_static_control_bus_targets(&view, Tier::Lite, &[]).unwrap();
         assert!(st.iter().all(|&v| v == 0.0));
-        assert!(zs.iter().all(|&v| v == 0.0));
+        assert!(zh.iter().all(|&v| v == 0.0));
 
-        let rep = check_corner_dynamic_stability(&view, Tier::Lite, &st, &zs, &b, true);
+        let rep = check_corner_dynamic_stability(&view, Tier::Lite, &st, &b, true);
         assert!(rep.passed());
 
         let dc = verify_extreme_corners_zero_dc_256(&bin, Tier::Lite, 48_000.0).unwrap();

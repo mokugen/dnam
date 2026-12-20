@@ -1,7 +1,7 @@
 //! Stack-safe double-precision (`f64`) universal `SONA v5.0` model container ([`SonaV5ModelF64`]),
 //! homogeneous `[1, 2, 4, 8]` `28`-feature Strip-Highway strips, `[16, 32, 48, 64]` `1x` `T`
 //! continuous-lag damped reflections, `[1, 2, 3, 4]` `TransportQuad`s, `1x` `D_0` front sensory
-//! VCA, unified Arena 0 `ControlBusV5Wire`, and exact `.dnam-bin` v5.0 wire round-trip
+//! VCA, unified Arena 0 `ControlBusAfarsV5Wire`, and exact `.dnam-bin` v5.0 wire round-trip
 //! (`ADR-0030`, `ref[container.dnam.tensor-directory]`).
 
 pub mod pooled;
@@ -11,7 +11,7 @@ pub mod wire;
 use dnam_kernels::SONA_V5_STRIPS_PER_TIER;
 use dnam_vm::Tier;
 use dnam_vm::bin::{
-    ControlBusV5Wire, ControlClampDescriptorWire, DNBN_FLAG_STEREO_OUT, TempoSyncEntryWire,
+    ControlBusAfarsV5Wire, ControlClampDescriptorWire, DNBN_FLAG_STEREO_OUT, TempoSyncEntryWire,
 };
 use dnam_vm::math::TANK_DC_BLOCKER_48K_F32;
 
@@ -87,8 +87,8 @@ pub struct SonaV5ModelF64 {
     pub t_reflections: Box<[TransportReflectionTapF64; NUM_T_REFL_TAPS_ULTRA]>,
     /// Pooled `Op-T` transport quads (`[1, 2, 3, 4]` across tiers).
     pub transport_quads: Box<[TransportQuadF64; NUM_TRANSPORT_QUADS_ULTRA]>,
-    /// Unified all-tier Arena 0 `D = 16` `ControlBusV5Wire` (`11,968 B`, heap-boxed).
-    pub control_bus: Box<ControlBusV5Wire>,
+    /// Unified all-tier Arena 0 `D = 16` `ControlBusAfarsV5Wire` (`11,968 B`, heap-boxed).
+    pub control_bus: Box<ControlBusAfarsV5Wire>,
     /// Phase-1 audited `64 B` control clamp wire descriptors.
     pub controls: Vec<ControlClampDescriptorWire>,
     /// Pure-binary `"TSYN"` tempo-sync table entries.
@@ -127,7 +127,7 @@ impl SonaV5ModelF64 {
             strips: Box::new([SonaV5StripF64::identity(); SONA_V5_STRIPS_ULTRA]),
             t_reflections: Box::new([TransportReflectionTapF64::default(); NUM_T_REFL_TAPS_ULTRA]),
             transport_quads: Box::new([TransportQuadF64::default(); NUM_TRANSPORT_QUADS_ULTRA]),
-            control_bus: Box::new(ControlBusV5Wire::inactive_default()),
+            control_bus: Box::new(ControlBusAfarsV5Wire::inactive_default()),
             controls: Vec::new(),
             tsyn: Vec::new(),
         }

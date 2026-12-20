@@ -18,8 +18,10 @@ use super::erb_grid::{
 };
 use super::kautz_map::{
     CoupledModalBiquadF64, ModalPoleGnCtx, SparseErErbCtx, eval_coupled_modal_at_freqs,
-    refine_coupled_modal_poles_gn, solve_coupled_modal_and_g0_erb, solve_sparse_er_gains_erb,
+    refine_coupled_modal_poles_gn, solve_coupled_modal_and_g0_erb,
+    solve_joint_modal_and_er_gains_dual_erb, solve_sparse_er_gains_erb,
 };
+use super::metrics::complex_fit_metrics;
 use super::sk_solver::{RelocatedModalPole, relocate_poles_vector_fitting_stereo};
 
 mod aux_er;
@@ -111,6 +113,170 @@ pub(super) fn deconvolve_er_per_channel(
         w_l,
         h_r: out_r,
         w_r,
+    }
+}
+
+/// Minimum dual-rate (`Live 2x` + `Master 4x`) complex ERB residual reduction (`6.0 dB` = `4x`
+/// power reduction) required to unlock short `1..=6`-sample `1x` reflections when `cur_er` is
+/// already saturated (`cur_er.len() >= max_er`), recovering genuine `1x` short FIR/ITD taps
+/// despite crowded multisine notch-comb ripples without inducing `(H_modal, C_short)` pole-zero
+/// gauge drift on pure modal+room cabinets (`REQ-5.5`, `ref[dsp.op-t.ring.declaration]`).
+const CROWDED_SHORT_LAG_MIN_DUAL_GAIN_DB: f64 = 6.0;
+const _: () = assert!(
+    CROWDED_SHORT_LAG_MIN_DUAL_GAIN_DB >= 3.0 && CROWDED_SHORT_LAG_MIN_DUAL_GAIN_DB <= 12.0
+);
+
+#[allow(clippy::too_many_arguments)]
+fn dual_rate_complex_fit_err_db(
+    cab: &PostModalFit,
+    er_taps: &[SparseErTapF64],
+    ctx: &SparseErErbCtx<'_>,
+    sr: f64,
+    core_sr: f64,
+) -> f64 {
+    let live_db = complex_fit_metrics(
+        cab.g0_lr,
+        &cab.biquads,
+        er_taps,
+        ctx.freqs_hz,
+        ctx.h_bla_l,
+        ctx.h_bla_r,
+        ctx.weights,
+        sr,
+        core_sr,
+    )
+    .0;
+    if sr <= 100_000.0 && (core_sr - 2.0 * sr).abs() < 1.0 {
+        let m4_db = complex_fit_metrics(
+            cab.g0_lr,
+            &cab.biquads,
+            er_taps,
+            ctx.freqs_hz,
+            ctx.h_bla_l,
+            ctx.h_bla_r,
+            ctx.weights,
+            sr,
+            2.0 * core_sr,
+        )
+        .0;
+        live_db.max(m4_db)
+    } else {
+        live_db
+    }
+}
+
+/// Injects `max_er.saturating_sub(cur_er.len()).min(6)` short-lag (`1..=6` host samples) `1x`
+/// reflection candidates by default, and when `cur_er` is crowded (`cur_er.len() >= max_er`),
+/// probes whether adding short lags `1..=max_er.min(6)` reduces the dual-rate ERB complex residual
+/// by at least [`CROWDED_SHORT_LAG_MIN_DUAL_GAIN_DB`].
+#[allow(clippy::too_many_arguments)]
+pub(super) fn inject_short_lag_er_candidates(
+    cur_er: &mut Vec<SparseErTapF64>,
+    poles0: &[RelocatedModalPole],
+    cur_cab: &PostModalFit,
+    hc_0_l: &[[f64; 2]],
+    hc_0_r: &[[f64; 2]],
+    ctx: &SparseErErbCtx<'_>,
+    core_sr: f64,
+    max_er: usize,
+) {
+    let sr = ctx.sample_rate_hz.max(8_000.0);
+    let scale_48k = 48_000.0 / sr;
+    let base_short = max_er.saturating_sub(cur_er.len()).min(6);
+    let n_short_slots = if base_short > 0 || max_er == 0 {
+        base_short
+    } else {
+        let cand_short = max_er.min(6);
+        let mut base_er = cur_er.clone();
+        let mut aug_er = cur_er.clone();
+        for short_lag in 1..=cand_short {
+            let lag_host = short_lag as f64;
+            let collides = cur_er.iter().any(|t| {
+                t.delay_samples_48k > 0.0
+                    && ((t.delay_samples_48k / scale_48k) - lag_host).abs() < 0.5
+            });
+            if !collides {
+                aug_er.push(SparseErTapF64 {
+                    delay_samples_48k: lag_host * scale_48k,
+                    gain_l: 0.0,
+                    gain_r: 0.0,
+                    damp_log2_fc_hz: 0.0,
+                });
+            }
+        }
+        let base_sol = solve_joint_modal_and_er_gains_dual_erb(
+            poles0,
+            cur_cab.g0_lr,
+            &cur_cab.biquads,
+            ctx.freqs_hz,
+            hc_0_l,
+            hc_0_r,
+            ctx.h_bla_l,
+            ctx.h_bla_r,
+            &mut base_er,
+            ctx.weights,
+            sr,
+            core_sr,
+            ctx.ridge_rel,
+        );
+        let aug_sol = solve_joint_modal_and_er_gains_dual_erb(
+            poles0,
+            cur_cab.g0_lr,
+            &cur_cab.biquads,
+            ctx.freqs_hz,
+            hc_0_l,
+            hc_0_r,
+            ctx.h_bla_l,
+            ctx.h_bla_r,
+            &mut aug_er,
+            ctx.weights,
+            sr,
+            core_sr,
+            ctx.ridge_rel,
+        );
+        if let (Ok(bs), Ok(as_sol)) = (base_sol, aug_sol) {
+            let err_base = dual_rate_complex_fit_err_db(
+                &PostModalFit {
+                    g0_lr: bs.g0_lr,
+                    biquads: bs.biquads,
+                },
+                &base_er,
+                ctx,
+                sr,
+                core_sr,
+            );
+            let err_aug = dual_rate_complex_fit_err_db(
+                &PostModalFit {
+                    g0_lr: as_sol.g0_lr,
+                    biquads: as_sol.biquads,
+                },
+                &aug_er,
+                ctx,
+                sr,
+                core_sr,
+            );
+            if err_aug + CROWDED_SHORT_LAG_MIN_DUAL_GAIN_DB <= err_base {
+                cand_short
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    };
+    for short_lag in 1..=n_short_slots {
+        let lag_host = short_lag as f64;
+        let collides = cur_er.iter().any(|t| {
+            t.delay_samples_48k > 0.0 && ((t.delay_samples_48k / scale_48k) - lag_host).abs() < 0.5
+        });
+        if !collides {
+            cur_er.push(SparseErTapF64 {
+                delay_samples_48k: lag_host * scale_48k,
+                gain_l: 0.0,
+                gain_r: 0.0,
+                damp_log2_fc_hz: 0.0,
+            });
+        }
     }
 }
 

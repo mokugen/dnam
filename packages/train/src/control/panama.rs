@@ -8,11 +8,10 @@ mod ensemble;
 mod whitening;
 
 use dnam_vm::bin::DnamBinView;
-use dnam_vm::control::{ControlBus, STAGE_TARGET_SLOTS};
-use dnam_vm::math::DefaultMathBackend;
+use dnam_vm::control::bus::dispatch::STAGE_TARGET_SLOTS;
 use sha2::{Digest, Sha256};
 
-use crate::control::clamp::dynamic::compute_dynamic_excursion_bounds_32_for_tier;
+use crate::control::clamp::dynamic::compute_dynamic_excursion_bounds_afars_for_tier;
 use crate::error::TrainError;
 
 /// Delay modulation population variance gate in samples² (`ref[dsp.ctrl.calib.variance-gating]`).
@@ -352,13 +351,8 @@ pub fn recommend_panama_corners(input: &PanamaInput<'_>) -> Result<PanamaOutput,
     })?;
 
     let candidates_raw = generate_candidate_grid(&axes, &sorted_rows);
-    let delta_32 =
-        compute_dynamic_excursion_bounds_32_for_tier(input.view, input.view.retained_tier);
-    let mut bus = ControlBus::<DefaultMathBackend>::from_dnam_bin_owned(
-        input.view,
-        input.view.retained_tier,
-        48_000.0,
-    )?;
+    let dyn_excursion =
+        compute_dynamic_excursion_bounds_afars_for_tier(input.view, input.view.retained_tier);
 
     let exclusion_ctx = ExclusionCtx {
         view: input.view,
@@ -366,11 +360,11 @@ pub fn recommend_panama_corners(input: &PanamaInput<'_>) -> Result<PanamaOutput,
         axes: &axes,
         fixed_stars: &fixed_stars,
         sample_var_rows: &sample_var_rows,
-        delta_32: &delta_32,
+        dyn_excursion: &dyn_excursion,
     };
     let mut scored: Vec<(i64, Vec<i64>, Vec<f64>, f64)> = Vec::new();
     for cand_var in candidates_raw {
-        if !candidate_passes_exclusions(&exclusion_ctx, &cand_var, &mut bus)? {
+        if !candidate_passes_exclusions(&exclusion_ctx, &cand_var)? {
             continue;
         }
         let sigma2 = score_candidate_sigma2(
@@ -424,14 +418,13 @@ pub fn recommend_panama_corners(input: &PanamaInput<'_>) -> Result<PanamaOutput,
 
 #[cfg(test)]
 mod tests {
+    use dnam_kernels::f32_to_fp16;
     use dnam_vm::bin::{
-        Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire, ConditionalClampRuleWire,
-        ControlBusV5Wire, ControlClampDescriptorWire, DnamBinBuildInput, DnamBinView,
-        encode_dnam_bin,
+        AfarsSpline1DTermWire, AfarsTargetId, AfarsTargetKind, Arena1FullDeltaWire,
+        Arena2ProDeltaWire, Arena3UltraDeltaWire, ConditionalClampRuleWire, ControlBusAfarsV5Wire,
+        ControlClampDescriptorWire, DnamBinBuildInput, DnamBinView, OpTQuadParam, encode_dnam_bin,
     };
-    use dnam_vm::control::GraTierProfile;
     use dnam_vm::control::descriptor::compute_scale_offset_norm;
-    use dnam_vm::control::gra::{GRA_MAX_D, GRA_MAX_H, GRA_MAX_M, GRA_MAX_R_PADE};
     use zerocopy::FromZeros;
     use zerocopy::byteorder::little_endian::{F32, U16};
 
@@ -473,20 +466,44 @@ mod tests {
         a0.transport_lite.delay_samples = [F32::new(16.0); 4];
         a0.transport_lite.g_loop = F32::new(0.5);
         if delay_mod_weight != 0.0 && !descs.is_empty() {
-            let mut gra = dnam_vm::control::gra::GraWeights::<
-                GRA_MAX_D,
-                GRA_MAX_H,
-                GRA_MAX_M,
-                GRA_MAX_R_PADE,
-            >::zeros(GraTierProfile::Ultra);
-            gra.active = true;
-            gra.xi_dim = 1;
-            gra.has_rat_direct = true;
-            gra.w_in[0][0] = 1.0;
-            gra.w_num[1][0] = 1.0;
-            gra.w_rat_direct[12][1] = delay_mod_weight;
-            gra.enforce_anchor_invariant();
-            a0.control_bus = ControlBusV5Wire::from_gra_weights(&gra, [0.0; 4], [0.0; 4]).unwrap();
+            let mut wire = ControlBusAfarsV5Wire::active_empty();
+            wire.hdr.num_targets = 1;
+            wire.target_ids[0] = U16::new(
+                AfarsTargetId::encode(AfarsTargetKind::OpTQuad {
+                    quad: 0,
+                    param: OpTQuadParam::DelaySamp,
+                })
+                .unwrap()
+                .0,
+            );
+            wire.hdr.num_curves_1d = 1;
+            wire.curves_1d[0] = ControlBusAfarsV5Wire::build_curve_1d_header(
+                0,
+                &[-1.0, 0.0, 1.0],
+                1,
+                &[1.0, 1.0],
+                None,
+                0,
+                1,
+            )
+            .unwrap();
+            wire.hdr.num_terms_1d = 1;
+            wire.terms_1d[0] = AfarsSpline1DTermWire {
+                target_slot: 0,
+                curve_idx: 0,
+                flags: 0,
+                reserved: 0,
+                y_knots_fp16: [
+                    U16::new(0),
+                    U16::new(0),
+                    U16::new(f32_to_fp16(delay_mod_weight)),
+                    U16::new(0),
+                    U16::new(0),
+                ],
+                s_knots_fp16: [U16::new(0); 5],
+            };
+            wire.recompute_tier_target_ends().unwrap();
+            a0.control_bus = wire;
         }
         let mut a1 = Arena1FullDeltaWire::default_v5();
         a1.transport_full.delay_samples = [F32::new(16.0); 4];

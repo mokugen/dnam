@@ -4,18 +4,24 @@
 
 use std::hint::black_box;
 
+use dnam_kernels::f32_to_fp16;
 use dnam_train::{
-    CoupledModalBiquadF64, ErbSpectrum2048, ErbVectorFitConfig, GRAS_FLAG_ENABLED,
-    GRAS_UPLO_U_81_LEN, GraBiboProjectionBounds, GraParamsF64, GrasResolveConfig,
-    GrasVaultSummaryWire, NUM_ERB_VF_BINS, STAT_SONA_V5_BLOCK_DIMS, SonaV5BasisMatrix,
-    SonaV5EvalConfig, SonaV5ModelF64, SparseErTapF64, VarProConfig, build_erb_frequency_grid,
+    AfarsGrasBuildInput, AfarsGrasCapsuleWire, CoupledModalBiquadF64, ErbSpectrum2048,
+    ErbVectorFitConfig, GRAS_FLAG_ENABLED, GRAS_MAX_CONTROLS, NUM_ERB_VF_BINS,
+    STAT_SONA_V5_BLOCK_DIMS, SonaV5BasisMatrix, SonaV5EvalConfig, SonaV5ModelF64, SparseErTapF64,
+    VarProConfig, build_afars_physical_bases_from_model, build_erb_frequency_grid,
     contract_256d_gram_tiled_wide192, eval_post_modal_and_refl_at_bins, eval_v5_model_chunked_bptt,
-    eval_v5_model_forward, fit_acoustic_erb_vector_fit, project_gra_weights_bibo_hull_81,
-    resolve_gra_from_vault_gras_zero_wav, solve_block_triangular_stat_1ch,
-    solve_preweighted_varpro_uplo_u, solve_uplo_u_cholesky_2ch, uplo_u_index, uplo_u_packed_len,
+    eval_v5_model_forward, fit_acoustic_erb_vector_fit, project_afars_wire_bibo_in_place,
+    solve_block_triangular_stat_1ch, solve_preweighted_varpro_uplo_u, solve_uplo_u_cholesky_2ch,
+    uplo_u_index, uplo_u_packed_len,
 };
-use dnam_vm::control::gra::{GRA_MAX_XI, GRA_OUT_DELTA_DIM, GraTierProfile, GraWeights};
+use dnam_vm::Tier;
+use dnam_vm::bin::{
+    AFARS_Z_HEAD_DIM, AfarsSpline1DTermWire, AfarsTargetId, AfarsTargetKind, ControlBusAfarsV5Wire,
+    OpTQuadParam, StripSParam,
+};
 use hotpath::criterion::{Criterion, Throughput, criterion_group, criterion_main};
+use zerocopy::byteorder::little_endian::U16;
 
 fn bench_wide192_and_cholesky(c: &mut Criterion) {
     let num_frames = 512_usize;
@@ -222,78 +228,99 @@ fn bench_stat_block_triangular_226d(c: &mut Criterion) {
     });
 }
 
-fn bench_gra_bibo_and_gras_zero_wav(c: &mut Criterion) {
+fn bench_afars_bibo_and_gras_capsule(c: &mut Criterion) {
     let model = SonaV5ModelF64::new(48_000.0);
-    let bounds = GraBiboProjectionBounds::from_v5_model(&model);
-    let mut wild = GraWeights::<16, 16, 16, 8>::zeros(GraTierProfile::Ultra);
-    wild.active = true;
-    wild.xi_dim = 48;
-    wild.has_rat_direct = true;
-    for r in 0..GRA_OUT_DELTA_DIM {
-        for m in 0..16 {
-            wild.v_proto[m][r] = 2.0 * (((r + m) as f32) * 0.31).sin();
-            wild.w_rat_direct[r][m] = 1.5 * (((r * 3 + m) as f32) * 0.27).cos();
-        }
+    let bases = build_afars_physical_bases_from_model(&model);
+    let mut wire = ControlBusAfarsV5Wire::active_empty();
+    let tids = [
+        AfarsTargetId::encode(AfarsTargetKind::OpTQuad {
+            quad: 0,
+            param: OpTQuadParam::GLoop,
+        })
+        .expect("encode GLoop"),
+        AfarsTargetId::encode(AfarsTargetKind::StripS {
+            strip: 0,
+            cell: 0,
+            lane: 0,
+            param: StripSParam::Log2Drive,
+        })
+        .expect("encode Log2Drive"),
+    ];
+    wire.hdr.num_targets = tids.len() as u8;
+    for (i, &tid) in tids.iter().enumerate() {
+        wire.target_ids[i] = U16::new(tid.0);
     }
-    let mut work = wild;
-    let mut row_cursor = 0_usize;
-    c.bench_function("gra_bibo_hull_81_row", |b| {
+    wire.hdr.num_curves_1d = 1;
+    wire.curves_1d[0] = ControlBusAfarsV5Wire::build_curve_1d_header(
+        0,
+        &[-1.0, 0.0, 1.0],
+        1,
+        &[1.0, 1.0],
+        None,
+        0,
+        tids.len() as u8,
+    )
+    .expect("curve hdr");
+    wire.hdr.num_terms_1d = tids.len() as u8;
+    for i in 0..tids.len() {
+        wire.terms_1d[i] = AfarsSpline1DTermWire {
+            target_slot: i as u8,
+            curve_idx: 0,
+            flags: 0,
+            reserved: 0,
+            y_knots_fp16: [
+                U16::new(f32_to_fp16(-0.5)),
+                U16::new(0),
+                U16::new(f32_to_fp16(0.5)),
+                U16::new(0),
+                U16::new(0),
+            ],
+            s_knots_fp16: [U16::new(0); 5],
+        };
+    }
+    wire.recompute_tier_target_ends().expect("tier ends");
+
+    let mut work = wire;
+    c.bench_function("afars_bibo_bernstein_project", |b| {
         b.iter(|| {
-            work.v_proto[1][row_cursor % GRA_OUT_DELTA_DIM] = 3.5;
-            row_cursor = row_cursor.wrapping_add(1);
-            let rep =
-                project_gra_weights_bibo_hull_81(black_box(&mut work), black_box(&bounds), None);
-            black_box(rep.min_row_scale)
+            work.terms_1d[0].y_knots_fp16[2] = U16::new(f32_to_fp16(1.5));
+            let rep = project_afars_wire_bibo_in_place(
+                black_box(&mut work),
+                black_box(&[]),
+                Tier::Ultra,
+                5.0,
+                Some(black_box(&bases)),
+            )
+            .expect("AFARS BIBO bench must succeed");
+            black_box(rep.min_scale)
         });
     });
 
-    let init_wire = GraParamsF64::identity_conditioned(12)
-        .to_wire()
-        .expect("init wire");
-    let mut owned = Vec::with_capacity(16);
-    for s in 0..16_u16 {
-        let mut xi = [0.0_f64; GRA_MAX_XI];
-        for (k, v) in xi.iter_mut().take(12).enumerate() {
-            *v = (((s as usize * 7 + k * 3) as f64) * 0.29).sin();
-        }
-        let mut y_ref = [0.0_f64; GRA_OUT_DELTA_DIM];
-        let mut grad = [0.0_f64; GRA_OUT_DELTA_DIM];
-        let mut hess = [0.0_f64; GRAS_UPLO_U_81_LEN];
-        for r in 0..GRA_OUT_DELTA_DIM {
-            y_ref[r] = 0.05 * (((r + s as usize) as f64) * 0.17).cos();
-            grad[r] = 0.25 * (((r * 3 + s as usize) as f64) * 0.23).sin();
-            hess[uplo_u_index(r, r)] = 1.0 + 0.02 * (r as f64);
-        }
-        let rec = GrasVaultSummaryWire::from_components(
-            s,
-            GRAS_FLAG_ENABLED,
-            12,
-            1.0,
-            1.25,
-            [0x5A; 32],
-            &xi,
-            &y_ref,
-            &grad,
-            &hess,
-            3,
-        )
-        .expect("GRAS summary");
-        owned.push(rec);
-    }
-    let refs: Vec<&GrasVaultSummaryWire> = owned.iter().map(|s| s.as_ref()).collect();
-    let weights = [1.0_f64; 16];
-    let resolve_cfg = GrasResolveConfig::default();
-    c.bench_function("gras_zero_wav_16stem_resolve", |b| {
+    let b_row = [0.5_f32, -0.25_f32];
+    let rec = AfarsGrasCapsuleWire::from_components(&AfarsGrasBuildInput {
+        stem_index: 0,
+        flags: GRAS_FLAG_ENABLED,
+        num_controls: 1,
+        active_tier: 3,
+        switch_opts: [0; GRAS_MAX_CONTROLS],
+        u_norm: [0.0; GRAS_MAX_CONTROLS],
+        stem_weight: 1.0,
+        uatt_loss: 0.01,
+        board_digest: [0x5A; 32],
+        target_ids: &tids,
+        theta_hat_delta: &[0.25, -0.5],
+        z_head_hat_per_strip: [[0.0; AFARS_Z_HEAD_DIM]; 8],
+        z_head_prec: [[1.0; AFARS_Z_HEAD_DIM]; 8],
+        hess_diag: &[2.0, 3.0],
+        pullback_b_rows: &[&b_row],
+    })
+    .expect("AFARS GRAS capsule");
+    let raw = rec.to_bytes();
+    c.bench_function("afars_gras_7104b_parse_and_validate", |b| {
         b.iter(|| {
-            resolve_gra_from_vault_gras_zero_wav(
-                black_box(&init_wire),
-                black_box(&refs),
-                black_box(Some(&weights)),
-                black_box(&bounds),
-                None,
-                black_box(&resolve_cfg),
-            )
-            .expect("zero-WAV GRAS resolve bench must succeed")
+            let parsed = AfarsGrasCapsuleWire::parse_and_validate(black_box(&raw))
+                .expect("GRAS parse must succeed");
+            black_box(parsed.pullback_quadratic_energy(black_box(&[0.1, -0.2])))
         });
     });
 }
@@ -305,6 +332,6 @@ criterion_group!(
     bench_erb_vector_fit_2048,
     bench_varpro_uplo_u_lite,
     bench_stat_block_triangular_226d,
-    bench_gra_bibo_and_gras_zero_wav
+    bench_afars_bibo_and_gras_capsule
 );
 criterion_main!(benches);

@@ -11,16 +11,16 @@
 //! - Bidirectional dynamic `D_0..D_3` and algebraic waveshaper `S_0..S_3`,
 //! - Continuous-lag `[16..64]` `1x` `T` reflection delays (`delay_samples_48k`) & HF damping poles.
 
+mod transforms;
+
 use dnam_kernels::{
     MAX_DYN_D_B_DYN, MAX_DYN_D_BETA, MAX_DYN_D_W_P, MAX_LTV_OCT_WEIGHT, MAX_LTV_TPT_K_BASE,
     MAX_LTV_TPT_W_K, MAX_MIX_M_MS_COUPLE, MAX_SHAPE_S_DRIVE, MAX_SHAPE_S_G_EVEN,
     SONA_V5_CELLS_PER_STRIP, SONA_V5_STAGES_L, SONA_V5_STAGES_M,
 };
-use dnam_vm::Tier;
 
-use crate::solver::eval::{PooledPParamsF64, SonaV5EvalGrads};
-use crate::solver::model::{MAX_LOG2_FC_HZ, MIN_LOG2_FC_HZ, SonaV5ModelF64, StripDStageF64};
-use crate::solver::pooled::op_t_quad::is_op_t_quad_active;
+use crate::solver::eval::SonaV5EvalGrads;
+use crate::solver::model::{MAX_LOG2_FC_HZ, MIN_LOG2_FC_HZ, SonaV5ModelF64};
 
 use super::super::wire_snap::{tier_new_strip_range, tier_new_t_refl_range};
 use super::TierParamMask;
@@ -28,162 +28,15 @@ use super::cayley_m::{
     KREIN_CAYLEY_M4_DIM, decode_contractive_m4, encode_contractive_m4,
     is_krein_cayley_chol_diag_slot, pullback_contractive_m4,
 };
-
-const TANH_U_LIMIT: f64 = 6.5;
-const M_CAYLEY_CHOL_DIAG_MIN: f64 = 5.0e-2;
-const M_CAYLEY_CHOL_DIAG_MAX: f64 = 8.0;
-const M_CAYLEY_CHOL_OFFDIAG_MAX: f64 = 2.5;
-const M_CAYLEY_SKEW_MAX: f64 = 6.0;
-const TAU_INV_SHIFT_HZ: f64 = 0.25;
-const TAU_INV_MAX_HZ: f64 = 20_000.0;
-const THETA_LIN_SHIFT: f64 = 1.0e-3;
-const THETA_LIN_MAX: f64 = 8.0;
-const C_KNEE_MIN: f64 = 1.0e-3;
-const C_KNEE_MAX: f64 = 16.0;
-const T_REFL_OPT_MIN_DELAY_48K: f64 = 1.5;
-const T_REFL_OPT_MAX_DELAY_48K: f64 = 4_094.0;
-const T_REFL_OPT_MIN_DAMP_LOG2: f64 = 4.0;
-const T_REFL_OPT_MAX_DAMP_LOG2: f64 = 17.5;
-
-#[inline]
-fn model_has_active_pooled_p(model: &SonaV5ModelF64) -> bool {
-    PooledPParamsF64::from_model(
-        &model.pooled_p,
-        model.sample_rate_hz,
-        usize::from(model.oversample_factor.max(1)),
-    )
-    .active
-}
-
-#[inline]
-fn model_has_active_vt_for_tier(model: &SonaV5ModelF64, tier: Tier) -> bool {
-    if model.pooled_p.crossbar_op_gains[1].abs() <= 1.0e-12 {
-        return false;
-    }
-    let max_q = SonaV5ModelF64::tier_transport_quad_count(tier);
-    (0..max_q).any(|q| {
-        is_op_t_quad_active(&model.transport_quads[q])
-            && (0..4).any(|k| {
-                let w = model.temporal_route.opt_to_lr[q * 4 + k];
-                w[0].abs() > 1.0e-12 || w[1].abs() > 1.0e-12
-            })
-    })
-}
-
-#[inline]
-pub(crate) fn lane_uses_tau_rel(d: &StripDStageF64, lane: usize) -> bool {
-    if d.tau_rel_inv_hz[lane] > 0.0 {
-        true
-    } else if d.tau_atk_inv_hz[lane] > 0.0 {
-        false
-    } else {
-        lane >= 2
-    }
-}
-
-#[inline]
-fn encode_tanh_box(v: f64, lo: f64, hi: f64) -> f64 {
-    let mid = 0.5 * (lo + hi);
-    let half = (0.5 * (hi - lo)).max(1.0e-12);
-    let vf = if v.is_finite() { v } else { mid };
-    let t_lim = TANH_U_LIMIT.tanh();
-    let t = ((vf - mid) / half).clamp(-t_lim, t_lim);
-    t.atanh().clamp(-TANH_U_LIMIT, TANH_U_LIMIT)
-}
-
-#[inline]
-fn decode_tanh_box_and_deriv(u: f64, lo: f64, hi: f64) -> (f64, f64) {
-    let mid = 0.5 * (lo + hi);
-    let half = 0.5 * (hi - lo);
-    let uc = if u.is_finite() {
-        u.clamp(-TANH_U_LIMIT, TANH_U_LIMIT)
-    } else {
-        0.0
-    };
-    let th = uc.tanh();
-    let sech2 = 1.0 - th * th;
-    (mid + half * th, half * sech2)
-}
-
-#[inline]
-fn encode_shifted_log(v: f64, shift: f64, max_v: f64) -> (f64, f64, f64) {
-    let lo_u = shift.ln();
-    let hi_u = (max_v + shift).ln();
-    let vc = if v.is_finite() {
-        v.clamp(0.0, max_v)
-    } else {
-        0.0
-    };
-    ((vc + shift).ln().clamp(lo_u, hi_u), lo_u, hi_u)
-}
-
-#[inline]
-fn decode_shifted_log_and_deriv(u: f64, shift: f64, max_v: f64) -> (f64, f64) {
-    let lo_u = shift.ln();
-    let hi_u = (max_v + shift).ln();
-    let uc = if u.is_finite() {
-        u.clamp(lo_u, hi_u)
-    } else {
-        lo_u
-    };
-    let eu = uc.exp();
-    ((eu - shift).clamp(0.0, max_v), eu)
-}
-
-#[inline]
-fn encode_pos_log(v: f64, min_v: f64, max_v: f64) -> (f64, f64, f64) {
-    let lo_u = min_v.ln();
-    let hi_u = max_v.ln();
-    let vc = if v.is_finite() {
-        v.clamp(min_v, max_v)
-    } else {
-        (min_v * max_v).sqrt()
-    };
-    (vc.ln().clamp(lo_u, hi_u), lo_u, hi_u)
-}
-
-#[inline]
-fn decode_pos_log_and_deriv(u: f64, min_v: f64, max_v: f64) -> (f64, f64) {
-    let lo_u = min_v.ln();
-    let hi_u = max_v.ln();
-    let uc = if u.is_finite() {
-        u.clamp(lo_u, hi_u)
-    } else {
-        0.5 * (lo_u + hi_u)
-    };
-    let v = uc.exp().clamp(min_v, max_v);
-    (v, v)
-}
-
-struct ParamPacker {
-    x: Vec<f64>,
-    lo: Vec<f64>,
-    hi: Vec<f64>,
-}
-
-impl ParamPacker {
-    fn with_capacity(cap: usize) -> Self {
-        Self {
-            x: Vec::with_capacity(cap),
-            lo: Vec::with_capacity(cap),
-            hi: Vec::with_capacity(cap),
-        }
-    }
-
-    #[inline]
-    fn push_lin(&mut self, v: f64, l: f64, h: f64) {
-        self.x.push(v.clamp(l, h));
-        self.lo.push(l);
-        self.hi.push(h);
-    }
-
-    #[inline]
-    fn push_tanh(&mut self, v: f64, l: f64, h: f64) {
-        self.x.push(encode_tanh_box(v, l, h));
-        self.lo.push(-TANH_U_LIMIT);
-        self.hi.push(TANH_U_LIMIT);
-    }
-}
+pub(crate) use transforms::lane_uses_tau_rel;
+use transforms::{
+    C_KNEE_MAX, C_KNEE_MIN, M_CAYLEY_CHOL_DIAG_MAX, M_CAYLEY_CHOL_DIAG_MIN,
+    M_CAYLEY_CHOL_OFFDIAG_MAX, M_CAYLEY_SKEW_MAX, ParamPacker, T_REFL_OPT_MAX_DAMP_LOG2,
+    T_REFL_OPT_MAX_DELAY_48K, T_REFL_OPT_MIN_DAMP_LOG2, T_REFL_OPT_MIN_DELAY_48K, TAU_INV_MAX_HZ,
+    TAU_INV_SHIFT_HZ, THETA_LIN_MAX, THETA_LIN_SHIFT, decode_pos_log_and_deriv,
+    decode_shifted_log_and_deriv, decode_tanh_box_and_deriv, encode_pos_log, encode_shifted_log,
+    encode_tanh_box, model_has_active_pooled_p, model_has_active_vt_for_tier,
+};
 
 /// Packs active single-tier reduced-manifold parameters (`theta_red`) and outer box bounds
 /// `(lo, hi)` from `model`, excluding `[W_ro, G_di]` and linear `1x` `T` reflection tap gains.
@@ -255,6 +108,10 @@ pub fn pack_tier_params(
                     if has_p {
                         p.push_tanh(st.stages_l[i].p_w_g[l], -max_oct, max_oct);
                     }
+                }
+            } else if has_p {
+                for l in 0..4 {
+                    p.push_tanh(st.stages_l[0].p_w_g[l], -max_oct, max_oct);
                 }
             }
         }
@@ -419,6 +276,14 @@ pub fn unpack_tier_params(model: &mut SonaV5ModelF64, mask: TierParamMask, x: &[
             if i == 0 {
                 st.stages_l[0].env_w_g = [0.0; 4];
                 st.stages_l[0].env_w_k = [0.0; 4];
+                if has_p {
+                    for l in 0..4 {
+                        st.stages_l[0].p_w_g[l] =
+                            decode_tanh_box_and_deriv(next(), -max_oct, max_oct).0;
+                    }
+                } else {
+                    st.stages_l[0].p_w_g = [0.0; 4];
+                }
             } else {
                 for l in 0..4 {
                     st.stages_l[i].env_w_g[l] =
@@ -622,6 +487,15 @@ pub fn pack_tier_grads(
                             max_oct,
                         ));
                     }
+                }
+            } else if has_p {
+                for l in 0..4 {
+                    g.push(pull_tanh(
+                        st.stages_l[0].p_w_g[l],
+                        sg.stages_l[0].p_w_g[l],
+                        -max_oct,
+                        max_oct,
+                    ));
                 }
             }
         }
@@ -847,5 +721,83 @@ mod tests {
         assert!((u_corner[7] - M_CAYLEY_CHOL_OFFDIAG_MAX).abs() < 1.0e-5);
         assert!((u_corner[10] + M_CAYLEY_CHOL_OFFDIAG_MAX).abs() < 1.0e-5);
         assert!((u_corner[14] - M_CAYLEY_CHOL_OFFDIAG_MAX).abs() < 1.0e-5);
+    }
+
+    #[test]
+    fn test_l0_p_w_g_unlocked_manifold_roundtrip_and_fd_parity() {
+        let sr = 48_000.0;
+        let n = 128;
+        let in_l: Vec<f64> = (0..n)
+            .map(|i| 0.45 * (TAU * 220.0 * (i as f64) / sr).sin())
+            .collect();
+        let in_r: Vec<f64> = (0..n)
+            .map(|i| 0.35 * (TAU * 330.0 * (i as f64) / sr).cos())
+            .collect();
+        let adj_l: Vec<f64> = (0..n).map(|i| 0.4 * ((i as f64) * 0.17).sin()).collect();
+        let adj_r: Vec<f64> = (0..n).map(|i| -0.3 * ((i as f64) * 0.21).cos()).collect();
+
+        let mut model = SonaV5ModelF64::new(sr);
+        model.oversample_factor = 1;
+        model.header_flags = DNBN_FLAG_STEREO_OUT;
+        model.pooled_p.phasor_freq_hz[0] = 3.5;
+        model.pooled_p.carrier_basis_w[0] = [0.85, -0.45, 0.35, -0.25];
+        seed_strip_at_erb_peak(&mut model.strips[0], 680.0, 0, sr, false);
+        model.strips[0].stages_l[0].p_w_g = [0.45, -0.35, 0.25, -0.55];
+        model.strips[0].w_ro_lr[0][16..20].copy_from_slice(&[0.55, -0.35, 0.42, -0.38]);
+        model.strips[0].w_ro_lr[1][16..20].copy_from_slice(&[-0.48, 0.31, -0.29, 0.44]);
+
+        let mask = TierParamMask {
+            tier: Tier::Lite,
+            is_stereo: true,
+            opt_acoustic: false,
+        };
+        let (x, _, _) = pack_tier_params(&model, mask);
+        let mut unpacked = model.clone();
+        unpacked.strips[0].stages_l[0].p_w_g = [0.0; 4];
+        unpack_tier_params(&mut unpacked, mask, &x);
+        for l in 0..4 {
+            assert!(
+                (unpacked.strips[0].stages_l[0].p_w_g[l] - model.strips[0].stages_l[0].p_w_g[l])
+                    .abs()
+                    < 1.0e-12
+            );
+        }
+
+        // L_0.p_w_g[0..4] starts after w_in(8) + L_0.(log2_fc,k)(8) + L_0.(c_u,c_lp,c_bp)(12) = 28.
+        let l0_pwg_off = 28_usize;
+        let cfg = SonaV5EvalConfig {
+            tier: Tier::Lite,
+            sample_rate_hz: sr,
+            oversample_factor: 1,
+            ..SonaV5EvalConfig::default()
+        };
+        let bptt = eval_v5_model_chunked_bptt(&model, &in_l, &in_r, &adj_l, &adj_r, &cfg).unwrap();
+        let ana = pack_tier_grads(&model, &bptt.grads, mask);
+        let eval_obj = |m: &SonaV5ModelF64| -> f64 {
+            let fwd = eval_v5_model_forward(m, &in_l, &in_r, &cfg).unwrap();
+            (0..n)
+                .map(|i| fwd.out_l[i] * adj_l[i] + fwd.out_r[i] * adj_r[i])
+                .sum()
+        };
+        let eps = 5.0e-6;
+        for l in 0..4 {
+            let k = l0_pwg_off + l;
+            let mut xp = x.clone();
+            let mut xm = x.clone();
+            xp[k] += eps;
+            xm[k] -= eps;
+            let mut mp = model.clone();
+            let mut mm = model.clone();
+            unpack_tier_params(&mut mp, mask, &xp);
+            unpack_tier_params(&mut mm, mask, &xm);
+            let fd = (eval_obj(&mp) - eval_obj(&mm)) / (2.0 * eps);
+            let rel = (ana[k] - fd).abs() / ana[k].abs().max(fd.abs()).max(1.0e-3);
+            assert!(
+                rel < 1.0e-6,
+                "L_0.p_w_g[{l}] FD mismatch: ana={:.10e} fd={:.10e} rel={rel:.3e}",
+                ana[k],
+                fd
+            );
+        }
     }
 }

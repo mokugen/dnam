@@ -23,6 +23,7 @@ use deconv::{
     PostModalFit, deconvolve_er_per_channel, eval_post_modal_only,
     expand_factored_er_pool_with_cross_terms, extract_er_via_homomorphic_cepstrum,
     fit_post_modal_and_g0, fit_refined_post_modal, identify_unbiased_er_with_aux_cabinet,
+    inject_short_lag_er_candidates,
 };
 pub(crate) use deconv::{prune_and_sort_er_taps, refine_sparse_er_damping_and_gains};
 use metrics::{complex_fit_metrics, spectrum_has_signal};
@@ -221,23 +222,6 @@ pub(crate) fn fit_acoustic_erb_vector_fit_with_audio(
     let (cab_fit, mut er_taps, best_8bq_err) = if max_er > 0 && (!er_taps.is_empty() || detect_er) {
         let mut cur_er = er_taps;
         let dec0 = deconvolve_er_per_channel(h_l, h_r, &cur_er, freqs, weights, sr);
-        let scale_48k = 48_000.0 / sr.max(8_000.0);
-        let n_short_slots = max_er.saturating_sub(cur_er.len()).min(6);
-        for short_lag in 1..=n_short_slots {
-            let lag_host = short_lag as f64;
-            let collides = cur_er.iter().any(|t| {
-                t.delay_samples_48k > 0.0
-                    && ((t.delay_samples_48k / scale_48k) - lag_host).abs() < 0.5
-            });
-            if !collides {
-                cur_er.push(SparseErTapF64 {
-                    delay_samples_48k: lag_host * scale_48k,
-                    gain_l: 0.0,
-                    gain_r: 0.0,
-                    damp_log2_fc_hz: 0.0,
-                });
-            }
-        }
         let w_p0: Vec<f64> = dec0
             .w_l
             .iter()
@@ -269,6 +253,25 @@ pub(crate) fn fit_acoustic_erb_vector_fit_with_audio(
         )?;
         let (hc_0_l, hc_0_r) =
             eval_post_modal_only(cur_cab.g0_lr, &cur_cab.biquads, freqs, core_sr);
+        inject_short_lag_er_candidates(
+            &mut cur_er,
+            &poles0,
+            &cur_cab,
+            &hc_0_l,
+            &hc_0_r,
+            &kautz_map::SparseErErbCtx {
+                freqs_hz: freqs,
+                h_cab_l: &hc_0_l,
+                h_cab_r: &hc_0_r,
+                h_bla_l: h_l,
+                h_bla_r: h_r,
+                weights,
+                sample_rate_hz: sr,
+                ridge_rel: cfg.ridge_rel,
+            },
+            core_sr,
+            max_er,
+        );
         let init_stereo = kautz_map::solve_joint_modal_and_er_gains_dual_erb(
             &poles0,
             cur_cab.g0_lr,
@@ -828,5 +831,65 @@ mod tests {
         )
         .unwrap();
         assert!(audio_res.ssm_lfo_seed.is_some());
+    }
+
+    #[test]
+    fn test_erb_vector_fit_recovers_short_1_to_3_sample_stereo_itd_with_crowded_cepstrum() {
+        let sr = 48_000.0;
+        let freqs = build_erb_frequency_grid(sr, NUM_ERB_VF_BINS);
+        let true_er = [
+            SparseErTapF64 {
+                delay_samples_48k: 1.0,
+                gain_l: 0.0,
+                gain_r: 0.34,
+                damp_log2_fc_hz: 0.0,
+            },
+            SparseErTapF64 {
+                delay_samples_48k: 2.0,
+                gain_l: -0.26,
+                gain_r: 0.0,
+                damp_log2_fc_hz: 0.0,
+            },
+            SparseErTapF64 {
+                delay_samples_48k: 3.0,
+                gain_l: 0.0,
+                gain_r: -0.19,
+                damp_log2_fc_hz: 0.0,
+            },
+        ];
+        let (h_l, h_r) =
+            eval_post_modal_and_refl_at_bins([1.0, 1.0], &[], &true_er, &freqs, sr, sr);
+        let mut ir_l = vec![0.0_f64; 2_048];
+        let mut ir_r = vec![0.0_f64; 2_048];
+        ir_l[0] = 1.0;
+        ir_r[0] = 1.0;
+        ir_r[1] = 0.34;
+        ir_l[2] = -0.26;
+        ir_r[3] = -0.19;
+        for k in 0..20 {
+            let lag = 32 + k * 48;
+            ir_l[lag] = 8.0e-4;
+            ir_r[lag + 4] = -8.0e-4;
+        }
+        let spec = ErbSpectrum2048 {
+            sample_rate_hz: sr,
+            freqs_hz: freqs,
+            h_l,
+            h_r,
+            weights: vec![1.0; NUM_ERB_VF_BINS],
+            ir_l,
+            ir_r,
+        };
+        let cfg = ErbVectorFitConfig {
+            num_modal_biquads: 4,
+            max_t_reflections: 16,
+            ..ErbVectorFitConfig::default()
+        };
+        let res = fit_acoustic_erb_vector_fit(&spec, &cfg).unwrap();
+        assert!(
+            res.complex_fit_err_db <= -55.0,
+            "short stereo ITD taps must survive crowded late ripples: got {:.2} dB",
+            res.complex_fit_err_db
+        );
     }
 }

@@ -8,11 +8,11 @@ use dnam_kernels::{
     SONA_V5_CELLS_PER_STRIP, SONA_V5_FEATURES_PER_STRIP, SONA_V5_STAGES_L, SONA_V5_STAGES_M,
     f32_to_fp16, fp16_to_f32,
 };
+use dnam_vm::bin::AFARS_Z_HEAD_DIM;
 use dnam_vm::bin::{
     STRIP_POST_S3_MODAL_BIQUADS, STRIP_RECT_SIGN_MASK_VALID, SonaV5AtomicStripWire,
     StripDStageWire, StripLStageWire, StripMStageWire, StripSStageWire,
 };
-use dnam_vm::control::gra::GRA_Z_HEAD_DIM;
 use zerocopy::FromZeros;
 use zerocopy::byteorder::little_endian::{F32, U16};
 
@@ -432,16 +432,8 @@ pub struct SonaV5StripF64 {
     pub post_s3_b_modal: [f64; STRIP_POST_S3_MODAL_BIQUADS],
     /// Base linear readout `[0=L, 1=R][28 features]` (`binary32` on wire).
     pub w_ro_lr: [[f64; SONA_V5_FEATURES_PER_STRIP]; 2],
-    /// Per-`(stage, lane)` `z_stage` cutoff octave modulation weights (`fp16` on wire).
-    pub z_stage_l_g: [[f64; 4]; SONA_V5_STAGES_L],
-    /// Per-`(stage, lane)` `z_stage` damping modulation weights (`fp16` on wire).
-    pub z_stage_l_k: [[f64; 4]; SONA_V5_STAGES_L],
-    /// Per-`(cell, lane)` `z_stage` drive modulation weights (`fp16` on wire).
-    pub z_stage_s_drive: [[f64; 4]; SONA_V5_CELLS_PER_STRIP],
-    /// Per-`(cell, lane)` `z_stage` bias modulation weights (`fp16` on wire).
-    pub z_stage_d_bias: [[f64; 4]; SONA_V5_CELLS_PER_STRIP],
-    /// Unified cold `fp16` head readout basis `[mode 0..8][ch 0..2][feat 0..28]`.
-    pub w_ro_head: [[[f64; SONA_V5_FEATURES_PER_STRIP]; 2]; GRA_Z_HEAD_DIM],
+    /// Unified cold `fp16` `SO(8)`-closed head readout basis `[mode 0..8][ch 0..2][feat 0..28]`.
+    pub w_ro_head: [[[f64; SONA_V5_FEATURES_PER_STRIP]; 2]; AFARS_Z_HEAD_DIM],
 }
 
 impl Default for SonaV5StripF64 {
@@ -467,11 +459,7 @@ impl SonaV5StripF64 {
             stages_s: [StripSStageF64::identity(); SONA_V5_CELLS_PER_STRIP],
             post_s3_b_modal: [1.0; STRIP_POST_S3_MODAL_BIQUADS],
             w_ro_lr: [[0.0; SONA_V5_FEATURES_PER_STRIP]; 2],
-            z_stage_l_g: [[0.0; 4]; SONA_V5_STAGES_L],
-            z_stage_l_k: [[0.0; 4]; SONA_V5_STAGES_L],
-            z_stage_s_drive: [[0.0; 4]; SONA_V5_CELLS_PER_STRIP],
-            z_stage_d_bias: [[0.0; 4]; SONA_V5_CELLS_PER_STRIP],
-            w_ro_head: [[[0.0; SONA_V5_FEATURES_PER_STRIP]; 2]; GRA_Z_HEAD_DIM],
+            w_ro_head: [[[0.0; SONA_V5_FEATURES_PER_STRIP]; 2]; AFARS_Z_HEAD_DIM],
         }
     }
 
@@ -533,21 +521,7 @@ impl SonaV5StripF64 {
                 self.w_ro_lr[ch][f] = clamp_finite(self.w_ro_lr[ch][f], -64.0, 64.0, 0.0);
             }
         }
-        for s in 0..SONA_V5_STAGES_L {
-            for l in 0..4 {
-                self.z_stage_l_g[s][l] = clamp_finite(self.z_stage_l_g[s][l], -16.0, 16.0, 0.0);
-                self.z_stage_l_k[s][l] = clamp_finite(self.z_stage_l_k[s][l], -16.0, 16.0, 0.0);
-            }
-        }
-        for c in 0..SONA_V5_CELLS_PER_STRIP {
-            for l in 0..4 {
-                self.z_stage_s_drive[c][l] =
-                    clamp_finite(self.z_stage_s_drive[c][l], -16.0, 16.0, 0.0);
-                self.z_stage_d_bias[c][l] =
-                    clamp_finite(self.z_stage_d_bias[c][l], -16.0, 16.0, 0.0);
-            }
-        }
-        for k in 0..GRA_Z_HEAD_DIM {
+        for k in 0..AFARS_Z_HEAD_DIM {
             for ch in 0..2 {
                 for f in 0..SONA_V5_FEATURES_PER_STRIP {
                     self.w_ro_head[k][ch][f] =
@@ -581,10 +555,7 @@ impl SonaV5StripF64 {
         wire.stages_s = core::array::from_fn(|i| c.stages_s[i].to_wire());
         wire.post_s3_b_modal_f32 = c.post_s3_b_modal.map(|v| F32::new(v as f32));
         wire.w_ro_lr_f32 = c.w_ro_lr.map(|row| row.map(|v| F32::new(v as f32)));
-        wire.z_stage_l_g_fp16 = c.z_stage_l_g.map(|row| row.map(encode_fp16));
-        wire.z_stage_l_k_fp16 = c.z_stage_l_k.map(|row| row.map(encode_fp16));
-        wire.z_stage_s_drive_fp16 = c.z_stage_s_drive.map(|row| row.map(encode_fp16));
-        wire.z_stage_d_bias_fp16 = c.z_stage_d_bias.map(|row| row.map(encode_fp16));
+        // Legacy z_stage slots remain zero-filled reserved bytes under AFARS (`ADR-0030`).
         wire.w_ro_head_fp16 = c.w_ro_head.map(|mode| mode.map(|ch| ch.map(encode_fp16)));
         wire
     }
@@ -612,10 +583,6 @@ impl SonaV5StripF64 {
                 }
             }),
             w_ro_lr: w.w_ro_lr_f32.map(|row| row.map(|v| f64::from(v.get()))),
-            z_stage_l_g: w.z_stage_l_g_fp16.map(|row| row.map(decode_fp16)),
-            z_stage_l_k: w.z_stage_l_k_fp16.map(|row| row.map(decode_fp16)),
-            z_stage_s_drive: w.z_stage_s_drive_fp16.map(|row| row.map(decode_fp16)),
-            z_stage_d_bias: w.z_stage_d_bias_fp16.map(|row| row.map(decode_fp16)),
             w_ro_head: w
                 .w_ro_head_fp16
                 .map(|mode| mode.map(|ch| ch.map(decode_fp16))),

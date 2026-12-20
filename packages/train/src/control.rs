@@ -2,15 +2,15 @@
 //! recommender, and SONA v5.0 `Arena 0..3` stability/rail-lockup verification
 //! (`ADR-0030`, `docs/specs/training/control_space_audit.md`).
 
+pub mod afars_bibo;
 pub mod clamp;
-pub mod gra_bibo;
 pub mod panama;
 pub mod stability;
 
-pub use gra_bibo::{
-    GRA_BIBO_DEFAULT_MAX_Q3, GRA_BIBO_FP16_SAFETY_MARGIN, GraBiboProjectionBounds,
-    GraBiboProjectionReport, apply_3phase_unobserved_xi_clamp, build_active_xi_mask,
-    project_control_bus_v5_wire_bibo, project_gra_weights_bibo_hull_81,
+pub use afars_bibo::{
+    AFARS_BIBO_FP16_SAFETY_MARGIN, AFARS_MAX_Z_HEAD_ABS_F32, AfarsBiboProjectionReport,
+    build_afars_physical_bases_from_model, build_afars_physical_bases_from_view,
+    enforce_fritsch_carlson_slopes_f32, project_afars_wire_bibo_in_place,
 };
 
 pub use clamp::{
@@ -19,7 +19,7 @@ pub use clamp::{
     MAX_GAIN_IDEMPOTENT, Phase1ClampOutput, Phase3AuditInput, Phase3AuditReport,
     StageStabilityConstraint, ZERO_DC_CORNER_FRAMES, ZERO_DC_CORNER_MAX_ABS, audit_phase1_controls,
     audit_phase3_dynamic_and_head_gain, check_corner_dynamic_stability,
-    compute_dynamic_excursion_bounds_32, compute_dynamic_excursion_bounds_32_for_tier,
+    compute_dynamic_excursion_bounds_afars, compute_dynamic_excursion_bounds_afars_for_tier,
     eval_static_control_bus_targets, evaluate_readout_spectral_magnitudes,
     verify_extreme_corners_zero_dc_256,
 };
@@ -32,9 +32,9 @@ pub use panama::{
     compute_stems_key_sha256, recommend_panama_corners,
 };
 pub use stability::{
-    CORNER_BARRIER_FLOOR, MIN_DELAY_CROSSBAR_SAMP, MIN_DELAY_STANDALONE_SAMP, RAIL_BURST_FRAMES,
-    RailBurstReport, SAT_OCCUPANCY_LIMIT, SonaCoreStabilityParams, StageTargetBounds,
-    check_preact_occupancy, enforce_all_v5_arenas_stability_invariants,
+    AfarsLatchedTargets, CORNER_BARRIER_FLOOR, MIN_DELAY_CROSSBAR_SAMP, MIN_DELAY_STANDALONE_SAMP,
+    RAIL_BURST_FRAMES, RailBurstReport, SAT_OCCUPANCY_LIMIT, SonaCoreStabilityParams,
+    StageTargetBounds, check_preact_occupancy, enforce_all_v5_arenas_stability_invariants,
     enforce_arena0_stability_invariants, eval_corner_barrier_loss_and_grad,
     eval_stop_grad_corner_and_phys_barrier, run_phase2_rail_burst, run_phase2_rail_burst_reuse,
 };

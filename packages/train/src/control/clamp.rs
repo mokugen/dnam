@@ -12,8 +12,8 @@ use dnam_vm::bin::ControlClampDescriptorWire;
 pub use dynamic::{
     DYNAMIC_ALLPASS_G_MAX, DYNAMIC_DAMP_POLE_MAX, DYNAMIC_G_LOOP_MAX, DynamicCornerAuditReport,
     DynamicCornerViolation, ExtremeCornerDcReport, ZERO_DC_CORNER_FRAMES, ZERO_DC_CORNER_MAX_ABS,
-    check_corner_dynamic_stability, compute_dynamic_excursion_bounds_32,
-    compute_dynamic_excursion_bounds_32_for_tier, eval_static_control_bus_targets,
+    check_corner_dynamic_stability, compute_dynamic_excursion_bounds_afars,
+    compute_dynamic_excursion_bounds_afars_for_tier, eval_static_control_bus_targets,
     verify_extreme_corners_zero_dc_256,
 };
 pub use phase1::audit_phase1_controls;
