@@ -3,6 +3,7 @@
 //! assembly, and `7,104 B` `"GRAS"` pullback sufficiency capsule (`ADR-0030`,
 //! `docs/specs/training/webgpu_and_varpro_solver.md`).
 
+pub mod assemble;
 pub mod board;
 pub mod ctrl_latch;
 pub mod gras_capsule;
@@ -11,7 +12,17 @@ pub mod ro_head_svd;
 pub mod router;
 pub mod stem;
 pub mod sweep_decode;
+pub mod tier_boost;
 
+pub use assemble::origin_shift::{
+    ORIGIN_SHIFT_MIN_POSITIVE_DELAY_48K, ORIGIN_SHIFT_MIN_POSITIVE_DRIVE,
+    ORIGIN_SHIFT_MIN_POSITIVE_TAU_INV_HZ, OriginShiftResult, shift_board_origin_to_default_pose,
+};
+pub use assemble::spline_1d::compute_fritsch_carlson_slopes;
+pub use assemble::{
+    AfarsAssemblyConfig, AfarsAssemblyResult, assemble_afars_from_solved_settings,
+    resolve_afars_from_vault_gras_zero_wav,
+};
 pub use board::{
     CircuitUnionBoardConfig, CircuitUnionBoardResult, MIN_LANE_CUTOFF_GAP_OCT, StemPhysicsProfile,
     analyze_stem_physics_profile, build_simo_circuit_union_board,
@@ -46,4 +57,8 @@ pub use stem::{AfarsControlMeta, AfarsControlStem, SweepWindowSlice, compute_boa
 pub use sweep_decode::{
     STEM_DIV_WEIGHT_BASE, STEM_DIV_WEIGHT_KAPPA, SweepKnotSpec,
     compute_audio_only_stem_uatt_weights, decode_sweep_knots_to_3khz_ticks,
+};
+pub use tier_boost::{
+    AfarsTierBoostConfig, AfarsTierBoostDecision, AfarsTierBoostReport,
+    boost_afars_upper_tiers_monotone,
 };
