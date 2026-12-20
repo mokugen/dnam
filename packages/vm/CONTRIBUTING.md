@@ -41,5 +41,5 @@ moon check tests
 - [ ] Every modified file passes `moon check vm` (`fmt`, `clippy -D warnings`, `check`, `build --release`, `test`) and bare `--no-default-features` checks.
 - [ ] `moon run vm:coverage` achieves `>= 95%` instrumented line coverage across `packages/vm/src/`.
 - [ ] `moon run vm:disasm` passes `tests/realtime_disassembly_audit.rs` (shared `target/release-audit`) at pre-commit sign-off.
-- [ ] `moon run vm:bench` (`cargo bench -p dnam-vm --bench realtime_wcet`) certifies `>= 14x / 8x / 4x / 2x` real-time margins across `Lite..Ultra` (`48 kHz`) and `< 50 ns` `DnamBinView::bind_prevalidated` median latency.
+- [ ] `moon run vm:bench` (`cargo bench -p dnam-vm --bench realtime_wcet`) certifies `>= 14x / 8x / 4x / 2x` real-time margins across `Lite..Ultra` (`48 kHz`), `< 50 ns` `DnamBinView::bind_prevalidated` median latency, and `< 1.5 µs` `audit_afars_bibo_f32` Bernstein BIBO verification latency.
 - [ ] `moon check tests` passes the root `AGENTS.md` budget, `zerocopy`, `#![no_std]`, and clean-label guardrails.
