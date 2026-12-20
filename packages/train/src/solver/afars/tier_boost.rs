@@ -7,6 +7,7 @@
 //! tier is already converged or adding new strips/reflections regresses any observed stem.
 
 mod accept;
+mod upper_ro_head;
 
 use dnam_kernels::{SONA_V5_MASTER_4X_PDC, SONA_V5_MAX_STRIPS};
 use dnam_vm::bin::{ControlBusAfarsV5Wire, DnamBinView};
@@ -33,6 +34,7 @@ use accept::{
     StemModeScores, all_stems_monotone_and_non_regressing, cross_mode_pro_margin_ok,
     star_tier_boost_improves,
 };
+use upper_ro_head::{ModulatedUpperStripContext, solve_modulated_upper_strip_candidate};
 
 /// Configuration for mode-matched `AFARS` progressive upper-tier boosting (`Full`, `Pro`, `Ultra`).
 #[derive(Clone, Copy, Debug)]
@@ -202,7 +204,13 @@ fn tier_has_active_delta(model: &SonaV5ModelF64, tier: Tier) -> bool {
     let any_strip = strip_rng.into_iter().any(|s| {
         s < SONA_V5_MAX_STRIPS
             && (model.strips[s].w_ro_lr[0].iter().any(|&v| v.abs() > 1.0e-7)
-                || model.strips[s].w_ro_lr[1].iter().any(|&v| v.abs() > 1.0e-7))
+                || model.strips[s].w_ro_lr[1].iter().any(|&v| v.abs() > 1.0e-7)
+                || model.strips[s]
+                    .w_ro_head
+                    .iter()
+                    .flatten()
+                    .flatten()
+                    .any(|&v| v.abs() > 1.0e-7))
     });
     let refl_rng = crate::solver::booster::tier_new_t_refl_range(tier);
     let any_refl = model.t_reflections[refl_rng]
@@ -509,44 +517,58 @@ pub fn boost_afars_upper_tiers_monotone(
         };
         let w = cfg.warmup_frames.min(n_star / 4);
 
-        // Candidate upper-tier boost: seed new strips on StarCenter residual ERB peaks and solve
-        // mode-matched VarPro readout (Live 2x on Full; Master 4x on Pro/Ultra when sr <= 96 kHz).
-        let mut cand = locked_snapshot.clone();
-        zero_init_additive_tier(&mut cand, tier);
-        let prev_fwd = eval_v5_model_forward(
-            &locked_snapshot,
-            dl,
-            dr,
-            &SonaV5EvalConfig {
-                tier: prev_tier,
-                sample_rate_hz: cfg.sample_rate_hz,
-                oversample_factor: cfg.oversample_factor,
-                ..SonaV5EvalConfig::default()
-            },
-        )?;
-        let res_l: Vec<f64> = tl
-            .iter()
-            .zip(&prev_fwd.out_l)
-            .map(|(&t, &y)| t - y)
-            .collect();
-        let res_r: Vec<f64> = tr
-            .iter()
-            .zip(&prev_fwd.out_r)
-            .map(|(&t, &y)| t - y)
-            .collect();
+        // Compute exact previous-tier residual on Reference Pivot `w*` via VM evaluation (handles
+        // both default-centered `StarCenter` and active interior hub-free pivots `w* != (s_0, u_0)`).
+        let (prev_l, prev_r) = if let Ok(pbin) =
+            encode_v5_model_to_dnam_bin(&locked_snapshot, prev_tier)
+            && let Ok(pview) = DnamBinView::parse(&pbin)
+            && let Some((yl, yr, _)) = eval_vm_at_setting(
+                &pview,
+                &VmSettingSpec {
+                    tier: prev_tier,
+                    sample_rate_hz: cfg.sample_rate_hz,
+                    master_mode: false,
+                    meta,
+                    switch_opts: &star.switch_opts,
+                    u_norm: &star.u_norm,
+                },
+                dl,
+                dr,
+            ) {
+            (yl, yr)
+        } else {
+            let prev_fwd = eval_v5_model_forward(
+                &locked_snapshot,
+                dl,
+                dr,
+                &SonaV5EvalConfig {
+                    tier: prev_tier,
+                    sample_rate_hz: cfg.sample_rate_hz,
+                    oversample_factor: cfg.oversample_factor,
+                    ..SonaV5EvalConfig::default()
+                },
+            )?;
+            (prev_fwd.out_l, prev_fwd.out_r)
+        };
+        let res_l: Vec<f64> = tl.iter().zip(&prev_l).map(|(&t, &y)| t - y).collect();
+        let res_r: Vec<f64> = tr.iter().zip(&prev_r).map(|(&t, &y)| t - y).collect();
         let peaks = find_top_erb_residual_peaks(&res_l[w..], &res_r[w..], cfg.sample_rate_hz, 4);
 
+        // Seed newly unlocked strips on Reference Pivot ERB residual peaks and snap to exact wire
+        // precision BEFORE basis extraction (`REQ-5.6`).
+        let mut seeded_cand = locked_snapshot.clone();
+        zero_init_additive_tier(&mut seeded_cand, tier);
         let new_strips = tier_new_strip_range(tier);
         let unlock_col = crate::solver::varpro::tier_basis_dim(prev_tier);
         for s_idx in new_strips.clone() {
             if s_idx >= SONA_V5_MAX_STRIPS {
                 continue;
             }
-            set_strip_unity_passthrough(&mut cand.strips[s_idx]);
-            seed_strip_staggered_m_and_d(&mut cand.strips[s_idx]);
-            cand.strips[s_idx].w_in_mid = [0.5, 0.35, 0.25, 0.2];
+            set_strip_unity_passthrough(&mut seeded_cand.strips[s_idx]);
+            seed_strip_staggered_m_and_d(&mut seeded_cand.strips[s_idx]);
+            seeded_cand.strips[s_idx].w_in_mid = [0.5, 0.35, 0.25, 0.2];
             if cfg.is_stereo {
-                cand.strips[s_idx].w_in_side = [0.25, -0.2, 0.15, -0.1];
+                seeded_cand.strips[s_idx].w_in_side = [0.25, -0.2, 0.15, -0.1];
             }
             for l in 0..4 {
                 let f_hz = peaks
@@ -554,35 +576,105 @@ pub fn boost_afars_upper_tiers_monotone(
                     .copied()
                     .unwrap_or(200.0 * 2.5_f64.powi(l as i32))
                     .clamp(60.0, 14_000.0);
-                cand.strips[s_idx].stages_l[4].log2_fc_hz[l] = f_hz.log2();
-                cand.strips[s_idx].stages_l[5].log2_fc_hz[l] = (f_hz * 1.15).min(16_000.0).log2();
+                seeded_cand.strips[s_idx].stages_l[4].log2_fc_hz[l] = f_hz.log2();
+                seeded_cand.strips[s_idx].stages_l[5].log2_fc_hz[l] =
+                    (f_hz * 1.15).min(16_000.0).log2();
             }
-            cand.strips[s_idx].w_ro_lr = [[0.0; 28]; 2];
+            seeded_cand.strips[s_idx].w_ro_lr = [[0.0; 28]; 2];
+            seeded_cand.strips[s_idx].w_ro_head = [[[0.0; 28]; 2]; 8];
         }
-        // Snap candidate nonlinear/filter/mixer fields to exact wire precision BEFORE extracting
-        // basis matrices so VarPro solves against exact runtime fp16/f32 columns (`REQ-5.6`).
-        let _ = snap_tier_to_exact_wire(&mut cand, tier);
-        enforce_lower_tier_lock(&mut cand, &locked_snapshot, prev_tier);
-        *cand.control_bus = saved_cb;
+        let _ = snap_tier_to_exact_wire(&mut seeded_cand, tier);
+        enforce_lower_tier_lock(&mut seeded_cand, &locked_snapshot, prev_tier);
+        *seeded_cand.control_bus = saved_cb;
 
+        let star_is_default = meta
+            .moved_controls_from_default(&star.switch_opts, &star.u_norm)
+            .is_empty();
         let eval_cfg = SonaV5EvalConfig {
             tier,
             sample_rate_hz: cfg.sample_rate_hz,
             oversample_factor: cfg.oversample_factor,
             ..SonaV5EvalConfig::default()
         };
-        let solved_ok = if matches!(tier, Tier::Pro | Tier::Ultra)
-            && use_master4x
-            && n_star > SONA_V5_MASTER_4X_PDC + w + 256
-        {
-            if let Ok(phi_m4) = extract_v5_basis_matrix_master4x(&cand, dl, dr, &eval_cfg) {
-                let delta_pdc = SONA_V5_MASTER_4X_PDC.saturating_sub(CORE_PDC_LIVE_2X);
-                let mut tl_shift = vec![0.0_f64; n_star];
-                let mut tr_shift = vec![0.0_f64; n_star];
-                tl_shift[delta_pdc..n_star].copy_from_slice(&tl[..n_star - delta_pdc]);
-                tr_shift[delta_pdc..n_star].copy_from_slice(&tr[..n_star - delta_pdc]);
+
+        // Evaluate both single-stem VarPro (when StarCenter sits at default) and multi-stem
+        // prefix-safe modulated `w_ro_head[1..7]` boost, accepting the strongest strictly
+        // stem-monotone improvement (`Full@Live2x -> Pro@Master4x`).
+        let mut best_cand: Option<(SonaV5ModelF64, Vec<StemModeScores>, f64)> = None;
+        let star_pack_idx = packs.iter().position(|pk| pk.is_star).unwrap_or(0);
+        let mut try_accept = |mut c: SonaV5ModelF64| {
+            enforce_lower_tier_lock(&mut c, &locked_snapshot, prev_tier);
+            *c.control_bus = saved_cb;
+            let _ = snap_tier_to_exact_wire(&mut c, tier);
+            enforce_lower_tier_lock(&mut c, &locked_snapshot, prev_tier);
+            *c.control_bus = saved_cb;
+            if let Some(c_scores) = evaluate_all_stems_for_tier(&c, tier, meta, &packs, cfg)
+                && all_stems_monotone_and_non_regressing(
+                    &prev_scores,
+                    &c_scores,
+                    tier,
+                    cfg.is_stereo,
+                )
+                && star_tier_boost_improves(
+                    &prev_scores[star_pack_idx],
+                    &c_scores[star_pack_idx],
+                    tier,
+                    cfg.is_stereo,
+                )
+            {
+                let sc_ref = match (tier, c_scores[star_pack_idx].master.as_ref()) {
+                    (Tier::Pro | Tier::Ultra, Some(m)) => m,
+                    _ => &c_scores[star_pack_idx].live,
+                };
+                let sc = sc_ref.composite_score(cfg.is_stereo, false);
+                if best_cand.as_ref().is_none_or(|b| sc < b.2) {
+                    best_cand = Some((c, c_scores, sc));
+                }
+            }
+        };
+
+        if star_is_default {
+            let mut cand = seeded_cand.clone();
+            let solved_ok = if matches!(tier, Tier::Pro | Tier::Ultra)
+                && use_master4x
+                && n_star > SONA_V5_MASTER_4X_PDC + w + 256
+            {
+                if let Ok(phi_m4) = extract_v5_basis_matrix_master4x(&cand, dl, dr, &eval_cfg) {
+                    let delta_pdc = SONA_V5_MASTER_4X_PDC.saturating_sub(CORE_PDC_LIVE_2X);
+                    let mut tl_shift = vec![0.0_f64; n_star];
+                    let mut tr_shift = vec![0.0_f64; n_star];
+                    tl_shift[delta_pdc..n_star].copy_from_slice(&tl[..n_star - delta_pdc]);
+                    tr_shift[delta_pdc..n_star].copy_from_slice(&tr[..n_star - delta_pdc]);
+                    let vp_cfg = VarProConfig {
+                        warmup_frames: w + delta_pdc,
+                        ridge_rel: cfg.ridge_rel,
+                        mean_gamma_phase_sq: 0.95,
+                        alternating_rounds: 1,
+                        gauss_seidel_polish: true,
+                        unlock_from_col: unlock_col,
+                        lock_g_di_zero: false,
+                    };
+                    solve_alternating_monic_varpro(
+                        &mut cand,
+                        &phi_m4,
+                        crate::solver::model::StereoTrainingPairs {
+                            in_l: dl,
+                            in_r: dr,
+                            target_l: &tl_shift,
+                            target_r: &tr_shift,
+                        },
+                        &eval_cfg,
+                        &vp_cfg,
+                        false,
+                    )
+                    .is_ok()
+                } else {
+                    false
+                }
+            } else if let Ok(phi_raw) = extract_v5_basis_matrix_1x(&cand, dl, dr, &eval_cfg) {
+                let phi = filter_basis_by_t_reflections(&phi_raw, &cand, &eval_cfg);
                 let vp_cfg = VarProConfig {
-                    warmup_frames: w + delta_pdc,
+                    warmup_frames: w,
                     ridge_rel: cfg.ridge_rel,
                     mean_gamma_phase_sq: 0.95,
                     alternating_rounds: 1,
@@ -592,12 +684,12 @@ pub fn boost_afars_upper_tiers_monotone(
                 };
                 solve_alternating_monic_varpro(
                     &mut cand,
-                    &phi_m4,
+                    &phi,
                     crate::solver::model::StereoTrainingPairs {
                         in_l: dl,
                         in_r: dr,
-                        target_l: &tl_shift,
-                        target_r: &tr_shift,
+                        target_l: tl,
+                        target_r: tr,
                     },
                     &eval_cfg,
                     &vp_cfg,
@@ -606,75 +698,46 @@ pub fn boost_afars_upper_tiers_monotone(
                 .is_ok()
             } else {
                 false
-            }
-        } else if let Ok(phi_raw) = extract_v5_basis_matrix_1x(&cand, dl, dr, &eval_cfg) {
-            let phi = filter_basis_by_t_reflections(&phi_raw, &cand, &eval_cfg);
-            let vp_cfg = VarProConfig {
-                warmup_frames: w,
-                ridge_rel: cfg.ridge_rel,
-                mean_gamma_phase_sq: 0.95,
-                alternating_rounds: 1,
-                gauss_seidel_polish: true,
-                unlock_from_col: unlock_col,
-                lock_g_di_zero: false,
             };
-            solve_alternating_monic_varpro(
-                &mut cand,
-                &phi,
-                crate::solver::model::StereoTrainingPairs {
-                    in_l: dl,
-                    in_r: dr,
-                    target_l: tl,
-                    target_r: tr,
-                },
-                &eval_cfg,
-                &vp_cfg,
-                false,
-            )
-            .is_ok()
-        } else {
-            false
-        };
-
-        if solved_ok {
-            enforce_lower_tier_lock(&mut cand, &locked_snapshot, prev_tier);
-            *cand.control_bus = saved_cb;
-            let _ = snap_tier_to_exact_wire(&mut cand, tier);
-            enforce_lower_tier_lock(&mut cand, &locked_snapshot, prev_tier);
-            *cand.control_bus = saved_cb;
-
-            if let Some(cand_scores) = evaluate_all_stems_for_tier(&cand, tier, meta, &packs, cfg)
-                && all_stems_monotone_and_non_regressing(
-                    &prev_scores,
-                    &cand_scores,
-                    tier,
-                    cfg.is_stereo,
-                )
-            {
-                let star_improved = packs
-                    .iter()
-                    .enumerate()
-                    .find(|(_, pk)| pk.is_star)
-                    .is_none_or(|(idx, _)| {
-                        star_tier_boost_improves(
-                            &prev_scores[idx],
-                            &cand_scores[idx],
-                            tier,
-                            cfg.is_stereo,
-                        )
-                    });
-                if star_improved {
-                    *model = cand;
-                    prev_scores = cand_scores;
-                    decisions[d_idx].accepted_boost = true;
-                    continue;
-                }
+            if solved_ok {
+                try_accept(cand);
             }
+        }
+
+        if packs.len() >= 2 || !star_is_default {
+            let mut mod_cand = seeded_cand;
+            if solve_modulated_upper_strip_candidate(
+                &mut mod_cand,
+                &ModulatedUpperStripContext {
+                    locked_snapshot: &locked_snapshot,
+                    saved_cb: &saved_cb,
+                    tier,
+                    prev_tier,
+                    stems,
+                    meta,
+                    cfg,
+                    use_master4x,
+                },
+            ) {
+                try_accept(mod_cand);
+            }
+        }
+
+        if let Some((accepted_model, accepted_scores, _)) = best_cand {
+            *model = accepted_model;
+            prev_scores = accepted_scores;
+            decisions[d_idx].accepted_boost = true;
+            continue;
         }
 
         // Fallback: exact `0-ULP` `W_ro,t = 0` additive pass-through guaranteeing zero regression.
         *model = locked_snapshot;
         zero_init_additive_tier(model, tier);
+        for s_idx in tier_new_strip_range(tier) {
+            if s_idx < SONA_V5_MAX_STRIPS {
+                model.strips[s_idx].w_ro_head = [[[0.0; 28]; 2]; 8];
+            }
+        }
         *model.control_bus = saved_cb;
         if let Some(next_sc) = evaluate_all_stems_for_tier(model, tier, meta, &packs, cfg) {
             prev_scores = next_sc;
