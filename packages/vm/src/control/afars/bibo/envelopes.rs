@@ -159,7 +159,7 @@ pub(super) fn clique_reachable_oct_mask(
         return 0;
     }
     let n_oct = 1_usize << arity;
-    let mut allowed = (1_u8 << n_oct).wrapping_sub(1);
+    let mut allowed = ((1_u16 << n_oct) - 1) as u8;
     for a in 0..arity {
         let ci = usize::from(cl.ctrl_indices[a]);
         let (u_min, u_max) = normalized_bounds_for_tuple(descriptors, ci, sw_opts);
@@ -444,7 +444,7 @@ pub(super) fn accumulate_clique_env(
         return;
     }
     let n_oct = 1_usize << arity;
-    let active_oct = oct_mask & ((1_u8 << n_oct).wrapping_sub(1));
+    let active_oct = oct_mask & (((1_u16 << n_oct) - 1) as u8);
     if active_oct == 0 {
         return;
     }
@@ -721,5 +721,157 @@ mod tests {
         opts[0] = 1;
         // Axis 0 restricted to >= 0.0 -> only octants with bit 0 == 1 (octants 1 and 3 -> mask 0b1010).
         assert_eq!(clique_reachable_oct_mask(&cl, &[sw, r1, r2], &opts), 0b1010);
+
+        // Upper-bound rule (u_max <= anc) restricts to bit 0 == 0 (octants 0 and 2 -> mask 0b0101).
+        let mut r1_hi = ControlClampDescriptor::range(0.0, 1.0, 0.5, 2, [0.0; 3]);
+        r1_hi.cond_rules[0] = ConditionalClampRule {
+            switch_ctrl_idx: 0,
+            switch_opt_idx: 1,
+            rule_op: 1, // max_ceil -> <= 0.5 (u <= 0.0)
+            bound_val: 0.5,
+        };
+        assert_eq!(
+            clique_reachable_oct_mask(&cl, &[sw, r1_hi, r2], &opts),
+            0b0101
+        );
+        // Invalid/degenerate headers & non-range descriptor fallback.
+        let mut bad_hdr = hdr;
+        bad_hdr.num_knots = 1;
+        assert_eq!(curve_reachable_seg_mask(&bad_hdr, -1.0, 1.0), 0);
+        assert_eq!(curve_reachable_seg_mask(&hdr, 1.0, 1.0), 0b10);
+        assert_eq!(normalized_bounds_for_tuple(&[sw], 0, &opts), (-1.0, 1.0));
+        assert_eq!(normalized_bounds_for_tuple(&[], 0, &opts), (-1.0, 1.0));
+        let mut bad_cl = cl;
+        bad_cl.arity = 1;
+        assert_eq!(clique_reachable_oct_mask(&bad_cl, &[], &opts), 0);
+    }
+
+    #[test]
+    fn test_bibo_header_validation_switch_discovery_and_simd_nan_edges() {
+        use crate::bin::arena_wire::afars::{AfarsTargetId, AfarsTargetKind, StripLParam};
+        use crate::control::afars::bibo::audit_afars_bibo_f32;
+        use crate::math::f32_to_fp16;
+        use crate::types::Tier;
+
+        let mut wire = ControlBusAfarsV5Wire::active_empty();
+        assert!(validate_active_bibo_header(&wire));
+        let mut bad = wire;
+        bad.hdr.magic = *b"BAD!";
+        assert!(!validate_active_bibo_header(&bad));
+        assert!(!audit_afars_bibo_f32(&bad, &[], Tier::Lite, 4.0).is_bibo_safe);
+
+        let mut bad_cnt = wire;
+        bad_cnt.hdr.num_targets = 200;
+        assert!(!validate_active_bibo_header(&bad_cnt));
+        let mut bad_sk = wire;
+        bad_sk.hdr.lfo_skew_fp16[0] = U16::new(0x7E00);
+        assert!(!validate_active_bibo_header(&bad_sk));
+        let mut bad_env = wire;
+        bad_env.hdr.env_pade_den_fp16[0] = U16::new(f32_to_fp16(-0.5));
+        assert!(!validate_active_bibo_header(&bad_env));
+        let mut bad_gate = wire;
+        bad_gate.hdr.dyn_gate_base_fp16[0] = U16::new(0x7C00);
+        assert!(!validate_active_bibo_header(&bad_gate));
+
+        // Inactive wire short-circuits safely.
+        assert!(
+            audit_afars_bibo_f32(
+                &ControlBusAfarsV5Wire::inactive_default(),
+                &[],
+                Tier::Lite,
+                4.0
+            )
+            .is_bibo_safe
+        );
+
+        // Switch option discovery fallback without switch descriptors + 5 targets (SIMD + tail)
+        // + conditional 1D curve + 3D conditional clique + conservative (>36) conditional path.
+        wire.hdr.switch_ctrl_mask = U16::new(0b0001);
+        for slot in 0..5_usize {
+            let tid = AfarsTargetId::encode(AfarsTargetKind::StripL {
+                strip: 0,
+                stage: (slot / 4) as u8,
+                lane: (slot % 4) as u8,
+                param: StripLParam::Log2Fc,
+            })
+            .unwrap();
+            wire.target_ids[slot] = U16::new(tid.raw());
+        }
+        wire.hdr.num_targets = 5;
+        wire.recompute_tier_target_ends().unwrap();
+        wire.hdr.num_sw_rows = 2;
+        wire.sw_rows[0].match_mask = U16::new(0); // skipped
+        wire.sw_rows[1].match_mask = U16::new(0b0001);
+        wire.sw_rows[1].match_opts[0] = 1;
+        for s in 0..5 {
+            wire.sw_rows[1].deltas_fp16[s] = U16::new(f32_to_fp16(0.25));
+        }
+        wire.hdr.num_curves_1d = 1;
+        wire.hdr.num_terms_1d = 1;
+        wire.curves_1d[0] = ControlBusAfarsV5Wire::build_curve_1d_header(
+            1,
+            &[-1.0, 0.0, 1.0],
+            1,
+            &[1.0, 1.0],
+            Some((0, 0b10)),
+            0,
+            1,
+        )
+        .unwrap();
+        wire.terms_1d[0].target_slot = 0;
+        wire.terms_1d[0].y_knots_fp16[2] = U16::new(f32_to_fp16(0.2));
+        wire.hdr.num_cliques = 1;
+        wire.hdr.num_clique_terms = 1;
+        wire.cliques[0] = ControlBusAfarsV5Wire::build_clique_header(
+            &[1, 2, 3],
+            &[0.0, 0.0, 0.0],
+            &[1.0, 1.0, 1.0],
+            &[1.0, 1.0, 1.0],
+            Some((0, 0b100)),
+            0,
+            1,
+        )
+        .unwrap();
+        wire.clique_terms[0].target_slot = 4;
+        wire.clique_terms[0].coeffs_fp16[7] = U16::new(f32_to_fp16(0.3));
+        wire.clique_z_head_fp16[0][7][0] = U16::new(f32_to_fp16(0.1));
+
+        let sw_set = collect_active_switches(&wire, &[]);
+        assert_eq!(sw_set.count, 1);
+        assert_eq!(sw_set.lens[0], 3); // opts 0, 1, 2 discovered from default + sw_row + curve + clique
+        assert!(audit_afars_bibo_f32(&wire, &[], Tier::Ultra, 4.0).is_bibo_safe);
+
+        // Conservative >36-tuple path with conditional curve, conditional 3D clique, and 5-target sw_row.
+        let mut cons = wire;
+        cons.hdr.switch_ctrl_mask = U16::new(0b0011_1111);
+        let six_sw = [ControlClampDescriptor::switch(2, 0b11, 0); 6];
+        let cons_rep = audit_afars_bibo_f32(&cons, &six_sw, Tier::Ultra, 4.0);
+        assert!(!cons_rep.used_exact_switch_enum);
+        assert!(cons_rep.is_bibo_safe);
+
+        // NaN propagation across terms_1d, curve1d_z_head, clique_terms, clique_z_head, and sw_rows.
+        let mut nan_t = wire;
+        nan_t.terms_1d[0].y_knots_fp16[2] = U16::new(0x7E00);
+        assert!(!audit_afars_bibo_f32(&nan_t, &[], Tier::Ultra, 4.0).is_bibo_safe);
+
+        let mut nan_cz = wire;
+        nan_cz.curve1d_z_head_fp16[0][2][0] = U16::new(0x7E00);
+        assert!(!audit_afars_bibo_f32(&nan_cz, &[], Tier::Ultra, 4.0).is_bibo_safe);
+
+        let mut nan_cl = wire;
+        nan_cl.clique_terms[0].coeffs_fp16[7] = U16::new(0x7E00);
+        assert!(!audit_afars_bibo_f32(&nan_cl, &[], Tier::Ultra, 4.0).is_bibo_safe);
+
+        let mut nan_clz = wire;
+        nan_clz.clique_z_head_fp16[0][7][0] = U16::new(0x7E00);
+        assert!(!audit_afars_bibo_f32(&nan_clz, &[], Tier::Ultra, 4.0).is_bibo_safe);
+
+        let mut nan_sw = wire;
+        nan_sw.sw_rows[1].deltas_fp16[4] = U16::new(0x7E00);
+        assert!(!audit_afars_bibo_f32(&nan_sw, &[], Tier::Ultra, 4.0).is_bibo_safe);
+
+        let mut nan_cons = cons;
+        nan_cons.sw_rows[1].deltas_fp16[4] = U16::new(0x7E00);
+        assert!(!audit_afars_bibo_f32(&nan_cons, &six_sw, Tier::Ultra, 4.0).is_bibo_safe);
     }
 }

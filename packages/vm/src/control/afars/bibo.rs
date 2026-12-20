@@ -204,7 +204,7 @@ pub fn audit_afars_bibo_with_bases_f32(
             clique_needs_per_tuple[c] = true;
             any_per_tuple = true;
         } else {
-            let all_oct = (1_u8 << (1_usize << arity)).wrapping_sub(1);
+            let all_oct = ((1_u16 << (1_usize << arity)) - 1) as u8;
             let mut acc = AfarsEnvAccum {
                 lo: &mut report.stat_min,
                 hi: &mut report.stat_max,
@@ -392,7 +392,7 @@ pub fn audit_afars_bibo_with_bases_f32(
         for c in 0..n_cliques {
             if clique_needs_per_tuple[c] {
                 let arity = usize::from(wire.cliques[c].arity);
-                let all_oct = (1_u8 << (1_usize << arity)).wrapping_sub(1);
+                let all_oct = ((1_u16 << (1_usize << arity)) - 1) as u8;
                 let mut acc = AfarsEnvAccum {
                     lo: &mut report.stat_min,
                     hi: &mut report.stat_max,
