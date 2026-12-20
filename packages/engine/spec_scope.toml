@@ -635,7 +635,7 @@ reason = "Owned and verified by packages/vm (ControlBus dynamic modulators)"
 
 [rules."dsp.ctrl.dispatch.matrix"]
 scope = "out-of-scope"
-reason = "Owned and verified by packages/vm (ControlBus v4 GRA dispatch matrix)"
+reason = "Owned and verified by packages/vm (ControlBus v5 AFARS 128-target tier-sorted dispatch)"
 
 [rules."dsp.ctrl.dispatch.modulation-laws"]
 scope = "out-of-scope"
@@ -687,11 +687,11 @@ reason = "Owned and verified by packages/vm (TempoSync transport jump)"
 
 [rules."dsp.ctrl.gra.rational-and-entmax"]
 scope = "out-of-scope"
-reason = "Owned and verified by packages/vm (ControlBus v4 GRA SwiGLU, Pade-[1/1], and anchored 1.5-Entmax prototypes)"
+reason = "Owned and verified by packages/vm (ControlBus v5 AFARS ANOVA switches, Mobius Pade-[1/1] 1D Hermite splines, and 2D/3D cliques)"
 
 [rules."dsp.ctrl.gra.bibo-convex-hull"]
 scope = "out-of-scope"
-reason = "Owned and verified by packages/vm and packages/capture (ControlBus v4 GRA bilinear gate and O(P+M) convex-hull BIBO audit)"
+reason = "Owned and verified by packages/vm and packages/capture (ControlBus v5 AFARS < 1.5 us Bernstein convex-box BIBO audit)"
 
 # ==============================================================================
 # 10. DSP: Router & Crossbar Topology (`docs/specs/dsp/router_and_crossbar_topology.md`)
@@ -1000,11 +1000,11 @@ reason = "Joint 4-tier macro STE-QAT, stop-gradient monotone hinge, and frozen-f
 
 [rules."train.pipeline.control-projection-fit"]
 scope = "out-of-scope"
-reason = "Parallel multi-knob 3 kHz CP1/U_int/GRA control-bus and W_readout projection solver owned by packages/capture"
+reason = "Parallel multi-knob 3 kHz AFARS control-bus and W_ro_head projection solver owned by packages/capture"
 
 [rules."train.pipeline.host-parity-and-export"]
 scope = "out-of-scope"
-reason = "Deterministic host CPU SonaInstance + Wide192Accum parity pass, intrinsic TPT-SVF/ParaLRU/Op-T/Kautz stability audit, [STAB-ZERO-DC], and v4.0 container emission owned by packages/capture"
+reason = "Deterministic host CPU SonaInstance + Wide192Accum parity pass, intrinsic TPT-SVF/ParaLRU/Op-T/Kautz stability audit, [STAB-ZERO-DC], and v5.0 container emission owned by packages/capture"
 
 [rules."train.gram.accuracy-contract"]
 scope = "out-of-scope"
@@ -1276,7 +1276,7 @@ reason = "Owned and verified by packages/vm (ADR-0028 Quad-LFO ControlBus bank a
 
 [rules."dsp.ctrl.dispatch.per-block-svf-and-slots"]
 scope = "out-of-scope"
-reason = "Owned and verified by packages/vm (ADR-0028 67-slot dynamic dispatch and per-block z_stage SVF scaling)"
+reason = "Owned and verified by packages/vm (ADR-0030 unaliased AFARS per-block SVF and dynamic 12-ch dispatch)"
 
 [rules."dsp.tempo.polyrhythmic-lock"]
 scope = "out-of-scope"
