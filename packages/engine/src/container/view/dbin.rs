@@ -319,10 +319,7 @@ mod tests {
         let mut a0 = DnamBinBuildInput::default_arena0_lite();
         a0.meta_and_pooled_pq.cell_desc.tier_flags =
             zerocopy::byteorder::little_endian::U16::new(0x000F);
-        a0.control_bus.magic = dnam_vm::bin::CONTROL_BUS_V5_MAGIC;
-        a0.control_bus.flags = dnam_vm::bin::CTRL_BUS_V5_FLAG_ACTIVE;
-        a0.control_bus.xi_dim = 1;
-        a0.control_bus.active_protos = 1;
+        a0.control_bus = dnam_vm::bin::ControlBusAfarsV5Wire::active_empty();
         let a1 = Arena1FullDeltaWire::default_v5();
         let a2 = Arena2ProDeltaWire::default_v5();
         let a3 = Arena3UltraDeltaWire::default_v5();

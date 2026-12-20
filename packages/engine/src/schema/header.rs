@@ -26,11 +26,12 @@ pub use super::io_and_tiers::{
 pub use super::json_wire::TensorSliceEntry;
 pub use super::topology::{
     ControlBusConfig, TransportConfig, default_allpass_delays, default_dc_pole,
-    default_delay_storage, default_entmax_prototypes, default_envelopes, default_fm_rank,
-    default_gra_hidden_dim, default_inline_quad0_frames, default_interp, default_k_ctrl_44k1_48k,
-    default_lfos, default_loop_ceiling, default_micro_ramp_frames, default_modulation_bus_dim,
-    default_ramp_rate_max_hz, default_sigma_sat_ceiling, default_switch_xfade,
-    default_trust_radius, default_tzf_tap, deserialize_allpass_delays,
+    default_delay_storage, default_envelopes, default_inline_quad0_frames, default_interp,
+    default_k_ctrl_44k1_48k, default_lfos, default_loop_ceiling, default_max_clique_terms,
+    default_max_cliques, default_max_curves_1d, default_max_dyn_terms, default_max_switch_rows,
+    default_max_targets, default_max_terms_1d, default_micro_ramp_frames, default_ramp_rate_max_hz,
+    default_sigma_sat_ceiling, default_switch_xfade, default_tzf_tap, default_z_head_modes,
+    deserialize_allpass_delays,
 };
 
 /// Semantic version (`major.minor.patch`) of the `.dnam` container schema.
@@ -554,7 +555,8 @@ mod tests {
         assert_eq!(h.slimmable_tiers.pro.strips, 4);
         assert_eq!(h.slimmable_tiers.pro.arena_end_byte_offset, 24_320);
         assert_eq!(h.control_bus.envelopes, 4);
-        assert_eq!(h.control_bus.modulation_bus_dim, 16);
+        assert_eq!(h.control_bus.max_targets, 128);
+        assert_eq!(h.control_bus.z_head_modes, 8);
         assert_eq!(h.transport.dc_blocker_pole, 0.995);
         assert!(h.validate().is_ok());
 

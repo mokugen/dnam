@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 use core::ops::Deref;
 
 use dnam_kernels::{f32_to_fp16, fp16_to_f32};
-use dnam_vm::bin::ARENA_TIER_BYTES;
+use dnam_vm::bin::{ARENA_TIER_BYTES, Arena0LiteWire};
 use zerocopy::byteorder::little_endian::{F32, U16, U32};
 use zerocopy::{FromBytes, IntoBytes};
 
@@ -31,10 +31,13 @@ pub use buyer_reframe::reframe_buyer_container_with_dbin;
 pub use buyer_reframe::reframe_buyer_dau2_container_with_dbin;
 pub use layout_7680::{TARDOS_ACTIVE_COORDS, TARDOS_CASCADE_RANGES, TARDOS_W_READOUT_FP16_RANGES};
 pub(crate) use layout_7680::{TARDOS_F32_SPANS, TARDOS_FP16_SPANS, TARDOS_TIER_INDEX_BOUNDS};
+use masking::should_mask_afars_z_head_coord;
 pub use masking::{
-    TARDOS_ACTIVE_LATENT_MASK_THRESH, TARDOS_GRA_V_PROTO_END, TARDOS_GRA_V_PROTO_START,
-    TARDOS_GRA_W_RAT_DIRECT_END, TARDOS_GRA_W_RAT_DIRECT_START,
-    mask_tardos_stage_latent_active_coords,
+    TARDOS_ACTIVE_LATENT_MASK_THRESH, TARDOS_AFARS_CLIQUE_Z_HEAD_END,
+    TARDOS_AFARS_CLIQUE_Z_HEAD_START, TARDOS_AFARS_CURVE1D_Z_HEAD_END,
+    TARDOS_AFARS_CURVE1D_Z_HEAD_START, TARDOS_AFARS_DYN_Z_HEAD_END, TARDOS_AFARS_DYN_Z_HEAD_START,
+    TARDOS_AFARS_SW_Z_HEAD_END, TARDOS_AFARS_SW_Z_HEAD_START,
+    mask_tardos_afars_z_head_inactive_coords, mask_tardos_stage_latent_active_coords,
 };
 
 const FP16_MAX_FINITE: f32 = 65_504.0;
@@ -419,16 +422,48 @@ fn write_fp16_tardos_sample(arena: &mut [u8], byte_off: usize, chip: f32, eps: f
     }
 }
 
-/// Embeds live `fp16` Role B Tardos perturbation (`W_ro_head`, `GRA` `v_proto` / `w_rat_direct`)
-/// enforcing the `>= 2 * fp16_ulp(w)` survival floor across all retained tiers in `Arena 0..3`.
+/// Precomputes a `496`-bit stack mask (`8 x u64`) marking every `AFARS` dense `z_head` coordinate
+/// in `[TARDOS_AFARS_SW_Z_HEAD_START..TARDOS_AFARS_DYN_Z_HEAD_END)` that must remain untouched
+/// (`k == anchor_knot_idx` or inactive switches/curves/cliques/dyn0) so Tardos embedding can never
+/// violate `ControlBusAfarsV5Wire::validate()` or `0`-MAC idle execution at `StarCenter`.
+fn afars_protected_mask_bits(arena: &[u8]) -> [u64; 8] {
+    let mut bits = [0_u64; 8];
+    let Ok((a0, _)) = Arena0LiteWire::ref_from_prefix(arena) else {
+        return bits;
+    };
+    let cb = &a0.control_bus;
+    for idx in TARDOS_AFARS_SW_Z_HEAD_START..TARDOS_AFARS_DYN_Z_HEAD_END {
+        if should_mask_afars_z_head_coord(cb, idx) {
+            let rel = idx - TARDOS_AFARS_SW_Z_HEAD_START;
+            bits[rel >> 6] |= 1_u64 << (rel & 63);
+        }
+    }
+    bits
+}
+
+#[inline]
+fn is_afars_protected_bit(mask: &[u64; 8], idx: usize) -> bool {
+    if (TARDOS_AFARS_SW_Z_HEAD_START..TARDOS_AFARS_DYN_Z_HEAD_END).contains(&idx) {
+        let rel = idx - TARDOS_AFARS_SW_Z_HEAD_START;
+        ((mask[rel >> 6] >> (rel & 63)) & 1) != 0
+    } else {
+        false
+    }
+}
+
+/// Embeds live `fp16` Role B Tardos perturbation (`W_ro_head` and fixed-offset `AFARS` dense
+/// `z_head` sub-block) enforcing the `>= 2 * fp16_ulp(w)` survival floor across `Arena 0..3`.
 pub fn apply_tardos_w_readout_fp16(
     arena: &mut [u8],
     code: &[f32],
     epsilon: f32,
 ) -> Result<(), DnamError> {
     let _ = validate_tardos_args(arena.len(), code.len())?;
+    let protected = afars_protected_mask_bits(arena);
     for_each_tardos_fp16_offset_up_to(arena.len(), |idx, byte_off| {
-        write_fp16_tardos_sample(arena, byte_off, chip_sign(code[idx]), epsilon);
+        if !is_afars_protected_bit(&protected, idx) {
+            write_fp16_tardos_sample(arena, byte_off, chip_sign(code[idx]), epsilon);
+        }
     });
     Ok(())
 }
@@ -464,8 +499,8 @@ pub fn score_tardos_w_readout_fp16(
 }
 
 /// Embeds **Layer 1 (Live-Carrier Prefix-Composable Spread-Spectrum Tardos Watermark)** across all
-/// retained `4,656` Role B `F32` (`W_ro`, `1x` `T` reflections) and `fp16` (`W_ro_head`, `GRA`)
-/// carriers (`Role A` untouched).
+/// retained `4,656` Role B `F32` (`W_ro`, `1x` `T` reflections) and `fp16` (`W_ro_head`, `AFARS`
+/// dense `z_head`) carriers (`Role A` untouched).
 pub fn apply_tardos_watermark_7680(
     arena: &mut [u8],
     code: &[f32],
@@ -498,13 +533,16 @@ pub fn apply_tardos_watermark_7680_envelopes(
             write_f32_wire(arena, byte_off, w + eps * chip);
         }
     });
+    let protected = afars_protected_mask_bits(arena);
     for_each_tardos_fp16_offset_up_to(arena.len(), |idx, byte_off| {
-        write_fp16_tardos_sample(
-            arena,
-            byte_off,
-            chip_sign(code[idx]),
-            envelopes[idx].max(0.0),
-        );
+        if !is_afars_protected_bit(&protected, idx) {
+            write_fp16_tardos_sample(
+                arena,
+                byte_off,
+                chip_sign(code[idx]),
+                envelopes[idx].max(0.0),
+            );
+        }
     });
     Ok(())
 }
@@ -568,7 +606,7 @@ pub fn score_tardos_watermark_7680(
 }
 
 /// Computes the symmetric Škorić–Tardos Z-score ($\sigma$) of `suspect_arena` against `master_arena`,
-/// inverse-rotating `z_head[0..4]` (`v_proto_fp16`, `w_rat_direct_fp16`, `w_ro_head_fp16`) by
+/// inverse-rotating `z_head[0..4]` (`AFARS` dense `z_head` sub-block and `w_ro_head_fp16`) by
 /// `Q_buyer^T` when `q_buyer_4x4` is `Some`.
 pub fn score_tardos_watermark_7680_with_buyer_gauge(
     master_arena: &[u8],

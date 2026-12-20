@@ -6,10 +6,11 @@
 //! 1. **High-Tier Physical Omission (`Layer 1`):** Physically strips `Arena 1..3` (`Full`/`Pro`/
 //!    `Ultra`), clamps `DnamBinHeaderWire::max_present_tier = 0` (`Lite`), sets
 //!    `container_kind: "preview"`, and updates `.dnam-bin` & `DCRC` `CRC32C` digests.
-//! 2. **Session-Keyed `SO(4)` + Signed-Permutation Gauge (`Layer 3`):** Applies a deterministic
-//!    `SO(4)` orthogonal rotation on `ControlBusV5Wire` `z_head[0..4]` paired with `strip_0`
-//!    `W_ro_head[0..4]` plus a `0.000000 ULP` signed-permutation gauge across `strip_0`
-//!    (`M_0..M_3`, `L_0..L_4`, `W_ro_0`, `W_ro_head`).
+//! 2. **Session-Keyed `SO(4)` + Signed-Permutation Gauge (`Layer 3`):** Strips higher-tier `AFARS`
+//!    target slots `>= tier_target_end[0]` physically to `0`, applies a deterministic `SO(4)`
+//!    orthogonal rotation on `ControlBusAfarsV5Wire` dense `z_head[0..4]` paired with `strip_0`
+//!    `W_ro_head[0..4]`, plus a `0.000000 ULP` signed-permutation gauge across `strip_0`
+//!    (`M_0..M_3`, `L_0..L_4`, `W_ro_0`, `W_ro_head`, and sign-odd `AFARS` targets).
 //! 3. **Flat-Magnitude `[1, -k, 1]` All-Pass Tap Perturbation on `L_0..L_3` (`Layer 4`):**
 //!    Flips the numerator bandpass sign `c_bp' = -c_bp - 2 * k * c_u` across session-selected
 //!    `(stage in 0..4, lane in 0..4)` slots of `strip_0.stages_l[0..4]`, preserving `0.00 dB`
@@ -22,10 +23,15 @@ use alloc::string::ToString;
 use alloc::vec::Vec;
 
 use dnam_kernels::{f32_to_fp16, fp16_to_f32};
-use dnam_vm::bin::{ARENA_TIER_BYTES, Arena0LiteWire, DnamBinHeaderWire, DnamBinView};
+use dnam_vm::bin::{
+    AFARS_MAX_CLIQUE_TERMS, AFARS_MAX_CLIQUES, AFARS_MAX_CURVES_1D, AFARS_MAX_DYN_TERMS,
+    AFARS_MAX_SW_ROWS, AFARS_MAX_TARGETS, AFARS_MAX_TERMS_1D, AFARS_TARGET_NONE_RAW,
+    ARENA_TIER_BYTES, AfarsCliqueTermWire, AfarsDynTermWire, AfarsSpline1DTermWire, Arena0LiteWire,
+    ControlBusAfarsV5Wire, DnamBinHeaderWire, DnamBinView,
+};
 use dnam_vm::math::q32_phase_to_phasor;
 use zerocopy::byteorder::little_endian::{U16, U32};
-use zerocopy::{FromBytes, IntoBytes};
+use zerocopy::{FromBytes, FromZeros, IntoBytes};
 
 use crate::container::{
     DCRC_MAGIC, DCRC_RECORD_SIZE, DNAM_MAGIC, DcrcAuthRecordWire, FLAG_ENCRYPTED_ARENA,
@@ -159,12 +165,87 @@ pub fn apply_preview_allpass_dispersion_l0_l3(
     flipped
 }
 
+/// Physically scrubs all higher-tier (`slot >= tier_target_end[0]`) `AFARS` target slots and
+/// compacts active `Lite`-only terms in place (`0` heap allocations, preserving `validate()`).
+fn strip_afars_targets_to_lite_in_place(cb: &mut ControlBusAfarsV5Wire) {
+    if !cb.is_active() {
+        return;
+    }
+    let n_targets = usize::from(cb.hdr.num_targets).min(AFARS_MAX_TARGETS);
+    let t0 = usize::from(cb.hdr.tier_target_end[0]).min(n_targets);
+    for slot in t0..AFARS_MAX_TARGETS {
+        cb.target_ids[slot] = U16::new(AFARS_TARGET_NONE_RAW);
+    }
+    cb.hdr.num_targets = t0 as u8;
+    cb.hdr.tier_target_end = [t0 as u8; 4];
+
+    for r in 0..AFARS_MAX_SW_ROWS {
+        for slot in t0..AFARS_MAX_TARGETS {
+            cb.sw_rows[r].deltas_fp16[slot] = U16::new(0);
+        }
+    }
+
+    let n_curves = usize::from(cb.hdr.num_curves_1d).min(AFARS_MAX_CURVES_1D);
+    let n_terms1d = usize::from(cb.hdr.num_terms_1d).min(AFARS_MAX_TERMS_1D);
+    let mut compacted_1d = [AfarsSpline1DTermWire::new_zeroed(); AFARS_MAX_TERMS_1D];
+    let mut write_1d = 0_usize;
+    for c in 0..n_curves {
+        let orig_start = usize::from(cb.curves_1d[c].term_start);
+        let orig_end = (orig_start + usize::from(cb.curves_1d[c].term_count)).min(n_terms1d);
+        let new_start = write_1d;
+        for t in orig_start..orig_end {
+            if usize::from(cb.terms_1d[t].target_slot) < t0 {
+                compacted_1d[write_1d] = cb.terms_1d[t];
+                write_1d += 1;
+            }
+        }
+        cb.curves_1d[c].term_start = new_start as u8;
+        cb.curves_1d[c].term_count = (write_1d - new_start) as u8;
+    }
+    cb.terms_1d = compacted_1d;
+    cb.hdr.num_terms_1d = write_1d as u8;
+
+    let n_cliques = usize::from(cb.hdr.num_cliques).min(AFARS_MAX_CLIQUES);
+    let n_cterm = usize::from(cb.hdr.num_clique_terms).min(AFARS_MAX_CLIQUE_TERMS);
+    let mut compacted_cl = [AfarsCliqueTermWire::new_zeroed(); AFARS_MAX_CLIQUE_TERMS];
+    let mut write_cl = 0_usize;
+    for cl in 0..n_cliques {
+        let orig_start = usize::from(cb.cliques[cl].term_start);
+        let orig_end = (orig_start + usize::from(cb.cliques[cl].term_count)).min(n_cterm);
+        let new_start = write_cl;
+        for t in orig_start..orig_end {
+            if usize::from(cb.clique_terms[t].target_slot) < t0 {
+                compacted_cl[write_cl] = cb.clique_terms[t];
+                write_cl += 1;
+            }
+        }
+        cb.cliques[cl].term_start = new_start as u8;
+        cb.cliques[cl].term_count = (write_cl - new_start) as u8;
+    }
+    cb.clique_terms = compacted_cl;
+    cb.hdr.num_clique_terms = write_cl as u8;
+
+    let n_dyn = usize::from(cb.hdr.num_dyn_terms).min(AFARS_MAX_DYN_TERMS);
+    let mut write_dyn = 0_usize;
+    for e in 0..n_dyn {
+        if usize::from(cb.dyn_terms[e].target_slot) < t0 {
+            cb.dyn_terms[write_dyn] = cb.dyn_terms[e];
+            write_dyn += 1;
+        }
+    }
+    for e in write_dyn..AFARS_MAX_DYN_TERMS {
+        cb.dyn_terms[e] = AfarsDynTermWire::new_zeroed();
+    }
+    cb.hdr.num_dyn_terms = write_dyn as u8;
+}
+
 /// Applies stateless stage-fused `.dnam-prev` Arena 0 obfuscation in place (`REQ-8.7`):
-/// 1. Clamps `cell_desc.tier_flags` to `Lite` (`0x0001`).
-/// 2. Rotates `ControlBusV5Wire` `z_head[0..4]` and `strip_0.w_ro_head_fp16[0..4]` by a
+/// 1. Clamps `cell_desc.tier_flags` to `Lite` (`0x0001`) and scrubs higher-tier `AFARS` targets
+///    (`slot >= tier_target_end[0]`) physically to zero.
+/// 2. Rotates `ControlBusAfarsV5Wire` dense `z_head[0..4]` and `strip_0.w_ro_head_fp16[0..4]` by a
 ///    session-keyed `SO(4)` gauge (`derive_so4_rotation_from_seed`).
 /// 3. Applies a `0.000000 ULP` session-keyed signed-permutation gauge across `strip_0`
-///    (`M_0..M_3`, `L_0..L_4`, `W_ro_0`, `W_ro_head`).
+///    (`M_0..M_3`, `L_0..L_4`, `W_ro_0`, `W_ro_head`, and sign-odd `AFARS` targets).
 /// 4. Applies flat-magnitude `[1, -k, 1]` all-pass tap perturbation on `L_0..L_3`.
 pub fn apply_stage_fused_preview_arena0_in_place(
     arena0_bytes: &mut [u8],
@@ -178,19 +259,20 @@ pub fn apply_stage_fused_preview_arena0_in_place(
     }
     let arena0_slice = &mut arena0_bytes[..ARENA_LITE_BYTES];
 
-    // 1. Clamp Lite-only tier flag mask in Arena 0 metadata.
+    // 1. Clamp Lite-only tier flag mask and scrub higher-tier AFARS targets in Arena 0.
     {
         let (a0, _) = Arena0LiteWire::mut_from_prefix(arena0_slice).map_err(|_| {
             DnamError::SchemaValidationError("invalid Arena0LiteWire alignment/size".to_string())
         })?;
         a0.meta_and_pooled_pq.cell_desc.tier_flags = U16::new(0x0001);
+        strip_afars_targets_to_lite_in_place(&mut a0.control_bus);
     }
 
-    // 2. Session-keyed SO(4) rotation across ControlBus z_head[0..4] and strip_0 W_ro_head[0..4].
+    // 2. Session-keyed SO(4) rotation across AFARS dense z_head[0..4] and strip_0 W_ro_head[0..4].
     let q4 = derive_so4_rotation_from_seed(session_seed);
     apply_z_head_so4_rotation(arena0_slice, &q4)?;
 
-    // 3. Session-keyed 0-ULP signed-permutation gauge across strip_0 (M_c, L_4, W_ro_0, W_ro_head).
+    // 3. Session-keyed 0-ULP signed-permutation gauge across strip_0 & Lite AFARS odd targets.
     let signs = derive_sona_sign_gauge_128(session_seed);
     let pair_perms = derive_sona_strip_pair_perm_8(session_seed);
     apply_sona_signed_permutation_gauge(arena0_slice, &signs, Some(&pair_perms))?;
@@ -583,6 +665,73 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_slice(&rewritten).unwrap();
         assert_eq!(parsed["container_kind"], "preview");
         assert!(apply_stage_fused_preview_arena0_in_place(&mut [0_u8; 32], &seed_a).is_err());
+
+        // Verify higher-tier AFARS targets (>= tier_target_end[0]) are physically scrubbed to 0.
+        let mut a0_afars = dnam_vm::bin::DnamBinBuildInput::default_arena0_lite();
+        let cb = &mut a0_afars.control_bus;
+        *cb = ControlBusAfarsV5Wire::active_empty();
+        let t_lite =
+            dnam_vm::bin::AfarsTargetId::encode(dnam_vm::bin::AfarsTargetKind::StripLog2Gain {
+                strip: 0,
+            })
+            .unwrap();
+        let t_ultra =
+            dnam_vm::bin::AfarsTargetId::encode(dnam_vm::bin::AfarsTargetKind::StripLog2Gain {
+                strip: 4,
+            })
+            .unwrap();
+        cb.target_ids[0] = U16::new(t_lite.raw());
+        cb.target_ids[1] = U16::new(t_ultra.raw());
+        cb.hdr.num_targets = 2;
+        cb.recompute_tier_target_ends().unwrap();
+        cb.hdr.switch_ctrl_mask = U16::new(1);
+        cb.hdr.num_sw_rows = 1;
+        cb.sw_rows[0].match_mask = U16::new(1);
+        cb.sw_rows[0].match_opts[0] = 1;
+        cb.sw_rows[0].deltas_fp16[0] = U16::new(f32_to_fp16(0.25));
+        cb.sw_rows[0].deltas_fp16[1] = U16::new(f32_to_fp16(0.75));
+        cb.curves_1d[0] = ControlBusAfarsV5Wire::build_curve_1d_header(
+            1,
+            &[-1.0, 0.0, 1.0],
+            1,
+            &[1.0, 1.0],
+            None,
+            0,
+            2,
+        )
+        .unwrap();
+        cb.hdr.num_curves_1d = 1;
+        cb.hdr.num_terms_1d = 2;
+        cb.terms_1d[0].target_slot = 0;
+        cb.terms_1d[0].curve_idx = 0;
+        cb.terms_1d[0].y_knots_fp16[2] = U16::new(f32_to_fp16(0.4));
+        cb.terms_1d[1].target_slot = 1;
+        cb.terms_1d[1].curve_idx = 0;
+        cb.terms_1d[1].y_knots_fp16[2] = U16::new(f32_to_fp16(0.9));
+        cb.hdr.num_dyn_terms = 2;
+        cb.dyn_terms[0] = AfarsDynTermWire {
+            target_slot: 0,
+            dyn_ch: 0,
+            weight_fp16: U16::new(f32_to_fp16(0.1)),
+        };
+        cb.dyn_terms[1] = AfarsDynTermWire {
+            target_slot: 1,
+            dyn_ch: 0,
+            weight_fp16: U16::new(f32_to_fp16(0.8)),
+        };
+        cb.validate().unwrap();
+        let mut raw_a0 = a0_afars.as_bytes().to_vec();
+        apply_stage_fused_preview_arena0_in_place(&mut raw_a0, &seed_a).unwrap();
+        let (stripped_a0, _) = Arena0LiteWire::ref_from_prefix(&raw_a0).unwrap();
+        assert!(stripped_a0.control_bus.validate().is_ok());
+        assert_eq!(stripped_a0.control_bus.hdr.num_targets, 1);
+        assert_eq!(stripped_a0.control_bus.hdr.tier_target_end, [1, 1, 1, 1]);
+        assert_eq!(stripped_a0.control_bus.target_ids[1].get(), 0);
+        assert_eq!(stripped_a0.control_bus.sw_rows[0].deltas_fp16[1].get(), 0);
+        assert_eq!(stripped_a0.control_bus.hdr.num_terms_1d, 1);
+        assert_eq!(stripped_a0.control_bus.terms_1d[1].y_knots_fp16[2].get(), 0);
+        assert_eq!(stripped_a0.control_bus.hdr.num_dyn_terms, 1);
+        assert_eq!(stripped_a0.control_bus.dyn_terms[1].weight_fp16.get(), 0);
     }
 
     proptest! {

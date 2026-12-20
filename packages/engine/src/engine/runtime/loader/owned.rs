@@ -313,10 +313,7 @@ mod tests {
         let descriptors = cp1_hdr.compile_clamp_descriptors().unwrap();
         let wire_ctrls: vec::Vec<_> = descriptors.iter().map(|d| d.to_wire()).collect();
         let mut a0 = dnam_vm::bin::DnamBinBuildInput::default_arena0_lite();
-        a0.control_bus.magic = dnam_vm::bin::CONTROL_BUS_V5_MAGIC;
-        a0.control_bus.flags = dnam_vm::bin::CTRL_BUS_V5_FLAG_ACTIVE;
-        a0.control_bus.xi_dim = 1;
-        a0.control_bus.active_protos = 1;
+        a0.control_bus = dnam_vm::bin::ControlBusAfarsV5Wire::active_empty();
         let dbin = dnam_vm::bin::encode_dnam_bin(&dnam_vm::bin::DnamBinBuildInput {
             reference_sample_rate_hz: 48_000,
             header_flags: dnam_vm::bin::DNBN_FLAG_STEREO_OUT,

@@ -9,16 +9,20 @@
 //! - `M_0[src][dst]` scaled by `s[0][dst] * s[0][src]`; `M_c[src][dst]` (`c = 1..3`) scaled by
 //!   `s[c][dst] * s[c-1][src]`; `M_4[src][dst]` scaled by `s[3][dst] * s[3][src]` (preserving
 //!   `||M_c||_1`, `||M_c||_inf`, and `from_cols_contractive` to `0 ULP`)
-//! - `D_c`: `beta_signed[l]`, `b_dyn[l]`, and `z_stage_d_bias_fp16[c][l]` scaled by `s[c][l]`
+//! - `D_c`: `beta_signed[l]` and `b_dyn[l]` scaled by `s[c][l]`
 //! - `S_c`: `g_even[l]` scaled by `s[c][l]` and `rect_sign_mask` bit `l` toggled when `s[c][l] < 0`
+//! - `ControlBusAfarsV5Wire`: sign-odd single-lane `AFARS` target weights (`D_c.b_dyn`,
+//!   `D_c.beta_signed`, `S_c.g_even` across `sw_rows`, `terms_1d` `y_knots` & `s_knots`,
+//!   `clique_terms`, and `dyn_terms`) XOR'd with `0x8000` when `s[c][l] < 0`
 //! - `W_ro[28]` / `W_ro_head[8][2][28]`: `L_2` features `[0..8]` scaled by `s[1][f & 3]`, post-`S_3`
 //!   `[L_4, L_5]` features `[8..28]` scaled by `s[3][f & 3]`.
 //!
 //! Additionally, strips with inactive external lane-indexed couplings (`p_w_g == 0`, `w_p == 0`,
-//! `z_stage_* == 0`, and either `strip > 0` or `ControlBus` env inactive) support exact `0.000000 ULP`
-//! lane-pair `(0, 1) <-> (2, 3)` permutations, while `Pro` (`Strips 2 <-> 3`) and `Ultra`
-//! (`(4 <-> 5)`, `(6 <-> 7)`, `((4, 5) <-> (6, 7))`) support exact `0.000000 ULP` intra-tier
-//! signed-permutation `SO(k)` strip swaps paired with `ControlBusV5Wire` `g_strip` row permutations.
+//! zero active lane-specific `AFARS` targets on that strip, and either `strip > 0` or `AFARS`
+//! inactive) support exact `0.000000 ULP` lane-pair `(0, 1) <-> (2, 3)` permutations, while `Pro`
+//! (`Strips 2 <-> 3`) and `Ultra` (`(4 <-> 5)`, `(6 <-> 7)`, `((4, 5) <-> (6, 7))`) support exact
+//! `0.000000 ULP` intra-tier signed-permutation `SO(k)` strip swaps paired with
+//! `ControlBusAfarsV5Wire` `target_ids` `unit` remapping.
 
 use zerocopy::FromBytes;
 use zerocopy::byteorder::little_endian::{F32, U16};
@@ -28,10 +32,11 @@ use crate::provenance::sha256::sha256_digest;
 use crate::schema::DnamError;
 use dnam_kernels::{SONA_V5_FEATURES_PER_STRIP, SONA_V5_L4_READOUT_OFFSET};
 use dnam_vm::bin::{
-    ARENA_TIER_BYTES, Arena0LiteWire, Arena2ProDeltaWire, Arena3UltraDeltaWire,
-    CTRL_BUS_V5_FLAG_ACTIVE, GRA_V5_DYN_CHANNELS, SonaV5AtomicStripWire,
+    AFARS_MAX_CLIQUE_TERMS, AFARS_MAX_DYN_TERMS, AFARS_MAX_SW_ROWS, AFARS_MAX_TARGETS,
+    AFARS_MAX_TERMS_1D, ARENA_TIER_BYTES, AfarsTargetId, AfarsTargetKind, Arena0LiteWire,
+    Arena2ProDeltaWire, Arena3UltraDeltaWire, ControlBusAfarsV5Wire, SonaV5AtomicStripWire,
+    StripDParam, StripSParam,
 };
-use dnam_vm::control::gra::{GRA_MAX_M, GRA_OFF_G_STRIP};
 
 const ARENA_LITE_BYTES: usize = ARENA_TIER_BYTES[0];
 
@@ -76,8 +81,30 @@ fn swap_lane_pairs_4<T: Copy>(arr: &mut [T; 4]) {
     arr.swap(1, 3);
 }
 
-fn strip_eligible_for_pair_swap(strip: &SonaV5AtomicStripWire, is_strip0_env_active: bool) -> bool {
-    if is_strip0_env_active {
+fn afars_targets_strip_lanes(cb: &ControlBusAfarsV5Wire, strip_idx: usize) -> bool {
+    if !cb.is_active() {
+        return false;
+    }
+    let n_targets = usize::from(cb.hdr.num_targets).min(AFARS_MAX_TARGETS);
+    for slot in 0..n_targets {
+        match AfarsTargetId(cb.target_ids[slot].get()).decode() {
+            Some(
+                AfarsTargetKind::StripL { strip, .. }
+                | AfarsTargetKind::StripS { strip, .. }
+                | AfarsTargetKind::StripD { strip, .. },
+            ) if usize::from(strip) == strip_idx => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn strip_eligible_for_pair_swap(
+    strip: &SonaV5AtomicStripWire,
+    is_strip0_env_active: bool,
+    has_lane_afars_targets: bool,
+) -> bool {
+    if is_strip0_env_active || has_lane_afars_targets {
         return false;
     }
     for l in &strip.stages_l {
@@ -90,14 +117,7 @@ fn strip_eligible_for_pair_swap(strip: &SonaV5AtomicStripWire, is_strip0_env_act
             return false;
         }
     }
-    strip
-        .z_stage_l_g_fp16
-        .iter()
-        .flatten()
-        .chain(strip.z_stage_l_k_fp16.iter().flatten())
-        .chain(strip.z_stage_s_drive_fp16.iter().flatten())
-        .chain(strip.z_stage_d_bias_fp16.iter().flatten())
-        .all(|v| (v.get() & 0x7FFF) == 0)
+    true
 }
 
 fn apply_lane_pair_swap_strip(strip: &mut SonaV5AtomicStripWire) {
@@ -191,7 +211,6 @@ pub(crate) fn flip_strip_v5_wire(strip: &mut SonaV5AtomicStripWire, s: &[[f32; 4
             let sign = s_out[l];
             flip_fp16_wire(&mut strip.stages_d[c].beta_signed_fp16[l], sign);
             flip_fp16_wire(&mut strip.stages_d[c].b_dyn_fp16[l], sign);
-            flip_fp16_wire(&mut strip.z_stage_d_bias_fp16[c][l], sign);
             flip_fp16_wire(&mut strip.stages_s[c].g_even_fp16[l], sign);
             flip_rect_sign_mask_bit(&mut strip.stages_s[c].rect_sign_mask, l, sign);
         }
@@ -271,9 +290,85 @@ pub fn derive_sona_strip_pair_perm_8(buyer_seed: &[u8; 32]) -> [bool; 8] {
     perms
 }
 
+/// Flips IEEE-754 sign bits (`XOR 0x8000`) on every active `AFARS` weight targeting a sign-odd
+/// single-lane strip parameter (`D_c.b_dyn`, `D_c.beta_signed`, or `S_c.g_even`) whose `(strip,
+/// cell, lane)` sign in `signs` is negative (`ref[sec.watermark.reciprocal-gauge]`).
+fn flip_afars_odd_parity_targets(cb: &mut ControlBusAfarsV5Wire, signs: &[f32]) {
+    if !cb.is_active() {
+        return;
+    }
+    let n_targets = usize::from(cb.hdr.num_targets).min(AFARS_MAX_TARGETS);
+    let mut slot_flip = [false; AFARS_MAX_TARGETS];
+    let mut any_flip = false;
+    for slot in 0..n_targets {
+        let odd_scl = match AfarsTargetId(cb.target_ids[slot].get()).decode() {
+            Some(AfarsTargetKind::StripD {
+                strip,
+                cell,
+                lane,
+                param: StripDParam::BDyn | StripDParam::BetaSigned,
+            })
+            | Some(AfarsTargetKind::StripS {
+                strip,
+                cell,
+                lane,
+                param: StripSParam::GEven,
+            }) => Some((usize::from(strip), usize::from(cell), usize::from(lane))),
+            _ => None,
+        };
+        if let Some((strip, cell, lane)) = odd_scl {
+            let idx = strip * 16 + cell * 4 + lane;
+            if idx < signs.len() && signs[idx] < 0.0 {
+                slot_flip[slot] = true;
+                any_flip = true;
+            }
+        }
+    }
+    if !any_flip {
+        return;
+    }
+    let n_sw = usize::from(cb.hdr.num_sw_rows).min(AFARS_MAX_SW_ROWS);
+    for r in 0..n_sw {
+        for slot in 0..n_targets {
+            if slot_flip[slot] {
+                flip_fp16_wire(&mut cb.sw_rows[r].deltas_fp16[slot], -1.0);
+            }
+        }
+    }
+    let n_terms1d = usize::from(cb.hdr.num_terms_1d).min(AFARS_MAX_TERMS_1D);
+    for t in 0..n_terms1d {
+        let slot = usize::from(cb.terms_1d[t].target_slot);
+        if slot < n_targets && slot_flip[slot] {
+            for y in &mut cb.terms_1d[t].y_knots_fp16 {
+                flip_fp16_wire(y, -1.0);
+            }
+            for s in &mut cb.terms_1d[t].s_knots_fp16 {
+                flip_fp16_wire(s, -1.0);
+            }
+        }
+    }
+    let n_cterm = usize::from(cb.hdr.num_clique_terms).min(AFARS_MAX_CLIQUE_TERMS);
+    for t in 0..n_cterm {
+        let slot = usize::from(cb.clique_terms[t].target_slot);
+        if slot < n_targets && slot_flip[slot] {
+            for c in &mut cb.clique_terms[t].coeffs_fp16 {
+                flip_fp16_wire(c, -1.0);
+            }
+        }
+    }
+    let n_dyn = usize::from(cb.hdr.num_dyn_terms).min(AFARS_MAX_DYN_TERMS);
+    for e in 0..n_dyn {
+        let slot = usize::from(cb.dyn_terms[e].target_slot);
+        if slot < n_targets && slot_flip[slot] {
+            flip_fp16_wire(&mut cb.dyn_terms[e].weight_fp16, -1.0);
+        }
+    }
+}
+
 /// Applies the **`0.000000 ULP` Signed-Permutation Strip-Lane Buyer Gauge** across all retained
-/// SONA v5.0 atomic strips (`1 / 2 / 4 / 8` strips = `16 / 32 / 64 / 128` hidden cell lanes),
-/// commuting losslessly with tier truncation (`Lite..Ultra`).
+/// SONA v5.0 atomic strips (`1 / 2 / 4 / 8` strips = `16 / 32 / 64 / 128` hidden cell lanes)
+/// paired with sign-odd single-lane `AFARS` target sign flips, commuting losslessly with tier
+/// truncation (`Lite..Ultra`).
 pub fn apply_sona_signed_permutation_gauge(
     arena: &mut [u8],
     signs: &[f32],
@@ -293,9 +388,17 @@ pub fn apply_sona_signed_permutation_gauge(
             actual: signs.len(),
         });
     }
-    let ctrl_active = Arena0LiteWire::ref_from_prefix(arena)
-        .map(|(a0, _)| (a0.control_bus.flags & CTRL_BUS_V5_FLAG_ACTIVE) != 0)
-        .unwrap_or(false);
+    let mut ctrl_active = false;
+    let mut strip_has_lane_afars = [false; 8];
+    if let Ok((a0, _)) = Arena0LiteWire::mut_from_prefix(arena) {
+        ctrl_active = a0.control_bus.is_active();
+        if ctrl_active {
+            for (s_idx, flag) in strip_has_lane_afars.iter_mut().enumerate() {
+                *flag = afars_targets_strip_lanes(&a0.control_bus, s_idx);
+            }
+            flip_afars_odd_parity_targets(&mut a0.control_bus, signs);
+        }
+    }
 
     let arena_len = arena.len();
     let num_strips = STRIPS_PER_TIER_CUMULATIVE[max_tiers - 1];
@@ -318,7 +421,11 @@ pub fn apply_sona_signed_permutation_gauge(
 
         if let Some(swaps) = pair_swaps
             && swaps[strip_idx]
-            && strip_eligible_for_pair_swap(strip, strip_idx == 0 && ctrl_active)
+            && strip_eligible_for_pair_swap(
+                strip,
+                strip_idx == 0 && ctrl_active,
+                strip_has_lane_afars[strip_idx],
+            )
         {
             apply_lane_pair_swap_strip(strip);
         }
@@ -326,26 +433,17 @@ pub fn apply_sona_signed_permutation_gauge(
     Ok(())
 }
 
-fn swap_gra_g_strip_rows(arena: &mut [u8], s_a: usize, s_b: usize) {
-    if s_a == s_b || s_a >= 8 || s_b >= 8 {
-        return;
-    }
-    if let Ok((a0, _)) = Arena0LiteWire::mut_from_prefix(arena) {
+/// Remaps every active strip target in `ControlBusAfarsV5Wire::target_ids` according to the
+/// bijection `old_to_new[old_strip] = new_strip`, preserving `owner_tier` and `tier_target_end`.
+fn remap_afars_strip_ids(arena: &mut [u8], old_to_new: &[u8; 8]) {
+    if let Ok((a0, _)) = Arena0LiteWire::mut_from_prefix(arena)
+        && a0.control_bus.is_active()
+    {
         let cb = &mut a0.control_bus;
-        let r_a = GRA_OFF_G_STRIP + s_a;
-        let r_b = GRA_OFF_G_STRIP + s_b;
-        for row in &mut cb.v_proto_fp16 {
-            row.swap(r_a, r_b);
-        }
-        for k in 0..GRA_MAX_M {
-            let tmp = cb.w_rat_direct_fp16[r_a][k];
-            cb.w_rat_direct_fp16[r_a][k] = cb.w_rat_direct_fp16[r_b][k];
-            cb.w_rat_direct_fp16[r_b][k] = tmp;
-        }
-        for c in 0..GRA_V5_DYN_CHANNELS {
-            let tmp = cb.dyn_to_out_fp16[r_a][c];
-            cb.dyn_to_out_fp16[r_a][c] = cb.dyn_to_out_fp16[r_b][c];
-            cb.dyn_to_out_fp16[r_b][c] = tmp;
+        let n_targets = usize::from(cb.hdr.num_targets).min(AFARS_MAX_TARGETS);
+        for slot in 0..n_targets {
+            let remapped = AfarsTargetId(cb.target_ids[slot].get()).with_remapped_strip(old_to_new);
+            cb.target_ids[slot] = U16::new(remapped.raw());
         }
     }
 }
@@ -373,9 +471,10 @@ pub fn derive_sona_intra_tier_strip_perm(buyer_seed: &[u8; 32]) -> (bool, [bool;
 
 /// Applies the **`0.000000 ULP` Intra-Tier `SO(k)` Strip-Permutation Buyer Gauge** (`REQ-8.5`,
 /// `ref[sec.watermark.reciprocal-gauge]`):
-/// - `Pro` (`max_tiers >= 3`): swaps `strips_pro[0] <-> strips_pro[1]` + `g_strip[2] <-> g_strip[3]`
+/// - `Pro` (`max_tiers >= 3`): swaps `strips_pro[0] <-> strips_pro[1]` + remaps `AFARS` `unit`
+///   indices `2 <-> 3` in `target_ids`
 /// - `Ultra` (`max_tiers >= 4`): swaps `(4 <-> 5)`, `(6 <-> 7)`, and/or `((4, 5) <-> (6, 7))`
-///   paired with the matching `ControlBusV5Wire` `g_strip[4..8]` row swaps.
+///   paired with the matching `ControlBusAfarsV5Wire` `target_ids` `unit` remapping.
 pub fn apply_sona_intra_tier_strip_permutation_gauge(
     arena: &mut [u8],
     swap_pro: bool,
@@ -388,12 +487,14 @@ pub fn apply_sona_intra_tier_strip_permutation_gauge(
             actual: arena.len(),
         });
     }
+    // Track `slot_holds[new_slot] = old_strip` identically to wire swaps, then invert to `old_to_new`.
+    let mut slot_holds = [0_u8, 1, 2, 3, 4, 5, 6, 7];
     if max_tiers >= 3 && swap_pro {
         if let Ok((a2, _)) = Arena2ProDeltaWire::mut_from_prefix(&mut arena[ARENA_TIER_BYTES[1]..])
         {
             a2.strips_pro.swap(0, 1);
         }
-        swap_gra_g_strip_rows(arena, 2, 3);
+        slot_holds.swap(2, 3);
     }
     if max_tiers >= 4 {
         if swap_ultra[0] {
@@ -402,7 +503,7 @@ pub fn apply_sona_intra_tier_strip_permutation_gauge(
             {
                 a3.strips_ultra.swap(0, 1);
             }
-            swap_gra_g_strip_rows(arena, 4, 5);
+            slot_holds.swap(4, 5);
         }
         if swap_ultra[1] {
             if let Ok((a3, _)) =
@@ -410,7 +511,7 @@ pub fn apply_sona_intra_tier_strip_permutation_gauge(
             {
                 a3.strips_ultra.swap(2, 3);
             }
-            swap_gra_g_strip_rows(arena, 6, 7);
+            slot_holds.swap(6, 7);
         }
         if swap_ultra[2] {
             if let Ok((a3, _)) =
@@ -419,10 +520,15 @@ pub fn apply_sona_intra_tier_strip_permutation_gauge(
                 a3.strips_ultra.swap(0, 2);
                 a3.strips_ultra.swap(1, 3);
             }
-            swap_gra_g_strip_rows(arena, 4, 6);
-            swap_gra_g_strip_rows(arena, 5, 7);
+            slot_holds.swap(4, 6);
+            slot_holds.swap(5, 7);
         }
     }
+    let mut old_to_new = [0_u8; 8];
+    for (new_slot, &old_strip) in slot_holds.iter().enumerate() {
+        old_to_new[usize::from(old_strip)] = new_slot as u8;
+    }
+    remap_afars_strip_ids(arena, &old_to_new);
     Ok(())
 }
 
@@ -527,6 +633,76 @@ mod tests {
         let mut a0 = DnamBinBuildInput::default_arena0_lite();
         a0.meta_and_pooled_pq.cell_desc.tier_flags = U16::new(0x000F);
         populate_rich_strip(&mut a0.strip_0, 0);
+        let cb = &mut a0.control_bus;
+        *cb = ControlBusAfarsV5Wire::active_empty();
+        let tids = [
+            AfarsTargetKind::StripD {
+                strip: 0,
+                cell: 0,
+                lane: 1,
+                param: StripDParam::BDyn,
+            },
+            AfarsTargetKind::StripS {
+                strip: 2,
+                cell: 1,
+                lane: 2,
+                param: StripSParam::GEven,
+            },
+            AfarsTargetKind::StripD {
+                strip: 4,
+                cell: 2,
+                lane: 0,
+                param: StripDParam::BetaSigned,
+            },
+        ];
+        for (slot, &k) in tids.iter().enumerate() {
+            cb.target_ids[slot] = U16::new(AfarsTargetId::encode(k).unwrap().raw());
+        }
+        cb.hdr.num_targets = tids.len() as u8;
+        cb.recompute_tier_target_ends().unwrap();
+        cb.hdr.switch_ctrl_mask = U16::new(1);
+        cb.hdr.num_sw_rows = 1;
+        cb.sw_rows[0].match_mask = U16::new(1);
+        cb.sw_rows[0].match_opts[0] = 1;
+        cb.sw_rows[0].deltas_fp16[0] = U16::new(f32_to_fp16(0.1));
+        cb.curves_1d[0] = ControlBusAfarsV5Wire::build_curve_1d_header(
+            1,
+            &[-1.0, 0.0, 1.0],
+            1,
+            &[1.0, 1.0],
+            None,
+            0,
+            1,
+        )
+        .unwrap();
+        cb.hdr.num_curves_1d = 1;
+        cb.hdr.num_terms_1d = 1;
+        cb.terms_1d[0].target_slot = 1;
+        cb.terms_1d[0].curve_idx = 0;
+        cb.terms_1d[0].y_knots_fp16[2] = U16::new(f32_to_fp16(0.15));
+        cb.terms_1d[0].s_knots_fp16[1] = U16::new(f32_to_fp16(0.12));
+        cb.cliques[0] = ControlBusAfarsV5Wire::build_clique_header(
+            &[1, 2],
+            &[0.0, 0.0],
+            &[1.0, 1.0],
+            &[1.0, 1.0],
+            None,
+            0,
+            1,
+        )
+        .unwrap();
+        cb.hdr.num_cliques = 1;
+        cb.hdr.num_clique_terms = 1;
+        cb.clique_terms[0].target_slot = 2;
+        cb.clique_terms[0].clique_idx = 0;
+        cb.clique_terms[0].coeffs_fp16[0] = U16::new(f32_to_fp16(0.08));
+        cb.hdr.num_dyn_terms = 1;
+        cb.dyn_terms[0] = dnam_vm::bin::AfarsDynTermWire {
+            target_slot: 0,
+            dyn_ch: 0,
+            weight_fp16: U16::new(f32_to_fp16(0.05)),
+        };
+        cb.validate().unwrap();
 
         let mut a1 = Arena1FullDeltaWire::default_v5();
         populate_rich_strip(&mut a1.strip_1, 1);

@@ -11,11 +11,8 @@ use dnam_kernels::{
     fp16_to_f32,
 };
 use dnam_vm::bin::{
-    ARENA_TIER_BYTES, Arena0LiteWire, SONA_V5_STRIP_WIRE_BYTES, STRIP_BASES,
+    AFARS_Z_HEAD_DIM, ARENA_TIER_BYTES, Arena0LiteWire, SONA_V5_STRIP_WIRE_BYTES, STRIP_BASES,
     STRIP_POST_S3_MODAL_BIQUADS, SonaV5AtomicStripWire, StripLStageWire,
-};
-use dnam_vm::control::gra::{
-    GRA_MAX_M, GRA_OFF_Z_HEAD, GRA_OFF_Z_STAGE, GRA_Z_HEAD_DIM, GRA_Z_STAGE_DIM,
 };
 use zerocopy::FromBytes;
 use zerocopy::byteorder::little_endian::{F32, U16};
@@ -62,16 +59,19 @@ pub use sona_gauge::{
 #[cfg(feature = "crypto")]
 pub use tardos::reframe_buyer_dau2_container_with_dbin;
 pub use tardos::{
-    TARDOS_ACTIVE_COORDS, TARDOS_ACTIVE_LATENT_MASK_THRESH, TARDOS_CASCADE_RANGES,
-    TARDOS_GRA_V_PROTO_END, TARDOS_GRA_V_PROTO_START, TARDOS_GRA_W_RAT_DIRECT_END,
-    TARDOS_GRA_W_RAT_DIRECT_START, TARDOS_W_READOUT_FP16_RANGES, TardosCodebook7680,
-    apply_cascade_head_gauge, apply_tardos_w_readout_fp16, apply_tardos_watermark_7680,
+    TARDOS_ACTIVE_COORDS, TARDOS_ACTIVE_LATENT_MASK_THRESH, TARDOS_AFARS_CLIQUE_Z_HEAD_END,
+    TARDOS_AFARS_CLIQUE_Z_HEAD_START, TARDOS_AFARS_CURVE1D_Z_HEAD_END,
+    TARDOS_AFARS_CURVE1D_Z_HEAD_START, TARDOS_AFARS_DYN_Z_HEAD_END, TARDOS_AFARS_DYN_Z_HEAD_START,
+    TARDOS_AFARS_SW_Z_HEAD_END, TARDOS_AFARS_SW_Z_HEAD_START, TARDOS_CASCADE_RANGES,
+    TARDOS_W_READOUT_FP16_RANGES, TardosCodebook7680, apply_cascade_head_gauge,
+    apply_tardos_w_readout_fp16, apply_tardos_watermark_7680,
     apply_tardos_watermark_7680_envelopes, compute_emr_masked_tardos_envelopes,
     for_each_tardos_f32_offset_up_to, for_each_tardos_fp16_offset_up_to, fp16_ulp,
     generate_tardos_code_7680, generate_tardos_codebook_7680, is_role_a_cascade_index,
-    mask_tardos_stage_latent_active_coords, reframe_buyer_container_with_dbin,
-    role_b_head_slot_for_index, score_tardos_w_readout_fp16, score_tardos_watermark_7680,
-    score_tardos_watermark_7680_with_buyer_gauge, score_tardos_watermark_7680_with_so8_gauge,
+    mask_tardos_afars_z_head_inactive_coords, mask_tardos_stage_latent_active_coords,
+    reframe_buyer_container_with_dbin, role_b_head_slot_for_index, score_tardos_w_readout_fp16,
+    score_tardos_watermark_7680, score_tardos_watermark_7680_with_buyer_gauge,
+    score_tardos_watermark_7680_with_so8_gauge,
 };
 
 pub use super::fingerprint::{extract_structural_hash_224d, structural_cosine_similarity};
@@ -165,15 +165,17 @@ fn embed_so4_in_so8(q4: &[[f32; 4]; 4]) -> [[f32; 8]; 8] {
     q8
 }
 
-/// Applies `v' = Q * v` (`Q` in `SO(8)`) to an 8-element `fp16` vector (`f64` dot accumulation).
+/// Applies `v' = Q * (scale * v)` (`Q` in `SO(8)`) to an 8-element `fp16` vector in a single
+/// `f64 -> fp16` rounding pass, avoiding double `fp16` quantization when paired with reciprocal
+/// modal scaling (`ref[sec.watermark.orthogonal-gauge]`).
 #[inline]
-fn rotate_vec8_fp16(vec: &mut [U16; 8], q: &[[f32; 8]; 8]) {
+fn rotate_scaled_vec8_fp16(vec: &mut [U16; 8], q: &[[f32; 8]; 8], scale: f64) {
     let mut old = [0.0_f64; 8];
     let mut any_nz = false;
     for i in 0..8 {
         let bits = vec[i].get();
         if (bits & 0x7FFF) != 0 {
-            old[i] = f64::from(fp16_to_f32(bits));
+            old[i] = f64::from(fp16_to_f32(bits)) * scale;
             any_nz = true;
         }
     }
@@ -189,9 +191,17 @@ fn rotate_vec8_fp16(vec: &mut [U16; 8], q: &[[f32; 8]; 8]) {
     }
 }
 
-/// Rotates the coupled `z_head[0..8]` latent basis across `ControlBusV5Wire` (`v_proto_fp16`,
-/// `w_rat_direct_fp16`, `dyn_to_out_fp16`) and every retained strip's `w_ro_head_fp16[0..8][ch][f]`
-/// by `Q in SO(8)` so `(Q z_head)^T (Q W_ro_head) === z_head^T W_ro_head` (`ref[sec.watermark.orthogonal-gauge]`).
+/// Applies `v' = Q * v` (`Q` in `SO(8)`) to an 8-element `fp16` vector (`f64` dot accumulation).
+#[inline]
+fn rotate_vec8_fp16(vec: &mut [U16; 8], q: &[[f32; 8]; 8]) {
+    rotate_scaled_vec8_fp16(vec, q, 1.0);
+}
+
+/// Rotates the coupled `z_head[0..8]` latent basis across `ControlBusAfarsV5Wire`
+/// (`sw_z_head_fp16`, `curve1d_z_head_fp16` knot values and slopes, `clique_z_head_fp16`,
+/// `dyn_z_head_fp16`) and every retained strip's `w_ro_head_fp16[0..8][ch][f]` by `Q in SO(8)` so
+/// `(Q z_head)^T (Q W_ro_head) === z_head^T W_ro_head` across all `(s, u, t)`
+/// (`ref[sec.watermark.orthogonal-gauge]`).
 pub(crate) fn apply_z_head_so8_rotation(
     arena: &mut [u8],
     q8: &[[f32; 8]; 8],
@@ -203,37 +213,25 @@ pub(crate) fn apply_z_head_so8_rotation(
             actual: arena.len(),
         });
     }
-    // 1. Arena 0 ControlBusV5Wire output rows `GRA_OFF_Z_HEAD..GRA_OFF_Z_HEAD + 8`
+    // 1. Arena 0 ControlBusAfarsV5Wire fixed-offset dense `z_head[0..8]` sub-block
     if let Ok((a0, _)) = Arena0LiteWire::mut_from_prefix(arena) {
         let cb = &mut a0.control_bus;
-        // v_proto_fp16[m][49..57]
-        for row in &mut cb.v_proto_fp16 {
-            let mut slice8 = [U16::new(0); 8];
-            slice8.copy_from_slice(&row[GRA_OFF_Z_HEAD..GRA_OFF_Z_HEAD + GRA_Z_HEAD_DIM]);
-            rotate_vec8_fp16(&mut slice8, q8);
-            row[GRA_OFF_Z_HEAD..GRA_OFF_Z_HEAD + GRA_Z_HEAD_DIM].copy_from_slice(&slice8);
+        for row in &mut cb.sw_z_head_fp16 {
+            rotate_vec8_fp16(row, q8);
         }
-        // w_rat_direct_fp16[49..57][k] for each k in 0..GRA_MAX_M
-        for k in 0..GRA_MAX_M {
-            let mut col8 = [U16::new(0); 8];
-            for r in 0..GRA_Z_HEAD_DIM {
-                col8[r] = cb.w_rat_direct_fp16[GRA_OFF_Z_HEAD + r][k];
-            }
-            rotate_vec8_fp16(&mut col8, q8);
-            for r in 0..GRA_Z_HEAD_DIM {
-                cb.w_rat_direct_fp16[GRA_OFF_Z_HEAD + r][k] = col8[r];
+        // Rotate both `y_knots` (`0..5`) and `s_knots` (`5..10`) linearly under shared `w_j`.
+        for curve in &mut cb.curve1d_z_head_fp16 {
+            for knot_or_slope in curve {
+                rotate_vec8_fp16(knot_or_slope, q8);
             }
         }
-        // dyn_to_out_fp16[49..57][c] for each c in 0..12
-        for c in 0..dnam_vm::bin::GRA_V5_DYN_CHANNELS {
-            let mut col8 = [U16::new(0); 8];
-            for r in 0..GRA_Z_HEAD_DIM {
-                col8[r] = cb.dyn_to_out_fp16[GRA_OFF_Z_HEAD + r][c];
+        for clique in &mut cb.clique_z_head_fp16 {
+            for octant in clique {
+                rotate_vec8_fp16(octant, q8);
             }
-            rotate_vec8_fp16(&mut col8, q8);
-            for r in 0..GRA_Z_HEAD_DIM {
-                cb.dyn_to_out_fp16[GRA_OFF_Z_HEAD + r][c] = col8[r];
-            }
+        }
+        for dyn_row in &mut cb.dyn_z_head_fp16 {
+            rotate_vec8_fp16(dyn_row, q8);
         }
     }
 
@@ -244,11 +242,11 @@ pub(crate) fn apply_z_head_so8_rotation(
             for ch in 0..2 {
                 for f in 0..dnam_kernels::SONA_V5_FEATURES_PER_STRIP {
                     let mut col8 = [U16::new(0); 8];
-                    for m in 0..GRA_Z_HEAD_DIM {
+                    for m in 0..AFARS_Z_HEAD_DIM {
                         col8[m] = strip.w_ro_head_fp16[m][ch][f];
                     }
                     rotate_vec8_fp16(&mut col8, q8);
-                    for m in 0..GRA_Z_HEAD_DIM {
+                    for m in 0..AFARS_Z_HEAD_DIM {
                         strip.w_ro_head_fp16[m][ch][f] = col8[m];
                     }
                 }
@@ -325,91 +323,13 @@ pub fn derive_so8_buyer_gauge(buyer_seed: &[u8; 32]) -> [[f32; 8]; 8] {
     out
 }
 
-/// Deterministically derives a `{-1.0, +1.0}^16` sign vector for `0.000000 ULP` `z_stage[0..16]`
-/// buyer gauging from a 32-byte buyer seed.
-#[must_use]
-pub fn derive_z_stage_sign_gauge_16(buyer_seed: &[u8; 32]) -> [f32; GRA_Z_STAGE_DIM] {
-    let mut msg = [0_u8; 52];
-    msg[..32].copy_from_slice(buyer_seed);
-    msg[32..52].copy_from_slice(b"dnam-zstage-sign-v5!");
-    let digest = super::sha256::sha256_digest(&msg);
-    let mut out = [1.0_f32; GRA_Z_STAGE_DIM];
-    for (i, dst) in out.iter_mut().enumerate() {
-        let bit = (digest[i >> 3] >> (i & 7)) & 1;
-        *dst = if bit != 0 { -1.0 } else { 1.0 };
-    }
-    out
-}
-
-/// Applies an exact `0.000000 ULP` diagonal sign gauge `s_stage[0..16] in {-1, +1}` across
-/// `ControlBusV5Wire` `z_stage[0..16]` outputs (`v_proto_fp16`, `w_rat_direct_fp16`, `dyn_to_out_fp16`)
-/// paired with inverse signs on every retained strip's cold `z_stage_*` weights.
-pub fn apply_z_stage_sign_gauge(
-    arena: &mut [u8],
-    signs_16: &[f32; GRA_Z_STAGE_DIM],
-) -> Result<(), DnamError> {
-    let max_tiers = max_tiers_for_arena_len(arena.len());
-    if max_tiers == 0 {
-        return Err(DnamError::BufferTooSmall {
-            expected: ARENA_LITE_BYTES,
-            actual: arena.len(),
-        });
-    }
-    let flip = |slot: &mut U16, s: f32| {
-        if s < 0.0 {
-            let bits = slot.get();
-            if (bits & 0x7FFF) != 0 {
-                *slot = U16::new(bits ^ 0x8000);
-            }
-        }
-    };
-    if let Ok((a0, _)) = Arena0LiteWire::mut_from_prefix(arena) {
-        let cb = &mut a0.control_bus;
-        for row in &mut cb.v_proto_fp16 {
-            for (i, &s) in signs_16.iter().enumerate() {
-                flip(&mut row[GRA_OFF_Z_STAGE + i], s);
-            }
-        }
-        for (i, &s) in signs_16.iter().enumerate() {
-            for k in 0..GRA_MAX_M {
-                flip(&mut cb.w_rat_direct_fp16[GRA_OFF_Z_STAGE + i][k], s);
-            }
-            for c in 0..dnam_vm::bin::GRA_V5_DYN_CHANNELS {
-                flip(&mut cb.dyn_to_out_fp16[GRA_OFF_Z_STAGE + i][c], s);
-            }
-        }
-    }
-    let num_strips = STRIPS_PER_TIER_CUMULATIVE[max_tiers - 1];
-    for &base in &STRIP_WIRE_OFFSETS_8[..num_strips] {
-        if let Ok((strip, _)) = SonaV5AtomicStripWire::mut_from_prefix(&mut arena[base..]) {
-            for c in 0..4 {
-                for l in 0..4 {
-                    let s = signs_16[c * 4 + l];
-                    flip(&mut strip.z_stage_l_g_fp16[c][l], s);
-                    flip(&mut strip.z_stage_l_k_fp16[c][l], s);
-                    flip(&mut strip.z_stage_s_drive_fp16[c][l], s);
-                    flip(&mut strip.z_stage_d_bias_fp16[c][l], s);
-                }
-            }
-            // L_4 and L_5 both bind z_stage[12..16] (cell 3) in strip_hot/hydrate.rs.
-            for post_s in 4..6 {
-                for l in 0..4 {
-                    let s = signs_16[12 + l];
-                    flip(&mut strip.z_stage_l_g_fp16[post_s][l], s);
-                    flip(&mut strip.z_stage_l_k_fp16[post_s][l], s);
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Applies **Layer 2 Reciprocal Post-`S_3` Modal + `SO(4)` `z_head` Buyer Gauge** in-place on
 /// `Arena 0..3`:
 /// 1. Scales each strip's `post_s3_b_modal_f32[0..8]` by $\kappa_m$ and post-`S_3` `[L_4, L_5]`
 ///    readout features (`w_ro_lr_f32[*][8..28]` and `w_ro_head_fp16[*][*][8..28]`) by $\kappa_m^{-1}$.
-/// 2. Rotates `ControlBusV5Wire` `z_head[0..4]` and every retained strip's `w_ro_head_fp16[0..4]`
-///    by `q_buyer_4x4 in SO(4)` (`(Q z)^T (Q W) === z^T W`, `ref[sec.watermark.orthogonal-gauge]`).
+/// 2. Rotates `ControlBusAfarsV5Wire` dense `z_head[0..4]` and every retained strip's
+///    `w_ro_head_fp16[0..4]` by `q_buyer_4x4 in SO(4)` (`(Q z)^T (Q W) === z^T W`,
+///    `ref[sec.watermark.orthogonal-gauge]`).
 pub fn apply_isometric_gauge_watermark(
     arena: &mut [u8],
     kappa: &[f32],
@@ -442,13 +362,34 @@ pub fn apply_so8_buyer_gauge_watermark(
         });
     }
 
-    // 1. Post-S_3 `[L_4, L_5]` reciprocal modal gauge (`post_s3_b_modal_f32 * kappa`, readouts `/ kappa`)
+    // 1. Arena 0 ControlBusAfarsV5Wire fixed-offset dense `z_head[0..8]` rotation
+    if let Ok((a0, _)) = Arena0LiteWire::mut_from_prefix(arena) {
+        let cb = &mut a0.control_bus;
+        for row in &mut cb.sw_z_head_fp16 {
+            rotate_vec8_fp16(row, q_buyer_8x8);
+        }
+        for curve in &mut cb.curve1d_z_head_fp16 {
+            for knot_or_slope in curve {
+                rotate_vec8_fp16(knot_or_slope, q_buyer_8x8);
+            }
+        }
+        for clique in &mut cb.clique_z_head_fp16 {
+            for octant in clique {
+                rotate_vec8_fp16(octant, q_buyer_8x8);
+            }
+        }
+        for dyn_row in &mut cb.dyn_z_head_fp16 {
+            rotate_vec8_fp16(dyn_row, q_buyer_8x8);
+        }
+    }
+
+    // 2. Post-S_3 `[L_4, L_5]` reciprocal modal gauge fused with single-pass `SO(8)` `w_ro_head_fp16`
     let num_strips = STRIPS_PER_TIER_CUMULATIVE[max_tiers - 1];
     for (s_idx, &base) in STRIP_WIRE_OFFSETS_8[..num_strips].iter().enumerate() {
         let Ok((strip, _)) = SonaV5AtomicStripWire::mut_from_prefix(&mut arena[base..]) else {
             continue;
         };
-        let mut inv_k = [1.0_f32; STRIP_POST_S3_MODAL_BIQUADS];
+        let mut inv_k = [1.0_f64; STRIP_POST_S3_MODAL_BIQUADS];
         for m in 0..STRIP_POST_S3_MODAL_BIQUADS {
             let k_val = kappa[s_idx * STRIP_POST_S3_MODAL_BIQUADS + m];
             let prev_b = {
@@ -456,30 +397,29 @@ pub fn apply_so8_buyer_gauge_watermark(
                 if raw == 0.0 { 1.0 } else { raw }
             };
             strip.post_s3_b_modal_f32[m] = F32::new(prev_b * k_val);
-            inv_k[m] = 1.0 / k_val;
+            inv_k[m] = 1.0_f64 / f64::from(k_val);
         }
-        for f in SONA_V5_L4_READOUT_OFFSET..SONA_V5_FEATURES_PER_STRIP {
-            if let Some(m) = post_s3_mode_for_feature(f) {
-                let scale = inv_k[m];
-                for ch in 0..2 {
+        for ch in 0..2 {
+            for f in 0..SONA_V5_FEATURES_PER_STRIP {
+                let scale = post_s3_mode_for_feature(f).map_or(1.0_f64, |m| inv_k[m]);
+                if f >= SONA_V5_L4_READOUT_OFFSET {
                     let v = strip.w_ro_lr_f32[ch][f].get();
                     if v != 0.0 {
-                        strip.w_ro_lr_f32[ch][f] = F32::new(v * scale);
+                        strip.w_ro_lr_f32[ch][f] = F32::new((f64::from(v) * scale) as f32);
                     }
-                    for head in 0..GRA_Z_HEAD_DIM {
-                        let bits = strip.w_ro_head_fp16[head][ch][f].get();
-                        if (bits & 0x7FFF) != 0 {
-                            strip.w_ro_head_fp16[head][ch][f] =
-                                U16::new(f32_to_fp16(fp16_to_f32(bits) * scale));
-                        }
-                    }
+                }
+                let mut col8 = [U16::new(0); 8];
+                for head in 0..AFARS_Z_HEAD_DIM {
+                    col8[head] = strip.w_ro_head_fp16[head][ch][f];
+                }
+                rotate_scaled_vec8_fp16(&mut col8, q_buyer_8x8, scale);
+                for head in 0..AFARS_Z_HEAD_DIM {
+                    strip.w_ro_head_fp16[head][ch][f] = col8[head];
                 }
             }
         }
     }
-
-    // 2. Continuous `SO(8)` orthogonal rotation on coupled `z_head[0..8]` & `w_ro_head_fp16[0..8]`
-    apply_z_head_so8_rotation(arena, q_buyer_8x8)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -667,7 +607,7 @@ mod tests {
             "Q_buyer^T Tardos Z-score too low: {z_unrot:.2}"
         );
 
-        // Verify SO(8) derivation orthogonality + SO(8) unrotation + z_stage sign gauge roundtrip.
+        // Verify SO(8) derivation orthogonality + SO(8) unrotation across dense AFARS z_head.
         let q8 = derive_so8_buyer_gauge(&[0x55_u8; 32]);
         for r in 0..8 {
             for c in 0..8 {
@@ -690,10 +630,5 @@ mod tests {
             z_unrot8 > 15.0,
             "SO(8) Q_buyer^T Tardos Z-score too low: {z_unrot8:.2}"
         );
-        let z_signs = derive_z_stage_sign_gauge_16(&[0x55_u8; 32]);
-        let mut z_signed = master.clone();
-        apply_z_stage_sign_gauge(&mut z_signed, &z_signs).unwrap();
-        apply_z_stage_sign_gauge(&mut z_signed, &z_signs).unwrap();
-        assert_eq!(z_signed, master);
     }
 }

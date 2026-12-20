@@ -15,11 +15,11 @@ use dnam_engine::schema::{
 };
 use dnam_kernels::{TANK_MAX_SIGMA_SAT_FP16, f32_to_fp16};
 use dnam_vm::bin::{
-    ARENA_TIER_BYTES, Arena0LiteWire, Arena1FullDeltaWire, Arena2ProDeltaWire,
-    Arena3UltraDeltaWire, CONTROL_BUS_V5_MAGIC, CTRL_BUS_V5_FLAG_ACTIVE,
-    CTRL_BUS_V5_FLAG_RAT_DIRECT, DNBN_FLAG_AUTO_UNITY, DNBN_FLAG_SINGLE_INPUT,
-    DNBN_FLAG_STEREO_OUT, DNBN_FLAG_WET_POLARITY_INV, DnamBinBuildInput, DnamBinHeaderWire,
-    PIPE_CANONICAL_V5_SONA, SONA_CELL_MAGIC, SONA_V5_CELL_VERSION_MAJOR, SonaV5AtomicStripWire,
+    ARENA_TIER_BYTES, AfarsDynTermWire, AfarsTargetId, AfarsTargetKind, Arena0LiteWire,
+    Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire, ControlBusAfarsV5Wire,
+    DNBN_FLAG_AUTO_UNITY, DNBN_FLAG_SINGLE_INPUT, DNBN_FLAG_STEREO_OUT, DNBN_FLAG_WET_POLARITY_INV,
+    DnamBinBuildInput, DnamBinHeaderWire, PIPE_CANONICAL_V5_SONA, SONA_CELL_MAGIC,
+    SONA_V5_CELL_VERSION_MAJOR, SonaV5AtomicStripWire, StripDParam, StripSParam,
     TempoSyncEntryWire, TransportQuadWire, TransportReflectionBank16Wire, encode_dnam_bin,
 };
 use zerocopy::byteorder::little_endian::{F32, U16, U32};
@@ -34,19 +34,38 @@ pub fn read_f32(buf: &[u8], off: usize) -> f32 {
     F32::read_from_prefix(&buf[off..]).map_or(0.0, |(v, _)| v.get())
 }
 
-pub fn build_dnam_bin_lite_with_gra_slot0(
+pub fn build_dnam_bin_lite_with_afars_slot0(
     header: &DnamJsonHeader,
     a0: &Arena0LiteWire,
     weight: f32,
 ) -> Vec<u8> {
     let mut a0_mod = *a0;
-    a0_mod.control_bus.magic = CONTROL_BUS_V5_MAGIC;
-    a0_mod.control_bus.flags = CTRL_BUS_V5_FLAG_ACTIVE | CTRL_BUS_V5_FLAG_RAT_DIRECT;
-    a0_mod.control_bus.xi_dim = 1;
-    a0_mod.control_bus.active_protos = 2;
-    a0_mod.control_bus.w_in_fp16[0][0] = U16::new(f32_to_fp16(1.0));
-    a0_mod.control_bus.w_num_fp16[1][0] = U16::new(f32_to_fp16(1.0));
-    a0_mod.control_bus.w_rat_direct_fp16[0][1] = U16::new(f32_to_fp16(weight));
+    let cb = &mut a0_mod.control_bus;
+    *cb = ControlBusAfarsV5Wire::active_empty();
+    let tid = AfarsTargetId::encode(AfarsTargetKind::StripLog2Gain { strip: 0 }).unwrap();
+    cb.target_ids[0] = U16::new(tid.raw());
+    cb.hdr.num_targets = 1;
+    cb.recompute_tier_target_ends().unwrap();
+    cb.curves_1d[0] = ControlBusAfarsV5Wire::build_curve_1d_header(
+        0,
+        &[-1.0, 0.0, 1.0],
+        1,
+        &[1.0, 1.0],
+        None,
+        0,
+        1,
+    )
+    .unwrap();
+    cb.hdr.num_curves_1d = 1;
+    cb.hdr.num_terms_1d = 1;
+    cb.terms_1d[0].target_slot = 0;
+    cb.terms_1d[0].curve_idx = 0;
+    cb.terms_1d[0].y_knots_fp16[0] = U16::new(f32_to_fp16(-weight));
+    cb.terms_1d[0].y_knots_fp16[2] = U16::new(f32_to_fp16(weight));
+    cb.terms_1d[0].s_knots_fp16[0] = U16::new(f32_to_fp16(weight));
+    cb.terms_1d[0].s_knots_fp16[1] = U16::new(f32_to_fp16(weight));
+    cb.terms_1d[0].s_knots_fp16[2] = U16::new(f32_to_fp16(weight));
+    cb.validate().expect("valid AFARS slot0 table");
     let descriptors = header
         .compile_clamp_descriptors()
         .expect("valid clamp descriptors");
@@ -70,7 +89,7 @@ pub fn build_dnam_bin_lite_with_gra_slot0(
         arena2: None,
         arena3: None,
     })
-    .expect("valid .dnam-bin with GRA")
+    .expect("valid .dnam-bin with AFARS")
 }
 
 pub fn build_sona_header() -> DnamJsonHeader {
@@ -339,21 +358,184 @@ pub fn build_sona_wires(
 
     if populate_ctrl_bus && !controls.is_empty() {
         let cb = &mut a0.control_bus;
-        cb.magic = CONTROL_BUS_V5_MAGIC;
-        cb.flags = CTRL_BUS_V5_FLAG_ACTIVE | CTRL_BUS_V5_FLAG_RAT_DIRECT;
-        cb.xi_dim = (controls.len() * 2).clamp(1, 16) as u8;
-        cb.active_protos = 4;
-        cb.trust_radius_fp16 = U16::new(f32_to_fp16(2.5));
-        for d in 0..4 {
-            cb.w_in_fp16[d][d % (cb.xi_dim as usize)] = U16::new(f32_to_fp16(0.5));
-            cb.w_num_fp16[d + 1][d] = U16::new(f32_to_fp16(0.4));
+        *cb = ControlBusAfarsV5Wire::active_empty();
+        let mut range_ctrls: Vec<(usize, f32)> = Vec::new();
+        let mut switch_ctrls: Vec<(usize, u8, u8)> = Vec::new();
+        let mut sw_mask = 0_u16;
+        for (idx, ctrl) in controls.iter().take(16).enumerate() {
+            match ctrl.kind {
+                ControlKind::Range => {
+                    let [lo, hi] = ctrl.declared_range.unwrap_or([0.0, 1.0]);
+                    let def = ctrl.default.as_f64().unwrap_or(0.5 * f64::from(lo + hi)) as f32;
+                    let norm = if hi > lo {
+                        (2.0 * (def - lo) / (hi - lo) - 1.0).clamp(-0.9, 0.9)
+                    } else {
+                        0.0
+                    };
+                    range_ctrls.push((idx, norm));
+                }
+                ControlKind::Switch => {
+                    sw_mask |= 1_u16 << idx;
+                    let opts = ctrl.declared_options.as_deref().unwrap_or(&[]);
+                    let def_idx = ctrl
+                        .default
+                        .as_str()
+                        .and_then(|s| opts.iter().position(|o| o == s))
+                        .unwrap_or(0) as u8;
+                    cb.hdr.default_switch_opts[idx] = def_idx;
+                    let alt_idx = if def_idx == 0 { 1 } else { 0 };
+                    if (alt_idx as usize) < opts.len() {
+                        switch_ctrls.push((idx, def_idx, alt_idx));
+                    }
+                }
+            }
         }
-        for r in 0..8 {
-            cb.v_proto_fp16[0][49 + r] = U16::new(f32_to_fp16(0.06 * ((r as f32) - 3.5)));
-            cb.w_rat_direct_fp16[49 + r][1] = U16::new(f32_to_fp16(0.05 * ((r as f32) - 3.5)));
+        cb.hdr.switch_ctrl_mask = U16::new(sw_mask);
+
+        // Tier-sorted unaliased targets spanning Lite (0..3), Full (3..4), Pro (4..6), Ultra (6..8),
+        // covering both scalar strip gains and sign-odd single-lane params (`BDyn`, `BetaSigned`, `GEven`).
+        let kinds = [
+            AfarsTargetKind::StripLog2Gain { strip: 0 },
+            AfarsTargetKind::StripD {
+                strip: 0,
+                cell: 0,
+                lane: 1,
+                param: StripDParam::BDyn,
+            },
+            AfarsTargetKind::StripS {
+                strip: 0,
+                cell: 1,
+                lane: 2,
+                param: StripSParam::GEven,
+            },
+            AfarsTargetKind::StripLog2Gain { strip: 1 },
+            AfarsTargetKind::StripLog2Gain { strip: 2 },
+            AfarsTargetKind::StripD {
+                strip: 3,
+                cell: 0,
+                lane: 0,
+                param: StripDParam::BetaSigned,
+            },
+            AfarsTargetKind::StripLog2Gain { strip: 4 },
+            AfarsTargetKind::StripS {
+                strip: 6,
+                cell: 2,
+                lane: 3,
+                param: StripSParam::GEven,
+            },
+        ];
+        for (slot, &kind) in kinds.iter().enumerate() {
+            cb.target_ids[slot] = U16::new(AfarsTargetId::encode(kind).unwrap().raw());
         }
-        // Modulate `g_strip[0]` (row 57) so control perturbations produce measurable audio delta on Lite..Ultra.
-        cb.w_rat_direct_fp16[57][1] = U16::new(f32_to_fp16(0.35));
+        cb.hdr.num_targets = kinds.len() as u8;
+        cb.recompute_tier_target_ends().unwrap();
+
+        if let Some(&(sw_idx, _def, alt)) = switch_ctrls.first() {
+            cb.hdr.num_sw_rows = 1;
+            cb.sw_rows[0].match_mask = U16::new(1_u16 << sw_idx);
+            cb.sw_rows[0].match_opts[sw_idx] = alt;
+            cb.sw_rows[0].deltas_fp16[0] = U16::new(f32_to_fp16(0.25));
+            cb.sw_rows[0].deltas_fp16[1] = U16::new(f32_to_fp16(0.08));
+            cb.sw_rows[0].deltas_fp16[4] = U16::new(f32_to_fp16(0.18));
+            cb.sw_rows[0].deltas_fp16[6] = U16::new(f32_to_fp16(0.15));
+            for m in 0..8 {
+                let sgn = if (m & 1) == 0 { 1.0 } else { -1.0 };
+                cb.sw_z_head_fp16[0][m] =
+                    U16::new(f32_to_fp16(0.018 * sgn * (1.0 + 0.1 * (m as f32))));
+            }
+        }
+
+        if let Some(&(r0, u0)) = range_ctrls.first() {
+            cb.curves_1d[0] = ControlBusAfarsV5Wire::build_curve_1d_header(
+                r0 as u8,
+                &[-1.0, u0, 1.0],
+                1,
+                &[1.2, 0.85],
+                None,
+                0,
+                4,
+            )
+            .unwrap();
+            cb.hdr.num_curves_1d = 1;
+            cb.hdr.num_terms_1d = 4;
+            let specs = [
+                (0_u8, [-0.35_f32, 0.0, 0.45], [0.25_f32, 0.40, 0.30]),
+                (1_u8, [-0.06, 0.0, 0.08], [0.05, 0.07, 0.04]),
+                (4_u8, [-0.20, 0.0, 0.30], [0.15, 0.25, 0.20]),
+                (6_u8, [-0.15, 0.0, 0.25], [0.10, 0.20, 0.15]),
+            ];
+            for (t, &(slot, ys, ss)) in specs.iter().enumerate() {
+                cb.terms_1d[t].target_slot = slot;
+                cb.terms_1d[t].curve_idx = 0;
+                for k in 0..3 {
+                    cb.terms_1d[t].y_knots_fp16[k] = U16::new(f32_to_fp16(ys[k]));
+                    cb.terms_1d[t].s_knots_fp16[k] = U16::new(f32_to_fp16(ss[k]));
+                }
+            }
+            for m in 0..8 {
+                let sgn = ((m as f32) - 3.5) * 0.25;
+                cb.curve1d_z_head_fp16[0][0][m] = U16::new(f32_to_fp16(-0.024 * sgn));
+                cb.curve1d_z_head_fp16[0][1][m] = U16::new(0); // StarCenter anchor === 0.0
+                cb.curve1d_z_head_fp16[0][2][m] = U16::new(f32_to_fp16(0.028 * sgn));
+                cb.curve1d_z_head_fp16[0][5][m] = U16::new(f32_to_fp16(0.014 * sgn));
+                cb.curve1d_z_head_fp16[0][6][m] = U16::new(f32_to_fp16(0.018 * sgn));
+                cb.curve1d_z_head_fp16[0][7][m] = U16::new(f32_to_fp16(0.015 * sgn));
+            }
+        }
+
+        if range_ctrls.len() >= 2 {
+            let (r0, u0) = range_ctrls[0];
+            let (r1, u1) = range_ctrls[1];
+            cb.cliques[0] = ControlBusAfarsV5Wire::build_clique_header(
+                &[r0 as u8, r1 as u8],
+                &[u0, u1],
+                &[1.0, 1.0],
+                &[1.1, 0.9],
+                None,
+                0,
+                2,
+            )
+            .unwrap();
+            cb.hdr.num_cliques = 1;
+            cb.hdr.num_clique_terms = 2;
+            cb.clique_terms[0].target_slot = 2;
+            cb.clique_terms[0].clique_idx = 0;
+            cb.clique_terms[1].target_slot = 5;
+            cb.clique_terms[1].clique_idx = 0;
+            for oct in 0..4 {
+                let v = 0.05 * ((oct as f32) - 1.25);
+                cb.clique_terms[0].coeffs_fp16[oct] = U16::new(f32_to_fp16(v));
+                cb.clique_terms[1].coeffs_fp16[oct] = U16::new(f32_to_fp16(-0.8 * v));
+                for m in 0..8 {
+                    let sgn = if ((m >> 1) & 1) == 0 { 1.0 } else { -1.0 };
+                    cb.clique_z_head_fp16[0][oct][m] =
+                        U16::new(f32_to_fp16(0.012 * ((oct as f32) - 1.5) * sgn));
+                }
+            }
+        }
+
+        cb.hdr.dyn_gate_base_fp16[0] = U16::new(f32_to_fp16(1.0));
+        cb.hdr.dyn_gate_base_fp16[4] = U16::new(f32_to_fp16(0.5));
+        cb.hdr.lfo_active_mask = 0x01;
+        cb.hdr.lfo_base_hz[0] = F32::new(1.5);
+        cb.hdr.num_dyn_terms = 2;
+        cb.dyn_terms[0] = AfarsDynTermWire {
+            target_slot: 1,
+            dyn_ch: 4,
+            weight_fp16: U16::new(f32_to_fp16(0.05)),
+        };
+        cb.dyn_terms[1] = AfarsDynTermWire {
+            target_slot: 7,
+            dyn_ch: 0,
+            weight_fp16: U16::new(f32_to_fp16(0.04)),
+        };
+        for m in 0..8 {
+            let sgn = if m < 4 { 1.0 } else { -1.0 };
+            cb.dyn_z_head_fp16[0][m] = U16::new(f32_to_fp16(0.014 * sgn));
+            cb.dyn_z_head_fp16[4][m] = U16::new(f32_to_fp16(0.010 * sgn));
+        }
+        cb.validate()
+            .expect("valid populated AFARS test control bus");
     }
 
     let mut a1 = Arena1FullDeltaWire::default_v5();

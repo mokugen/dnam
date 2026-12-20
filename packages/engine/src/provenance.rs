@@ -13,7 +13,7 @@
 //! 3. **RFC 8439 `ChaCha20` 64-Byte Cache-Line Arena Stream Encryption** (`0` bytes padding overhead).
 //! 4. **Dual-Mechanism Buyer Watermarking (`Test 8H`):**
 //!    - **Mechanism A:** 64-channel post-`S_3` `[L_4, L_5]` modal reciprocal scaling ($\kappa_{b,c}$) + $SO(4)$/$SO(8)$ control subspace rotation ($\mathbf{Q}_{\text{buyer}}$) + `0-ULP` 128-lane `SONA` signed-permutation & intra-tier strip-permutation gauges.
-//!    - **Mechanism B:** Coupled Spread-Spectrum Tardos code surviving 4-buyer collusion + `fp16` truncation (`7,680`-coordinate `TardosCodebook7680` view across live `f32` `W_ro`/`1x` `T` reflections & linear `fp16` `W_ro_head`/`GRA`).
+//!    - **Mechanism B:** Coupled Spread-Spectrum Tardos code surviving 4-buyer collusion + `fp16` truncation (`7,680`-coordinate `TardosCodebook7680` view across live `f32` `W_ro`/`1x` `T` reflections & linear `fp16` `W_ro_head`/`AFARS` dense `z_head`).
 //! 5. **224-Dimensional Gauge-Invariant Structural Hash** ($\mathbf{f}_{\text{struct}} \in \mathbb{R}^{224}$).
 
 #[forbid(unsafe_code)]
@@ -111,19 +111,20 @@ pub use watermark::reframe_buyer_dau2_container_with_dbin;
 pub use watermark::{
     PHASE_CODING_MAX_RAD, SONA_SIGN_LANES_PER_TIER, SONA_TOTAL_LANES, STAGE3_EARLY_FIR_BASES,
     STAGE3_KAUTZ_BASES, STAGE3_KAUTZ_BLOCKS_PER_TIER, STAGE3_KAUTZ_TIER_CHANNEL_BASE,
-    TARDOS_ACTIVE_COORDS, TARDOS_ACTIVE_LATENT_MASK_THRESH, TARDOS_CASCADE_RANGES,
-    TARDOS_GRA_V_PROTO_END, TARDOS_GRA_V_PROTO_START, TARDOS_GRA_W_RAT_DIRECT_END,
-    TARDOS_GRA_W_RAT_DIRECT_START, TARDOS_W_READOUT_FP16_RANGES, TardosCodebook7680,
-    apply_cascade_head_gauge, apply_isometric_gauge_watermark, apply_phase_coding_watermark,
-    apply_so8_buyer_gauge_watermark, apply_sona_intra_tier_strip_permutation_gauge,
-    apply_sona_sign_gauge_watermark, apply_sona_signed_permutation_gauge,
-    apply_tardos_w_readout_fp16, apply_tardos_watermark_7680,
-    apply_tardos_watermark_7680_envelopes, apply_z_stage_sign_gauge,
-    compute_emr_masked_tardos_envelopes, derive_so8_buyer_gauge, derive_sona_intra_tier_strip_perm,
-    derive_sona_sign_gauge_40, derive_sona_sign_gauge_128, derive_sona_strip_pair_perm_8,
-    derive_z_stage_sign_gauge_16, extract_structural_hash_224d, for_each_tardos_f32_offset_up_to,
-    for_each_tardos_fp16_offset_up_to, fp16_ulp, generate_tardos_code_7680,
-    generate_tardos_codebook_7680, is_role_a_cascade_index, kautz_soa_byte_offset,
+    TARDOS_ACTIVE_COORDS, TARDOS_ACTIVE_LATENT_MASK_THRESH, TARDOS_AFARS_CLIQUE_Z_HEAD_END,
+    TARDOS_AFARS_CLIQUE_Z_HEAD_START, TARDOS_AFARS_CURVE1D_Z_HEAD_END,
+    TARDOS_AFARS_CURVE1D_Z_HEAD_START, TARDOS_AFARS_DYN_Z_HEAD_END, TARDOS_AFARS_DYN_Z_HEAD_START,
+    TARDOS_AFARS_SW_Z_HEAD_END, TARDOS_AFARS_SW_Z_HEAD_START, TARDOS_CASCADE_RANGES,
+    TARDOS_W_READOUT_FP16_RANGES, TardosCodebook7680, apply_cascade_head_gauge,
+    apply_isometric_gauge_watermark, apply_phase_coding_watermark, apply_so8_buyer_gauge_watermark,
+    apply_sona_intra_tier_strip_permutation_gauge, apply_sona_sign_gauge_watermark,
+    apply_sona_signed_permutation_gauge, apply_tardos_w_readout_fp16, apply_tardos_watermark_7680,
+    apply_tardos_watermark_7680_envelopes, compute_emr_masked_tardos_envelopes,
+    derive_so8_buyer_gauge, derive_sona_intra_tier_strip_perm, derive_sona_sign_gauge_40,
+    derive_sona_sign_gauge_128, derive_sona_strip_pair_perm_8, extract_structural_hash_224d,
+    for_each_tardos_f32_offset_up_to, for_each_tardos_fp16_offset_up_to, fp16_ulp,
+    generate_tardos_code_7680, generate_tardos_codebook_7680, is_role_a_cascade_index,
+    kautz_soa_byte_offset, mask_tardos_afars_z_head_inactive_coords,
     mask_tardos_stage_latent_active_coords, reframe_buyer_container_with_dbin,
     role_b_head_slot_for_index, score_phase_coding_arena, score_phase_coding_blackbox,
     score_tardos_w_readout_fp16, score_tardos_watermark_7680,

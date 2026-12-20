@@ -279,7 +279,7 @@ fn test_sona_constructors_calibration_roles_cext_isomorphism_and_dau1() {
     let mut header = build_sona_header();
     header.transport.tzf_reference_tap_samples = 24.0;
     header.transport.switch_xfade_samples = 96;
-    header.control_bus.head_trust_region_radius = 12.0;
+    header.control_bus.max_targets = 128;
     header.io_config.capabilities.default_blend = 0.85;
     header.io_config.capabilities.wet_polarity_inverted = true;
     header.io_config.leveling.auto_unity_enabled = true;
@@ -344,7 +344,7 @@ fn test_sona_constructors_calibration_roles_cext_isomorphism_and_dau1() {
         .unwrap();
     assert_eq!(eng_cap.tier(), Tier::Lite);
 
-    // Active ControlBusV5Wire container preset + processing path
+    // Active ControlBusAfarsV5Wire container preset + processing path
     let (_, _, cb_container) = build_sona_container_from_header_options(
         &mut build_sona_header(),
         Tier::Ultra,
@@ -391,13 +391,13 @@ fn test_sona_constructors_calibration_roles_cext_isomorphism_and_dau1() {
         assert!((side2 - 2.0 * side1).abs() < 1e-5);
     }
 
-    // Unified Arena 0 `ControlBusV5Wire` `GRA` dynamic dispatch alters processed audio.
+    // Unified Arena 0 `ControlBusAfarsV5Wire` `AFARS` dynamic dispatch alters processed audio.
     let hdr_wctrl = build_sona_header();
     let (a0_base, _a1, _a2, _a3) =
         build_sona_wires(&hdr_wctrl.controls_schema, Tier::Lite, false, false, false);
     let dbin_base =
         build_dnam_bin_from_header_wires(&hdr_wctrl, Tier::Lite, (&a0_base, None, None, None));
-    let dbin_mod = arena_builder::build_dnam_bin_lite_with_gra_slot0(&hdr_wctrl, &a0_base, 0.85);
+    let dbin_mod = arena_builder::build_dnam_bin_lite_with_afars_slot0(&hdr_wctrl, &a0_base, 0.85);
     let c_base = build_dnam_container_from_dnam_bin(&mut hdr_wctrl.clone(), &dbin_base).unwrap();
     let c_mod = build_dnam_container_from_dnam_bin(&mut hdr_wctrl.clone(), &dbin_mod).unwrap();
     let mut eng_nc = DnamEngine::<ScalarBackend>::from_bytes(&c_base, Tier::Lite, 48_000).unwrap();

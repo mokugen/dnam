@@ -28,15 +28,15 @@ use dnam_engine::provenance::{
     SUITE_SIG_MLDSA87_ECDSA_P384_SHA384, TARDOS_CASCADE_WEIGHTS, VerificationStatus,
     apply_isometric_gauge_watermark, apply_phase_coding_watermark, apply_so8_buyer_gauge_watermark,
     apply_sona_intra_tier_strip_permutation_gauge, apply_sona_sign_gauge_watermark,
-    apply_sona_signed_permutation_gauge, apply_tardos_watermark_7680, apply_z_stage_sign_gauge,
+    apply_sona_signed_permutation_gauge, apply_tardos_watermark_7680,
     build_creator_signing_message_for_tiers, build_marketplace_receipt_signing_message,
     chacha20_xor_arena_blocks, compute_immutable_header_sha256, derive_so8_buyer_gauge,
     derive_sona_intra_tier_strip_perm, derive_sona_sign_gauge_40, derive_sona_sign_gauge_128,
-    derive_sona_strip_pair_perm_8, derive_z_stage_sign_gauge_16, encode_hex,
-    extract_structural_hash_224d, for_each_tardos_f32_offset_up_to,
-    for_each_tardos_fp16_offset_up_to, generate_tardos_code_7680, is_role_a_cascade_index,
-    mask_tardos_stage_latent_active_coords, reframe_buyer_container_with_dbin,
-    reframe_buyer_dau2_container_with_dbin, score_phase_coding_arena, score_tardos_watermark_7680,
+    derive_sona_strip_pair_perm_8, encode_hex, extract_structural_hash_224d,
+    for_each_tardos_f32_offset_up_to, for_each_tardos_fp16_offset_up_to, generate_tardos_code_7680,
+    is_role_a_cascade_index, mask_tardos_stage_latent_active_coords,
+    reframe_buyer_container_with_dbin, reframe_buyer_dau2_container_with_dbin,
+    score_phase_coding_arena, score_tardos_watermark_7680,
     score_tardos_watermark_7680_with_so8_gauge, sha256_digest, structural_cosine_similarity,
 };
 use dnam_engine::schema::{
@@ -749,22 +749,20 @@ fn test_live_carrier_tardos_fp16_survival_dead_zeroing_and_so8_gauge_null_110db(
         .unwrap()
         .0
         .w_ro_head_fp16 = [[[U16::new(0); 28]; 2]; 8];
-    let mut zero_gra = master_arena.clone();
+    let mut zero_afars_z_head = master_arena.clone();
     {
-        let (a0, _) = Arena0LiteWire::mut_from_prefix(&mut zero_gra).unwrap();
-        for proto in &mut a0.control_bus.v_proto_fp16 {
-            proto[49..65].fill(U16::new(0));
-        }
-        for row in &mut a0.control_bus.w_rat_direct_fp16[49..65] {
-            *row = [U16::new(0); 16];
-        }
+        let (a0, _) = Arena0LiteWire::mut_from_prefix(&mut zero_afars_z_head).unwrap();
+        a0.control_bus.sw_z_head_fp16 = [[U16::new(0); 8]; 9];
+        a0.control_bus.curve1d_z_head_fp16 = [[[U16::new(0); 8]; 10]; 16];
+        a0.control_bus.clique_z_head_fp16 = [[[U16::new(0); 8]; 8]; 4];
+        a0.control_bus.dyn_z_head_fp16 = [[U16::new(0); 8]; 12];
     }
     for (label, cand, floor_db) in [
         ("w_ro_lr_f32", &zero_wro, -60.0),
         ("1x T reflections", &zero_trefl, -60.0),
         ("post-S3 modal", &zero_post_s3, -60.0),
         ("w_ro_head_fp16", &zero_head, -78.0),
-        ("GRA linear rows", &zero_gra, -60.0),
+        ("AFARS dense z_head", &zero_afars_z_head, -78.0),
     ] {
         let (zl, zr) = render(cand, Tier::Lite);
         let dz = rms_null_db(&ref_lite_l, &ref_lite_r, &zl, &zr);
@@ -774,12 +772,11 @@ fn test_live_carrier_tardos_fp16_survival_dead_zeroing_and_so8_gauge_null_110db(
         );
     }
 
-    // 3. Layer 2 full continuous SO(8) Q_head + reciprocal modal kappa + z_stage sign gauge +
-    //    0-ULP signed-permutation & intra-tier SO(k) strip-permutation gauge:
+    // 3. Layer 2 full continuous SO(8) Q_head + reciprocal modal kappa + 0-ULP odd-parity AFARS
+    //    signed-permutation & intra-tier SO(k) strip-permutation gauge:
     //    0-ULP parity across Lite..Ultra and <= -110 dB SO(8) external audio equivalence.
     let buyer_seed = [0xA7_u8; 32];
     let q8 = derive_so8_buyer_gauge(&buyer_seed);
-    let z_stage_signs = derive_z_stage_sign_gauge_16(&buyer_seed);
     let strip_signs = derive_sona_sign_gauge_128(&buyer_seed);
     let strip_perms = derive_sona_strip_pair_perm_8(&buyer_seed);
     let (pro_swap, ultra_swaps) = derive_sona_intra_tier_strip_perm(&buyer_seed);
@@ -834,7 +831,6 @@ fn test_live_carrier_tardos_fp16_survival_dead_zeroing_and_so8_gauge_null_110db(
         *k = if idx & 1 == 0 { 1.025 } else { 0.975 };
     }
     apply_so8_buyer_gauge_watermark(&mut f32_gauged, &kappa64, &q8).unwrap();
-    apply_z_stage_sign_gauge(&mut f32_gauged, &z_stage_signs).unwrap();
     apply_sona_signed_permutation_gauge(&mut f32_gauged, &strip_signs, Some(&strip_perms)).unwrap();
     apply_sona_intra_tier_strip_permutation_gauge(&mut f32_gauged, true, [true, true, true])
         .unwrap();
@@ -861,7 +857,7 @@ fn test_live_carrier_tardos_fp16_survival_dead_zeroing_and_so8_gauge_null_110db(
         let null_db = rms_null_db(&rl, &rr, &gl, &gr);
         assert!(
             null_db <= -110.0,
-            "SO(8) + kappa + z_stage + signed/intra-tier perm gauge exceeded -110 dB on {tier:?}: {null_db:.2} dB"
+            "SO(8) + kappa + AFARS signed/intra-tier perm gauge exceeded -110 dB on {tier:?}: {null_db:.2} dB"
         );
     }
 

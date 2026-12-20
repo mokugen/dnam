@@ -292,7 +292,7 @@ mod tests {
     use alloc::collections::BTreeMap;
     use alloc::string::String;
     use alloc::vec;
-    use dnam_vm::bin::{CONTROL_BUS_V5_MAGIC, CTRL_BUS_V5_FLAG_ACTIVE, DnamBinView};
+    use dnam_vm::bin::{ControlBusAfarsV5Wire, DnamBinView};
     use dnam_vm::math::ScalarBackend;
     use dnam_vm::types::Tier as VmTier;
 
@@ -468,10 +468,7 @@ mod tests {
         let wire_ctrls: vec::Vec<_> = descriptors.iter().map(|d| d.to_wire()).collect();
         let dbin = {
             let mut a0 = dnam_vm::bin::DnamBinBuildInput::default_arena0_lite();
-            a0.control_bus.magic = CONTROL_BUS_V5_MAGIC;
-            a0.control_bus.flags = CTRL_BUS_V5_FLAG_ACTIVE;
-            a0.control_bus.xi_dim = 1;
-            a0.control_bus.active_protos = 1;
+            a0.control_bus = ControlBusAfarsV5Wire::active_empty();
             dnam_vm::bin::encode_dnam_bin(&dnam_vm::bin::DnamBinBuildInput {
                 reference_sample_rate_hz: 48_000,
                 header_flags: dnam_vm::bin::DNBN_FLAG_STEREO_OUT,

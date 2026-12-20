@@ -4,6 +4,10 @@
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use dnam_vm::bin::{
+    AFARS_MAX_CLIQUE_TERMS, AFARS_MAX_CLIQUES, AFARS_MAX_CURVES_1D, AFARS_MAX_DYN_TERMS,
+    AFARS_MAX_SW_ROWS, AFARS_MAX_TARGETS, AFARS_MAX_TERMS_1D, AFARS_Z_HEAD_DIM,
+};
 use serde::{Deserialize, Serialize};
 
 pub const fn default_envelopes() -> u8 {
@@ -12,17 +16,29 @@ pub const fn default_envelopes() -> u8 {
 pub const fn default_lfos() -> u8 {
     4
 }
-pub const fn default_fm_rank() -> u8 {
-    8
+pub const fn default_max_targets() -> u8 {
+    AFARS_MAX_TARGETS as u8
 }
-pub const fn default_gra_hidden_dim() -> u8 {
-    16
+pub const fn default_max_switch_rows() -> u8 {
+    AFARS_MAX_SW_ROWS as u8
 }
-pub const fn default_entmax_prototypes() -> u8 {
-    16
+pub const fn default_max_curves_1d() -> u8 {
+    AFARS_MAX_CURVES_1D as u8
 }
-pub const fn default_modulation_bus_dim() -> u8 {
-    16
+pub const fn default_max_terms_1d() -> u8 {
+    AFARS_MAX_TERMS_1D as u8
+}
+pub const fn default_max_cliques() -> u8 {
+    AFARS_MAX_CLIQUES as u8
+}
+pub const fn default_max_clique_terms() -> u8 {
+    AFARS_MAX_CLIQUE_TERMS as u8
+}
+pub const fn default_max_dyn_terms() -> u8 {
+    AFARS_MAX_DYN_TERMS as u8
+}
+pub const fn default_z_head_modes() -> u8 {
+    AFARS_Z_HEAD_DIM as u8
 }
 pub const fn default_k_ctrl_44k1_48k() -> u8 {
     16
@@ -30,11 +46,18 @@ pub const fn default_k_ctrl_44k1_48k() -> u8 {
 pub const fn default_micro_ramp_frames() -> u8 {
     4
 }
-pub const fn default_trust_radius() -> f32 {
-    2.5
-}
 
-/// Unified Arena 0 Control-Bus (`GRA`) configuration (`control_bus`, `ref[container.dnam.cp1-profile]`).
+const _: () = assert!(default_max_targets() == 128);
+const _: () = assert!(default_max_switch_rows() == 9);
+const _: () = assert!(default_max_curves_1d() == 20);
+const _: () = assert!(default_max_terms_1d() == 128);
+const _: () = assert!(default_max_cliques() == 4);
+const _: () = assert!(default_max_clique_terms() == 32);
+const _: () = assert!(default_max_dyn_terms() == 80);
+const _: () = assert!(default_z_head_modes() == 8);
+
+/// Unified Arena 0 `AFARS` Control-Bus configuration (`control_bus`,
+/// `ref[container.dnam.cp1-profile]`, `ref[container.dnam.jcs-header-schema]`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ControlBusConfig {
@@ -44,27 +67,36 @@ pub struct ControlBusConfig {
     /// Number of `Q0.192` skewed LFO oscillators (`4`).
     #[serde(default = "default_lfos")]
     pub lfo_oscillators: u8,
-    /// Rational Padé-`[1/1]` / interaction rank ($R = 8$).
-    #[serde(default = "default_fm_rank")]
-    pub fm_interaction_rank: u8,
-    /// `GRA` hidden SwiGLU dimension ($H = 16$).
-    #[serde(default = "default_gra_hidden_dim")]
-    pub gra_hidden_dim: u8,
-    /// Sparse `1.5`-Entmax prototype count ($M = 16$).
-    #[serde(default = "default_entmax_prototypes")]
-    pub entmax_prototypes: u8,
-    /// Dimension of the unified Arena 0 control latent basis ($D = 16$).
-    #[serde(default = "default_modulation_bus_dim")]
-    pub modulation_bus_dim: u8,
+    /// Maximum unaliased tier-sorted `AFARS` target slots (`128`).
+    #[serde(default = "default_max_targets")]
+    pub max_targets: u8,
+    /// Maximum ANOVA switch rows (`9`).
+    #[serde(default = "default_max_switch_rows")]
+    pub max_switch_rows: u8,
+    /// Maximum Möbius `Padé-[1/1]` cubic Hermite 1D curves (`20`).
+    #[serde(default = "default_max_curves_1d")]
+    pub max_curves_1d: u8,
+    /// Maximum sparse 1D curve terms (`128`).
+    #[serde(default = "default_max_terms_1d")]
+    pub max_terms_1d: u8,
+    /// Maximum vanishing-boundary 2D/3D coupled cliques (`4`).
+    #[serde(default = "default_max_cliques")]
+    pub max_cliques: u8,
+    /// Maximum sparse 2D/3D clique terms (`32`).
+    #[serde(default = "default_max_clique_terms")]
+    pub max_clique_terms: u8,
+    /// Maximum dynamic 12-channel modulation edges (`80`).
+    #[serde(default = "default_max_dyn_terms")]
+    pub max_dyn_terms: u8,
+    /// Fixed-offset `SO(8)`-closed dense `z_head` latent mode count (`8`).
+    #[serde(default = "default_z_head_modes")]
+    pub z_head_modes: u8,
     /// Base control decimation stride at `44.1`/`48 kHz` (`16` samples = `3 kHz`).
     #[serde(default = "default_k_ctrl_44k1_48k")]
     pub k_ctrl_44k1_48k: u8,
     /// Crossbar/head micro-ramp length (`4` host frames).
     #[serde(default = "default_micro_ramp_frames")]
     pub micro_ramp_frames: u8,
-    /// Trust-region soft-clip radius $M_h$ (`ref[dsp.ctrl.op-n.trust-clip]`, default `2.5`).
-    #[serde(default = "default_trust_radius")]
-    pub head_trust_region_radius: f32,
 }
 
 impl Default for ControlBusConfig {
@@ -72,13 +104,16 @@ impl Default for ControlBusConfig {
         Self {
             envelopes: default_envelopes(),
             lfo_oscillators: default_lfos(),
-            fm_interaction_rank: default_fm_rank(),
-            gra_hidden_dim: default_gra_hidden_dim(),
-            entmax_prototypes: default_entmax_prototypes(),
-            modulation_bus_dim: default_modulation_bus_dim(),
+            max_targets: default_max_targets(),
+            max_switch_rows: default_max_switch_rows(),
+            max_curves_1d: default_max_curves_1d(),
+            max_terms_1d: default_max_terms_1d(),
+            max_cliques: default_max_cliques(),
+            max_clique_terms: default_max_clique_terms(),
+            max_dyn_terms: default_max_dyn_terms(),
+            z_head_modes: default_z_head_modes(),
             k_ctrl_44k1_48k: default_k_ctrl_44k1_48k(),
             micro_ramp_frames: default_micro_ramp_frames(),
-            head_trust_region_radius: default_trust_radius(),
         }
     }
 }
@@ -200,10 +235,14 @@ mod tests {
         let bus = ControlBusConfig::default();
         assert_eq!(bus.envelopes, 4);
         assert_eq!(bus.lfo_oscillators, 4);
-        assert_eq!(bus.fm_interaction_rank, 8);
-        assert_eq!(bus.gra_hidden_dim, 16);
-        assert_eq!(bus.entmax_prototypes, 16);
-        assert_eq!(bus.modulation_bus_dim, 16);
+        assert_eq!(bus.max_targets, 128);
+        assert_eq!(bus.max_switch_rows, 9);
+        assert_eq!(bus.max_curves_1d, 20);
+        assert_eq!(bus.max_terms_1d, 128);
+        assert_eq!(bus.max_cliques, 4);
+        assert_eq!(bus.max_clique_terms, 32);
+        assert_eq!(bus.max_dyn_terms, 80);
+        assert_eq!(bus.z_head_modes, 8);
         assert_eq!(bus.k_ctrl_44k1_48k, 16);
         assert_eq!(bus.micro_ramp_frames, 4);
 
@@ -215,8 +254,10 @@ mod tests {
         assert_eq!(transport.ramp_rate_max_hz, 64.0);
         assert_eq!(transport.sigma_sat_ceiling, 4.0);
 
-        // Unknown fields fail serde deserialization on all subsystem configs.
+        // Unknown and retired control_bus keys fail closed on serde deserialization.
         assert!(serde_json::from_str::<ControlBusConfig>(r#"{"extra":1}"#).is_err());
+        assert!(serde_json::from_str::<ControlBusConfig>(r#"{"fm_interaction_rank":8}"#).is_err());
+        assert!(serde_json::from_str::<ControlBusConfig>(r#"{"modulation_bus_dim":16}"#).is_err());
         assert!(serde_json::from_str::<TransportConfig>(r#"{"extra":1}"#).is_err());
 
         // Test allpass delays deserializer
