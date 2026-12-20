@@ -243,6 +243,7 @@ pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
             &mut closed_form_slot31_wins,
             &knots,
             &free_knot_idxs,
+            pin_anchor_zero.then_some(axis.anchor_u),
             &target_kinds[..n_coords],
             &bounds,
             per_knot_dim,
@@ -463,7 +464,7 @@ pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
         )?;
         let win_loss =
             pw.eval_window_loss_and_adjoint(&fwd.out_l, &fwd.out_r, uatt_weights, None, None)?;
-        let (hess_diag, pullback_b_rows) = if pw.is_muted {
+        let (mut hess_diag, pullback_b_rows) = if pw.is_muted {
             (vec![1.0_f64; n_coords], Vec::new())
         } else {
             build_uatt_pullback_factors(
@@ -481,14 +482,24 @@ pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
                 &[],
             )
         };
+        if lock_z_head_zero {
+            for h in &mut hess_diag {
+                *h = h.max(1.0);
+            }
+        }
 
         let mut u_norm = axis.base_u_norm;
         u_norm[axis.ctrl_idx] = u_k as f32;
         let mut z_head_hat_per_strip = [[0.0_f32; AFARS_Z_HEAD_DIM]; SONA_V5_MAX_STRIPS];
         let mut z_head_prec = [[0.0_f32; AFARS_Z_HEAD_DIM]; SONA_V5_MAX_STRIPS];
+        let z_prec_val = if lock_z_head_zero {
+            1.0e-4_f32
+        } else {
+            1.0_f32
+        };
         for m in 0..AFARS_Z_HEAD_DIM {
             z_head_hat_per_strip[0][m] = z_k[m] as f32;
-            z_head_prec[0][m] = 1.0;
+            z_head_prec[0][m] = z_prec_val;
         }
         let is_switch_flip = (0..meta.num_controls.min(16))
             .any(|c| meta.is_switch(c) && axis.switch_opts[c] != meta.default_switch_opts[c]);

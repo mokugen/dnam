@@ -298,15 +298,14 @@ fn check_within_stem_sweep_pure_gain(stem_pos: usize, windows: &[WindowInvariant
                 return None;
             }
             let nl_max = wa.nonlinear_ratio.max(wb.nonlinear_ratio);
-            if (wa.nonlinear_ratio - wb.nonlinear_ratio).abs() > 0.02
-                || (nl_max > 0.025 && (wa.feat[1] - wb.feat[1]).abs() >= 0.15)
+            if (wa.nonlinear_ratio - wb.nonlinear_ratio).abs() > 0.035
+                || (nl_max > 0.035 && (wa.feat[1] - wb.feat[1]).abs() >= 0.25)
             {
                 return None;
             }
-            if (wa.crest_ratio - wb.crest_ratio).abs() > 0.05
-                || (wa.feat[5] - wb.feat[5]).abs() > 0.04
-                || (wa.zoh_staircase_score - wb.zoh_staircase_score).abs() > 0.02
-                || (wa.dry_corr_r2 - wb.dry_corr_r2).abs() > 0.03
+            if (wa.crest_ratio - wb.crest_ratio).abs() > 0.20
+                || (wa.feat[5] - wb.feat[5]).abs() > 0.08
+                || (wa.zoh_staircase_score - wb.zoh_staircase_score).abs() > 0.03
             {
                 return None;
             }

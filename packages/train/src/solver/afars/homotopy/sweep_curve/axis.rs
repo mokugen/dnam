@@ -426,8 +426,8 @@ pub(super) fn prepare_sweep_windows<'a>(
 }
 
 /// Estimates closed-form per-window `Slot31` linear amplitude gain ratios `r = dot(y0, yt) / dot(y0, y0)`
-/// over each window's symmetric interior (`[win_lead + trim .. opt_len - trim]`, centered strictly
-/// at `pw.u_val` without asymmetric `settled_skip` bias) and seeds Pass A's global linear tangent.
+/// over each window's settled tail (`[win_lead + 0.35 * win_len .. opt_len]`, exact same slice
+/// whose energy centroid defines `pw.u_val`) and seeds Pass A's global linear tangent.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn estimate_closed_form_slot31_windows(
     board_model: &SonaV5ModelF64,
@@ -455,9 +455,12 @@ pub(super) fn estimate_closed_form_slot31_windows(
             let n_out = fwd0.out_l.len().min(pw.tgt_l.len());
             let lead = pw.win_lead.min(n_out);
             let win_len = n_out.saturating_sub(lead);
-            let trim = 64_usize.min(win_len / 6);
-            let i_lo = (lead + trim).min(n_out);
-            let i_hi = n_out.saturating_sub(trim).max(i_lo);
+            // Match `board_prep.rs` `tail_off = (win_len * 7) / 20` so `r(pw.u_val)` is
+            // co-located bit-for-bit with the window's energy centroid `pw.u_val` on both
+            // forward and return V-fold legs (canceling opposite-slope centroid drift).
+            let tail_off = (win_len * 7) / 20;
+            let i_lo = (lead + tail_off).min(n_out);
+            let i_hi = n_out;
             let mut r_lr = [1.0_f64; 2];
             for ch in 0..2 {
                 let (y0, yt) = if ch == 0 || !is_stereo {
@@ -526,9 +529,9 @@ fn normalized_linear_fit_rmse(pts: &[(f64, f64)]) -> f64 {
     mse.sqrt() / span
 }
 
-/// Merges symmetric V-fold forward and return window pairs sharing the same `u_val` (within
-/// `1e-3`) by averaging their linear amplitude ratios `[r_l, r_r]`, canceling first-order
-/// `-du/dt * tau` slew bias and guaranteeing strictly increasing abscissae for interpolation.
+/// Merges near-identical symmetric V-fold forward and return window pairs (within `0.04`) by
+/// averaging their linear amplitude ratios `[r_l, r_r]`, canceling first-order `-du/dt * tau` slew
+/// bias while preserving distinct outer-edge abscissae for exact collinear extrapolation.
 fn merge_symmetric_vfold_slot31_windows(wins: &mut Vec<(f64, [f64; 2])>) {
     if wins.len() < 2 {
         return;
@@ -537,7 +540,7 @@ fn merge_symmetric_vfold_slot31_windows(wins: &mut Vec<(f64, [f64; 2])>) {
     let mut merged: Vec<(f64, [f64; 2], usize)> = Vec::with_capacity(wins.len());
     for &(u, r) in wins.iter() {
         if let Some(last) = merged.last_mut()
-            && (u - last.0).abs() <= 1.0e-3
+            && (u - last.0).abs() <= 0.04
         {
             let cnt = last.2 as f64;
             last.0 = (last.0 * cnt + u) / (cnt + 1.0);
@@ -555,11 +558,15 @@ fn merge_symmetric_vfold_slot31_windows(wins: &mut Vec<(f64, [f64; 2])>) {
 /// Computes Pass B's initial (and exact closed-form) `Slot31` free-knot octave gains from
 /// per-window linear amplitude ratios `(u_val, [r_l, r_r])`, selecting linear-amplitude vs.
 /// log2-octave taper interpolation strictly from observed-window collinearity (`REQ-1.6`).
+/// When `anchor_u_pin` is `Some(anchor_u)` and `wins` brackets `anchor_u`, normalizes `r(u)` by
+/// interpolated `r(anchor_u)` so the anchor-pinned curve stays `C^0`/`C^1` continuous at
+/// `anchor_u` (`r_rel(anchor_u) === 1.0`) regardless of window-centroid or companion offset.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn seed_slot31_knots_from_windows(
     wins: &mut Vec<(f64, [f64; 2])>,
     knots: &[f64],
     free_knot_idxs: &[usize],
+    anchor_u_pin: Option<f64>,
     target_kinds: &[AfarsTargetKind],
     bounds: &[(f64, f64)],
     per_knot_dim: usize,
@@ -580,6 +587,33 @@ pub(super) fn seed_slot31_knots_from_windows(
                 .collect();
             use_linear_r[c] =
                 normalized_linear_fit_rmse(&pts_r) <= normalized_linear_fit_rmse(&pts_o);
+        }
+    }
+    if let Some(anc_u) = anchor_u_pin
+        && wins[0].0 <= anc_u + 1.0e-3
+        && wins[wins.len() - 1].0 >= anc_u - 1.0e-3
+    {
+        for c in 0..2 {
+            let mut r_anc = 1.0_f64;
+            for w in wins.windows(2) {
+                if anc_u >= w[0].0 - 1.0e-3 && anc_u <= w[1].0 + 1.0e-3 {
+                    let t = ((anc_u - w[0].0) / (w[1].0 - w[0].0).max(1.0e-6)).clamp(0.0, 1.0);
+                    r_anc = if use_linear_r[c] {
+                        w[0].1[c] + t * (w[1].1[c] - w[0].1[c])
+                    } else {
+                        let o0 = w[0].1[c].max(0.0625).log2();
+                        let o1 = w[1].1[c].max(0.0625).log2();
+                        (o0 + t * (o1 - o0)).exp2()
+                    };
+                    break;
+                }
+            }
+            if (0.5..=2.0).contains(&r_anc) {
+                let inv = 1.0 / r_anc;
+                for (_, r) in wins.iter_mut() {
+                    r[c] = (r[c] * inv).clamp(0.0625, 16.0);
+                }
+            }
         }
     }
     for (fi, &ki) in free_knot_idxs.iter().enumerate() {
@@ -697,6 +731,7 @@ mod tests {
             &mut lin_wins,
             &knots,
             &free,
+            Some(0.0),
             &kinds,
             &bounds,
             2,
@@ -722,6 +757,7 @@ mod tests {
             &mut log_wins,
             &knots,
             &free,
+            Some(0.0),
             &kinds,
             &bounds,
             2,

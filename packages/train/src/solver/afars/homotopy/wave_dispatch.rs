@@ -1,0 +1,441 @@
+//! Deterministic parallel stationary-batch execution and Wave-1B sweep dispatching for hub-free
+//! homotopy (`ADR-0030`, `REQ-4.3`, `ref[train.pipeline.control-projection-fit]`).
+
+use dnam_vm::bin::{AFARS_MAX_TARGETS, AFARS_Z_HEAD_DIM, AfarsTargetId, AfarsTargetKind};
+
+use crate::error::TrainError;
+use crate::runner::parallel::deterministic_map_ordered;
+use crate::solver::model::SonaV5ModelF64;
+
+use super::super::router::AfarsRoutingPlan;
+use super::super::stem::{AfarsControlMeta, AfarsControlStem};
+use super::companion_sweep::{CompanionSweepSolveOutput, solve_companion_shifted_1d_sweep};
+use super::mst::{controls_differing_from_pose, nearest_solved_stationary_pred};
+use super::pure_gain_gauge::{
+    OneDimAxisCurve, PureGainCurve1D, add_slot31_offset_to_result, demodulate_targets_by_slot31,
+    detect_sweep_varying_axis, eval_pure_gain_sum, has_nonzero_pure_gain,
+    predict_additive_multi_control_warm_start, strip_factored_pure_controls,
+    subtract_slot31_offset_from_pred, sweep_companion_matches_pivot,
+};
+use super::single_setting::solve_single_setting_with_carry;
+use super::sweep_rollout::{SweepDynamicSummary, solve_mode_a_sweep_stem_warm_state_with_anchor};
+use super::{
+    AfarsHomotopyConfig, PerSettingSolveResult, expand_subset_result, routed_slots_for_moved,
+};
+
+/// Shared immutable context for Wave-1 / Wave-2 stationary and sweep dispatch.
+pub(super) struct HomotopyWaveCtx<'a> {
+    pub(super) board_model: &'a SonaV5ModelF64,
+    pub(super) stems: &'a [AfarsControlStem<'a>],
+    pub(super) pivot_sw: &'a [u8; 16],
+    pub(super) pivot_u: &'a [f32; 16],
+    pub(super) star_theta: &'a [f64],
+    pub(super) star_z: &'a [f64; AFARS_Z_HEAD_DIM],
+    pub(super) pure_gain_curves: &'a [PureGainCurve1D],
+    pub(super) meta: &'a AfarsControlMeta,
+    pub(super) routing: &'a AfarsRoutingPlan,
+    pub(super) cfg: &'a AfarsHomotopyConfig,
+}
+
+/// One stationary-stem homotopy work item `(stem_idx, depth, is_sw, pred_th, pred_z)`.
+pub(super) type StationaryBatchJob = (usize, usize, bool, Vec<f64>, [f64; AFARS_Z_HEAD_DIM]);
+
+/// Executes a batch of stationary stems deterministically in parallel with `PureOutputGain`
+/// `Slot31` gauge factorization.
+pub(super) fn solve_stationary_batch_parallel(
+    wctx: &HomotopyWaveCtx<'_>,
+    jobs: &[StationaryBatchJob],
+) -> Result<Vec<(usize, PerSettingSolveResult)>, TrainError> {
+    let n_coords = wctx.routing.target_ids.len().min(AFARS_MAX_TARGETS);
+    deterministic_map_ordered(jobs.len(), wctx.cfg.pool_cfg, |pos| {
+        let (idx, depth, is_sw, ref pred_th, pred_z) = jobs[pos];
+        let s = &wctx.stems[idx];
+        let raw_moved = controls_differing_from_pose(
+            &s.switch_opts,
+            &s.u_norm,
+            wctx.pivot_sw,
+            wctx.pivot_u,
+            wctx.meta,
+        );
+        let g_pure = eval_pure_gain_sum(wctx.pure_gain_curves, &s.u_norm, None);
+        let use_demod = has_nonzero_pure_gain(g_pure);
+        let moved = if use_demod {
+            strip_factored_pure_controls(&raw_moved, wctx.pure_gain_curves, wctx.routing)
+        } else {
+            raw_moved
+        };
+        let mut adj_pred = pred_th.clone();
+        if use_demod {
+            subtract_slot31_offset_from_pred(
+                &mut adj_pred,
+                g_pure,
+                &wctx.routing.target_kinds[..n_coords],
+            );
+        }
+        let carry_pred: &[f64] = if depth <= 1 { &[] } else { &adj_pred };
+        let slots = routed_slots_for_moved(wctx.routing, &moved, carry_pred, n_coords);
+        let sub_ids: Vec<AfarsTargetId> =
+            slots.iter().map(|&i| wctx.routing.target_ids[i]).collect();
+        let sub_kinds: Vec<_> = slots
+            .iter()
+            .map(|&i| wctx.routing.target_kinds[i])
+            .collect();
+        let sub_pred: Vec<f64> = slots.iter().map(|&i| adj_pred[i]).collect();
+        let (res, _) = if use_demod {
+            let (dl, dr) = demodulate_targets_by_slot31(s.target_l, s.target_r, g_pure);
+            let mut demod_stem = *s;
+            demod_stem.target_l = &dl;
+            demod_stem.target_r = &dr;
+            solve_single_setting_with_carry(
+                wctx.board_model,
+                &demod_stem,
+                &sub_ids,
+                &sub_kinds,
+                &sub_pred,
+                &pred_z,
+                None,
+                is_sw,
+                wctx.cfg,
+            )?
+        } else {
+            solve_single_setting_with_carry(
+                wctx.board_model,
+                s,
+                &sub_ids,
+                &sub_kinds,
+                &sub_pred,
+                &pred_z,
+                None,
+                is_sw,
+                wctx.cfg,
+            )?
+        };
+        let mut expanded = expand_subset_result(res, &slots, &wctx.routing.target_ids[..n_coords]);
+        if use_demod {
+            add_slot31_offset_to_result(
+                &mut expanded,
+                g_pure,
+                &wctx.routing.target_kinds[..n_coords],
+                true,
+            );
+        }
+        Ok((idx, expanded))
+    })
+}
+
+/// Solves all remaining Wave-1B `MODE_A_SWEEP` stems, dispatching nonzero Halton companions via
+/// [`solve_companion_shifted_1d_sweep`] and recording pure 1D curves for Wave-2 additive warm-starts.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_wave1b_sweeps(
+    wctx: &HomotopyWaveCtx<'_>,
+    sweep_idxs: &[usize],
+    sweep_solved_early: &[bool],
+    solved_by_idx: &[Option<PerSettingSolveResult>],
+    wave1_axis_curves: &mut Vec<OneDimAxisCurve>,
+    sweep_settings: &mut Vec<PerSettingSolveResult>,
+    sweep_summaries: &mut Vec<SweepDynamicSummary>,
+) -> Result<(), TrainError> {
+    let n_coords = wctx.routing.target_ids.len().min(AFARS_MAX_TARGETS);
+    let mut deferred_companion_sweeps: Vec<CompanionSweepSolveOutput> = Vec::new();
+    for &sidx in sweep_idxs {
+        if sweep_solved_early[sidx] {
+            continue;
+        }
+        let s = &wctx.stems[sidx];
+        let varying_axis = detect_sweep_varying_axis(s, wctx.meta);
+        let g_pure = s.sweep_windows.first().map_or([0.0, 0.0], |w0| {
+            eval_pure_gain_sum(wctx.pure_gain_curves, &w0.u_norm, varying_axis)
+        });
+        let use_demod = has_nonzero_pure_gain(g_pure);
+
+        let mut raw_sweep_moved: Vec<usize> = s
+            .sweep_windows
+            .iter()
+            .flat_map(|w| {
+                controls_differing_from_pose(
+                    &w.switch_opts,
+                    &w.u_norm,
+                    wctx.pivot_sw,
+                    wctx.pivot_u,
+                    wctx.meta,
+                )
+            })
+            .collect();
+        raw_sweep_moved.sort_unstable();
+        raw_sweep_moved.dedup();
+        let sweep_moved = if use_demod {
+            strip_factored_pure_controls(&raw_sweep_moved, wctx.pure_gain_curves, wctx.routing)
+        } else {
+            raw_sweep_moved
+        };
+
+        let companion_matches_pivot = varying_axis.is_some_and(|axis_c| {
+            sweep_companion_matches_pivot(
+                s,
+                axis_c,
+                wctx.pivot_sw,
+                wctx.pivot_u,
+                wctx.meta,
+                wctx.pure_gain_curves,
+            )
+        });
+
+        let (mut init_th, init_z) = if companion_matches_pivot {
+            (wctx.star_theta.to_vec(), *wctx.star_z)
+        } else if let Some(w0) = s.sweep_windows.first() {
+            let mut mean_u = [0.0_f32; 16];
+            let inv_w = 1.0 / (s.sweep_windows.len().max(1) as f32);
+            for w in s.sweep_windows {
+                for c in 0..16 {
+                    mean_u[c] += w.u_norm[c] * inv_w;
+                }
+            }
+            nearest_solved_stationary_pred(
+                &w0.switch_opts,
+                &mean_u,
+                wctx.stems,
+                solved_by_idx,
+                wctx.meta,
+                n_coords,
+            )
+        } else {
+            (wctx.star_theta.to_vec(), *wctx.star_z)
+        };
+        if use_demod && !companion_matches_pivot {
+            subtract_slot31_offset_from_pred(
+                &mut init_th,
+                g_pure,
+                &wctx.routing.target_kinds[..n_coords],
+            );
+        }
+
+        if let Some(axis_c) = varying_axis
+            && !companion_matches_pivot
+        {
+            let comp_out = if use_demod {
+                let (dl, dr) = demodulate_targets_by_slot31(s.target_l, s.target_r, g_pure);
+                let mut demod_stem = *s;
+                demod_stem.target_l = &dl;
+                demod_stem.target_r = &dr;
+                solve_companion_shifted_1d_sweep(
+                    wctx.board_model,
+                    &demod_stem,
+                    axis_c,
+                    wctx.pivot_sw,
+                    wctx.pivot_u,
+                    &init_th,
+                    &init_z,
+                    g_pure,
+                    wctx.pure_gain_curves,
+                    wctx.meta,
+                    wctx.routing,
+                    wctx.cfg,
+                )?
+            } else {
+                solve_companion_shifted_1d_sweep(
+                    wctx.board_model,
+                    s,
+                    axis_c,
+                    wctx.pivot_sw,
+                    wctx.pivot_u,
+                    &init_th,
+                    &init_z,
+                    [0.0, 0.0],
+                    wctx.pure_gain_curves,
+                    wctx.meta,
+                    wctx.routing,
+                    wctx.cfg,
+                )?
+            };
+            let is_pivot_sw = s
+                .sweep_windows
+                .first()
+                .is_none_or(|w0| w0.switch_opts == *wctx.pivot_sw);
+            if !wave1_axis_curves.iter().any(|c| c.ctrl_idx == axis_c) && is_pivot_sw {
+                wave1_axis_curves.push(comp_out.axis_curve.clone());
+            }
+            sweep_summaries.push(comp_out.dynamic_summary.clone());
+            deferred_companion_sweeps.push(comp_out);
+            continue;
+        }
+
+        let carry_pred: &[f64] = if companion_matches_pivot {
+            &[]
+        } else {
+            &init_th
+        };
+        let slots = routed_slots_for_moved(wctx.routing, &sweep_moved, carry_pred, n_coords);
+        let sub_ids: Vec<AfarsTargetId> =
+            slots.iter().map(|&i| wctx.routing.target_ids[i]).collect();
+        let sub_kinds: Vec<_> = slots
+            .iter()
+            .map(|&i| wctx.routing.target_kinds[i])
+            .collect();
+        let sub_pred: Vec<f64> = slots.iter().map(|&i| init_th[i]).collect();
+        let out = if use_demod {
+            let (dl, dr) = demodulate_targets_by_slot31(s.target_l, s.target_r, g_pure);
+            let mut demod_stem = *s;
+            demod_stem.target_l = &dl;
+            demod_stem.target_r = &dr;
+            solve_mode_a_sweep_stem_warm_state_with_anchor(
+                wctx.board_model,
+                &demod_stem,
+                wctx.meta,
+                &sub_ids,
+                &sub_kinds,
+                &sub_pred,
+                &init_z,
+                companion_matches_pivot,
+                wctx.cfg,
+            )?
+        } else {
+            solve_mode_a_sweep_stem_warm_state_with_anchor(
+                wctx.board_model,
+                s,
+                wctx.meta,
+                &sub_ids,
+                &sub_kinds,
+                &sub_pred,
+                &init_z,
+                companion_matches_pivot,
+                wctx.cfg,
+            )?
+        };
+        let mut pure_deltas = Vec::with_capacity(out.window_results.len());
+        for r in out.window_results {
+            let mut expanded =
+                expand_subset_result(r, &slots, &wctx.routing.target_ids[..n_coords]);
+            if let Some(axis_c) = varying_axis {
+                let mut dz = [0.0_f64; AFARS_Z_HEAD_DIM];
+                for m in 0..AFARS_Z_HEAD_DIM {
+                    dz[m] = f64::from(expanded.z_head_hat_per_strip[0][m]);
+                }
+                pure_deltas.push((
+                    expanded.u_norm[axis_c],
+                    expanded.theta_hat_delta.clone(),
+                    dz,
+                ));
+            }
+            if use_demod {
+                add_slot31_offset_to_result(
+                    &mut expanded,
+                    g_pure,
+                    &wctx.routing.target_kinds[..n_coords],
+                    false,
+                );
+            }
+            sweep_settings.push(expanded);
+        }
+        if let Some(axis_c) = varying_axis
+            && !pure_deltas.is_empty()
+            && !wave1_axis_curves.iter().any(|c| c.ctrl_idx == axis_c)
+        {
+            wave1_axis_curves.push(OneDimAxisCurve::from_pure_deltas(
+                axis_c,
+                wctx.pivot_u[axis_c],
+                &pure_deltas,
+                n_coords,
+            ));
+        }
+        sweep_summaries.push(out.dynamic_summary);
+    }
+
+    // Recompose every companion-shifted 1D sweep in the single order-independent Wave-1 global
+    // additive gauge once all 1D axes have been solved (falling back to the per-stem `w_anc`
+    // companion baseline only if a non-pivot companion lacks a Wave-1 curve/anchor).
+    for comp_out in deferred_companion_sweeps {
+        if let Some(first) = comp_out.pure_knot_results.first() {
+            let mut comp_u = first.u_norm;
+            comp_u[comp_out.axis_c] = wctx.pivot_u[comp_out.axis_c];
+            let covered = all_companions_covered_by_wave1(
+                &first.switch_opts,
+                &comp_u,
+                comp_out.axis_c,
+                wctx,
+                wave1_axis_curves,
+                solved_by_idx,
+            );
+            let (base_th, base_z) = if covered {
+                predict_additive_multi_control_warm_start(
+                    &first.switch_opts,
+                    &comp_u,
+                    wctx.pivot_sw,
+                    wctx.pivot_u,
+                    wctx.star_theta,
+                    wctx.star_z,
+                    wave1_axis_curves,
+                    wctx.stems,
+                    solved_by_idx,
+                    wctx.meta,
+                    n_coords,
+                )
+            } else {
+                let mut fb = comp_out.fallback_comp_th.clone();
+                for i in 0..n_coords.min(fb.len()) {
+                    if let AfarsTargetKind::Slot31 { ch } = wctx.routing.target_kinds[i]
+                        && usize::from(ch) < 2
+                    {
+                        fb[i] += comp_out.g_pure_comp[usize::from(ch)];
+                    }
+                }
+                (fb, comp_out.fallback_comp_z)
+            };
+            for mut r in comp_out.pure_knot_results {
+                for i in 0..n_coords.min(r.theta_hat_delta.len()).min(base_th.len()) {
+                    r.theta_hat_delta[i] += base_th[i];
+                }
+                for m in 0..AFARS_Z_HEAD_DIM {
+                    r.z_head_hat_per_strip[0][m] += base_z[m] as f32;
+                }
+                sweep_settings.push(r);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Returns `true` iff every non-pivot companion control `q != axis_c` of `(sw, u)` is covered by
+/// either `wave1_axis_curves` (continuous) or a solved Wave-1A 1-switch anchor (discrete).
+fn all_companions_covered_by_wave1(
+    sw: &[u8; 16],
+    u: &[f32; 16],
+    axis_c: usize,
+    wctx: &HomotopyWaveCtx<'_>,
+    wave1_axis_curves: &[OneDimAxisCurve],
+    solved_by_idx: &[Option<PerSettingSolveResult>],
+) -> bool {
+    let p = wctx.meta.num_controls.min(16);
+    for q in 0..p {
+        if q == axis_c {
+            continue;
+        }
+        if wctx.meta.is_switch(q) {
+            if sw[q] == wctx.pivot_sw[q] {
+                continue;
+            }
+            let has_sw_anchor = wctx.stems.iter().enumerate().any(|(idx, s)| {
+                solved_by_idx.get(idx).and_then(Option::as_ref).is_some()
+                    && !s.is_sweep
+                    && !s.is_star_center
+                    && s.switch_opts[q] == sw[q]
+                    && (0..p).all(|k| {
+                        if k == q {
+                            true
+                        } else if wctx.meta.is_switch(k) {
+                            s.switch_opts[k] == wctx.pivot_sw[k]
+                        } else {
+                            (s.u_norm[k] - wctx.pivot_u[k]).abs() <= 1.0e-3
+                        }
+                    })
+            });
+            if !has_sw_anchor {
+                return false;
+            }
+        } else if (u[q] - wctx.pivot_u[q]).abs() > 1.0e-3
+            && !wave1_axis_curves.iter().any(|c| c.ctrl_idx == q)
+        {
+            return false;
+        }
+    }
+    true
+}
