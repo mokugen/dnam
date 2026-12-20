@@ -66,7 +66,7 @@ stateDiagram-v2
 |   • INPC (640 B INPC Header + fp32)    Shared 2.0-2.5 s (96k-120k) full-bandwidth fp32 dry capsule|
 |   • STMC (128 B STMC Header + fp32)    128 B hdr + R<=36 16 B Trajectory Windows + 4096 B + fp32  |
 |   • STAT (block-triangular uplo='U')   StarCenter SONA v5.0 trajectories + f64 uplo='U' Gram      |
-|   • GRAS (64 B-aligned 81-D GN sum)    Per-stem 81-D Gauss-Newton GRA summary (< 10 ms re-solve)  |
+|   • GRAS (7,104 B == 111 x 64 B)       Per-stem AFARS pullback sufficiency capsule (< 2 ms re-solve)|
 |   • WGHT (canonical v5.0 .dnam bytes)  "sona" .dnam wrapper around embedded .dnam-bin VM (< 0.2 ms)|
 |   • AUTH (128 B AUTH Record)           Creator signature ("DNPJ-PROJECT-MANIFEST-V3")             |
 +===================================================================================================+
@@ -170,7 +170,7 @@ The manifest slice at `[manifest_offset .. manifest_offset + manifest_len)` stor
 | Envelope & Nested `base` Header | `version = "5.0.0"`, `container_kind = "dnam-proj"`, `base` (v5.0 JSON header with `base.container_kind = "dnam"`, `base.architecture = "sona"`) | Shares the exact validated v5.0 `"sona"` JSON header schema (`ref[container.dnam.jcs-header-schema]`). |
 | `project_meta`, `rig_routing` & `calibration_summary` | `project_meta.{project_id, rig_notes, updated_at}`, `rig_routing.{sample_rate_device_hz, bit_depth, input_channels, output_channels, reamp_send_channel}`, `calibration_summary` | Tracks project identity, native hardware rate (8..384 kHz), bit depth (`int12`, `int16`, `int24`, `int32`, `float32`), and 64-byte `CALB` v5 telemetry. |
 | `stems_registry` | Ordered `StemRegistryEntry` list (`stem_id`, `chunk_id`, `enabled`, `is_star_center`, `controls_meta`, `provenance`, `user_metadata`, `extracted_physics`) | Binds each stem's `chunk_id` (`u16` `STMC` `stem_index`), SHA-256 dry/wet `<f4` PCM provenance, and `DNAM-GRAM-INPUT-V3` fingerprint (REQ-3.2); optional `extracted_physics` carries the 12 physical descriptor fields defined below under strict unknown-key rejection. |
-| `audit_report` & `solver_telemetry` | `audit_report` (`AuditReport`), `solver_telemetry.{active_stem_count, total_solve_ms, tier_phase_lock_db, fidelity_advisory?}` | Persists `O(P+M)` convex-hull BIBO clamps, deterministic 54-D `NW-PANAMA` recommendations inside `audit_report.prescriptions`, 4-tier PhaseLock_dB plus optional non-blocking `fidelity_advisory` (`FidelityAdvisoryReport` / `TierFidelityProfile` schema in [dnam_binary_format.md §5](dnam_binary_format.md#5-canonical-dnam-json-header-schema) and [psychoacoustic_quality_and_tiers.md §3](../architecture/psychoacoustic_quality_and_tiers.md#3-hard-safety-gates-vs-non-blocking-creator-advisory), never blocking vault export or signing) |
+| `audit_report` & `solver_telemetry` | `audit_report` (`AuditReport`), `solver_telemetry.{active_stem_count, total_solve_ms, tier_phase_lock_db, fidelity_advisory?}` | Persists < 1.5 µs Bernstein convex-box BIBO clamps, deterministic 54-D `NW-PANAMA` recommendations inside `audit_report.prescriptions`, 4-tier PhaseLock_dB plus optional non-blocking `fidelity_advisory` (`FidelityAdvisoryReport` / `TierFidelityProfile` schema in [dnam_binary_format.md §5](dnam_binary_format.md#5-canonical-dnam-json-header-schema) and [psychoacoustic_quality_and_tiers.md §3](../architecture/psychoacoustic_quality_and_tiers.md#3-hard-safety-gates-vs-non-blocking-creator-advisory), never blocking vault export or signing) |
 
 Under `stems_registry[*].extracted_physics`, strict JCS schema decoding retains `delays_ms`, `lfo_freqs_hz`, and `decay_gains_lin` (number arrays, empty default), `detected_grain_size_ms` and `detected_pitch_shift_semitones` (numbers, 0.0 default), and adds seven optional defaulting capture fields:
 
@@ -195,7 +195,7 @@ Trained and signed containers add `HAS_STAT`, `HAS_WGHT`, and `HAS_AUTH` to trac
 | Lifecycle State | Embedded Chunks | Key Behavioral Invariant |
 | :--- | :--- | :--- |
 | Active Capture | `CALB` + `SPCM` + `INPC`/`STMC` | Retains lossless raw `SPCM` stems (spanning full 8.0–12.0 s StarCenter 4-regime sequences for Pass 1 physics identification) alongside extracted condensed `INPC`/`STMC` capsules |
-| Trained Full Project | `+ STAT + GRAS + WGHT` (+ optional `AUTH`) | Embeds `StarCenter` Block-Triangular `uplo='U'` sufficient statistics (`STAT`), per-stem 81-D Gauss-Newton `GRA` summaries (`GRAS`), and certified 4-tier v5.0 `.dnam` weights (`WGHT`, wrapping the compiled `.dnam-bin` `"DNBN"` register program) |
+| Trained Full Project | `+ STAT + GRAS + WGHT` (+ optional `AUTH`) | Embeds `StarCenter` Block-Triangular `uplo='U'` sufficient statistics (`STAT`), per-stem 7,104 B `"GRAS"` pullback sufficiency capsules, and certified 4-tier v5.0 `.dnam` weights (`WGHT`, wrapping the compiled `.dnam-bin` `"DNBN"` register program) |
 | Capsule Compaction | Strips `SPCM`, keeps `INPC`/`STMC`/`STAT`/`GRAS`/`WGHT` | Requires condensed `INPC`/`STMC` whenever `stems_registry` is non-empty; preserves `PROJ_FLAG_COMPACTED_CAPSULES` across capsule edits and shrinks 16-stem stereo captures to <= 16.4 MB of capsules (~16.7 MB / <= 16.0 MiB full `.dnam-proj` with `STAT`, `GRAS`, and `WGHT`, under < 20 MB REQ-3.3) |
 
 ---
@@ -263,7 +263,7 @@ Normalized frequency `s = k / 2,048` splits `P[k]` via degree-7 Bezout polynomia
 
 Immediately after the trajectory windows, `spectral_summary_4096` (`[704..4,800)`) packs 1,024 `f32le` 2:1 averaged DFT magnitude bins `0.5 * (|X[2k]| + |X[2k+1]|) * (2 / 4,096)` for `k = 0..1,023`, and sets `total_power = sum(band_power)`.
 
-### 2.3 Block-Triangular `STAT` (`uplo = 'U'`) & Per-Stem 81-D `GRAS` Summaries
+### 2.3 Block-Triangular `STAT` (`uplo = 'U'`) & Per-Stem Pullback `GRAS` Capsules
 
 `r[container.proj.stat-uplo-u]`
 
@@ -281,7 +281,16 @@ At active tier readout dimension $D_T$ (fixed per tier), `STAT` packs $D_T(D_T +
 | `PROJ_STAT_BYTES_PRO` | 192 | 18,528 (192 × 193 / 2) | 148,224 B | 3,072 B | 151,296 B (2,364 CL) |
 | `PROJ_STAT_BYTES_ULTRA` | 256 | 32,896 (256 × 257 / 2) | 263,168 B | 4,096 B | 267,264 B (4,176 CL) |
 
-Alongside `STAT`, each active control stem optionally persists a 64 B-aligned `"GRAS"` chunk (`chunk_id == stem_index`, `PROJ_FLAG_HAS_GRAS`) storing its 81-D control-space gradient and low-rank Gauss-Newton curvature summary (`J_m^T H_m J_m` over the 81 `ControlBus` targets). Vault stem toggling or re-weighting re-solves the unified Arena 0 `GRA` hypernetwork from `"GRAS"` summaries in < 10 ms without retaining or re-scanning raw training WAV stems.
+Alongside `STAT`, each active control stem persists a 64 B-aligned 7,104 B (111 × 64 B) `"GRAS"` pullback sufficiency capsule (`chunk_id == stem_index`, `PROJ_FLAG_HAS_GRAS`, `version = 5`, `schema_kind = 1`). Vault stem toggling or re-weighting re-assembles the unified Arena 0 AFARS table and runs under-1.5 µs Bernstein BIBO in under 2 ms without retaining or re-scanning raw training WAV stems:
+
+| `"GRAS"` Offset | Size | LE Type | Field & Pullback Sufficiency Role |
+| :---: | :---: | :--- | :--- |
+| 0..192 | 192 B | header | `magic = "GRAS"`, `version = 5`, `schema_kind = 1`, `stem_index`, `flags`, `num_controls`, `num_coords <= 128`, `rank_r <= 8`, `switch_opts[16]`, `u_norm[16]`, `stem_weight`, `uatt_loss`, `board_digest[32]`, 46 B reserved |
+| 192..448 | 256 B | `u16le[128]` | `target_ids` matching Arena 0 tier-sorted natural-coordinate slots |
+| 448..1,472 | 1,024 B | `f64le[128]` | `theta_hat_delta`: per-setting solved optimum relative to shared board |
+| 1,472..1,984 | 512 B | `f32le[2][8][8]` | `z_head_hat_per_strip` (8 × 8) and `z_head_prec` precision weights (8 × 8) |
+| 1,984..3,008 | 1,024 B | `f64le[128]` | `hess_diag`: diagonal UATT curvature weights `d_s` |
+| 3,008..7,104 | 4,096 B | `f32le[8][128]` | `pullback_b_factors`: rank-8 UATT Gauss-Newton factor `B_s` (`diag(d_s) + B_s^T B_s`) |
 
 ---
 
@@ -299,7 +308,7 @@ Runtime `.dnam` export completes in < 0.2 ms at any target tier (Lite, Full, Pro
 
 Export validates `DistributionPolicy` and merges mutable `presets`, `user_metadata`, `stem_user_metadata`, and `controls_schema[*].user_metadata` into the `DMU1` suffix, growing compact 48 B frames up to the 4,096 B mutable `DMU1` + `DMUE` trailer ceiling.
 
-Export then applies lossless keyless prefix truncation (`ref[container.dnam.tier-prefix]`), slicing both the shell prefix and the embedded `.dnam-bin` payload at its immutable `tier_end_offsets[t]`. This preserves the unified Arena 0 D = 16 ControlBus GRA, `HB31_LIVE` 2× oversampling calibration, and single cold half-precision `W_ro_head` across all four tiers without re-signing.
+Export then applies lossless keyless prefix truncation (`ref[container.dnam.tier-prefix]`), slicing both the shell prefix and the embedded `.dnam-bin` payload at its immutable `tier_end_offsets[t]`. This preserves the unified Arena 0 11,968 B AFARS ControlBus (`tier_target_end[4]`), `HB31_LIVE` 2× oversampling calibration, and per-strip cold half-precision `W_ro_head` across all four tiers without re-signing.
 
 ### 3.2 Cryptographic Provenance Envelope (`AUTH`)
 

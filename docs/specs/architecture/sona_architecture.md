@@ -697,7 +697,7 @@ Stem extraction preserves 2-channel audio arrays $\mathbf{X} \in \mathbb{R}^{N \
 
 SONA builds a fixed-shape nested 4-tier hierarchy matching `REQ-5` across Lite, Full, Pro, and Ultra profiles (`[1, 2, 4, 8]` strips = 8 / 16 / 32 / 64 stereo lanes).
 
-Captured models persist v5.0 `"sona"` runtime weights (`WGHT`), cached trajectories, Block-Triangular `uplo='U'` sufficient statistics (`STAT`), and per-stem 7,104 B `"GRAS"` pullback sufficiency capsules inside `.dnam-proj` per [project_container_format.md §2.3](../containers/project_container_format.md#23-block-triangular-stat-uplo--u--per-stem-81-d-gras-summaries).
+Captured models persist v5.0 `"sona"` runtime weights (`WGHT`), cached trajectories, Block-Triangular `uplo='U'` sufficient statistics (`STAT`), and per-stem 7,104 B `"GRAS"` pullback sufficiency capsules inside `.dnam-proj` per [project_container_format.md §2.3](../containers/project_container_format.md#23-block-triangular-stat-uplo--u--per-stem-pullback-gras-capsules).
 
 ### 5.7 Cross-Cutting Structural Invariants
 

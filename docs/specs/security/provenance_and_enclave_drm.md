@@ -160,7 +160,7 @@ F(label, value) = u32le(len(label_utf8)) || label_utf8 || u64le(len(value_bytes)
 
 All tier prefix lists encode `L = u8(count) || (u8(tier[0]) || digest[0][32]) || ... || (u8(tier[count-1]) || digest[count-1][32])` across `1 + 33 * count` bytes, where `count = max_tier + 1` spans 1 through 4 and `tier[k] == k` is strictly contiguous.
 
-Because the Arena 0 Lite payload embeds self-contained unified Arena 0 `ControlBus` v5 `GRA` tables (`D = H = M = 16, R = 8`, `GRA_MAX_XI = 64`), `W_ro_head`, and Lite `W_ro`, container tier stripping preserves authenticated parametric control descriptors and signatures without re-signing (`REQ-5.6`).
+Because the Arena 0 Lite payload embeds the self-contained 11,968 B Arena 0 AFARS ControlBus table (with tier-sorted `target_ids[128]` and `tier_target_end[4]`), `W_ro_head`, and Lite `W_ro`, container tier stripping preserves authenticated parametric control descriptors and signatures at 0 ULP without re-signing (`REQ-5.6`).
 
 ```text
 +---------------------------------------------------------------------------------------------------+

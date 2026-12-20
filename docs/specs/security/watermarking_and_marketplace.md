@@ -56,7 +56,7 @@ Because clamped AlgADAA1(4096) odd/even channels preserve parity, 1-pole ballist
 
 | SONA Wire Target | Per-Arena Strip Span | Sign-Flip Transformation |
 | :--- | :--- | :--- |
-| Seven-Atom Strip (`[L -> M -> D -> S] × 4 + [L_4 -> M_4 -> L_5]`) | 1 / 1 / 2 / 4 added strips in Arena 0..3 (1 / 2 / 4 / 8 cum.) | Multiply `w_in_mid/side`, `w_in_hwy`, `w_in_t`, and `lru_bias_drive_fp16[l]` by `s[lane]` (nonzero sign-bit XOR); toggle bit `l` of explicit `u16` `rect_sign_mask` whenever `s[lane] < 0.0`; multiply contractive `M_0..M_4` entries by `s_dst * s_src`; leave `lin_mix` and `g_strip[0..8]` untouched |
+| Seven-Atom Strip (`[L -> M -> D -> S] × 4 + [L_4 -> M_4 -> L_5]`) | 1 / 1 / 2 / 4 added strips in Arena 0..3 (1 / 2 / 4 / 8 cum.) | Multiply `w_in_mid/side`, `w_in_hwy`, `w_in_t`, and `lru_bias_drive_fp16[l]` by `s[lane]` (nonzero sign-bit XOR); toggle bit `l` of explicit `u16` `rect_sign_mask` whenever `s[lane] < 0.0`; multiply contractive `M_0..M_4` entries by `s_dst * s_src`; XOR `0x8000` on sign-odd single-lane `AFARS` target rows (`D_c.b_dyn`, `D_c.beta_signed`, `S_c.g_even`, both `y_knots` and `s_knots`); swap `unit_idx` in `target_ids` on intra-tier strip swaps (`2 <-> 3`, `4..7`); leave `lin_mix` and `log2_g_strip[0..8]` untouched |
 | Strip-Highway & Crossbar Coupling | Arena 0..3 strip coupling matrices | Multiply odd inter-stage weights by `s_dst * s_src` and even/LRU weights by `s_dst`; leave scalar `g_strip[0..8]` gates untouched |
 | `LinearReadout` Odd Linear Readout & `W_ro_head` | 28 features per strip in Arena 0..3 | Multiply odd `W_ro[28]` / `W_ro_head[8][2][28]` columns by `s[lane]`; leave even/LRU columns untouched (activating `StarCenter`-muted lanes cleanly via `0 + delta != 0`) |
 
@@ -64,14 +64,13 @@ Because clamped AlgADAA1(4096) odd/even channels preserve parity, 1-pole ballist
 
 `r[sec.watermark.orthogonal-gauge]`
 
-The continuous buyer gauge applies orthogonal rotations $\mathbf{Q}_{\text{head}} \in SO(4)/SO(8)$ on `z_head`/`W_ro_head` and optional $\mathbf{Q}_{\text{stage}} \in SO(8)$ on `z_stage`, achieving `<= -110 dB` external audio null across all control settings while keeping `dbin_prefix` byte-identical:
+The continuous buyer gauge applies orthogonal rotations $\mathbf{Q}_{\text{head}} \in SO(4)/SO(8)$ simultaneously across the fixed-offset Arena 0 AFARS dense `z_head[0..8]` sub-block (`sw_z_head_fp16`, `curve1d_z_head_fp16` knot values and slopes, `clique_z_head_fp16`, `dyn_z_head_fp16`) and every retained strip's `W_ro_head[8][2][28]`, achieving <= -110 dB external audio null across all control states while keeping `dbin_prefix` byte-identical:
 
-| `SO(4)`/`SO(8)` Rotation Target | Arena Location / Indexing | Rotated Columns & Strict Exclusions |
+| `SO(4)`/`SO(8)` Rotation Target | Arena Location / Indexing | Rotated Columns & Algebraic Closure Invariant |
 | :--- | :--- | :--- |
-| Unified Arena 0 `GRA` `z_head[0..8]` | `z_head[0..8]` output rows + cold fp16 `W_ro_head[8][2][28]` | Pair orthogonal `Q_head` in `SO(4)`/`SO(8)` on `z_head[0..8]` with inverse transpose `Q_head^T` on `W_ro_head` (`<= -110 dB` null) |
-| Unified Arena 0 `GRA` `z_stage[0..16]` | `z_stage[0..16]` output rows + stage sensitivity projections | Pair orthogonal `Q_stage` in `SO(4)`/`SO(8)` on `z_stage` with inverse transpose on stage sensitivity matrices (`<= -110 dB` null) |
+| Arena 0 `AFARS` Dense `z_head[0..8]` | `sw_z_head_fp16`, `curve1d_z_head_fp16` (`y_knots` & `s_knots`), `clique_z_head_fp16`, `dyn_z_head_fp16` + per-strip `W_ro_head[8][2][28]` | Pair orthogonal `Q_head` in `SO(4)`/`SO(8)` on dense `z_head` rows with `Q_head^T` on every retained strip's `W_ro_head`; shared segment `w_j` and absence of nonlinear head clipping preserve `(Q z_head)^T (Q W_ro_head) === z_head^T W_ro_head` across all `(s, u, t)` (`<= -110 dB` post-fp16, < 0.1 ms `.dnam-prev`) |
 
-Because `Q_head` and `Q_stage` rotate binary32 inner products across `z_head`/`W_ro_head` and `z_stage` without touching the zero-anchored basis projection `h_0 = W_in * xi`, isometric invariance achieves `<= -110 dB` external audio null while Mechanism A2 signed-permutation strip gauges retain exact 0-ULP invariance.
+Because every 1D segment shares its Möbius warp weight `w_j` across all 8 `z_head` modes and `z_head` evaluates strictly linearly, rotating `y_knots` and `s_knots` by `Q_head` preserves derivative linearity and isometric invariance (`<= -110 dB` external audio null) across the entire control manifold while Mechanism A2 signed-permutation strip gauges retain exact 0 ULP invariance.
 
 Layer 2 post-S_3 `[L_4 -> M_4 -> L_5]` modal pole-angle phase coding perturbs hydrated modal angles within quantized 0.01 rad cells using a `[0.2, 0.8]` guard-band snap so quantized structural hashes remain 100% invariant:
 
@@ -86,7 +85,7 @@ Layer 2 post-S_3 `[L_4 -> M_4 -> L_5]` modal pole-angle phase coding perturbs hy
 
 `r[sec.watermark.tardos-code]`
 
-Mechanism B embeds a live-carrier Two-Seed Arcsine Tardos codeword strictly across live binary32 (`W_ro[28]` and 1× T reflection tap gains) and binary16 (`W_ro_head[8][2][28]`, `GRA`) linear coordinates partitioned by cumulative tier bounds, deriving per-tier shared and buyer seeds via HMAC-SHA256 for each owning tier (`owning_tier = tier` encoded as a single `u8` byte).
+Mechanism B embeds a live-carrier Two-Seed Arcsine Tardos codeword strictly across 4,720 live binary32 (`W_ro[28]` and 1× T reflection tap gains) and binary16 (`W_ro_head[8][2][28]` and the fixed-offset Arena 0 AFARS dense `z_head` sub-block) linear coordinates partitioned by cumulative tier bounds, deriving per-tier shared and buyer seeds via HMAC-SHA256 for each owning tier (`owning_tier = tier` encoded as a single `u8` byte).
 
 Every Role A and Role B carrier byte offset across Arena 0..3 is derived at compile time from the canonical 64 B-aligned tier arena field offsets and statically verified for pairwise disjointness, arena bounds, and exclusion compliance so SONA v5.0 arena layouts never introduce hardcoded byte drift.
 
@@ -101,7 +100,7 @@ For every live Role B coordinate, encoders draw `(u_i, v_ji)`, compute $p_i = \m
 | Tier / Byte Arena | Element Type | Live-Carrier Arena Target (`tier_start + field_offset`) | Security Role & Strict Exclusions |
 | :--- | :---: | :--- | :--- |
 | Tier 0 (Arena 0) | `f32le` | `Strip 0` `W_ro[28]` base (224 B) and 1× `T` reflection tap gains (16 taps) | Live Role B binary32 carriers (excludes reflection lags and strip `L_0..L_5` poles) |
-| Tier 0 (Arena 0) | `fp16` | `W_ro_head[8][2][28]` and unified Arena 0 `GRA` live linear weights | Live Role B binary16 carriers (`>= 2 * fp16_ulp`; masks `default_knobs`) |
+| Tier 0 (Arena 0) | `fp16` | `W_ro_head[8][2][28]` and fixed-offset Arena 0 `AFARS` dense `z_head` sub-block (`496` slots: `sw_z_head_fp16[0..8]` 64 + `curve1d_z_head_fp16[0..9][y_0..4]` 360 + `clique_z_head_fp16[0..2][0..4]` 64 + `dyn_z_head_fp16[0]` 8) | Live Role B binary16 carriers (`>= 2 * fp16_ulp`; masks `anchor_knot_idx` and inactive curves/switches) |
 | Tier 1..3 (Arena 1..3) | `f32le` / `fp16` | Incremental strip `W_ro[28]` and incremental 1× `T` reflection tap gains (+16/tier) | Strictly additive Role B carriers per tier (zero prefix override blocks) |
 
 All nonlinear strip trajectories, crossbar weights, control basis descriptors, and recursive poles remain strictly excluded from Tardos Role B perturbation:
@@ -110,7 +109,7 @@ All nonlinear strip trajectories, crossbar weights, control basis descriptors, a
 | :--- | :--- |
 | **Crossbar, `Q` & `D_0` Sensing** | Crossbar & `D_0` Sensing Block (`Q` quantizer/ZOH, `sense_*` / Log-Knee VCA / `Op-P` `T1+` fields) and crossbar coupling matrices |
 | **Nonlinear Strip Core & `TransportQuad`** | All seven-atom strip nonlinear atoms (`L_0..L_5`, `M_0..M_4`, `D_0..D_3`, `S_0..S_3`, `rect_sign_mask`, `lin_mix`, `wf_mix`, `b_dyn`) and active `TransportQuad` blocks (`TRANSPORT_DELAY_BASES[0..4]`) |
-| **Control Descriptors, Reflection Lags & Modal Poles** | Control clamp descriptors, `trust_radius_mh`, Strip-Highway ingress weights, 1× `T` reflection continuous lags (`[16, 32, 48, 64]`), and strip `L_0..L_5` pole fields (`log2_fc`, `k`) |
+| **Control Descriptors, Reflection Lags & Modal Poles** | Control clamp descriptors, `AFARS` header/knot grids/`pade_w_fp16`/target directories, Strip-Highway ingress weights, 1× `T` reflection continuous lags (`[16, 32, 48, 64]`), and strip `L_0..L_5` pole fields (`log2_fc`, `k`) |
 | **`.dnam-bin` Prefix (`dbin_prefix`) & Framing** | Region 4 (0 B when `dbin_prefix_bytes > 0`), Region 5 `auth_extent`, and embedded `dbin_prefix` (`[dbin_offset..tier_start)`: `"DNBN"`, `"DBRM"` with `cext_len == 0`, `shared_controls`, `"TSYN"`) |
 
 When a container embeds a Layer 0 prefix (`dbin_prefix_bytes > 0`), Region 4 (`shared_extent`) MUST equal zero bytes (0 B) while `dbin_prefix` precedes `tier_start` (Arena 0..3).
@@ -121,13 +120,13 @@ When issuing a watermarked buyer container with `dbin_prefix_bytes > 0` (`auth_k
 
 Outer DCRC `crc_dbin_prefix` and `crc_tiers`, along with buyer prefix commitments (`L_buyer`, `DAI2/DSA2`), then commit to the updated `dbin_prefix` while preserving creator `L_master` and `creator_signature` verbatim.
 
-Retaining IEEE-754 binary16 storage for `W_ro_head` and `GRA` preserves Tardos survival (REQ-8.5): because 10-bit half-precision mantissas erase sub-0.5 ULP shifts, every binary16 Role B coordinate $i$ with master weight $w_i$ enforces a minimum `2 * fp16_ulp(w_i)` amplitude floor (`rn_16` = round-to-nearest-even) paired with finite magnitude bounds (`|w_i| <= 65,504 - delta_i` and optional `delta_max` guard):
+Retaining IEEE-754 binary16 storage for `W_ro_head` and the Arena 0 AFARS dense `z_head` sub-block preserves Tardos survival (`REQ-8.5`): because 10-bit half-precision mantissas erase sub-0.5 ULP shifts, every binary16 Role B coordinate $i$ with master weight $w_i$ enforces a minimum `2 * fp16_ulp(w_i)` amplitude floor (`rn_16` = round-to-nearest-even) paired with finite magnitude bounds (`|w_i| <= 65,504 - delta_i` and optional `delta_max` guard):
 
 $$\Delta_i = \max\big(\epsilon_i, 2 \cdot \text{ulp}_{16}(w_i)\big), \qquad W_{\text{ro},i}^{(\text{buyer})} = \text{rn}_{16}\left(w_i + \Delta_i c_i^{(\text{buyer})}\right)$$
 
-Buyer issuance always masks `stage_latent_mods_fp16[0..8]` (`default_knobs`, Tardos coordinates 383..391, setting `c_i = 0.0` and `A_{ji} = 0.0`) and likewise masks coordinates carrying active nonzero master weights (`|w_i| >= 1e-4`) inside `stage_latent_mods_fp16[48..80]` (431..463) or `stage_latent_ctrl_ultra_fp16[0..160]` (5,619..5,779).
+Buyer issuance always masks `k == anchor_knot_idx` on every 1D curve inside `curve1d_z_head_fp16` plus inactive curves and switches (setting `c_i = 0.0` and `A_{ji} = 0.0`) so Tardos never perturbs `y_knots[anchor] === 0.0` or breaks zero-MAC idle execution at $\mathbf{u}_0$.
 
-The remaining > 2,200 linear readout and zero-tail Role B carriers absorb Tardos perturbation so the `2 * ulp_16(w_i)` floor never alters default knobs or injects audible off-center drift.
+The remaining active linear readout and zero-tail Role B carriers across the 4,720-coordinate codebook absorb Tardos perturbation so the `2 * ulp_16(w_i)` floor never alters default knobs or injects audible off-center drift.
 
 This preserves non-erasure under binary32-to-binary16 rounding and matched-filter collusion scores giving $Z \gg 8.5$ across 4..16-buyer linear averaging and container tier stripping down to Lite. For `f32` coordinates, encoders apply $W_i^{(\text{buyer})} = W_i^{(\text{master})} + \epsilon_i c_i^{(\text{buyer})}$ with Role A coordinates strictly zeroed at $c_i = 0$.
 

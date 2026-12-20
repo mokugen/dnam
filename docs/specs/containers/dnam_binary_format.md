@@ -59,7 +59,7 @@ Region 5 (`auth_extent`) holds a 64-byte DCRC Authentication Record (`"DCRC"`) s
 
 All four nested fixed-shape tier payloads obey Lite ⊂ Full ⊂ Pro ⊂ Ultra (1, 2, 4, or 8 homogeneous `[L -> M -> D -> S] × 4 + [L_4 -> M_4 -> L_5]` strips carrying 8 / 16 / 32 / 64 stereo lanes and 28 readout features/strip) across Core-Only 2-mode multirate (`HB31_LIVE` + `DECIM47_LIVE` 2× / Master 4× `HB63+z^-1+HB23+Box2` + `DECIM63_MASTER` under unconditional `f_{s,vm} == f_{s,host}`).
 
-Active-hot L1D working sets compile to exact `SONA_V5_HOT_L1D_BYTES` footprints of 4,032 / 6,528 / 11,520 / 20,480 B (63 / 102 / 180 / 320 CL, strictly inside 4,608 / 8,192 / 16,384 / 32,768 B L1D ceilings; 16× Lite = 63.0 KiB <= 64 KiB), while `.dnam-bin` cumulative tier payloads compile to exact `ARENA_TIER_BYTES` footprints of 15,552 / 18,624 / 24,320 / 35,264 B across Lite, Full, Pro, and Ultra. Arena 0 (15,552 B) contains the unified all-tier D = 16 ControlBus GRA (`deg <= 3`, `GRA_MAX_XI = 64`, 81 targets) and binary32 base `W_ro[28]` (224 B/strip).
+Active-hot L1D working sets compile to exact `SONA_V5_HOT_L1D_BYTES` footprints of 4,032 / 6,528 / 11,520 / 20,480 B (63 / 102 / 180 / 320 CL, strictly inside 4,608 / 8,192 / 16,384 / 32,768 B L1D ceilings; 16× Lite = 63.0 KiB <= 64 KiB), while `.dnam-bin` cumulative tier payloads compile to exact `ARENA_TIER_BYTES` footprints of 15,552 / 18,624 / 24,320 / 35,264 B across Lite, Full, Pro, and Ultra. Arena 0 (15,552 B) contains the unified all-tier 11,968 B AFARS ControlBus table (magic `"AFV5"`, up to 128 tier-sorted unaliased targets + dense `z_head[0..8]`) and binary32 base `W_ro[28]` (224 B/strip).
 
 ```mermaid
 flowchart LR
@@ -77,7 +77,7 @@ flowchart LR
 
     subgraph Arenas ["3. Contiguous 64B-Aligned Constant-Size SONA v5.0 Tier Payloads (tier_start..tier_end)"]
         direction TB
-        A0["Arena 0 (Lite, 15,552 B Wire / 4,032 B Hot L1D):<br/>512 B Meta & Pooled P/Q + 2,624 B Strip 0 (f32 W_ro[28]) + 256 B 16 1x T Reflections + 192 B T Quad 0 + 11,968 B Unified D=16 GRA & W_ro_head[8][2][28]"]
+        A0["Arena 0 (Lite, 15,552 B Wire / 4,032 B Hot L1D):<br/>512 B Meta & Pooled P/Q + 2,624 B Strip 0 (f32 W_ro[28]) + 256 B 16 1x T Reflections + 192 B T Quad 0 + 11,968 B Unified AFARS ControlBus & Dense z_head[0..8]"]
         A1["Arena 1 (Full Delta +3,072 B = 18,624 B / 6,528 B Hot L1D):<br/>+2,624 B Strip 1 (reads s_core_<1, 2 strips) + 256 B 16 1x T Reflections (32) + 192 B T Quad 1 + 8 Schroeder"]
         A2["Arena 2 (Pro Delta +5,696 B = 24,320 B / 11,520 B Hot L1D):<br/>+5,248 B Strips 2..3 (read s_core_<2, 4 strips) + 256 B 16 1x T Reflections (48) + 192 B T Quad 2 + 12 Schroeder"]
         A3["Arena 3 (Ultra Delta +10,944 B = 35,264 B / 20,480 B Hot L1D):<br/>+10,496 B Strips 4..7 (read s_core_<3, 8 strips) + 256 B 16 1x T Reflections (64) + 192 B T Quad 3 + 16 Schroeder"]
@@ -118,7 +118,7 @@ flowchart LR
 |     -> Zero-copy slice [dbin_offset..retained_tier_end] is .dnam-bin! |
 +=======================================================================+ tier_start (64B-aligned)
 | 6A. Arena 0: Lite Payload [tier_start .. original_tier_ends[0]]       | <- Lite strip boundary
-|     (Strip 0, Pooled P/Q, Unified 1x T Lite, Arena 0 D=16 GRA)        |
+|     (Strip 0, Pooled P/Q, Unified 1x T Lite, Arena 0 AFARS)           |
 +-----------------------------------------------------------------------+ original_tier_ends[0] (64B-aligned)
 | 6B. Arena 1: Full Delta Payload [ends[0] .. original_tier_ends[1]]    | <- Full strip boundary
 +-----------------------------------------------------------------------+ original_tier_ends[1] (64B-aligned)
@@ -329,7 +329,7 @@ All four tiers execute `[1, 2, 4, 8]` homogeneous `[L -> M -> D -> S] × 4 + [L_
 
 Active-hot L1D footprints equal `SONA_V5_HOT_L1D_BYTES` = 4,032 / 6,528 / 11,520 / 20,480 B (63 / 102 / 180 / 320 CL, strictly inside 4,608 / 8,192 / 16,384 / 32,768 B ceilings; 16× Lite = 63.0 KiB <= 64 KiB Cortex-A76 L1D), and cumulative `.dnam-bin` arena payloads equal `ARENA_TIER_BYTES` = 15,552 / 18,624 / 24,320 / 35,264 B (243 / 291 / 380 / 551 CL).
 
-Arena 0 (15,552 B) is 100% self-contained for Lite: it carries 512 B metadata and pooled P/Q, 2,624 B Strip 0 (including binary32 `W_ro[28]`, 224 B), 256 B for 16 continuous-lag damped 1× T reflections, 192 B T Quad 0, and 11,968 B for the unified all-tier D = 16 ControlBus GRA plus cold half-precision `W_ro_head[8][2][28]`, so stripping to Lite never reads Arena 1..3 and preserves 100% of 16-knob control rank (`REQ-5.6`).
+Arena 0 (15,552 B) is 100% self-contained for Lite: it carries 512 B metadata and pooled P/Q, 2,624 B Strip 0 (including binary32 `W_ro[28]`, 224 B, and cold half-precision `W_ro_head[8][2][28]`), 256 B for 16 continuous-lag damped 1× T reflections, 192 B T Quad 0, and 11,968 B for the unified all-tier AFARS ControlBus (`tier_target_end[4]` prefix partitioning), so stripping to Lite never reads Arena 1..3 and guarantees 0 ULP Lite parametric invariance (`REQ-5.6`).
 
 Arena 1..3 store strictly additive deltas of 3,072 B for Full (+1 strip = 2,624 B + 256 B reflections + 192 B T Quad 1, 18,624 B cum.), 5,696 B for Pro (+2 strips = 5,248 B + 256 B reflections + 192 B T Quad 2, 24,320 B cum.), and 10,944 B for Ultra (+4 strips = 10,496 B + 256 B reflections + 192 B T Quad 3, 35,264 B cum.). Higher tiers incur zero lower-tier mutation or override slabs (`REQ-5.1`, `REQ-5.2`).
 
@@ -372,12 +372,12 @@ True-hot active working memory compiles to `SONA_V5_HOT_L1D_BYTES` = 4,032 / 6,5
 | `strip_0_lite` | Arena 0 (512..3,136) | 2,624 B (1 strip, 28 taps) | Homogeneous `[L -> M -> D -> S] × 4 + [L_4 -> M_4 -> L_5]`: 3-source M/S `(u_in, v_T)` ingress, 6 `L` stages (`log2(fc_hz)` + `k`, 24 biquads/ch), 5 `M` matrices + `ms_couple`, 4 `D` stages (`tau^-1`, `UnifiedLogKneeVca`, `stereo_link`, `P -> D`, `b_dyn`), 4 `S` stages (`drive`, `g_even`, `wf_mix`, `lin_mix`, `rect_sign_mask`), and binary32 `W_ro_L/R[28]` (224 B) |
 | `reflections_lite` | Arena 0 (3,136..3,392) | 256 B (16 damped 1× `T` taps) | 16 continuous-lag damped reflection taps (`tau >= 1.0` host frame = 0.02..85 ms, `O(K)` constant MACs across 44.1..384 kHz) |
 | `transport_lite` | Arena 0 (3,392..3,584) | 192 B (1 quad, 4 lanes) | Unified 1× `T` Quad 0 (`M_fb`, bipolar `g_loop`, ±64 Hz ramp, `sigma_knee <= 4.0`, `tau >= 4` `v_T -> Strip` return, 64-frame inline ring) |
-| `control_bus_v5` | Arena 0 (3,584..15,552) | 11,968 B (Unified `D = 16`) | Complete Arena 0 `ControlBus` `GRA` (`D = 16, H = 16, M = 16, R = 8`, cubic Lobatto `deg <= 3`, `GRA_MAX_XI = 64`, 81 micro-ramped targets, 4× `Q0.192` LFOs, Log-u8 inertia, per-`(cell, lane)` `z_stage[16]` projection, and single cold `fp16` `W_ro_head[8][2][28]`) |
+| `control_bus_v5` | Arena 0 (3,584..15,552) | 11,968 B (187 × 64 B) | Complete Arena 0 `AFARS` table (`"AFV5"` 128 B header w/ `tier_target_end[4]`, 256 B `target_ids[128]`, 2,592 B 9 switch rows, 4,352 B 20 Möbius `Padé-[1/1]` 1D curves + 128 terms, 896 B 4 2D/3D cliques + 32 terms, 320 B 80 dynamic 12-ch edges, and 3,424 B fixed-offset `SO(8)`-closed dense `z_head[0..8]` block + 16 B pad) |
 | `strip_1_full` .. `transport_full` | Arena 1 (15,552..18,624) | +3,072 B (18,624 B cum.) | Additive Full delta: +1 strip (2,624 B reading `s_core_<1`) + 16 1× `T` reflections (256 B) + `T` Quad 1 (192 B, +8 Schroeder stages) |
 | `strips_2_3_pro` .. `transport_pro` | Arena 2 (18,624..24,320) | +5,696 B (24,320 B cum.) | Additive Pro delta: +2 strips (5,248 B reading `s_core_<2`) + 16 1× `T` reflections (256 B) + `T` Quad 2 (192 B, +12 Schroeder stages) |
 | `strips_4_7_ultra` .. `transport_ultra` | Arena 3 (24,320..35,264) | +10,944 B (35,264 B cum.) | Additive Ultra delta: +4 strips (10,496 B reading `s_core_<3`) + 16 1× `T` reflections (256 B) + `T` Quad 3 (192 B, +16 Schroeder stages across 44.1..384 kHz) |
 
-All live-carrier Tardos watermark sites reside strictly on actively executed weights (binary32 `W_ro[28]` and 1× T reflection tap gains, half-precision `W_ro_head[8][2][28]`, and active Arena 0 GRA weights) with >= 2 × `fp16_ulp` step floors so zero unexecuted placeholder bytes exist in v5.0 containers (`REQ-8.5`).
+All live-carrier Tardos watermark sites reside strictly on actively executed weights—binary32 `W_ro[28]` and 1× T reflection tap gains, per-strip half-precision `W_ro_head[8][2][28]`, and the fixed-offset Arena 0 AFARS dense `z_head` sub-block (4,720 total live coordinates with `anchor_knot_idx` masked)—with >= 2 × `fp16_ulp` step floors so zero unexecuted placeholder bytes exist in v5.0 containers (`REQ-8.5`).
 
 **Cold-Load Wire Clamping & Continuous-Time Hydration Table:**
 
@@ -390,7 +390,7 @@ All live-carrier Tardos watermark sites reside strictly on actively executed wei
 | Strip `S_0..S_3` & `W_ro` | `drive`, `g_even`, `wf_mix`, `lin_mix`, `rect_sign_mask`, `w_ro_lr_f32` | `drive` `[-32.0, 32.0]`; `wf_mix`, `lin_mix` `[0.0, 1.0]`; `b_0 == 0` | Binary32 `W_ro_L/R[28]` (224 B/strip) verbatim; explicit `u16` `rect_sign_mask` |
 | Unified 1× `T` | `refl_lags_48k`, `refl_damp`, `delay_samples_48k`, `g_loop`, `sigma_knee`, `allpass_g` | `refl_lags` `>= 1.0`, `v_T -> Strip` `tau >= 4.0` (`Quad q <= t(s)`), `delay_48k` `[4.0, 240,000.0]` (`>= 5.0` self-FB), `g_loop` `[-0.9990, +0.9990]`, `sigma_knee` `[1e-3, 4.0]`, `allpass_g` `[-0.75, 0.75]` | Scale `[16, 32, 48, 64]` continuous reflection lags (`O(K)` MACs) & Schroeder delays across 44.1..384 kHz |
 | Pooled `P` & `Q` | `phasor_freq_hz`, `g_trk`, `gamma_bc`, `zoh_rate_hz`, `beta_q`, `kappa_h` | `phasor_freq_hz` `[-0.49 * f_s, +0.49 * f_s]`; `gamma_bc`, `kappa_h` `[0.0, 1.0]` | `inc_core = inc_1x >> log2(m_core)`; `sub == 0` `TSYN` lock |
-| Arena 0 `ControlBus` | `GRA` (`D=16, H=16, M=16, R=8`), `W_ro_head[8][2][28]`, 4× LFOs | `deg <= 3`, `GRA_MAX_XI = 64` (fail-closed), `d_r` `[-0.75, +7.0]` | `K_ctrl = 16..128` across 44.1..384 kHz; 81-row `O(P+M)` BIBO audit |
+| Arena 0 `ControlBus` | `AFARS` (`"AFV5"`, 128 tier-sorted targets, 9 switch rows, 20 1D curves, 4 cliques, 80 dyn edges, dense `z_head[0..8]`, 4× LFOs) | `w_j > 0`, `tier_target_end[4]` monotonic, `anchor_knot_idx` zeroed | `K_ctrl = 16..128` across 44.1..384 kHz; < 1.5 µs Bernstein convex-box BIBO |
 
 ---
 
@@ -420,9 +420,9 @@ Because every higher tier is strictly additive over locked lower-tier wire weigh
 
 `r[container.dnam.cp1-profile]`
 
-The unified Arena 0 ControlBus (D = 16, H = 16, M = 16, R = 8) stores all cubic Lobatto control projections (`deg = min(lobatto_degree, 3)`, `GRA_MAX_XI = 64` fail-closed), SwiGLU + Padé-[1/1] + anchored 1.5-Entmax weights, 4× Q0.192 skewed LFOs with Log-u8 inertia, per-`(cell, lane)` `z_stage[0..16]` projection weights, and the single cold half-precision `W_ro_head[8][2][28]` basis directly inside Arena 0.
+The unified Arena 0 AFARS ControlBus (11,968 B == 187 × 64 B, magic `"AFV5"`) stores its 128 B header (`tier_target_end[4]`, 4× Q0.192 skewed LFOs with Log-u8 inertia and 0.0 Hz brake, D_0 CIC-16 Padé denominators, switch mask/defaults, `switch_ramp_frames` in 16..64, `dyn_gate_base_fp16[12]`), 256 B tier-sorted `target_ids[128]`, 2,592 B switch rows, 4,352 B Möbius Padé-[1/1] 1D curves/terms, 896 B 2D/3D cliques/terms, 320 B dynamic 12-ch edges, and 3,424 B fixed-offset SO(8)-closed dense `z_head[0..8]` block (including 16 B tail pad).
 
-Stripping a container to Lite (`REQ-5.6`) retains 100% of 16-knob control rank without reading Arena 1..3 or external overflow streams. At each `K_ctrl` tick (16 at 44.1/48 kHz, 128 at 352.8/384 kHz), ControlBus emits 81 micro-ramped targets packed as 84 SIMD floats (`stage_targets[0..32]`, `slot31_r` + 3 pad floats, `z_stage[0..16]`, `z_head[0..8]`, `g_strip[0..8]`, and `op_t_q[0..16]`), maintaining exact zero offset at StarCenter.
+Stripping a container to Lite (`REQ-5.6`) truncates Arena 1..3 cleanly without mutating Arena 0 or altering `ARENA_TIER_BYTES` (`[15_552, 18_624, 24_320, 35_264] B`). Clamping dispatch to `slot < tier_target_end[active_tier]` guarantees 0 ULP lower-tier invariance across all `(s, u, t)`, maintaining exact `+0.0` offset and zero static MACs at `StarCenter`.
 
 #### Conditional Control Rules
 
@@ -507,9 +507,9 @@ At runtime, mutable suffix entries from `DMU1` or `DME1` (§1.3) overlay these s
 | `header.stem_user_metadata` | `map<string, JSON value>` | Optional (omitted when empty; JCS-stripped) | Open per-stem metadata dictionary merged from `DMU1`/`DME1` |
 | `header.io_config` | `IoConfig` | Required | Channel topology, PDC latency, tail decay, capabilities, leveling |
 | `header.slimmable_tiers` | `SlimmableTiersConfig` | Required | Per-tier strip counts (`[1, 2, 4, 8]`), offsets, calibration, and certification metrics |
-| `header.controls_schema` | `ControlDescriptorJson[]` | Optional (default `[]`; max 16) | Ordered `range`/`switch` control descriptors (`deg <= 3`, `GRA_MAX_XI = 64`) |
+| `header.controls_schema` | `ControlDescriptorJson[]` | Optional (default `[]`; max 16) | Ordered `range`/`switch` control descriptors (`<= 5` 1D knots per range, `<= 3` inline cond rules) |
 | `header.presets` | `PresetDef[]` | Optional (default `[]`; JCS-stripped) | Creator factory presets (0–64) overlaid from `DMU1`/`DME1` |
-| `header.control_bus` | `ControlBusConfig` | Optional (defaults populated) | Unified Arena 0 `D = 16` `ControlBus` `GRA` dimensions (81 targets, `K_ctrl = 16..128`) |
+| `header.control_bus` | `ControlBusConfig` | Optional (defaults populated) | Unified Arena 0 `AFARS` capacities (`max_targets = 128`, `max_switch_rows = 9`, `max_curves_1d = 20`, `max_terms_1d = 128`, `max_cliques = 4`, `max_clique_terms = 32`, `max_dyn_terms = 80`, `z_head_modes = 8`, `K_ctrl = 16..128`) |
 | `header.transport` | `TransportConfig` | Optional (defaults populated) | Unified 1× pooled `T` continuous-lag damped reflections (`[16, 32, 48, 64]`), delay quads (`[1, 2, 3, 4]`), Schroeder FDN (`[0, 8, 12, 16]`), stability ceilings, and hold-ramp invariants |
 | `header.delay_histories` | `DelayHistoryEntry[]` | Optional (omitted when empty; default `[]`) | Cold/inline delay history allocations (`owner: "transport"`) |
 | `header.tensor_directory` | `map<string, TensorSliceEntry>` | Optional (default `{}`) | Canonical 64 B-aligned slice directory (`§2.3`) |
@@ -540,7 +540,7 @@ At runtime, mutable suffix entries from `DMU1` or `DME1` (§1.3) overlay these s
 | :--- | :--- | :--- |
 | Preset-Safe Canonical Digest | SHA-256 of the projected RFC 8785 JCS immutable header (`immutable_header_sha256`). | [provenance_and_enclave_drm.md §2.1](../security/provenance_and_enclave_drm.md#21-preset-safe-canonical-header-digest-rfc-8785-jcs) |
 | Creator Exclusivity Policy | `metadata.distribution_policy` (`allowed_protection_profiles`, `allowed_oem_vendors`). | [provenance_and_enclave_drm.md §2.2](../security/provenance_and_enclave_drm.md#22-creator-signed-distributionpolicy--protection-profile-exclusivity) |
-| 2-Certificate Suite-Agile Delegation & 4-Tier Stripping | Binary `DAU2` (Open `.dnam`, binding `dbin_prefix` when present) and `DAI2` (inner `DNPL` / `.dnam-seal` with `logical_prefix` `dbin_prefix`) envelopes plus Region 3 JSON `metadata.signatures` (`DCRC` `crc_dbin_prefix`) binding 4-tier prefix-digest lists + Arena 0 `D = 16` controls via RFC 10073 `MLDSA87-ECDSA-P384-SHA384`. | [provenance_and_enclave_drm.md §2.3](../security/provenance_and_enclave_drm.md#23-two-certificate-suite-agile-delegation-chain--4-tier-cumulative-arena-digests) |
+| 2-Certificate Suite-Agile Delegation & 4-Tier Stripping | Binary `DAU2` (Open `.dnam`, binding `dbin_prefix` when present) and `DAI2` (inner `DNPL` / `.dnam-seal` with `logical_prefix` `dbin_prefix`) envelopes plus Region 3 JSON `metadata.signatures` (`DCRC` `crc_dbin_prefix`) binding 4-tier prefix-digest lists + Arena 0 `AFARS` controls via RFC 10073 `MLDSA87-ECDSA-P384-SHA384`. | [provenance_and_enclave_drm.md §2.3](../security/provenance_and_enclave_drm.md#23-two-certificate-suite-agile-delegation-chain--4-tier-cumulative-arena-digests) |
 | OEM Hardware Enclave & `.dnam-seal` (`"DNSL"`) | `DSA2` outer manifest + optional `dbin_prefix` after aligned JCS header + `draft-ietf-hpke-pq` ML-KEM-1024 + P-384 variable-stride HPKE recipient slots + ChaCha20-Poly1305 tier records (v5.0 little-endian binary). | [provenance_and_enclave_drm.md §3](../security/provenance_and_enclave_drm.md#3-pillar-2-hardware-enclave--oem-drm-oemdevicecertificate-attestation--dnam-seal-dnsl-wrapper) |
-| Dual-Mechanism Buyer Watermarking (Arena 0..3) | Live-carrier Tardos (`>= 2 × fp16_ulp` on `f32` `W_ro[28]` and 1× `T` reflections, `fp16` `W_ro_head[8][2][28]`, and active Arena 0 `GRA` weights) paired with 0-ULP signed-permutation and intra-tier `SO(k)` strip/modal gauges (`rect_sign_mask`, `w_in_mid/side`) and continuous `SO(4)`/`SO(8)` buyer gauge rotations on `z_head`/`W_ro_head` and `z_stage` (`<= -110 dB` null). | [watermarking_and_marketplace.md §1](../security/watermarking_and_marketplace.md#1-pillar-3-forensic-traitor-tracing--02-ms-dual-mechanism-buyer-watermarking) |
+| Dual-Mechanism Buyer Watermarking (Arena 0..3) | Live-carrier Tardos (4,720 coords, `>= 2 × fp16_ulp` on `f32` `W_ro[28]` / 1× `T` reflections, `fp16` `W_ro_head[8][2][28]`, and Arena 0 `AFARS` dense `z_head` sub-block with `anchor_knot_idx` masked) paired with 0-ULP sign-odd single-lane / intra-tier strip-swap gauges and continuous `SO(4)`/`SO(8)` buyer gauge rotations on `z_head`/`W_ro_head` (`<= -110 dB` null). | [watermarking_and_marketplace.md §1](../security/watermarking_and_marketplace.md#1-pillar-3-forensic-traitor-tracing--02-ms-dual-mechanism-buyer-watermarking) |
 | 3 Container Protection Profiles | Open, `DeviceAllowlisted`, and `EnclaveSealed`. | [provenance_and_enclave_drm.md §4](../security/provenance_and_enclave_drm.md#4-three-container-protection-profiles--loader-auto-detection) |
