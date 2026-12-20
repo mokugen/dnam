@@ -34,6 +34,7 @@ pub(in super::super) struct SweepAxis1D {
 pub(in super::super) fn detect_1d_sweep_axis(
     windows: &[SweepWindowSlice],
     meta: &AfarsControlMeta,
+    anchor_override: Option<f32>,
 ) -> Option<SweepAxis1D> {
     if windows.len() < 2 {
         return None;
@@ -63,7 +64,8 @@ pub(in super::super) fn detect_1d_sweep_axis(
     if obs_hi - obs_lo < 0.05 {
         return None;
     }
-    let anchor_u = f64::from(meta.default_u_norm[ctrl_idx]).clamp(-1.0, 1.0);
+    let anchor_u =
+        f64::from(anchor_override.unwrap_or(meta.default_u_norm[ctrl_idx])).clamp(-1.0, 1.0);
     let (mut u_lo, mut u_hi) = if let Some(desc) = meta.descriptors.get(ctrl_idx)
         && desc.ctrl_kind == 0
     {

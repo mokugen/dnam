@@ -272,6 +272,7 @@ pub(super) fn run_wave1b_sweeps(
             .map(|&i| wctx.routing.target_kinds[i])
             .collect();
         let sub_pred: Vec<f64> = slots.iter().map(|&i| init_th[i]).collect();
+        let anchor_override = varying_axis.map(|c| wctx.pivot_u[c]);
         let out = if use_demod {
             let (dl, dr) = demodulate_targets_by_slot31(s.target_l, s.target_r, g_pure);
             let mut demod_stem = *s;
@@ -286,6 +287,7 @@ pub(super) fn run_wave1b_sweeps(
                 &sub_pred,
                 &init_z,
                 companion_matches_pivot,
+                anchor_override,
                 wctx.cfg,
             )?
         } else {
@@ -298,6 +300,7 @@ pub(super) fn run_wave1b_sweeps(
                 &sub_pred,
                 &init_z,
                 companion_matches_pivot,
+                anchor_override,
                 wctx.cfg,
             )?
         };

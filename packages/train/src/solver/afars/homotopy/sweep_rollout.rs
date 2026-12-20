@@ -433,6 +433,7 @@ pub fn solve_mode_a_sweep_stem_warm_state(
         initial_theta_pred,
         initial_z_head,
         pin_anchor_zero,
+        None,
         cfg,
     )
 }
@@ -447,6 +448,7 @@ pub(super) fn solve_mode_a_sweep_stem_warm_state_with_anchor(
     initial_theta_pred: &[f64],
     initial_z_head: &[f64; AFARS_Z_HEAD_DIM],
     pin_anchor_zero: bool,
+    anchor_u_override: Option<f32>,
     cfg: &AfarsHomotopyConfig,
 ) -> Result<SweepRolloutOutput, TrainError> {
     let n_total = stem.aligned_len();
@@ -513,7 +515,7 @@ pub(super) fn solve_mode_a_sweep_stem_warm_state_with_anchor(
         ..cfg.uatt_weights
     };
 
-    if let Some(axis) = detect_1d_sweep_axis(&windows, meta) {
+    if let Some(axis) = detect_1d_sweep_axis(&windows, meta, anchor_u_override) {
         // Track sliding GCC-PHAT delay across all windows for BBD Doppler trajectory telemetry.
         for win in &windows {
             let start = win.start_frame.min(n_total);

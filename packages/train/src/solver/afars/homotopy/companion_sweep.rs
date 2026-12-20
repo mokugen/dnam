@@ -107,7 +107,7 @@ pub(super) fn solve_companion_shifted_1d_sweep(
 ) -> Result<CompanionSweepSolveOutput, TrainError> {
     let n_coords = routing.target_ids.len().min(AFARS_MAX_TARGETS);
     let n_al = stem.aligned_len();
-    let anchor_u = meta.default_u_norm[axis_c];
+    let anchor_u = pivot_u[axis_c];
 
     // 1. Pick the sweep window closest to `axis_c == anchor_u` with active signal to estimate the
     //    constant companion baseline `(comp_th, comp_z)`.
@@ -165,7 +165,7 @@ pub(super) fn solve_companion_shifted_1d_sweep(
                 )
             };
             let is_sw = (0..meta.num_controls.min(16))
-                .any(|c| meta.is_switch(c) && w_anc.switch_opts[c] != meta.default_switch_opts[c]);
+                .any(|c| meta.is_switch(c) && w_anc.switch_opts[c] != pivot_sw[c]);
             let mut anc_u = w_anc.u_norm;
             anc_u[axis_c] = anchor_u;
             let anc_stem = AfarsControlStem {
@@ -238,6 +238,7 @@ pub(super) fn solve_companion_shifted_1d_sweep(
             &zero_sub,
             &zero_z,
             true,
+            Some(anchor_u),
             cfg,
         )?
     } else {
@@ -250,6 +251,7 @@ pub(super) fn solve_companion_shifted_1d_sweep(
             &zero_sub,
             &zero_z,
             true,
+            Some(anchor_u),
             cfg,
         )?
     };

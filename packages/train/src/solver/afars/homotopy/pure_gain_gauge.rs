@@ -274,9 +274,6 @@ pub(super) fn sweep_companion_matches_pivot(
     let Some(w0) = stem.sweep_windows.first() else {
         return false;
     };
-    if (pivot_u[axis_c] - meta.default_u_norm[axis_c]).abs() > 1.0e-3 {
-        return false;
-    }
     let p = meta.num_controls.min(16);
     (0..p).all(|c| {
         if c == axis_c {
@@ -388,6 +385,7 @@ pub(super) fn run_phase0_pure_gain_sweeps(
                 &sub_pred,
                 star_z,
                 true,
+                Some(pivot_u[axis_c]),
                 cfg,
             )?;
             let expanded: Vec<PerSettingSolveResult> = out
