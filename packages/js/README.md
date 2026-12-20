@@ -83,7 +83,7 @@ dnamNode.tempo.set({ bpm: 128, subdivision: "1/8" });
 | `@dnam-project/dnam/schema` | Universal | `ModelHeader`, `decodeHeader`, `encodeHeader`, `headerToJcs`, `canonicalJson`, `parseSchemaVersion`, and stage/parameter TypeScript interfaces |
 | `@dnam-project/dnam/provenance` | Universal | `verify`, `enforcePolicy`, `signCreatorHeader`, `signMarketplaceReceipt`, `seal`, `unseal`, `encodeDau2`/`decodeDau2`, `deriveCreatorKeypair`, `deriveOemRootKeypair`, `deriveRecipientKeypair`, `applyGaugeWatermark`, `applyTardosWatermark`, `scoreTardosWatermark` |
 | `@dnam-project/dnam/dsp` | Universal | Reference `SONA` DSP kernels (`catmullRomHermiteSlice`, `tankSlice`, `modalSlice`, `unitRotorSlice`, `polyAdaaSlice`, `lobattoBasisSlice`, `rank4FmSlice`, `chebyshevLfoSlice`, `trustRegionSoftclipSlice`, `givensHouseholder8chSlice`, `givensHouseholder16chSlice`) |
-| `@dnam-project/dnam/trainer/session` | Browser / Worker | Async off-main-thread `TrainerSession`, `createTrainerSession`, sharded `runBoosterShardStep` & `evalGraShards` (`0-ULP` `1`-vs-`N` parity) |
+| `@dnam-project/dnam/trainer/session` | Browser / Worker | Async off-main-thread `TrainerSession`, `createTrainerSession`, sharded `runBoosterShardStep` & `runAfarsSettingShards` (`0-ULP` `1`-vs-`N` parity) |
 | `@dnam-project/dnam/trainer/sharded-solver` | Universal | Canonical index-order `f64` reducers, `16,384`-frame Booster chunker, and Web Crypto SHA-256 helpers |
 | `@dnam-project/dnam/web-audio` | Browser / Universal | `DnamAudioNode`, `DnamAudioWorkletProcessor`, `WorkletSharedState`, `registerDnamProcessor`, `isSharedMemorySupported` |
 | `@dnam-project/dnam/web-audio/processor` | `AudioWorkletGlobalScope` | Standalone zero-dependency worklet processor bundle (`dist/web-audio-processor.js`) |
