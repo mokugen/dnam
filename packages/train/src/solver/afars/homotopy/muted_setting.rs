@@ -42,27 +42,33 @@ pub(super) fn try_solve_muted_setting_closed_form(
     let n_coords = target_ids.len().min(target_kinds.len());
     let mut theta = vec![0.0_f64; n_coords];
     let mut hess_diag = vec![1.0_f64; n_coords];
+    let has_active_refl = board_model
+        .t_reflections
+        .iter()
+        .any(|t| t.gain_l.abs() + t.gain_r.abs() > 1.0e-6);
     for (i, &kind) in target_kinds.iter().enumerate().take(n_coords) {
         match kind {
-            AfarsTargetKind::GDi { ch } if usize::from(ch) < 2 => {
+            AfarsTargetKind::GDi { ch }
+                if usize::from(ch) < 2 && board_model.g_di_lr[usize::from(ch)].abs() > 1.0e-6 =>
+            {
                 theta[i] = -board_model.g_di_lr[usize::from(ch)];
-                hess_diag[i] = 100.0;
+                hess_diag[i] = 4.0;
             }
-            AfarsTargetKind::GlobalReflGainMod => {
+            AfarsTargetKind::GlobalReflGainMod if has_active_refl => {
                 theta[i] = -1.0;
-                hess_diag[i] = 100.0;
+                hess_diag[i] = 4.0;
             }
             AfarsTargetKind::ReflTap { bank, tap, param } => {
                 let idx = usize::from(bank) * T_REFL_BANK_TAPS + usize::from(tap);
                 if let Some(t) = board_model.t_reflections.get(idx) {
                     match param {
-                        ReflTapParam::GainL => {
+                        ReflTapParam::GainL if t.gain_l.abs() > 1.0e-6 => {
                             theta[i] = -t.gain_l;
-                            hess_diag[i] = 100.0;
+                            hess_diag[i] = 4.0;
                         }
-                        ReflTapParam::GainR => {
+                        ReflTapParam::GainR if t.gain_r.abs() > 1.0e-6 => {
                             theta[i] = -t.gain_r;
-                            hess_diag[i] = 100.0;
+                            hess_diag[i] = 4.0;
                         }
                         _ => {}
                     }
@@ -70,7 +76,7 @@ pub(super) fn try_solve_muted_setting_closed_form(
             }
             AfarsTargetKind::StripLog2Gain { .. } => {
                 theta[i] = 0.0;
-                hess_diag[i] = 10.0;
+                hess_diag[i] = 2.0;
             }
             _ => {}
         }
@@ -138,7 +144,7 @@ pub(super) fn try_solve_muted_setting_closed_form(
     let mut z_prec = [[0.0_f32; AFARS_Z_HEAD_DIM]; SONA_V5_MAX_STRIPS];
     for m in 0..AFARS_Z_HEAD_DIM {
         z_hat[0][m] = z_head[m] as f32;
-        z_prec[0][m] = 100.0;
+        z_prec[0][m] = 4.0;
     }
     Some((
         PerSettingSolveResult {

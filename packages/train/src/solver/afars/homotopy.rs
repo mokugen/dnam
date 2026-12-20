@@ -435,9 +435,16 @@ pub fn solve_stems_two_wave_homotopy(
         let (init_th, init_z) = if companion_matches_pivot {
             (star_theta.clone(), star_z)
         } else if let Some(w0) = s.sweep_windows.first() {
+            let mut mean_u = [0.0_f32; 16];
+            let inv_w = 1.0 / (s.sweep_windows.len().max(1) as f32);
+            for w in s.sweep_windows {
+                for c in 0..16 {
+                    mean_u[c] += w.u_norm[c] * inv_w;
+                }
+            }
             nearest_solved_stationary_pred(
                 &w0.switch_opts,
-                &w0.u_norm,
+                &mean_u,
                 stems,
                 &solved_by_idx,
                 meta,

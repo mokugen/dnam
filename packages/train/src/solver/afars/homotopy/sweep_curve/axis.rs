@@ -18,6 +18,7 @@ use super::super::super::stem::{AfarsControlMeta, AfarsControlStem, SweepWindowS
 use super::super::AfarsHomotopyConfig;
 
 const WINDOW_CAUSAL_LEAD_FRAMES: usize = 256;
+const MUTED_WINDOW_RMS_THRESHOLD: f64 = 1.0e-4;
 
 /// Detected single continuous axis swept across `MODE_A_SWEEP` windows.
 pub(in super::super) struct SweepAxis1D {
@@ -131,6 +132,10 @@ pub(super) struct PreparedSweepWindow<'a> {
     pub(super) opt_start: usize,
     pub(super) end: usize,
     pub(super) win_lead: usize,
+    pub(super) warmup: usize,
+    pub(super) is_muted: bool,
+    pub(super) is_stereo: bool,
+    pub(super) mute_ref_energy: f64,
     pub(super) dry_l: &'a [f64],
     pub(super) dry_r: &'a [f64],
     pub(super) tgt_l: &'a [f64],
@@ -146,6 +151,68 @@ pub(super) struct PreparedSweepWindow<'a> {
     pub(super) bw_score: f64,
     pub(super) carry_in: Option<SonaV5CarryState>,
     pub(super) uatt_eval: UattLossEvaluator,
+}
+
+impl PreparedSweepWindow<'_> {
+    /// Evaluates window loss and optional time-domain adjoint, using smooth normalized output
+    /// energy `0.5 * ||y||^2 / (N * ref_energy)` on true muted (`< -80 dBFS`) sweep windows so
+    /// zero-target STFT normalization cannot destabilize `Master = 0%` sweep knots.
+    pub(super) fn eval_window_loss_and_adjoint(
+        &mut self,
+        out_l: &[f64],
+        out_r: &[f64],
+        uatt_weights: &UattLossWeights,
+        adj_l: Option<&mut [f64]>,
+        adj_r: Option<&mut [f64]>,
+    ) -> Result<f64, TrainError> {
+        if !self.is_muted {
+            let bd = self
+                .uatt_eval
+                .eval_and_adjoint(out_l, out_r, uatt_weights, adj_l, adj_r)?;
+            return Ok(bd.total);
+        }
+        let n = out_l.len().min(out_r.len());
+        let w = self.warmup.min(n);
+        let act = n.saturating_sub(w).max(1) as f64;
+        let denom = act * self.mute_ref_energy.max(1.0e-6) * if self.is_stereo { 2.0 } else { 1.0 };
+        let inv_denom = 1.0 / denom;
+        let mut energy = 0.0_f64;
+        if let Some(gl) = adj_l {
+            let gl_len = gl.len();
+            let w_l = w.min(gl_len);
+            let n_l = n.min(gl_len);
+            gl[..w_l].fill(0.0);
+            for i in w_l..n_l {
+                let y = out_l[i];
+                energy += y * y;
+                gl[i] = y * inv_denom;
+            }
+        } else {
+            for &y in &out_l[w..n] {
+                energy += y * y;
+            }
+        }
+        if let Some(gr) = adj_r {
+            let gr_len = gr.len();
+            let w_r = w.min(gr_len);
+            let n_r = n.min(gr_len);
+            gr[..w_r].fill(0.0);
+            if self.is_stereo {
+                for i in w_r..n_r {
+                    let y = out_r[i];
+                    energy += y * y;
+                    gr[i] = y * inv_denom;
+                }
+            } else {
+                gr[w_r..].fill(0.0);
+            }
+        } else if self.is_stereo {
+            for &y in &out_r[w..n] {
+                energy += y * y;
+            }
+        }
+        Ok(0.5 * energy * inv_denom)
+    }
 }
 
 /// Computes dry spectral bandwidth coverage in `[0.0, 1.0]` across `16` log-spaced bands
@@ -268,11 +335,41 @@ pub(super) fn prepare_sweep_windows<'a>(
         let (seg_lo, seg_hi, seg_alpha) = locate_knot_segment(knots, u_val);
         let w_raw = win.weight.max(1.0e-3);
         let bw_score = compute_dry_window_bandwidth_score(dry_l, dry_r, warmup, cfg.sample_rate_hz);
+        let act_n = tgt_l.len().saturating_sub(warmup).max(1) as f64;
+        let tgt_sq: f64 = tgt_l[warmup..]
+            .iter()
+            .zip(&tgt_r[warmup..])
+            .map(|(&l, &r)| {
+                if cfg.is_stereo {
+                    0.5 * (l * l + r * r)
+                } else {
+                    l * l
+                }
+            })
+            .sum::<f64>()
+            / act_n;
+        let dry_sq: f64 = dry_l[warmup..]
+            .iter()
+            .zip(&dry_r[warmup..])
+            .map(|(&l, &r)| {
+                if cfg.is_stereo {
+                    0.5 * (l * l + r * r)
+                } else {
+                    l * l
+                }
+            })
+            .sum::<f64>()
+            / act_n;
+        let is_muted = tgt_sq.sqrt() < MUTED_WINDOW_RMS_THRESHOLD;
         raw_w_sum += w_raw;
         prep_windows.push(PreparedSweepWindow {
             opt_start,
             end,
             win_lead: lead,
+            warmup,
+            is_muted,
+            is_stereo: cfg.is_stereo,
+            mute_ref_energy: dry_sq.max(1.0e-4),
             dry_l,
             dry_r,
             tgt_l,
@@ -345,6 +442,9 @@ pub(super) fn estimate_closed_form_slot31_windows(
     let mut sum_du2 = 0.0_f64;
     let mut sum_du_oct = [0.0_f64; 2];
     for pw in prep_windows {
+        if pw.is_muted {
+            continue;
+        }
         if let Ok((fwd0, _)) = eval_v5_model_forward_carrying_state(
             board_model,
             pw.dry_l,

@@ -26,6 +26,10 @@ pub(super) struct MstNode {
     pub depth: usize,
 }
 
+/// RMS threshold (`-80 dBFS`) below which a stationary stem is treated as muted and kept as an
+/// MST leaf (never warm-starting active children or sweeps from zero-signal dead zones).
+const MST_MUTED_RMS_THRESHOLD: f64 = 1.0e-4;
+
 fn stem_rms_energy(s: &AfarsControlStem<'_>) -> f64 {
     let n = s.aligned_len().min(16_384);
     if n == 0 {
@@ -124,12 +128,17 @@ pub(super) fn build_control_space_mst_waves(
         return Vec::new();
     };
 
+    let is_active: Vec<bool> = stationary_idxs
+        .iter()
+        .map(|&idx| stem_rms_energy(&stems[idx]) >= MST_MUTED_RMS_THRESHOLD)
+        .collect();
     let mut in_tree = vec![false; m];
     let mut parent_pos: Vec<Option<usize>> = vec![None; m];
     let mut depth = vec![0_usize; m];
     in_tree[root_pos] = true;
 
     for _step in 1..m {
+        let any_active_in_tree = (0..m).any(|p| in_tree[p] && is_active[p]);
         let mut best: Option<(f64, usize, usize)> = None; // (dist_sq, u_pos_in_tree, v_pos_outside)
         for v_pos in 0..m {
             if in_tree[v_pos] {
@@ -138,6 +147,11 @@ pub(super) fn build_control_space_mst_waves(
             let sv = &stems[stationary_idxs[v_pos]];
             for u_pos in 0..m {
                 if !in_tree[u_pos] {
+                    continue;
+                }
+                // Never propagate warm-start from a muted `-inf dBFS` leaf to another stem when
+                // any active in-tree parent exists.
+                if any_active_in_tree && !is_active[u_pos] {
                     continue;
                 }
                 let su = &stems[stationary_idxs[u_pos]];
@@ -268,16 +282,23 @@ pub(super) fn nearest_solved_stationary_pred(
     meta: &AfarsControlMeta,
     n_coords: usize,
 ) -> (Vec<f64>, [f64; AFARS_Z_HEAD_DIM]) {
-    let mut best_idx: Option<(f64, usize)> = None;
+    let mut best_active: Option<(f64, usize)> = None;
+    let mut best_any: Option<(f64, usize)> = None;
     for (idx, res_opt) in solved_by_idx.iter().enumerate() {
         if res_opt.is_none() || stems[idx].is_sweep {
             continue;
         }
         let d2 = control_pose_dist_sq(&stems[idx].switch_opts, &stems[idx].u_norm, sw, u, meta);
-        if best_idx.is_none_or(|(bd2, _)| d2 < bd2 - 1.0e-12) {
-            best_idx = Some((d2, idx));
+        if best_any.is_none_or(|(bd2, _)| d2 < bd2 - 1.0e-12) {
+            best_any = Some((d2, idx));
+        }
+        if stem_rms_energy(&stems[idx]) >= MST_MUTED_RMS_THRESHOLD
+            && best_active.is_none_or(|(bd2, _)| d2 < bd2 - 1.0e-12)
+        {
+            best_active = Some((d2, idx));
         }
     }
+    let best_idx = best_active.or(best_any);
     let mut pred_th = vec![0.0_f64; n_coords];
     let mut pred_z = [0.0_f64; AFARS_Z_HEAD_DIM];
     if let Some((_, idx)) = best_idx

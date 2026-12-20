@@ -102,14 +102,14 @@ pub(super) fn solve_sweep_pass_a_tangent(
                     let n = pw.dry_l.len();
                     let mut adj_l = vec![0.0_f64; n];
                     let mut adj_r = vec![0.0_f64; n];
-                    let bd = pw.uatt_eval.eval_and_adjoint(
+                    let win_loss = pw.eval_window_loss_and_adjoint(
                         &fwd.out_l,
                         &fwd.out_r,
                         uatt_weights,
                         Some(&mut adj_l),
                         Some(&mut adj_r),
                     )?;
-                    total_loss += pw.norm_weight * bd.total;
+                    total_loss += pw.norm_weight * win_loss;
                     let (bptt, _) = eval_v5_model_chunked_bptt_carrying_state(
                         &applied.model,
                         pw.dry_l,
@@ -204,14 +204,14 @@ pub(super) fn solve_sweep_pass_a_tangent(
             let n = pw.dry_l.len();
             let mut adj_l = vec![0.0_f64; n];
             let mut adj_r = vec![0.0_f64; n];
-            let bd = pw.uatt_eval.eval_and_adjoint(
+            let win_loss = pw.eval_window_loss_and_adjoint(
                 &fwd.out_l,
                 &fwd.out_r,
                 uatt_weights,
                 Some(&mut adj_l),
                 Some(&mut adj_r),
             )?;
-            total_loss += pw.norm_weight * bd.total;
+            total_loss += pw.norm_weight * win_loss;
             let (bptt, _) = eval_v5_model_chunked_bptt_carrying_state(
                 &applied.model,
                 pw.dry_l,

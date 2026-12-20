@@ -7,6 +7,7 @@
 //! segments while emitting canonical `AFARS` knots covering the full audited control span.
 
 mod axis;
+mod linear_amp_seed;
 mod pass_a;
 
 pub(super) use axis::{SweepAxis1D, detect_1d_sweep_axis};
@@ -32,6 +33,7 @@ use axis::{
     build_canonical_knots, estimate_closed_form_slot31_windows, prepare_sweep_windows,
     seed_slot31_knots_from_windows,
 };
+use linear_amp_seed::seed_linear_amplitude_pass_a;
 use pass_a::solve_sweep_pass_a_tangent;
 
 const MAX_Z_HEAD_ABS_F64: f64 = 15.5;
@@ -161,6 +163,19 @@ pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
             &mut lin_c1,
         )
     } else {
+        if z_dim == AFARS_Z_HEAD_DIM {
+            let _ = seed_linear_amplitude_pass_a(
+                board_model,
+                &prep_windows,
+                &base_eval_cfg,
+                &target_kinds[..n_coords],
+                &bounds,
+                pin_anchor_zero,
+                cfg.is_stereo,
+                &mut lin_c0,
+                &mut lin_c1,
+            );
+        }
         Vec::new()
     };
     let mut lin_sp = Vec::with_capacity(per_knot_dim);
@@ -281,14 +296,14 @@ pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
                     let n = pw.dry_l.len();
                     let mut adj_l = vec![0.0_f64; n];
                     let mut adj_r = vec![0.0_f64; n];
-                    let bd = pw.uatt_eval.eval_and_adjoint(
+                    let win_loss = pw.eval_window_loss_and_adjoint(
                         &fwd.out_l,
                         &fwd.out_r,
                         uatt_weights,
                         Some(&mut adj_l),
                         Some(&mut adj_r),
                     )?;
-                    total_loss += pw.norm_weight * bd.total;
+                    total_loss += pw.norm_weight * win_loss;
                     let (bptt, _) = eval_v5_model_chunked_bptt_carrying_state(
                         &applied.model,
                         pw.dry_l,
@@ -446,23 +461,26 @@ pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
             &applied.eval_cfg,
             pw.carry_in.as_ref(),
         )?;
-        let bd = pw
-            .uatt_eval
-            .eval_and_adjoint(&fwd.out_l, &fwd.out_r, uatt_weights, None, None)?;
-        let (hess_diag, pullback_b_rows) = build_uatt_pullback_factors(
-            board_model,
-            &applied,
-            pw.dry_l,
-            pw.dry_r,
-            &fwd.out_l,
-            &fwd.out_r,
-            &mut pw.uatt_eval,
-            uatt_weights,
-            &target_kinds[..n_coords],
-            &theta_k,
-            pw.carry_in.as_ref(),
-            &[],
-        );
+        let win_loss =
+            pw.eval_window_loss_and_adjoint(&fwd.out_l, &fwd.out_r, uatt_weights, None, None)?;
+        let (hess_diag, pullback_b_rows) = if pw.is_muted {
+            (vec![1.0_f64; n_coords], Vec::new())
+        } else {
+            build_uatt_pullback_factors(
+                board_model,
+                &applied,
+                pw.dry_l,
+                pw.dry_r,
+                &fwd.out_l,
+                &fwd.out_r,
+                &mut pw.uatt_eval,
+                uatt_weights,
+                &target_kinds[..n_coords],
+                &theta_k,
+                pw.carry_in.as_ref(),
+                &[],
+            )
+        };
 
         let mut u_norm = axis.base_u_norm;
         u_norm[axis.ctrl_idx] = u_k as f32;
@@ -483,7 +501,7 @@ pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
             stem_weight: stem.stem_weight,
             switch_opts: axis.switch_opts,
             u_norm,
-            uatt_loss: bd.total,
+            uatt_loss: win_loss,
             target_ids: target_ids[..n_coords].to_vec(),
             theta_hat_delta: theta_k,
             z_head_hat_per_strip,
