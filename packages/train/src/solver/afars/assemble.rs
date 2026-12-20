@@ -13,6 +13,7 @@
 //! - Certification: `< 1.5 µs` `project_afars_wire_bibo_in_place` (`audit_afars_bibo_with_bases_f32`).
 
 mod cliques;
+mod joint_anova;
 pub mod origin_shift;
 pub mod spline_1d;
 
@@ -38,6 +39,9 @@ use super::homotopy::PerSettingSolveResult;
 use super::homotopy::sweep_rollout::SweepDynamicSummary;
 use super::stem::{AfarsControlMeta, compute_board_digest};
 use cliques::{assemble_level1_switch_anova, assemble_level3_coupled_cliques};
+use joint_anova::{
+    is_complete_star_ray_design, pack_joint_helmert_into_wire, solve_joint_helmert_anova,
+};
 use origin_shift::shift_board_origin_to_default_pose;
 use spline_1d::assemble_level2_1d_splines;
 
@@ -82,6 +86,11 @@ pub struct AfarsAssemblyResult {
     pub num_curves_1d: usize,
     /// Number of emitted Level 3 vanishing-boundary cliques (`0..=4`).
     pub num_cliques: usize,
+    /// Exact absorbed Level 0 origin-shift natural-coordinate deltas (`len == num_targets`) for
+    /// single-pass `"GRAS"` re-centering (`Theta_board -> Theta_base`, `0` double-shift drift).
+    pub absorbed_deltas: Vec<f64>,
+    /// Exact absorbed Level 0 `Strip 0` `z_head[0..8]` origin-shift offsets for `"GRAS"` re-centering.
+    pub absorbed_z_head: [f64; AFARS_Z_HEAD_DIM],
 }
 
 /// Internal origin-shifted per-setting view shared between direct and `"GRAS"` zero-WAV assembly.
@@ -140,21 +149,30 @@ fn assemble_from_owned_settings(
         .filter(|s| s.enabled && s.stem_weight.is_finite() && s.stem_weight > 0.0)
         .collect();
 
+    let use_star_ray_fast_path = is_complete_star_ray_design(&enabled_settings, meta);
+    let joint_sol = (!use_star_ray_fast_path).then(|| {
+        solve_joint_helmert_anova(&enabled_settings, meta, n_coords, !cfg.enable_origin_shift)
+    });
+
     // Locate anchor offset `(delta_0, z_head_0)` at declared default pose `(s_0, u_0)`.
     let mut delta_0 = vec![0.0_f64; n_coords];
     let mut z_head_0 = [0.0_f64; AFARS_Z_HEAD_DIM];
     if cfg.enable_origin_shift {
-        let star_opt = enabled_settings
-            .iter()
-            .copied()
-            .find(|s| s.is_star_center)
-            .or_else(|| {
-                enabled_settings.iter().copied().find(|s| {
-                    meta.moved_controls_from_default(&s.switch_opts, &s.u_norm)
-                        .is_empty()
-                })
-            });
-        if let Some(star) = star_opt {
+        let exact_default_opt = enabled_settings.iter().copied().find(|s| {
+            meta.moved_controls_from_default(&s.switch_opts, &s.u_norm)
+                .is_empty()
+        });
+        if let Some(def_s) = exact_default_opt {
+            for (i, slot) in delta_0.iter_mut().enumerate().take(n_coords) {
+                *slot = def_s.theta.get(i).copied().unwrap_or(0.0);
+            }
+            z_head_0 = def_s.z_head;
+        } else if let Some(ref jsol) = joint_sol {
+            for (i, slot) in delta_0.iter_mut().enumerate().take(n_coords) {
+                *slot = jsol.default_theta.get(i).copied().unwrap_or(0.0);
+            }
+            z_head_0 = jsol.default_z_head;
+        } else if let Some(star) = enabled_settings.iter().copied().find(|s| s.is_star_center) {
             for (i, slot) in delta_0.iter_mut().enumerate().take(n_coords) {
                 *slot = star.theta.get(i).copied().unwrap_or(0.0);
             }
@@ -212,11 +230,15 @@ fn assemble_from_owned_settings(
             detail: "target_ids are not monotonically tier-sorted",
         })?;
 
-    // Level 1: Exact ANOVA switch inclusion-exclusion rows (`0-ULP` on observed switch tuples).
-    let num_sw_rows = assemble_level1_switch_anova(&mut wire, &shifted_views, meta, n_coords);
-
-    // Level 2: Disjoint 1D Möbius-warped `Padé-[1/1]` cubic Hermite splines (`0-ULP` knots).
-    let num_curves_1d = assemble_level2_1d_splines(&mut wire, &shifted_views, meta, n_coords)?;
+    // Level 1 & Level 2: exact star-ray decomposition when complete star rays exist (preserving
+    // 0-ULP knot interpolation & 1D separability), or Joint Helmert-ANOVA for scattered designs.
+    let (num_sw_rows, num_curves_1d) = if let Some(ref jsol) = joint_sol {
+        pack_joint_helmert_into_wire(&mut wire, jsol, &shifted_views, meta, n_coords)?
+    } else {
+        let n_sw = assemble_level1_switch_anova(&mut wire, &shifted_views, meta, n_coords);
+        let n_c = assemble_level2_1d_splines(&mut wire, &shifted_views, meta, n_coords)?;
+        (n_sw, n_c)
+    };
 
     // Level 3: Vanishing-boundary `2D`/`3D` coupled cliques (only when residual exceeds noise floor).
     let num_cliques = if cfg.enable_cliques {
@@ -290,6 +312,8 @@ fn assemble_from_owned_settings(
         num_sw_rows,
         num_curves_1d,
         num_cliques,
+        absorbed_deltas: shift.absorbed_deltas,
+        absorbed_z_head: shift.absorbed_z_head,
     })
 }
 

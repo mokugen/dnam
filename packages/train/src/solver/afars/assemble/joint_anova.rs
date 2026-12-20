@@ -1,0 +1,501 @@
+//! Helmert sum-to-zero Joint Sparse Functional-ANOVA solver for arbitrary scattered hub-free
+//! control designs (`ADR-0030`, `REQ-1.6`, `REQ-5.3`, `ref[train.pipeline.control-projection-fit]`).
+//!
+//! Solves global intercept `c_0`, discrete switch marginals & observed 2-switch interactions, and
+//! `K_p <= 5`-knot continuous main-effect splines jointly in orthonormal Helmert sum-to-zero gauge
+//! (`H_K^T H_K = I`, `1^T H_K = 0`) via `f64` `uplo='U'` Cholesky normal equations (`< 2 ms`) with
+//! adaptive second-difference smoothness regularization, algebraically shifts to `(s_0, u_0)`, and
+//! screens residual switch-conditioned 1D curves (`cond_sw`) by BIC.
+
+mod design;
+mod pack_wire;
+
+use dnam_vm::bin::{AFARS_MAX_KNOTS, AFARS_Z_HEAD_DIM};
+
+use crate::linalg::cholesky::solve_uplo_u_cholesky;
+use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
+
+use super::super::stem::AfarsControlMeta;
+use super::OwnedSettingInput;
+pub(super) use design::is_complete_star_ray_design;
+use design::{HelmertDesign, build_helmert_design};
+pub(super) use pack_wire::pack_joint_helmert_into_wire;
+
+/// Smoothness penalty weight for weakly supported knots (`D_2 y = 0` linear fill).
+const SECOND_DIFF_MU_SPARSE: f64 = 1.0e-2;
+/// Light smoothness weight for well-supported knots (preserves sharp nonlinear tapers).
+const SECOND_DIFF_MU_DENSE: f64 = 1.0e-4;
+
+/// Solves a single scalar channel (`theta[i]` or `z_head[m]`) via `uplo='U'` Cholesky in Helmert
+/// sum-to-zero gauge with adaptive second-difference smoothness penalty.
+fn solve_helmert_scalar_channel(
+    design: &HelmertDesign,
+    values: &[f64],
+    weights: &[f64],
+    anchor_default_zero: bool,
+) -> Vec<f64> {
+    let m = design.total_cols;
+    if m == 0 || values.is_empty() {
+        return vec![0.0_f64; m];
+    }
+    let max_abs = values.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+    if max_abs <= 1.0e-10 {
+        return vec![0.0_f64; m];
+    }
+
+    let mut gram = vec![0.0_f64; uplo_u_packed_len(m)];
+    let mut rhs = vec![0.0_f64; m];
+    let mut w_sum = 0.0_f64;
+    let mut max_w = 0.0_f64;
+    for (row, (&y, &w)) in design.rows.iter().zip(values.iter().zip(weights)) {
+        if !y.is_finite() || !w.is_finite() || w <= 0.0 {
+            continue;
+        }
+        w_sum += w;
+        max_w = max_w.max(w);
+        for c in 0..m {
+            let wc = w * row[c];
+            if wc == 0.0 {
+                continue;
+            }
+            rhs[c] += wc * y;
+            for r in 0..=c {
+                if row[r] != 0.0 {
+                    gram[uplo_u_index(r, c)] += row[r] * wc;
+                }
+            }
+        }
+    }
+    if w_sum <= 1.0e-12 {
+        return vec![0.0_f64; m];
+    }
+
+    // When `anchor_default_zero == true` (Path-1 zero-WAV GRAS re-solve on pre-shifted records),
+    // enforce `f(s_0, u_0) == 0` via heavy anchor weight so Arena 0..3 stay 0-ULP invariant.
+    if anchor_default_zero {
+        let w_anc = (max_w * 1.0e5).max(1.0e3);
+        let drow = &design.default_row;
+        for c in 0..m {
+            let wc = w_anc * drow[c];
+            if wc == 0.0 {
+                continue;
+            }
+            for r in 0..=c {
+                if drow[r] != 0.0 {
+                    gram[uplo_u_index(r, c)] += drow[r] * wc;
+                }
+            }
+        }
+    }
+
+    let mean_w = (w_sum / (values.len().max(1) as f64)).max(1.0e-6);
+    let mut max_diag = 0.0_f64;
+    for j in 0..m {
+        max_diag = max_diag.max(gram[uplo_u_index(j, j)]);
+    }
+
+    // Adaptive second-difference penalty per continuous control in Helmert coordinates.
+    for cb in &design.cont_blocks {
+        let cols = cb.knots.len() - 1;
+        let mut min_block_diag = f64::INFINITY;
+        for j in 0..cols {
+            min_block_diag =
+                min_block_diag.min(gram[uplo_u_index(cb.col_start + j, cb.col_start + j)]);
+        }
+        let mu = if min_block_diag < 0.1 * mean_w {
+            SECOND_DIFF_MU_SPARSE * mean_w
+        } else {
+            SECOND_DIFF_MU_DENSE * mean_w
+        };
+        for c in 0..cols {
+            for r in 0..=c {
+                gram[uplo_u_index(cb.col_start + r, cb.col_start + c)] += mu * cb.d2_pen[r][c];
+            }
+        }
+    }
+
+    let ridge = (max_diag * 1.0e-6).max(1.0e-10);
+    for j in 1..m {
+        gram[uplo_u_index(j, j)] += ridge;
+    }
+    gram[uplo_u_index(0, 0)] += 1.0e-12;
+
+    solve_uplo_u_cholesky(&gram, &rhs, 0.0).unwrap_or_else(|_| vec![0.0_f64; m])
+}
+
+/// Solved switch row `(match_mask, match_opts, deltas, z_head)` shifted so `sw(s_0) === 0`.
+pub(super) struct JointSwitchRowSolved {
+    pub match_mask: u16,
+    pub match_opts: [u8; 16],
+    pub deltas: Vec<f64>,
+    pub z_head: [f64; AFARS_Z_HEAD_DIM],
+}
+
+/// Result of Joint Helmert-ANOVA estimation prior to wire packing.
+pub(super) struct JointHelmertSolution {
+    /// Predicted default-pose `(s_0, u_0)` target deltas (relative to `Theta_board`).
+    pub default_theta: Vec<f64>,
+    /// Predicted default-pose `(s_0, u_0)` `z_head[0..8]`.
+    pub default_z_head: [f64; AFARS_Z_HEAD_DIM],
+    /// Switch rows shifted to `s_0 === 0`.
+    pub sw_rows: Vec<JointSwitchRowSolved>,
+    /// Continuous 1D curves shifted to `y[anchor_idx] === 0`.
+    pub curves_1d: Vec<JointCurve1DSolved>,
+}
+
+pub(super) struct JointCurve1DSolved {
+    pub ctrl_idx: u8,
+    pub knots: Vec<f32>,
+    pub anchor_idx: u8,
+    pub y_theta: Vec<Vec<f64>>,
+    pub y_z: [[f64; AFARS_MAX_KNOTS]; AFARS_Z_HEAD_DIM],
+    pub importance: Vec<f64>,
+}
+
+/// Runs Joint Sparse Functional-ANOVA in orthonormal Helmert sum-to-zero gauge across all enabled
+/// scattered settings (`< 2 ms`, `f64` `uplo='U'` Cholesky).
+#[must_use]
+pub(super) fn solve_joint_helmert_anova(
+    settings: &[&OwnedSettingInput],
+    meta: &AfarsControlMeta,
+    n_coords: usize,
+    anchor_default_zero: bool,
+) -> JointHelmertSolution {
+    let design = build_helmert_design(settings, meta);
+    let m = design.total_cols;
+    let w_cnt = settings.len();
+
+    let mut beta_theta: Vec<Vec<f64>> = Vec::with_capacity(n_coords);
+    let mut vals_buf = vec![0.0_f64; w_cnt];
+    let mut wts_buf = vec![0.0_f64; w_cnt];
+    let mut coord_mean_prec = vec![1.0_f64; n_coords];
+
+    for i in 0..n_coords {
+        let mut p_sum = 0.0_f64;
+        for (idx, s) in settings.iter().enumerate() {
+            vals_buf[idx] = s.theta.get(i).copied().unwrap_or(0.0);
+            let pr = s.diag_prec.get(i).copied().unwrap_or(1.0e-4).max(1.0e-4);
+            wts_buf[idx] = s.stem_weight * pr;
+            p_sum += wts_buf[idx];
+        }
+        coord_mean_prec[i] = (p_sum / (w_cnt.max(1) as f64)).max(1.0e-4);
+        beta_theta.push(solve_helmert_scalar_channel(
+            &design,
+            &vals_buf,
+            &wts_buf,
+            anchor_default_zero,
+        ));
+    }
+
+    let mut beta_z: Vec<Vec<f64>> = Vec::with_capacity(AFARS_Z_HEAD_DIM);
+    for z_idx in 0..AFARS_Z_HEAD_DIM {
+        for (idx, s) in settings.iter().enumerate() {
+            vals_buf[idx] = s.z_head[z_idx];
+            wts_buf[idx] = s.stem_weight * f64::from(s.z_prec[z_idx]).max(1.0e-4);
+        }
+        beta_z.push(solve_helmert_scalar_channel(
+            &design,
+            &vals_buf,
+            &wts_buf,
+            anchor_default_zero,
+        ));
+    }
+
+    let eval_at_default = |beta: &[f64]| -> f64 {
+        design
+            .default_row
+            .iter()
+            .zip(beta)
+            .take(m)
+            .map(|(&d, &b)| d * b)
+            .sum()
+    };
+    let default_theta: Vec<f64> = beta_theta.iter().map(|b| eval_at_default(b)).collect();
+    let mut default_z_head = [0.0_f64; AFARS_Z_HEAD_DIM];
+    for z_idx in 0..AFARS_Z_HEAD_DIM {
+        default_z_head[z_idx] = eval_at_default(&beta_z[z_idx]);
+    }
+
+    // Extract Level 1 switch rows shifted so `sw(s_0) === 0`.
+    let mut sw_rows = Vec::new();
+    for sb in &design.sw_blocks {
+        let cols = sb.opts.len() - 1;
+        for (pos, &opt) in sb.opts.iter().enumerate() {
+            if pos == sb.default_pos {
+                continue;
+            }
+            let mut row_th = vec![0.0_f64; n_coords];
+            let mut row_z = [0.0_f64; AFARS_Z_HEAD_DIM];
+            for i in 0..n_coords {
+                let mut v_opt = 0.0_f64;
+                let mut v_def = 0.0_f64;
+                for j in 0..cols {
+                    let bj = beta_theta[i][sb.col_start + j];
+                    v_opt += sb.helmert[pos][j] * bj;
+                    v_def += sb.helmert[sb.default_pos][j] * bj;
+                }
+                row_th[i] = v_opt - v_def;
+            }
+            for z_idx in 0..AFARS_Z_HEAD_DIM {
+                let mut v_opt = 0.0_f64;
+                let mut v_def = 0.0_f64;
+                for j in 0..cols {
+                    let bj = beta_z[z_idx][sb.col_start + j];
+                    v_opt += sb.helmert[pos][j] * bj;
+                    v_def += sb.helmert[sb.default_pos][j] * bj;
+                }
+                row_z[z_idx] = v_opt - v_def;
+            }
+            let mut match_opts = [0_u8; 16];
+            match_opts[sb.ctrl_idx] = opt;
+            sw_rows.push(JointSwitchRowSolved {
+                match_mask: 1_u16 << sb.ctrl_idx,
+                match_opts,
+                deltas: row_th,
+                z_head: row_z,
+            });
+        }
+    }
+    for sp in &design.sw_pairs {
+        let row_th: Vec<f64> = (0..n_coords).map(|i| beta_theta[i][sp.col_idx]).collect();
+        let mut row_z = [0.0_f64; AFARS_Z_HEAD_DIM];
+        for z_idx in 0..AFARS_Z_HEAD_DIM {
+            row_z[z_idx] = beta_z[z_idx][sp.col_idx];
+        }
+        sw_rows.push(JointSwitchRowSolved {
+            match_mask: sp.mask,
+            match_opts: sp.opts,
+            deltas: row_th,
+            z_head: row_z,
+        });
+    }
+
+    // Extract Level 2 continuous 1D curves shifted so `y[anchor_idx] === 0.0`.
+    let mut curves_1d = Vec::with_capacity(design.cont_blocks.len());
+    for cb in &design.cont_blocks {
+        let k_cnt = cb.knots.len();
+        let cols = k_cnt - 1;
+        let mut y_theta = vec![vec![0.0_f64; k_cnt]; n_coords];
+        let mut importance = vec![0.0_f64; n_coords];
+        for i in 0..n_coords {
+            let mut raw = vec![0.0_f64; k_cnt];
+            for k in 0..k_cnt {
+                let mut v = 0.0_f64;
+                for j in 0..cols {
+                    v += cb.helmert[k][j] * beta_theta[i][cb.col_start + j];
+                }
+                raw[k] = v;
+            }
+            let anc_v = raw[cb.anchor_idx];
+            for k in 0..k_cnt {
+                let shifted = if k == cb.anchor_idx {
+                    0.0
+                } else {
+                    raw[k] - anc_v
+                };
+                y_theta[i][k] = shifted;
+                importance[i] += shifted * shifted * coord_mean_prec[i];
+            }
+        }
+        let mut y_z = [[0.0_f64; AFARS_MAX_KNOTS]; AFARS_Z_HEAD_DIM];
+        for z_idx in 0..AFARS_Z_HEAD_DIM {
+            let mut raw = [0.0_f64; AFARS_MAX_KNOTS];
+            for k in 0..k_cnt {
+                let mut v = 0.0_f64;
+                for j in 0..cols {
+                    v += cb.helmert[k][j] * beta_z[z_idx][cb.col_start + j];
+                }
+                raw[k] = v;
+            }
+            let anc_v = raw[cb.anchor_idx];
+            for k in 0..k_cnt {
+                y_z[z_idx][k] = if k == cb.anchor_idx {
+                    0.0
+                } else {
+                    raw[k] - anc_v
+                };
+            }
+        }
+        curves_1d.push(JointCurve1DSolved {
+            ctrl_idx: cb.ctrl_idx as u8,
+            knots: cb.knots.clone(),
+            anchor_idx: cb.anchor_idx as u8,
+            y_theta,
+            y_z,
+            importance,
+        });
+    }
+
+    JointHelmertSolution {
+        default_theta,
+        default_z_head,
+        sw_rows,
+        curves_1d,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dnam_vm::bin::{AfarsTargetId, AfarsTargetKind, ControlBusAfarsV5Wire, StripLParam};
+
+    use super::super::ShiftedSettingView;
+    use super::design::build_orthonormal_helmert;
+    use super::*;
+
+    #[test]
+    fn test_helmert_orthonormality_and_scattered_hub_free_anova_recovery() {
+        for k in 2..=5 {
+            let h = build_orthonormal_helmert(k);
+            assert_eq!(h.len(), k);
+            for c in 0..(k - 1) {
+                let col_sum: f64 = h.iter().map(|r| r[c]).sum();
+                assert!(col_sum.abs() < 1.0e-12, "sum-to-zero failed for k={k}");
+                for c2 in 0..(k - 1) {
+                    let dot: f64 = h.iter().map(|r| r[c] * r[c2]).sum();
+                    let expected = if c == c2 { 1.0 } else { 0.0 };
+                    assert!((dot - expected).abs() < 1.0e-12);
+                }
+            }
+        }
+
+        // Purely hub-free scattered dataset (zero star-rays at u_0 = [-1, -1], sw_0 = 0):
+        // f(s, u0, u1) = -0.3 + 0.6 * I(s==1) + 0.8*(u0 + 1) + 0.1*(u0 + 1)^2 - 0.5*(u1 + 1).
+        let mut meta = AfarsControlMeta {
+            num_controls: 3,
+            switch_ctrl_mask: 1 << 2,
+            ..AfarsControlMeta::default()
+        };
+        meta.default_u_norm[0] = -1.0;
+        meta.default_u_norm[1] = -1.0;
+        meta.default_switch_opts[2] = 0;
+
+        let ground_truth = |sw: u8, u0: f32, u1: f32| -> f64 {
+            let x0 = f64::from(u0 + 1.0);
+            let x1 = f64::from(u1 + 1.0);
+            let sw_v = if sw == 1 { 0.6 } else { 0.0 };
+            -0.3 + sw_v + 0.8 * x0 + 0.1 * x0 * x0 - 0.5 * x1
+        };
+
+        // Antithetic interior-anchored 5-knot V-fold sweeps + OA switch anchors (ZERO star-rays!).
+        let mut poses: Vec<(u8, f32, f32)> = vec![(0, 0.0, 0.0), (1, 0.5, -0.5), (1, -0.5, 0.5)];
+        for &k in &[-1.0_f32, -0.5, 0.0, 0.5, 1.0] {
+            poses.push((0, k, 0.35)); // sweep u0 at u1 = +0.35
+            poses.push((1, -0.5, k)); // sweep u1 at u0 = -0.50, sw = 1
+        }
+
+        let owned: Vec<OwnedSettingInput> = poses
+            .iter()
+            .enumerate()
+            .map(|(idx, &(sw, u0, u1))| {
+                let mut u = [0.0_f32; 16];
+                u[0] = u0;
+                u[1] = u1;
+                let mut s = [0_u8; 16];
+                s[2] = sw;
+                let v = ground_truth(sw, u0, u1);
+                OwnedSettingInput {
+                    is_star_center: idx == 0,
+                    is_sweep: idx >= 3,
+                    enabled: true,
+                    stem_weight: 1.0,
+                    switch_opts: s,
+                    u_norm: u,
+                    theta: vec![v, 0.5 * v],
+                    z_head: [v, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    z_prec: [5.0; AFARS_Z_HEAD_DIM],
+                    diag_prec: vec![5.0, 5.0],
+                }
+            })
+            .collect();
+        let refs: Vec<&OwnedSettingInput> = owned.iter().collect();
+        assert!(!is_complete_star_ray_design(&refs, &meta));
+
+        let sol = solve_joint_helmert_anova(&refs, &meta, 2, false);
+        let gt_def = ground_truth(0, -1.0, -1.0);
+        assert!(
+            (sol.default_theta[0] - gt_def).abs() < 2.0e-3,
+            "default prediction mismatch: {} vs {gt_def}",
+            sol.default_theta[0]
+        );
+        assert_eq!(sol.sw_rows.len(), 1);
+        assert!(
+            (sol.sw_rows[0].deltas[0] - 0.6).abs() < 2.0e-3,
+            "switch marginal mismatch: {}",
+            sol.sw_rows[0].deltas[0]
+        );
+        assert_eq!(sol.curves_1d.len(), 2);
+        let c0 = &sol.curves_1d[0];
+        let hi_k = c0.knots.len() - 1;
+        assert!(
+            (c0.y_theta[0][hi_k] - 2.0).abs() < 5.0e-3,
+            "u0 main effect at +1 mismatch: {}",
+            c0.y_theta[0][hi_k]
+        );
+
+        // Pack into wire + verify BIC `cond_sw` screening runs cleanly and `anchor_default_zero`
+        // pins `default_theta` to `0.0` on pre-shifted records.
+        let shifted_owned: Vec<OwnedSettingInput> = owned
+            .iter()
+            .map(|o| {
+                let mut z = o.z_head;
+                z[0] -= sol.default_z_head[0];
+                OwnedSettingInput {
+                    is_star_center: o.is_star_center,
+                    is_sweep: o.is_sweep,
+                    enabled: o.enabled,
+                    stem_weight: o.stem_weight,
+                    switch_opts: o.switch_opts,
+                    u_norm: o.u_norm,
+                    theta: vec![
+                        o.theta[0] - sol.default_theta[0],
+                        o.theta[1] - sol.default_theta[1],
+                    ],
+                    z_head: z,
+                    z_prec: o.z_prec,
+                    diag_prec: o.diag_prec.clone(),
+                }
+            })
+            .collect();
+        let shifted_refs: Vec<&OwnedSettingInput> = shifted_owned.iter().collect();
+        let sol_anc = solve_joint_helmert_anova(&shifted_refs, &meta, 2, true);
+        assert!(sol_anc.default_theta[0].abs() < 1.0e-4);
+
+        let views: Vec<ShiftedSettingView<'_>> = shifted_owned
+            .iter()
+            .map(|o| ShiftedSettingView {
+                is_sweep: o.is_sweep,
+                switch_opts: o.switch_opts,
+                u_norm: o.u_norm,
+                theta: o.theta.clone(),
+                z_head: o.z_head,
+                z_prec: o.z_prec,
+                diag_prec: o.diag_prec.clone(),
+                effective_weight: 1.0,
+                _marker: core::marker::PhantomData,
+            })
+            .collect();
+        let mut wire = ControlBusAfarsV5Wire::active_empty();
+        wire.hdr.num_targets = 2;
+        wire.hdr.switch_ctrl_mask =
+            zerocopy::byteorder::little_endian::U16::new(meta.switch_ctrl_mask);
+        wire.hdr.default_switch_opts = meta.default_switch_opts;
+        let tid0 = AfarsTargetId::encode(AfarsTargetKind::StripL {
+            strip: 0,
+            stage: 4,
+            lane: 0,
+            param: StripLParam::Log2Fc,
+        });
+        let tid1 = AfarsTargetId::encode(AfarsTargetKind::StripL {
+            strip: 0,
+            stage: 4,
+            lane: 1,
+            param: StripLParam::Log2Fc,
+        });
+        wire.target_ids[0] = zerocopy::byteorder::little_endian::U16::new(tid0.unwrap().0);
+        wire.target_ids[1] = zerocopy::byteorder::little_endian::U16::new(tid1.unwrap().0);
+        wire.recompute_tier_target_ends().unwrap();
+        let (n_sw, n_c1d) =
+            pack_joint_helmert_into_wire(&mut wire, &sol_anc, &views, &meta, 2).unwrap();
+        assert_eq!((n_sw, n_c1d), (1, 2));
+    }
+}

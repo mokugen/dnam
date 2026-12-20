@@ -17,6 +17,7 @@ use crate::solver::varpro::{
 };
 use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
 
+use super::assemble::origin_shift::ensure_strip_linear_mute_head_span;
 use super::stem::AfarsControlStem;
 
 const SVD_PROBE_MAX_FRAMES: usize = 8_192;
@@ -403,13 +404,35 @@ pub fn seed_strip0_w_ro_head_from_off_center_svd(
     };
     let mut cov = vec![0.0_f64; svd_dim * svd_dim];
 
+    let mut has_deeply_attenuated = false;
+    let star_mean_e = star_e_target / (n_probe.saturating_sub(w_start).max(1) as f64);
     for (idx, s) in stems.iter().enumerate() {
-        if idx == star_idx || s.is_sweep || !s.enabled || s.stem_weight <= 0.0 {
+        if idx == star_idx || !s.enabled || s.stem_weight <= 0.0 {
             continue;
         }
         let ns = s.aligned_len().min(n_probe);
+        if s.is_sweep {
+            for win in s.sweep_windows {
+                let st = win.start_frame.min(ns);
+                let en = win.end_frame.min(ns);
+                if en > st + 256 {
+                    let e_w: f64 =
+                        s.target_l[st..en].iter().map(|&v| v * v).sum::<f64>() / ((en - st) as f64);
+                    if e_w < 0.015625 * star_mean_e {
+                        has_deeply_attenuated = true;
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
         if ns <= w_start + 64 {
             continue;
+        }
+        let e_s: f64 =
+            s.target_l[w_start..ns].iter().map(|&v| v * v).sum::<f64>() / ((ns - w_start) as f64);
+        if e_s < 0.015625 * star_mean_e {
+            has_deeply_attenuated = true;
         }
         let same_dry =
             ns == n_probe && s.dry_l[..ns] == star.dry_l[..ns] && s.dry_r[..ns] == star.dry_r[..ns];
@@ -634,12 +657,18 @@ pub fn seed_strip0_w_ro_head_from_off_center_svd(
     }
 
     if report.accepted_stems == 0 {
+        if has_deeply_attenuated {
+            ensure_strip_linear_mute_head_span(&mut model.strips[0]);
+        }
         return Ok(report);
     }
 
     let eig = symmetric_jacobi_eigen_sorted(&cov, svd_dim);
     let top_ev = eig.first().map_or(0.0, |p| p.0);
     if top_ev <= 1.0e-12 {
+        if has_deeply_attenuated {
+            ensure_strip_linear_mute_head_span(&mut model.strips[0]);
+        }
         return Ok(report);
     }
 
@@ -738,6 +767,9 @@ pub fn seed_strip0_w_ro_head_from_off_center_svd(
             model.strips[0].w_ro_head[k][1][f] =
                 unit[SONA_V5_FEATURES_PER_STRIP + f] * target_norm_56;
         }
+    }
+    if has_deeply_attenuated {
+        ensure_strip_linear_mute_head_span(&mut model.strips[0]);
     }
     Ok(report)
 }

@@ -241,6 +241,8 @@ pub(super) fn build_uatt_pullback_factors(
     (hess_diag, b_rows)
 }
 
+use super::muted_setting::{MUTED_SETTING_RMS_THRESHOLD, try_solve_muted_setting_closed_form};
+
 /// Solves one control setting on frozen `Theta_board` directly against `8-Domain UATT`
 /// (`w_mse == 0.0`) with optional warm-state carry, returning both the converged
 /// [`PerSettingSolveResult`] and the post-window [`SonaV5CarryState`].
@@ -324,6 +326,38 @@ pub fn solve_single_setting_with_carry(
         && target_kinds[..n_coords]
             .iter()
             .all(|k| matches!(k, AfarsTargetKind::Slot31 { .. }));
+    if !lock_z_head_zero {
+        let act = n.saturating_sub(warmup).max(1);
+        let tgt_rms = (tgt_l[warmup..n]
+            .iter()
+            .zip(&tgt_r[warmup..n])
+            .map(|(&l, &r)| {
+                if cfg.is_stereo {
+                    0.5 * (l * l + r * r)
+                } else {
+                    l * l
+                }
+            })
+            .sum::<f64>()
+            / (act as f64))
+            .sqrt();
+        if tgt_rms < MUTED_SETTING_RMS_THRESHOLD
+            && let Some(muted_sol) = try_solve_muted_setting_closed_form(
+                board_model,
+                &base_eval_cfg,
+                stem,
+                &target_ids[..n_coords],
+                &target_kinds[..n_coords],
+                dry_l,
+                dry_r,
+                warmup,
+                carry_in.as_ref(),
+                is_switch_flip,
+            )
+        {
+            return Ok(muted_sol);
+        }
+    }
     let mut z_head = if lock_z_head_zero {
         [0.0; AFARS_Z_HEAD_DIM]
     } else {

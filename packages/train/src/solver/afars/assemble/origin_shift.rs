@@ -15,8 +15,13 @@ use dnam_vm::bin::{
     StripLParam, StripSParam, T_REFL_BANK_TAPS,
 };
 
+mod linear_mute;
+
+pub use linear_mute::ensure_strip_linear_mute_head_span;
+
 use crate::control::clamp::dynamic::{DYNAMIC_ALLPASS_G_MAX, DYNAMIC_DAMP_POLE_MAX};
 use crate::solver::model::{MAX_LOG2_FC_HZ, MIN_LOG2_FC_HZ, SonaV5ModelF64};
+use linear_mute::LINEAR_MUTE_NORM_RATIO_THRESHOLD;
 
 /// Minimum strictly positive `S_c.drive` retained after origin shift whenever `Log2Drive` is active
 /// (prevents `0 * 2^delta == 0` multiplicative dead-zone at clean `StarCenter`).
@@ -70,6 +75,13 @@ pub fn shift_board_origin_to_default_pose(
     let mut dyn_gate_offset = [0.0_f32; 12];
 
     // Step 1: Absorb `z_head_0[0..8]` algebraically into `Strip 0`'s `w_ro_lr` (0-ULP identity).
+    let pre_ro_norm: f64 = model.strips[0]
+        .w_ro_lr
+        .iter()
+        .flatten()
+        .map(|&v| v * v)
+        .sum::<f64>()
+        .sqrt();
     let mut absorbed_z = [0.0_f64; AFARS_Z_HEAD_DIM];
     for k in 0..AFARS_Z_HEAD_DIM {
         let zk = clean_f64(z_head_0[k]).clamp(-15.5, 15.5);
@@ -81,6 +93,18 @@ pub fn shift_board_origin_to_default_pose(
                 }
             }
         }
+    }
+    let post_ro_norm: f64 = model.strips[0]
+        .w_ro_lr
+        .iter()
+        .flatten()
+        .map(|&v| v * v)
+        .sum::<f64>()
+        .sqrt();
+    let strip0_linear_mute =
+        pre_ro_norm > 1.0e-6 && post_ro_norm < LINEAR_MUTE_NORM_RATIO_THRESHOLD * pre_ro_norm;
+    if strip0_linear_mute && post_ro_norm < 1.0e-3 * pre_ro_norm {
+        model.strips[0].w_ro_lr = [[0.0; SONA_V5_FEATURES_PER_STRIP]; 2];
     }
 
     // Step 2: Absorb each natural target delta `delta_0[i]` into `model`, returning the exact
@@ -288,6 +312,11 @@ pub fn shift_board_origin_to_default_pose(
             AfarsTargetKind::StripLog2Gain { strip } => {
                 let s = usize::from(strip);
                 if s < active_strips {
+                    // Under linear-mute origin shifting (`w_ro_lr[0] -> 0` via `z_head[0]`), hold
+                    // `StripLog2Gain` at `0.0` so `w_ro_head` retains full wake-up authority.
+                    if s == 0 && strip0_linear_mute {
+                        continue;
+                    }
                     let oct = d.clamp(-3.0, 3.0);
                     let scale = oct.exp2();
                     for ch in 0..2 {
@@ -444,6 +473,18 @@ pub fn shift_board_origin_to_default_pose(
                                 *lane = (*lane * scale).clamp(-4.0, 4.0);
                             }
                             absorbed[i] = oct;
+                        }
+                        OpTQuadParam::WetScale => {
+                            let eff_ws = (1.0 + d.clamp(-0.875, 1.0)).clamp(0.125, 2.0);
+                            for k in 0..4 {
+                                model.temporal_route.opt_to_lr[q * 4 + k][0] =
+                                    (model.temporal_route.opt_to_lr[q * 4 + k][0] * eff_ws)
+                                        .clamp(-4.0, 4.0);
+                                model.temporal_route.opt_to_lr[q * 4 + k][1] =
+                                    (model.temporal_route.opt_to_lr[q * 4 + k][1] * eff_ws)
+                                        .clamp(-4.0, 4.0);
+                            }
+                            absorbed[i] = eff_ws - 1.0;
                         }
                         _ => {}
                     }

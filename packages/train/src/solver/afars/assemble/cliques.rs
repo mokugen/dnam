@@ -179,8 +179,19 @@ pub(super) fn assemble_level3_coupled_cliques(
 
     for s in settings {
         let moved = meta.moved_controls_from_default(&s.switch_opts, &s.u_norm);
-        if !(2..=3).contains(&moved.len()) || moved.iter().any(|&c| meta.is_switch(c)) {
+        if moved.len() < 2 || moved.iter().any(|&c| meta.is_switch(c)) {
             continue;
+        }
+        // For `P >= 4` hub-free poses where `> 3` continuous controls differ from `u_0`, bind the
+        // interaction residual to the top-3 largest-excursion continuous controls.
+        let mut clique_ctrls: Vec<usize> = moved;
+        if clique_ctrls.len() > 3 {
+            clique_ctrls.sort_by(|&a, &b| {
+                let da = (s.u_norm[a] - meta.default_u_norm[a]).abs();
+                let db = (s.u_norm[b] - meta.default_u_norm[b]).abs();
+                db.total_cmp(&da).then_with(|| a.cmp(&b))
+            });
+            clique_ctrls.truncate(3);
         }
         let (pred_t, pred_z) = eval_afars_wire_point_f32(
             wire,
@@ -204,7 +215,7 @@ pub(super) fn assemble_level3_coupled_cliques(
             energy += s.effective_weight * f64::from(s.z_prec[m]).max(1.0e-4) * r * r;
         }
         if energy > CLIQUE_RESIDUAL_NOISE_FLOOR {
-            let mut key: Vec<u8> = moved.iter().map(|&c| c as u8).collect();
+            let mut key: Vec<u8> = clique_ctrls.iter().map(|&c| c as u8).collect();
             key.sort_unstable();
             by_tuple.entry(key).or_default().push(CoupledResidual {
                 setting: s,

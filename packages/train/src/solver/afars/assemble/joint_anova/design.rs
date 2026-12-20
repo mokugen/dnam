@@ -1,0 +1,371 @@
+//! Orthonormal Helmert sum-to-zero design matrix construction for Joint Sparse Functional-ANOVA
+//! (`ADR-0030`, `REQ-1.6`, `REQ-5.3`, `ref[train.pipeline.control-projection-fit]`).
+
+use std::collections::BTreeMap;
+
+use dnam_vm::bin::{AFARS_MAX_KNOTS, AFARS_MAX_SW_ROWS};
+
+use super::super::super::stem::AfarsControlMeta;
+use super::super::OwnedSettingInput;
+
+pub(super) const KNOT_EPS: f32 = 1.0e-3;
+const MIN_SPAN_F32: f32 = 1.0e-3;
+
+/// Orthonormal Helmert sum-to-zero contrast matrix `H_K` (`K x (K - 1)`):
+/// `H_K^T H_K == I_{K-1}` and `1_K^T H_K == 0`.
+#[must_use]
+pub(super) fn build_orthonormal_helmert(k: usize) -> Vec<Vec<f64>> {
+    if k <= 1 {
+        return Vec::new();
+    }
+    let m = k - 1;
+    let mut h = vec![vec![0.0_f64; m]; k];
+    for j in 0..m {
+        let jf = (j + 1) as f64;
+        let denom = (jf * (jf + 1.0)).sqrt();
+        for row in h.iter_mut().take(j + 1) {
+            row[j] = 1.0 / denom;
+        }
+        h[j + 1][j] = -jf / denom;
+    }
+    h
+}
+
+/// Evaluates piecewise-linear hat interpolation weights on ascending `knots` at `u`.
+fn hat_weights(knots: &[f32], u: f32) -> (usize, usize, f64) {
+    let last = knots.len().saturating_sub(1);
+    if last == 0 {
+        return (0, 0, 0.0);
+    }
+    let uc = u.clamp(knots[0], knots[last]);
+    let mut lo = 0_usize;
+    while lo + 1 < last && uc >= knots[lo + 1] {
+        lo += 1;
+    }
+    let hi = lo + 1;
+    let h = f64::from(knots[hi] - knots[lo]).max(1.0e-9);
+    let alpha = (f64::from(uc - knots[lo]) / h).clamp(0.0, 1.0);
+    (lo, hi, alpha)
+}
+
+/// Builds `2..=5` ascending knots for continuous control `c` containing `anchor_u`.
+fn build_control_knots(settings: &[&OwnedSettingInput], c: usize, anchor_u: f32) -> Vec<f32> {
+    let mut vals = vec![anchor_u.clamp(-1.0, 1.0)];
+    for s in settings {
+        vals.push(s.u_norm[c].clamp(-1.0, 1.0));
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let mut uniq: Vec<f32> = Vec::with_capacity(vals.len());
+    for v in vals {
+        if uniq.last().is_none_or(|&prev| (v - prev).abs() > KNOT_EPS) {
+            uniq.push(v);
+        }
+    }
+    if uniq.len() <= 1 || (*uniq.last().unwrap() - uniq[0]) <= MIN_SPAN_F32 {
+        return Vec::new();
+    }
+    if uniq.len() <= AFARS_MAX_KNOTS {
+        if let Some(pos) = uniq.iter().position(|&v| (v - anchor_u).abs() <= KNOT_EPS) {
+            uniq[pos] = anchor_u;
+        }
+        return uniq;
+    }
+    // Canonical 5-knot grid spanning `[u_lo, u_hi]` and containing `anchor_u`.
+    let u_lo = f64::from(uniq[0]);
+    let u_hi = f64::from(*uniq.last().unwrap());
+    let anc = f64::from(anchor_u.clamp(uniq[0], *uniq.last().unwrap()));
+    let mut knots = Vec::with_capacity(AFARS_MAX_KNOTS);
+    let has_left = u_lo < anc - 0.05;
+    let has_right = u_hi > anc + 0.05;
+    let span = u_hi - u_lo;
+    if has_left {
+        knots.push(u_lo as f32);
+        let dl = anc - u_lo;
+        if !has_right && span > 1.2 {
+            knots.push((u_lo + 0.25 * dl) as f32);
+            knots.push((u_lo + 0.50 * dl) as f32);
+            knots.push((u_lo + 0.75 * dl) as f32);
+        } else if dl > 0.35 {
+            knots.push((0.5 * (u_lo + anc)) as f32);
+        }
+    }
+    knots.push(anc as f32);
+    if has_right {
+        let dr = u_hi - anc;
+        if !has_left && span > 1.2 {
+            knots.push((anc + 0.25 * dr) as f32);
+            knots.push((anc + 0.50 * dr) as f32);
+            knots.push((anc + 0.75 * dr) as f32);
+        } else if dr > 0.35 {
+            knots.push((0.5 * (anc + u_hi)) as f32);
+        }
+        knots.push(u_hi as f32);
+    }
+    knots
+}
+
+pub(super) struct SwitchBlock {
+    pub(super) ctrl_idx: usize,
+    pub(super) opts: Vec<u8>,
+    pub(super) default_pos: usize,
+    pub(super) helmert: Vec<Vec<f64>>,
+    pub(super) col_start: usize,
+}
+
+pub(super) struct ContBlock {
+    pub(super) ctrl_idx: usize,
+    pub(super) knots: Vec<f32>,
+    pub(super) anchor_idx: usize,
+    pub(super) helmert: Vec<Vec<f64>>,
+    pub(super) col_start: usize,
+    /// `(K - 1) x (K - 1)` second-difference smoothness matrix `(D_2 H_K)^T (D_2 H_K)`.
+    pub(super) d2_pen: Vec<Vec<f64>>,
+}
+
+pub(super) struct SwitchPairCol {
+    pub(super) mask: u16,
+    pub(super) opts: [u8; 16],
+    pub(super) col_idx: usize,
+}
+
+pub(super) struct HelmertDesign {
+    pub(super) total_cols: usize,
+    pub(super) sw_blocks: Vec<SwitchBlock>,
+    pub(super) sw_pairs: Vec<SwitchPairCol>,
+    pub(super) cont_blocks: Vec<ContBlock>,
+    /// Pre-evaluated design row for each enabled setting (`W x M`).
+    pub(super) rows: Vec<Vec<f64>>,
+    /// Evaluated design row at declared default pose `(s_0, u_0)` (`M`).
+    pub(super) default_row: Vec<f64>,
+}
+
+fn build_d2_penalty_in_helmert(k: usize, h: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    let m = k.saturating_sub(1);
+    let mut pen = vec![vec![0.0_f64; m]; m];
+    if k < 3 {
+        return pen;
+    }
+    for j in 1..(k - 1) {
+        let mut row = vec![0.0_f64; m];
+        for c in 0..m {
+            row[c] = h[j + 1][c] - 2.0 * h[j][c] + h[j - 1][c];
+        }
+        for r in 0..m {
+            for c in 0..m {
+                pen[r][c] += row[r] * row[c];
+            }
+        }
+    }
+    pen
+}
+
+fn eval_design_at(
+    sw_opts: &[u8; 16],
+    u_norm: &[f32; 16],
+    sw_blocks: &[SwitchBlock],
+    sw_pairs: &[SwitchPairCol],
+    cont_blocks: &[ContBlock],
+    total_cols: usize,
+) -> Vec<f64> {
+    let mut phi = vec![0.0_f64; total_cols];
+    phi[0] = 1.0;
+    for sb in sw_blocks {
+        let opt = sw_opts[sb.ctrl_idx];
+        let pos = sb
+            .opts
+            .iter()
+            .position(|&o| o == opt)
+            .unwrap_or(sb.default_pos);
+        let cols = sb.opts.len() - 1;
+        for j in 0..cols {
+            phi[sb.col_start + j] = sb.helmert[pos][j];
+        }
+    }
+    for sp in sw_pairs {
+        let mut rem = sp.mask;
+        let mut matched = rem != 0;
+        while rem != 0 {
+            let c = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            if sw_opts[c] != sp.opts[c] {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            phi[sp.col_idx] = 1.0;
+        }
+    }
+    for cb in cont_blocks {
+        let (lo, hi, alpha) = hat_weights(&cb.knots, u_norm[cb.ctrl_idx]);
+        let w0 = 1.0 - alpha;
+        let w1 = alpha;
+        let cols = cb.knots.len() - 1;
+        for j in 0..cols {
+            phi[cb.col_start + j] = w0 * cb.helmert[lo][j] + w1 * cb.helmert[hi][j];
+        }
+    }
+    phi
+}
+
+pub(super) fn build_helmert_design(
+    settings: &[&OwnedSettingInput],
+    meta: &AfarsControlMeta,
+) -> HelmertDesign {
+    let p = meta.num_controls.min(16);
+    let mut col_cursor = 1_usize; // col 0 = intercept c_0
+    let mut sw_blocks = Vec::new();
+    let mut cont_blocks = Vec::new();
+
+    for c in 0..p {
+        if meta.is_switch(c) {
+            let def_opt = meta.default_switch_opts[c];
+            let mut opts = vec![def_opt];
+            for s in settings {
+                opts.push(s.switch_opts[c]);
+            }
+            opts.sort_unstable();
+            opts.dedup();
+            if opts.len() >= 2 {
+                let default_pos = opts.iter().position(|&o| o == def_opt).unwrap_or(0);
+                let helmert = build_orthonormal_helmert(opts.len());
+                let cols = opts.len() - 1;
+                sw_blocks.push(SwitchBlock {
+                    ctrl_idx: c,
+                    opts,
+                    default_pos,
+                    helmert,
+                    col_start: col_cursor,
+                });
+                col_cursor += cols;
+            }
+        } else {
+            let anchor_u = meta.default_u_norm[c];
+            let knots = build_control_knots(settings, c, anchor_u);
+            if knots.len() >= 2 {
+                let anchor_idx = knots
+                    .iter()
+                    .position(|&k| (k - anchor_u).abs() <= KNOT_EPS)
+                    .unwrap_or(0);
+                let helmert = build_orthonormal_helmert(knots.len());
+                let d2_pen = build_d2_penalty_in_helmert(knots.len(), &helmert);
+                let cols = knots.len() - 1;
+                cont_blocks.push(ContBlock {
+                    ctrl_idx: c,
+                    knots,
+                    anchor_idx,
+                    helmert,
+                    col_start: col_cursor,
+                    d2_pen,
+                });
+                col_cursor += cols;
+            }
+        }
+    }
+
+    // Add observed 2-switch interaction rows when >= 2 switches vary and row budget permits.
+    let mut sw_pairs = Vec::new();
+    let mut marginal_sw_rows: usize = sw_blocks.iter().map(|b| b.opts.len() - 1).sum();
+    if sw_blocks.len() >= 2 && settings.len() > col_cursor + 2 {
+        let mut pair_counts: BTreeMap<(u16, [u8; 16]), usize> = BTreeMap::new();
+        for s in settings {
+            let moved_sw: Vec<usize> = sw_blocks
+                .iter()
+                .map(|b| b.ctrl_idx)
+                .filter(|&c| s.switch_opts[c] != meta.default_switch_opts[c])
+                .collect();
+            if moved_sw.len() == 2 {
+                let mask = (1_u16 << moved_sw[0]) | (1_u16 << moved_sw[1]);
+                let mut opts = [0_u8; 16];
+                opts[moved_sw[0]] = s.switch_opts[moved_sw[0]];
+                opts[moved_sw[1]] = s.switch_opts[moved_sw[1]];
+                *pair_counts.entry((mask, opts)).or_insert(0) += 1;
+            }
+        }
+        for ((mask, opts), _) in pair_counts {
+            if marginal_sw_rows >= AFARS_MAX_SW_ROWS || col_cursor + 2 > settings.len() {
+                break;
+            }
+            sw_pairs.push(SwitchPairCol {
+                mask,
+                opts,
+                col_idx: col_cursor,
+            });
+            col_cursor += 1;
+            marginal_sw_rows += 1;
+        }
+    }
+
+    let rows: Vec<Vec<f64>> = settings
+        .iter()
+        .map(|s| {
+            eval_design_at(
+                &s.switch_opts,
+                &s.u_norm,
+                &sw_blocks,
+                &sw_pairs,
+                &cont_blocks,
+                col_cursor,
+            )
+        })
+        .collect();
+    let default_row = eval_design_at(
+        &meta.default_switch_opts,
+        &meta.default_u_norm,
+        &sw_blocks,
+        &sw_pairs,
+        &cont_blocks,
+        col_cursor,
+    );
+
+    HelmertDesign {
+        total_cols: col_cursor,
+        sw_blocks,
+        sw_pairs,
+        cont_blocks,
+        rows,
+        default_row,
+    }
+}
+
+/// Returns `true` when `settings` form a classic complete star-ray dataset anchored directly at
+/// `(s_0, u_0)` (every active continuous control has pure 1-control rays on `s_0`, every active
+/// switch control has a pure switch-only stem at `u_0`, and an enabled setting sits at `(s_0, u_0)`).
+#[must_use]
+pub(in super::super) fn is_complete_star_ray_design(
+    settings: &[&OwnedSettingInput],
+    meta: &AfarsControlMeta,
+) -> bool {
+    let p = meta.num_controls.min(16);
+    if settings.is_empty() || p == 0 {
+        return true;
+    }
+    let has_default_pose = settings.iter().any(|s| {
+        meta.moved_controls_from_default(&s.switch_opts, &s.u_norm)
+            .is_empty()
+    });
+    if !has_default_pose {
+        return false;
+    }
+    for c in 0..p {
+        let mut varies = false;
+        let mut has_pure_ray = false;
+        for s in settings {
+            let moved = meta.moved_controls_from_default(&s.switch_opts, &s.u_norm);
+            if moved.contains(&c) {
+                varies = true;
+                if meta.is_switch(c) {
+                    if moved.iter().all(|&m| meta.is_switch(m)) {
+                        has_pure_ray = true;
+                    }
+                } else if moved.len() == 1 && moved[0] == c {
+                    has_pure_ray = true;
+                }
+            }
+        }
+        if varies && !has_pure_ray {
+            return false;
+        }
+    }
+    true
+}

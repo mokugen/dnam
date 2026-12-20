@@ -9,6 +9,7 @@
 
 mod lbfgs;
 mod mst;
+mod muted_setting;
 mod single_setting;
 mod sweep_curve;
 pub mod sweep_rollout;
