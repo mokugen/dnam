@@ -3,15 +3,17 @@
 //! `REQ-1.9`, `ref[train.pipeline.backbone-trajectory-opt]`,
 //! `ref[train.pipeline.control-projection-fit]`).
 
-use dnam_kernels::SONA_V5_FEATURES_PER_STRIP;
-use dnam_vm::bin::AFARS_Z_HEAD_DIM;
+use dnam_kernels::{SONA_V5_FEATURES_PER_STRIP, SONA_V5_MASTER_4X_PDC};
+use dnam_vm::bin::{AFARS_Z_HEAD_DIM, DNBN_FLAG_STEREO_OUT};
 
 use crate::error::TrainError;
 use crate::linalg::cholesky::solve_uplo_u_cholesky;
-use crate::solver::eval::{SonaV5EvalConfig, eval_v5_model_forward};
+use crate::solver::eval::{CORE_PDC_LIVE_2X, SonaV5EvalConfig, eval_v5_model_forward};
 use crate::solver::model::{SonaV5ModelF64, SonaV5StripF64};
+use crate::solver::pooled::is_op_t_quad_active;
 use crate::solver::varpro::{
-    SonaV5BasisMatrix, extract_v5_basis_matrix_1x, filter_basis_by_t_reflections,
+    DryGuideZoneWeights, Erb36WhiteningFilter, SonaV5BasisMatrix, apply_zone_and_erb_weighting,
+    extract_v5_basis_matrix_1x, extract_v5_basis_matrix_master4x, filter_basis_by_t_reflections,
 };
 use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
 
@@ -23,7 +25,7 @@ const SVD_PROBE_MAX_FRAMES: usize = 8_192;
 pub const SVD_MIN_EXPLAINED_R2: f64 = 0.15;
 const SVD_MAX_EMPIRICAL_HEADS: usize = 4;
 const SVD_MIN_REL_SINGULAR_POWER: f64 = 1.0e-3;
-const SVD_RIDGE_REL_FLOOR: f64 = 1.0e-3;
+const SVD_RIDGE_REL_FLOOR: f64 = 1.0e-6;
 const HEAD_VEC_LEN: usize = 2 * SONA_V5_FEATURES_PER_STRIP;
 
 const _: () = assert!(SVD_PROBE_MAX_FRAMES >= 1_024 && SVD_PROBE_MAX_FRAMES <= 16_384);
@@ -106,46 +108,77 @@ pub fn seed_strip_w_ro_head_orthogonal_fallback(strip: &mut SonaV5StripF64) {
     }
 }
 
-fn build_strip0_gram_28(
-    cols: &[f64],
+fn build_strip0_gram_28_dual(
+    cols_live: &[f64],
+    cols_m4: Option<&[f64]>,
     num_frames: usize,
     w_start: usize,
+    w_m4: usize,
     n_end: usize,
     ridge_rel: f64,
 ) -> Vec<f64> {
     let mut gram = vec![0.0_f64; uplo_u_packed_len(SONA_V5_FEATURES_PER_STRIP)];
+    let (wl, wm) = if cols_m4.is_some() {
+        (0.5, 0.5)
+    } else {
+        (1.0, 0.0)
+    };
     let mut max_diag = 0.0_f64;
     for c in 0..SONA_V5_FEATURES_PER_STRIP {
-        let col_c = &cols[c * num_frames + w_start..c * num_frames + n_end];
+        let col_c = &cols_live[c * num_frames + w_start..c * num_frames + n_end];
         let col_off = uplo_u_index(0, c);
         for r in 0..=c {
-            let col_r = &cols[r * num_frames + w_start..r * num_frames + n_end];
-            let dot: f64 = col_r.iter().zip(col_c).map(|(&a, &b)| a * b).sum();
+            let col_r = &cols_live[r * num_frames + w_start..r * num_frames + n_end];
+            let mut dot = wl * col_r.iter().zip(col_c).map(|(&a, &b)| a * b).sum::<f64>();
+            if let Some(cm4) = cols_m4 {
+                let mc = &cm4[c * num_frames + w_m4..c * num_frames + n_end];
+                let mr = &cm4[r * num_frames + w_m4..r * num_frames + n_end];
+                dot += wm * mr.iter().zip(mc).map(|(&a, &b)| a * b).sum::<f64>();
+            }
             gram[col_off + r] = dot;
             if r == c {
                 max_diag = max_diag.max(dot);
             }
         }
     }
-    let ridge = (max_diag * ridge_rel.max(SVD_RIDGE_REL_FLOOR)).max(1.0e-10);
+    let ridge = (max_diag * ridge_rel.max(SVD_RIDGE_REL_FLOOR)).max(1.0e-12);
     for c in 0..SONA_V5_FEATURES_PER_STRIP {
         gram[uplo_u_index(c, c)] += ridge;
     }
     gram
 }
 
-fn solve_channel_ridge_delta_28(
-    cols: &[f64],
+#[allow(clippy::too_many_arguments)]
+fn solve_channel_ridge_delta_28_dual(
+    cols_live: &[f64],
+    cols_m4: Option<&[f64]>,
     gram_reg: &[f64],
     num_frames: usize,
-    res: &[f64],
+    res_live: &[f64],
+    res_m4: Option<&[f64]>,
     w_start: usize,
+    w_m4: usize,
     n_end: usize,
 ) -> Option<([f64; SONA_V5_FEATURES_PER_STRIP], f64, f64)> {
+    let (wl, wm) = if cols_m4.is_some() && res_m4.is_some() {
+        (0.5, 0.5)
+    } else {
+        (1.0, 0.0)
+    };
     let mut rhs = [0.0_f64; SONA_V5_FEATURES_PER_STRIP];
     for (c, slot) in rhs.iter_mut().enumerate() {
-        let col_c = &cols[c * num_frames + w_start..c * num_frames + n_end];
-        *slot = col_c.iter().zip(res).map(|(&p, &r)| p * r).sum();
+        let col_c = &cols_live[c * num_frames + w_start..c * num_frames + n_end];
+        let mut r_val = wl
+            * col_c
+                .iter()
+                .zip(res_live)
+                .map(|(&p, &r)| p * r)
+                .sum::<f64>();
+        if let (Some(cm4), Some(rm4)) = (cols_m4, res_m4) {
+            let mc = &cm4[c * num_frames + w_m4..c * num_frames + n_end];
+            r_val += wm * mc.iter().zip(rm4).map(|(&p, &r)| p * r).sum::<f64>();
+        }
+        *slot = r_val;
     }
     let sol = solve_uplo_u_cholesky(gram_reg, &rhs, 1.0e-12).ok()?;
     let mut dw = [0.0_f64; SONA_V5_FEATURES_PER_STRIP];
@@ -161,18 +194,55 @@ fn solve_channel_ridge_delta_28(
         if w == 0.0 {
             continue;
         }
-        let col_f = &cols[f * num_frames + w_start..f * num_frames + n_end];
+        let col_f = &cols_live[f * num_frames + w_start..f * num_frames + n_end];
         for (p, &phi) in pred.iter_mut().zip(col_f) {
             *p += w * phi;
         }
     }
-    let e_res: f64 = res.iter().map(|&r| r * r).sum();
-    let e_after: f64 = res
+    let e_res: f64 = res_live.iter().map(|&r| r * r).sum();
+    let e_after: f64 = res_live
         .iter()
         .zip(&pred)
         .map(|(&r, &p)| (r - p) * (r - p))
         .sum();
     Some((dw, e_res, e_after))
+}
+
+#[inline]
+fn can_stack_master4x_svd(
+    model: &SonaV5ModelF64,
+    cfg: &SonaV5EvalConfig,
+    n: usize,
+    w: usize,
+) -> bool {
+    let delta_pdc = SONA_V5_MASTER_4X_PDC.saturating_sub(CORE_PDC_LIVE_2X);
+    if cfg.oversample_factor < 2
+        || cfg.sample_rate_hz > 100_000.0
+        || n <= w + delta_pdc + 64
+        || model.pooled_q.post_mix > 0.0
+        || model.pooled_p.crossbar_op_gains[1].abs() > 1.0e-12
+    {
+        return false;
+    }
+    if cfg.wet_scale != 0.0 {
+        let n_q = SonaV5ModelF64::tier_transport_quad_count(cfg.tier);
+        if (0..n_q).any(|q| is_op_t_quad_active(&model.transport_quads[q])) {
+            return false;
+        }
+    }
+    true
+}
+
+fn contract_m4_base(psi_m4: &SonaV5BasisMatrix, model: &SonaV5ModelF64) -> (Vec<f64>, Vec<f64>) {
+    let (mut bl, mut br) = psi_m4.contract_model_readout(model);
+    if (model.header_flags & DNBN_FLAG_STEREO_OUT) == 0 {
+        for i in 0..bl.len().min(br.len()) {
+            let m = 0.5 * (bl[i] + br[i]);
+            bl[i] = m;
+            br[i] = m;
+        }
+    }
+    (bl, br)
 }
 
 fn symmetric_jacobi_eigen_sorted(mat_in: &[f64], dim: usize) -> Vec<(f64, Vec<f64>)> {
@@ -293,12 +363,26 @@ pub fn seed_strip0_w_ro_head_from_off_center_svd(
         &star.dry_r[..n_probe],
         eval_lite_cfg,
     )?;
-    let gram_star_l = build_strip0_gram_28(&psi_star.cols_l, n_probe, w_start, n_probe, ridge_rel);
-    let gram_star_r = if is_stereo && !psi_star.mono_4lane {
-        build_strip0_gram_28(&psi_star.cols_r, n_probe, w_start, n_probe, ridge_rel)
-    } else {
-        Vec::new()
-    };
+    let delta_pdc = SONA_V5_MASTER_4X_PDC.saturating_sub(CORE_PDC_LIVE_2X);
+    let w_m4 = w_start + delta_pdc;
+    let psi_star_m4: Option<(SonaV5BasisMatrix, Vec<f64>, Vec<f64>)> =
+        if can_stack_master4x_svd(model, eval_lite_cfg, n_probe, w_start) {
+            extract_v5_basis_matrix_master4x(
+                model,
+                &star.dry_l[..n_probe],
+                &star.dry_r[..n_probe],
+                eval_lite_cfg,
+            )
+            .ok()
+            .map(|phi_m4| {
+                let psi_m4 = filter_basis_by_t_reflections(&phi_m4, model, eval_lite_cfg);
+                let (bl, br) = contract_m4_base(&psi_m4, model);
+                (psi_m4, bl, br)
+            })
+        } else {
+            None
+        };
+    let sr = eval_lite_cfg.sample_rate_hz.max(44_100.0);
     let star_e_target: f64 = star.target_l[w_start..n_probe]
         .iter()
         .map(|&y| y * y)
@@ -331,74 +415,182 @@ pub fn seed_strip0_w_ro_head_from_off_center_svd(
             ns == n_probe && s.dry_l[..ns] == star.dry_l[..ns] && s.dry_r[..ns] == star.dry_r[..ns];
 
         let own_psi: Option<SonaV5BasisMatrix>;
+        let own_psi_m4: Option<(SonaV5BasisMatrix, Vec<f64>, Vec<f64>)>;
         let own_fwd;
-        let own_gl: Vec<f64>;
-        let own_gr: Vec<f64>;
-        let (psi_ref, base_l, base_r, gl_ref, gr_ref) = if same_dry {
+        let (psi_ref, m4_ref, base_l, base_r) = if same_dry {
             (
                 &psi_star,
+                psi_star_m4.as_ref(),
                 &fwd_star.out_l[..ns],
                 &fwd_star.out_r[..ns],
-                gram_star_l.as_slice(),
-                if is_stereo && !psi_star.mono_4lane {
-                    gram_star_r.as_slice()
-                } else {
-                    gram_star_l.as_slice()
-                },
             )
         } else {
             let phi_s =
                 extract_v5_basis_matrix_1x(model, &s.dry_l[..ns], &s.dry_r[..ns], eval_lite_cfg)?;
             let psi_s = filter_basis_by_t_reflections(&phi_s, model, eval_lite_cfg);
             own_fwd = eval_v5_model_forward(model, &s.dry_l[..ns], &s.dry_r[..ns], eval_lite_cfg)?;
-            own_gl = build_strip0_gram_28(&psi_s.cols_l, ns, w_start, ns, ridge_rel);
-            own_gr = if is_stereo && !psi_s.mono_4lane {
-                build_strip0_gram_28(&psi_s.cols_r, ns, w_start, ns, ridge_rel)
+            own_psi_m4 = if can_stack_master4x_svd(model, eval_lite_cfg, ns, w_start) {
+                extract_v5_basis_matrix_master4x(
+                    model,
+                    &s.dry_l[..ns],
+                    &s.dry_r[..ns],
+                    eval_lite_cfg,
+                )
+                .ok()
+                .map(|pm4| {
+                    let ps = filter_basis_by_t_reflections(&pm4, model, eval_lite_cfg);
+                    let (bl, br) = contract_m4_base(&ps, model);
+                    (ps, bl, br)
+                })
             } else {
-                Vec::new()
+                None
             };
             own_psi = Some(psi_s);
             let pr = own_psi.as_ref().expect("just initialized");
-            let gr_s = if is_stereo && !pr.mono_4lane {
-                own_gr.as_slice()
-            } else {
-                own_gl.as_slice()
-            };
             (
                 pr,
+                own_psi_m4.as_ref(),
                 &own_fwd.out_l[..ns],
                 &own_fwd.out_r[..ns],
-                own_gl.as_slice(),
-                gr_s,
             )
         };
 
-        let res_l: Vec<f64> = s.target_l[w_start..ns]
-            .iter()
-            .zip(&base_l[w_start..ns])
-            .map(|(&t, &y)| t - y)
-            .collect();
-        let Some((dw_l, el_res, el_after)) =
-            solve_channel_ridge_delta_28(&psi_ref.cols_l, gl_ref, ns, &res_l, w_start, ns)
+        let mut res_full_l = vec![0.0_f64; ns];
+        let mut res_full_r = vec![0.0_f64; ns];
+        let mut e_res_raw = 0.0_f64;
+        for i in 0..ns {
+            res_full_l[i] = s.target_l[i] - base_l[i];
+            res_full_r[i] = if is_stereo {
+                s.target_r[i] - base_r[i]
+            } else {
+                res_full_l[i]
+            };
+            if i >= w_start {
+                e_res_raw += res_full_l[i] * res_full_l[i];
+                if is_stereo {
+                    e_res_raw += res_full_r[i] * res_full_r[i];
+                }
+            }
+        }
+        let tgt_r_slice = if is_stereo {
+            &s.target_r[..ns]
+        } else {
+            &s.target_l[..ns]
+        };
+        let zone_live = DryGuideZoneWeights::build(
+            &s.dry_l[..ns],
+            &s.dry_r[..ns],
+            &s.target_l[..ns],
+            tgt_r_slice,
+            w_start,
+            sr,
+        );
+        let Ok(erb_live) =
+            Erb36WhiteningFilter::build(&s.target_l[..ns], tgt_r_slice, None, 0.95, sr)
         else {
             continue;
         };
-        let e_tgt_l: f64 = s.target_l[w_start..ns].iter().map(|&t| t * t).sum();
+        let (pw_live, rwl_live, rwr_live) = apply_zone_and_erb_weighting(
+            psi_ref,
+            &res_full_l,
+            &res_full_r,
+            &zone_live,
+            &erb_live,
+            w_start,
+        );
+        let mut tw_l = vec![0.0_f64; ns];
+        let mut tw_r = vec![0.0_f64; ns];
+        erb_live.apply_pair(&s.target_l[..ns], tgt_r_slice, &mut tw_l, &mut tw_r);
+        let mut e_tgt_l = 0.0_f64;
+        let mut e_tgt_r = 0.0_f64;
+        for i in w_start..ns {
+            let w_z = zone_live.frame_weights[i].max(0.0);
+            e_tgt_l += w_z * tw_l[i] * tw_l[i];
+            if is_stereo {
+                e_tgt_r += w_z * tw_r[i] * tw_r[i];
+            }
+        }
+
+        let pw_m4_bundle: Option<(SonaV5BasisMatrix, Vec<f64>, Vec<f64>)> =
+            m4_ref.and_then(|(psi_m4, bl_m4, br_m4)| {
+                let mut tl_sh = vec![0.0_f64; ns];
+                let mut tr_sh = vec![0.0_f64; ns];
+                tl_sh[delta_pdc..ns].copy_from_slice(&s.target_l[..ns - delta_pdc]);
+                tr_sh[delta_pdc..ns].copy_from_slice(&tgt_r_slice[..ns - delta_pdc]);
+                let mut rm4_l = vec![0.0_f64; ns];
+                let mut rm4_r = vec![0.0_f64; ns];
+                for i in delta_pdc..ns {
+                    rm4_l[i] = tl_sh[i] - bl_m4[i];
+                    rm4_r[i] = if is_stereo {
+                        tr_sh[i] - br_m4[i]
+                    } else {
+                        rm4_l[i]
+                    };
+                }
+                let mut dl_sh = vec![0.0_f64; ns];
+                let mut dr_sh = vec![0.0_f64; ns];
+                dl_sh[delta_pdc..ns].copy_from_slice(&s.dry_l[..ns - delta_pdc]);
+                dr_sh[delta_pdc..ns].copy_from_slice(&s.dry_r[..ns - delta_pdc]);
+                let zone_m4 = DryGuideZoneWeights::build(&dl_sh, &dr_sh, &tl_sh, &tr_sh, w_m4, sr);
+                let erb_m4 = Erb36WhiteningFilter::build(&tl_sh, &tr_sh, None, 0.95, sr).ok()?;
+                Some(apply_zone_and_erb_weighting(
+                    psi_m4, &rm4_l, &rm4_r, &zone_m4, &erb_m4, w_m4,
+                ))
+            });
+
+        let gl_w = build_strip0_gram_28_dual(
+            &pw_live.cols_l,
+            pw_m4_bundle.as_ref().map(|(p, _, _)| p.cols_l.as_slice()),
+            ns,
+            w_start,
+            w_m4,
+            ns,
+            ridge_rel,
+        );
+        let Some((dw_l, el_res, el_after)) = solve_channel_ridge_delta_28_dual(
+            &pw_live.cols_l,
+            pw_m4_bundle.as_ref().map(|(p, _, _)| p.cols_l.as_slice()),
+            &gl_w,
+            ns,
+            &rwl_live[w_start..ns],
+            pw_m4_bundle.as_ref().map(|(_, rl, _)| &rl[w_m4..ns]),
+            w_start,
+            w_m4,
+            ns,
+        ) else {
+            continue;
+        };
         let (dw_r, e_res_tot, e_after_tot, e_tgt_tot) = if is_stereo {
-            let res_r: Vec<f64> = s.target_r[w_start..ns]
-                .iter()
-                .zip(&base_r[w_start..ns])
-                .map(|(&t, &y)| t - y)
-                .collect();
-            let e_tgt_r: f64 = s.target_r[w_start..ns].iter().map(|&t| t * t).sum();
-            let cols_r = if psi_ref.mono_4lane {
-                &psi_ref.cols_l
+            let cols_r = if pw_live.mono_4lane {
+                &pw_live.cols_l
             } else {
-                &psi_ref.cols_r
+                &pw_live.cols_r
             };
-            let Some((dwr, er_res, er_after)) =
-                solve_channel_ridge_delta_28(cols_r, gr_ref, ns, &res_r, w_start, ns)
-            else {
+            let cols_m4_r = pw_m4_bundle.as_ref().map(|(p, _, _)| {
+                if p.mono_4lane {
+                    p.cols_l.as_slice()
+                } else {
+                    p.cols_r.as_slice()
+                }
+            });
+            let gr_w = if pw_live.mono_4lane {
+                None
+            } else {
+                Some(build_strip0_gram_28_dual(
+                    cols_r, cols_m4_r, ns, w_start, w_m4, ns, ridge_rel,
+                ))
+            };
+            let Some((dwr, er_res, er_after)) = solve_channel_ridge_delta_28_dual(
+                cols_r,
+                cols_m4_r,
+                gr_w.as_deref().unwrap_or(&gl_w),
+                ns,
+                &rwr_live[w_start..ns],
+                pw_m4_bundle.as_ref().map(|(_, _, rr)| &rr[w_m4..ns]),
+                w_start,
+                w_m4,
+                ns,
+            ) else {
                 continue;
             };
             (dwr, el_res + er_res, el_after + er_after, e_tgt_l + e_tgt_r)
@@ -426,7 +618,7 @@ pub fn seed_strip0_w_ro_head_from_off_center_svd(
         if dir_norm <= 1.0e-9 {
             continue;
         }
-        let audibility = (e_res_tot / (e_res_tot + 1.0e-4 * star_e_target.max(1.0e-9))).sqrt();
+        let audibility = (e_res_raw / (e_res_raw + 1.0e-4 * star_e_target.max(1.0e-9))).sqrt();
         let row_weight = r2 * audibility * s.stem_weight.sqrt().clamp(0.25, 4.0);
         let scale = row_weight / dir_norm;
         for v in &mut dir {

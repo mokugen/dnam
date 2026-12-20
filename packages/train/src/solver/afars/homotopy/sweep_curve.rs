@@ -33,6 +33,7 @@ const MAX_Z_HEAD_ABS_F64: f64 = 15.5;
 const LINEAR_L2_LAMBDA: f64 = 1.0e-4;
 const SPLINE_CURV_LAMBDA: f64 = 5.0e-3;
 const SPLINE_ANCHOR_LAMBDA: f64 = 5.0e-4;
+const MIN_KNOT_BW_FLOOR: f64 = 0.08;
 
 /// Solves a single-axis continuous `MODE_A_SWEEP` stem via 2-pass coupled smooth spline fitting
 /// (Pass A: global linear tangent across all windows -> Pass B: curvature-regularized canonical
@@ -87,11 +88,43 @@ pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
         return Ok(Vec::new());
     }
 
+    let lock_z_head_zero = n_coords > 0
+        && target_kinds[..n_coords]
+            .iter()
+            .all(|k| matches!(k, AfarsTargetKind::Slot31 { .. }));
+    let z_dim = if lock_z_head_zero {
+        0
+    } else {
+        AFARS_Z_HEAD_DIM
+    };
     let bounds: Vec<(f64, f64)> = target_kinds[..n_coords]
         .iter()
         .map(|&k| afars_target_trust_bounds(k))
         .collect();
-    let per_knot_dim = n_coords + AFARS_Z_HEAD_DIM;
+    let per_knot_dim = n_coords + z_dim;
+
+    // Estimate each canonical knot's excitation bandwidth coverage `knot_bw[k] in [0.08, 1.0]`
+    // from adjacent windows so narrowband outer segments cannot bend HF filter/readout coordinates
+    // away from Pass A's broadband linear tangent.
+    let mut knot_bw_num = vec![0.0_f64; n_knots];
+    let mut knot_bw_den = vec![0.0_f64; n_knots];
+    for pw in &prep_windows {
+        let w0 = (1.0 - pw.seg_alpha).max(0.0);
+        let w1 = pw.seg_alpha.max(0.0);
+        knot_bw_num[pw.seg_lo] += w0 * pw.bw_score;
+        knot_bw_den[pw.seg_lo] += w0;
+        knot_bw_num[pw.seg_hi] += w1 * pw.bw_score;
+        knot_bw_den[pw.seg_hi] += w1;
+    }
+    let knot_bw: Vec<f64> = (0..n_knots)
+        .map(|k| {
+            if knot_bw_den[k] > 1.0e-6 {
+                (knot_bw_num[k] / knot_bw_den[k]).clamp(MIN_KNOT_BW_FLOOR, 1.0)
+            } else {
+                MIN_KNOT_BW_FLOOR
+            }
+        })
+        .collect();
 
     // Pass A: global linear tangent `theta(u) = c1 * (u - anchor_u)` jointly across all windows.
     let mut lin_x = vec![0.0_f64; per_knot_dim];
@@ -103,13 +136,13 @@ pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
         lin_hi.push(hi);
         lin_sp.push(0.25 * (hi - lo).abs().clamp(0.25, 2.0));
     }
-    for _ in 0..AFARS_Z_HEAD_DIM {
+    for _ in 0..z_dim {
         lin_lo.push(-MAX_Z_HEAD_ABS_F64);
         lin_hi.push(MAX_Z_HEAD_ABS_F64);
         lin_sp.push(0.5);
     }
 
-    let max_iters_a = cfg.max_iters_per_setting.clamp(6, 12);
+    let max_iters_a = cfg.max_iters_per_setting.clamp(1, 12);
     let _ = run_lbfgs_coupled(
         &mut lin_x,
         &lin_lo,
@@ -125,7 +158,7 @@ pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
                 for i in 0..n_coords {
                     theta_w[i] = (x_cur[i] * pw.du).clamp(bounds[i].0, bounds[i].1);
                 }
-                for m in 0..AFARS_Z_HEAD_DIM {
+                for m in 0..z_dim {
                     z_w[m] = (x_cur[n_coords + m] * pw.du)
                         .clamp(-MAX_Z_HEAD_ABS_F64, MAX_Z_HEAD_ABS_F64);
                 }
@@ -174,7 +207,7 @@ pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
                 for i in 0..n_coords {
                     grad_out[i] += scale * g_th[i];
                 }
-                for m in 0..AFARS_Z_HEAD_DIM {
+                for m in 0..z_dim {
                     grad_out[n_coords + m] += scale * g_z[m];
                 }
             }
@@ -205,7 +238,7 @@ pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
             sp_hi.push(bounds[i].1);
             sp_spans.push(lin_sp[i]);
         }
-        for m in 0..AFARS_Z_HEAD_DIM {
+        for m in 0..z_dim {
             let v = (lin_x[n_coords + m] * du_k).clamp(-MAX_Z_HEAD_ABS_F64, MAX_Z_HEAD_ABS_F64);
             sp_x[base + n_coords + m] = v;
             sp_anchor[base + n_coords + m] = v;
@@ -215,7 +248,7 @@ pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
         }
     }
 
-    let max_iters_b = cfg.max_iters_per_setting.clamp(8, 16);
+    let max_iters_b = cfg.max_iters_per_setting.clamp(1, 16);
     let _ = run_lbfgs_coupled(
         &mut sp_x,
         &sp_lo,
@@ -237,7 +270,7 @@ pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
                     theta_w[i] = (w0 * knot_val(pw.seg_lo, i) + w1 * knot_val(pw.seg_hi, i))
                         .clamp(bounds[i].0, bounds[i].1);
                 }
-                for m in 0..AFARS_Z_HEAD_DIM {
+                for m in 0..z_dim {
                     let off = n_coords + m;
                     z_w[m] = (w0 * knot_val(pw.seg_lo, off) + w1 * knot_val(pw.seg_hi, off))
                         .clamp(-MAX_Z_HEAD_ABS_F64, MAX_Z_HEAD_ABS_F64);
@@ -289,7 +322,7 @@ pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
                     for i in 0..n_coords {
                         grad_out[base + i] += s0 * g_th[i];
                     }
-                    for m in 0..AFARS_Z_HEAD_DIM {
+                    for m in 0..z_dim {
                         grad_out[base + n_coords + m] += s0 * g_z[m];
                     }
                 }
@@ -299,26 +332,39 @@ pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
                     for i in 0..n_coords {
                         grad_out[base + i] += s1 * g_th[i];
                     }
-                    for m in 0..AFARS_Z_HEAD_DIM {
+                    for m in 0..z_dim {
                         grad_out[base + n_coords + m] += s1 * g_z[m];
                     }
                 }
             }
 
-            // Second-difference curvature smoothness regularizer keeps unexcited high-frequency
-            // dimensions aligned to the broadband linear tangent across narrowband sweep segments.
+            // Bandwidth-weighted second-difference curvature smoothness regularizer: stiffens
+            // inversely with minimum knot bandwidth `knot_bw` so narrowband outer segments cannot
+            // bend HF filter/readout coordinates away from Pass A's broadband linear tangent.
             for j in 1..n_knots.saturating_sub(1) {
                 let h0 = (knots[j] - knots[j - 1]).max(1.0e-3);
                 let h1 = (knots[j + 1] - knots[j]).max(1.0e-3);
                 let inv_h0 = 1.0 / h0;
                 let inv_h1 = 1.0 / h1;
+                let min_bw = knot_bw[j - 1].min(knot_bw[j]).min(knot_bw[j + 1]);
+                let curv_base = SPLINE_CURV_LAMBDA / min_bw.max(MIN_KNOT_BW_FLOOR);
                 for off in 0..per_knot_dim {
+                    let hf_sens = off >= n_coords
+                        || matches!(
+                            target_kinds[off],
+                            AfarsTargetKind::StripL { .. } | AfarsTargetKind::StripS { .. }
+                        );
+                    let lam = if hf_sens && min_bw < 0.35 {
+                        curv_base * 2.5
+                    } else {
+                        curv_base
+                    };
                     let ym = knot_val(j - 1, off);
                     let y0 = knot_val(j, off);
                     let yp = knot_val(j + 1, off);
                     let diff = (yp - y0) * inv_h1 - (y0 - ym) * inv_h0;
-                    total_loss += 0.5 * SPLINE_CURV_LAMBDA * diff * diff;
-                    let c = SPLINE_CURV_LAMBDA * diff;
+                    total_loss += 0.5 * lam * diff * diff;
+                    let c = lam * diff;
                     if let Some(fi) = knot_to_free[j + 1] {
                         grad_out[fi * per_knot_dim + off] += c * inv_h1;
                     }
@@ -330,10 +376,16 @@ pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
                     }
                 }
             }
-            for i in 0..total_dim {
-                let d = x_cur[i] - sp_anchor[i];
-                total_loss += 0.5 * SPLINE_ANCHOR_LAMBDA * d * d;
-                grad_out[i] += SPLINE_ANCHOR_LAMBDA * d;
+            for (fi, &ki) in free_knot_idxs.iter().enumerate() {
+                let inv_bw = 1.0 / knot_bw[ki].max(MIN_KNOT_BW_FLOOR);
+                let anc_lam = SPLINE_ANCHOR_LAMBDA * inv_bw * inv_bw;
+                let base = fi * per_knot_dim;
+                for off in 0..per_knot_dim {
+                    let i = base + off;
+                    let d = x_cur[i] - sp_anchor[i];
+                    total_loss += 0.5 * anc_lam * d * d;
+                    grad_out[i] += anc_lam * d;
+                }
             }
             Ok(total_loss)
         },
@@ -346,7 +398,9 @@ pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
         let base = fi * per_knot_dim;
         let theta_k: Vec<f64> = sp_x[base..base + n_coords].to_vec();
         let mut z_k = [0.0_f64; AFARS_Z_HEAD_DIM];
-        z_k.copy_from_slice(&sp_x[base + n_coords..base + per_knot_dim]);
+        if z_dim > 0 {
+            z_k.copy_from_slice(&sp_x[base + n_coords..base + per_knot_dim]);
+        }
 
         let u_k = knots[ki];
         let nearest_idx = prep_windows

@@ -2,6 +2,7 @@
 //! multi-window `UATT` / `Op-T` carry preparation (`ADR-0030`, `REQ-1.6`).
 
 use crate::error::TrainError;
+use crate::losses::fft::{Radix2FftPlan, build_hann_window};
 use crate::perceptual::loss::{
     UattLossConfig, UattLossEvaluator, UattLossWeights, build_dry_guide_signal,
 };
@@ -120,8 +121,65 @@ pub(super) struct PreparedSweepWindow<'a> {
     pub(super) seg_hi: usize,
     pub(super) seg_alpha: f64,
     pub(super) norm_weight: f64,
+    /// Fraction of `16` log-spaced frequency bands (`80 Hz..16 kHz`) excited within `-35 dB` of
+    /// peak dry power (`~1.0` broadband multisine, `~0.125` 2-tone narrowband segment).
+    pub(super) bw_score: f64,
     pub(super) carry_in: Option<SonaV5CarryState>,
     pub(super) uatt_eval: UattLossEvaluator,
+}
+
+/// Computes dry spectral bandwidth coverage in `[0.0, 1.0]` across `16` log-spaced bands
+/// (`80 Hz..16 kHz`) from the active tail of one sweep window (`0` regime/index heuristics).
+pub(super) fn compute_dry_window_bandwidth_score(
+    dry_l: &[f64],
+    dry_r: &[f64],
+    warmup: usize,
+    sample_rate_hz: f64,
+) -> f64 {
+    let n = dry_l.len().min(dry_r.len());
+    let start = warmup.min(n);
+    let act = n.saturating_sub(start);
+    if act < 256 {
+        return 0.5;
+    }
+    let n_fft = act.min(1_024).next_power_of_two().min(1_024);
+    let n_fft = if n_fft > act { n_fft / 2 } else { n_fft };
+    if n_fft < 256 {
+        return 0.5;
+    }
+    let Ok(plan) = Radix2FftPlan::new(n_fft) else {
+        return 0.5;
+    };
+    let (win, _) = build_hann_window(n_fft);
+    let off = start + (act - n_fft) / 2;
+    let mut re = vec![0.0_f64; n_fft];
+    let mut im = vec![0.0_f64; n_fft];
+    for i in 0..n_fft {
+        re[i] = 0.5 * (dry_l[off + i] + dry_r[off + i]) * win[i];
+    }
+    plan.fft_in_place(&mut re, &mut im);
+
+    let sr = sample_rate_hz.max(8_000.0);
+    let f_min = 80.0_f64;
+    let f_max = (16_000.0_f64).min(0.45 * sr);
+    let log_span = (f_max / f_min).ln().max(1.0);
+    let mut bands = [0.0_f64; 16];
+    for k in 1..(n_fft / 2) {
+        let f = (k as f64) * sr / (n_fft as f64);
+        if f < f_min || f > f_max {
+            continue;
+        }
+        let b = ((((f / f_min).ln() / log_span) * 16.0).floor() as usize).min(15);
+        bands[b] += re[k] * re[k] + im[k] * im[k];
+    }
+    let peak = bands.iter().copied().fold(0.0_f64, f64::max);
+    if peak <= 1.0e-18 {
+        return 0.0;
+    }
+    // `-35 dB` power threshold = `10^(-3.5) ~= 3.162e-4`.
+    let floor = peak * 3.162_277_66e-4;
+    let active_bands = bands.iter().filter(|&&p| p >= floor).count();
+    (active_bands as f64) / 16.0
 }
 
 fn locate_knot_segment(knots: &[f64], u: f64) -> (usize, usize, f64) {
@@ -189,6 +247,7 @@ pub(super) fn prepare_sweep_windows<'a>(
         let du = u_val - axis.anchor_u;
         let (seg_lo, seg_hi, seg_alpha) = locate_knot_segment(knots, u_val);
         let w_raw = win.weight.max(1.0e-3);
+        let bw_score = compute_dry_window_bandwidth_score(dry_l, dry_r, warmup, cfg.sample_rate_hz);
         raw_w_sum += w_raw;
         prep_windows.push(PreparedSweepWindow {
             opt_start,
@@ -201,6 +260,7 @@ pub(super) fn prepare_sweep_windows<'a>(
             seg_hi,
             seg_alpha,
             norm_weight: w_raw,
+            bw_score,
             carry_in: None,
             uatt_eval,
         });

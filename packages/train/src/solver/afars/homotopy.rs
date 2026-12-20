@@ -11,6 +11,7 @@ mod lbfgs;
 mod single_setting;
 mod sweep_curve;
 pub mod sweep_rollout;
+mod z_head_varpro;
 
 pub use single_setting::{afars_target_trust_bounds, solve_single_setting_with_carry};
 
