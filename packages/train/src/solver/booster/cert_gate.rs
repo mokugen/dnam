@@ -11,7 +11,7 @@ use dnam_vm::Tier;
 use crate::error::TrainError;
 use crate::perceptual::loss::build_dry_guide_signal;
 use crate::perceptual::uatt::{UattEvaluator, UattTierSummary, is_uatt_pair_monotone};
-use crate::solver::eval::{CORE_PDC_LIVE_2X, SonaV5EvalConfig, eval_v5_model_forward};
+use crate::solver::eval::{SonaV5EvalConfig, eval_v5_model_forward};
 use crate::solver::model::{SonaV5ModelF64, SparseErTapF64, StereoTrainingPairs};
 use crate::solver::vector_fit::ErbSpectrum2048;
 
@@ -84,15 +84,14 @@ impl FullCoresetCertGate {
         )?;
         let master_eval = if cfg.oversample_factor >= 2
             && cfg.sample_rate_hz <= 100_000.0
-            && n > SONA_V5_MASTER_4X_PDC + 256
+            && n > SONA_V5_MASTER_4X_PDC + w + 256
         {
-            let n_m4 = n - SONA_V5_MASTER_4X_PDC;
             Some(UattEvaluator::new(
-                &guide[..n_m4],
-                &tl[CORE_PDC_LIVE_2X..CORE_PDC_LIVE_2X + n_m4],
-                &tr[CORE_PDC_LIVE_2X..CORE_PDC_LIVE_2X + n_m4],
+                &guide[..n],
+                &tl[..n],
+                &tr[..n],
                 cfg.sample_rate_hz,
-                0.0,
+                (w as f64) / cfg.sample_rate_hz,
                 cfg.is_stereo,
             )?)
         } else {
@@ -375,6 +374,7 @@ mod tests {
     use core::f64::consts::TAU;
 
     use crate::solver::booster::run_constructive_strip_booster;
+    use crate::solver::eval::CORE_PDC_LIVE_2X;
 
     use super::*;
 

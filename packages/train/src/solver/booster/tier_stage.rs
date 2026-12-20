@@ -18,8 +18,9 @@ use crate::solver::varpro::{PreweightedVarProContext, VarProConfig, tier_basis_d
 use super::params::TierParamMask;
 use super::seeding::{
     dual_mode_score, dual_mode_score_with_rms_guard, eval_master4x_aligned_uatt,
-    eval_master4x_aligned_uatt_and_rms, find_top_erb_residual_peaks, seed_strip_at_erb_peak,
-    signal_rms_db_slice, solve_dual_mode_varpro_readout, solve_master4x_varpro_readout,
+    eval_master4x_aligned_uatt_and_rms, eval_small_signal_live_master_parity_db,
+    find_top_erb_residual_peaks, seed_strip_at_erb_peak, signal_rms_db_slice,
+    solve_dual_mode_varpro_readout, solve_master4x_varpro_readout,
 };
 use super::wire_snap::{
     enforce_lower_tier_lock, prepare_unfrozen_additive_t_reflections, snap_tier_to_exact_wire,
@@ -228,8 +229,24 @@ pub(super) fn optimize_single_tier_candidate_scored(
             ctx.uatt_master,
             ctx.is_stereo,
         );
-        let sel_sc =
-            dual_mode_score_with_rms_guard(&s_live, live_rms_db, s_m4.as_ref(), ctx.is_stereo);
+        let ss_parity_db = if tier == Tier::Lite {
+            eval_small_signal_live_master_parity_db(
+                &m,
+                tier,
+                ctx.eval_cfg.sample_rate_hz,
+                ctx.eval_cfg.oversample_factor,
+                ctx.is_stereo,
+            )
+        } else {
+            None
+        };
+        let sel_sc = dual_mode_score_with_rms_guard(
+            &s_live,
+            live_rms_db,
+            s_m4.as_ref(),
+            ss_parity_db,
+            ctx.is_stereo,
+        );
         candidates.push((m, s_live, s_m4, sel_sc));
     }
 
