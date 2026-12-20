@@ -394,3 +394,246 @@ pub fn latch_immediate_at_init_or_reset<B: GraphBackend>(slab: &mut SonaHotSlab<
     }
     step_control_tick_3khz_inner(slab, true);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::ScalarBackend;
+
+    #[test]
+    fn test_compute_pooled_q_hoisted_zero_and_positive_rate() {
+        let h_zero = compute_pooled_q_hoisted(0.5, 0.0, 2.0, 0.5, 48_000.0, 1.0);
+        let h_pos = compute_pooled_q_hoisted(0.5, 12_000.0, 2.0, 0.5, 48_000.0, 1.0);
+        assert_eq!(h_zero.zoh_hold_depth_eff, 0.0);
+        assert!((h_pos.zoh_hold_depth_eff - 0.75).abs() < 1.0e-4);
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn test_hoist_all_afars_target_families_and_3khz_tick() {
+        use zerocopy::byteorder::little_endian::{F32, U16};
+
+        use crate::bin::arena_wire::{
+            Arena0LiteWire, Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire,
+            SonaV5AtomicStripWire,
+        };
+        use crate::bin::{
+            AfarsTargetId, DnamBinBuildInput, DnamBinView, PooledQParam, ReflTapParam, StripLParam,
+            StripSParam, encode_dnam_bin,
+        };
+        use crate::graph::slab::hydrate::hydrate_slab_owned;
+        use crate::math::f32_to_fp16;
+        use crate::types::Tier;
+
+        let mut a0 = Arena0LiteWire::default_v5();
+        a0.meta_and_pooled_pq.cell_desc.tier_flags = U16::new(0x000F);
+        a0.strip_0 = SonaV5AtomicStripWire::identity();
+        a0.strip_0.stages_d[0].tau_rel_inv_hz = [F32::new(50.0); 4];
+        a0.reflections_lite.delay_samples_48k[0] = F32::new(96.0);
+        a0.reflections_lite.gain_l_f32[0] = F32::new(0.2);
+        a0.reflections_lite.gain_r_f32[0] = F32::new(0.2);
+        a0.reflections_lite.damp_log2_fc_hz[0] = F32::new(12.0);
+        a0.reflections_lite.delay_samples_48k[1] = F32::new(144.0);
+        a0.reflections_lite.gain_l_f32[1] = F32::new(0.1);
+        a0.reflections_lite.gain_r_f32[1] = F32::new(0.1);
+        a0.meta_and_pooled_pq.quantizer.gamma_bc = F32::new(0.2);
+        a0.meta_and_pooled_pq.quantizer.zoh_rate_hz = F32::new(16_000.0);
+        a0.meta_and_pooled_pq.quantizer.beta_q_fp16 = U16::new(f32_to_fp16(1.0));
+        a0.transport_lite.delay_samples = [F32::new(128.0); 4];
+        a0.transport_lite.g_loop = F32::new(0.25);
+        a0.control_bus = crate::bin::ControlBusAfarsV5Wire::active_empty();
+
+        let a1 = Arena1FullDeltaWire::default_v5();
+        let a2 = Arena2ProDeltaWire::default_v5();
+        let a3 = Arena3UltraDeltaWire::default_v5();
+        let dbin = encode_dnam_bin(&DnamBinBuildInput {
+            reference_sample_rate_hz: 48_000,
+            header_flags: 0,
+            ext_ring_pow2_frames: 0,
+            ext_ring_lines: 0,
+            ext_ring_format: 0,
+            declared_max_delay_48k: 128,
+            dc_blocker_pole_5hz: crate::math::TANK_DC_BLOCKER_48K_F32,
+            tail_time_ms: 500.0,
+            switch_xfade_samples: 64,
+            content_hash_prefix: [7; 8],
+            controls: &[],
+            tsyn: &[],
+            arena0: &a0,
+            arena1: Some(&a1),
+            arena2: Some(&a2),
+            arena3: Some(&a3),
+        })
+        .unwrap();
+        let view = DnamBinView::parse(&dbin).unwrap();
+        let mut slab =
+            hydrate_slab_owned::<ScalarBackend>(&view, Tier::Ultra, 48_000.0, false).unwrap();
+
+        // Populate every AfarsTargetKind family directly into latched cold slots.
+        let kinds = [
+            AfarsTargetKind::StripL {
+                strip: 0,
+                stage: 0,
+                lane: 0,
+                param: StripLParam::Log2Fc,
+            },
+            AfarsTargetKind::StripS {
+                strip: 0,
+                cell: 0,
+                lane: 0,
+                param: StripSParam::Log2Drive,
+            },
+            AfarsTargetKind::StripD {
+                strip: 0,
+                cell: 0,
+                lane: 0,
+                param: StripDParam::BDyn,
+            },
+            AfarsTargetKind::StripD {
+                strip: 0,
+                cell: 0,
+                lane: 0,
+                param: StripDParam::Log2TauAtk,
+            },
+            AfarsTargetKind::StripD {
+                strip: 0,
+                cell: 0,
+                lane: 0,
+                param: StripDParam::Log2TauRel,
+            },
+            AfarsTargetKind::StripLog2Gain { strip: 0 },
+            AfarsTargetKind::StripHighwayIntertier { strip: 0 },
+            AfarsTargetKind::StripHighwayVtReturn { strip: 0 },
+            AfarsTargetKind::GlobalHighwayIntertier,
+            AfarsTargetKind::GlobalHighwayVtReturn,
+            AfarsTargetKind::ReflTap {
+                bank: 0,
+                tap: 0,
+                param: ReflTapParam::GainL,
+            },
+            AfarsTargetKind::ReflTap {
+                bank: 0,
+                tap: 0,
+                param: ReflTapParam::GainR,
+            },
+            AfarsTargetKind::ReflTap {
+                bank: 0,
+                tap: 0,
+                param: ReflTapParam::DampLog2Fc,
+            },
+            AfarsTargetKind::ReflTap {
+                bank: 0,
+                tap: 1,
+                param: ReflTapParam::DampLog2Fc,
+            },
+            AfarsTargetKind::ReflBankGain { bank: 0 },
+            AfarsTargetKind::GlobalReflGainMod,
+            AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::DelayOct,
+            },
+            AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::DelaySamp,
+            },
+            AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::GLoop,
+            },
+            AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::FbPsi,
+            },
+            AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::WetScale,
+            },
+            AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::FreezeMix,
+            },
+            AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::RampRateHz,
+            },
+            AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::LfoRateHz,
+            },
+            AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::LfoDepthOct,
+            },
+            AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::DampPole,
+            },
+            AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::InputGainOct,
+            },
+            AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::WindowDepth,
+            },
+            AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::AllpassG,
+            },
+            AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::RampSpanOct,
+            },
+            AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::MTap(0),
+            },
+            AfarsTargetKind::GDi { ch: 0 },
+            AfarsTargetKind::GDi { ch: 1 },
+            AfarsTargetKind::Slot31 { ch: 0 },
+            AfarsTargetKind::Slot31 { ch: 1 },
+            AfarsTargetKind::D0SenseVcaLogBias,
+            AfarsTargetKind::PooledQ {
+                param: PooledQParam::GammaBc,
+            },
+            AfarsTargetKind::PooledQ {
+                param: PooledQParam::ZohHoldDepth,
+            },
+            AfarsTargetKind::PooledQ {
+                param: PooledQParam::BetaQ,
+            },
+            AfarsTargetKind::PooledPPhasorRateOct,
+            AfarsTargetKind::LfoRateDelta { lfo: 0 },
+            AfarsTargetKind::LfoSkewDelta { lfo: 0 },
+            AfarsTargetKind::DynGateCh { ch: 0 },
+        ];
+        {
+            let cold = slab.cold_mut();
+            cold.latched_target_count = kinds.len();
+            for (i, &k) in kinds.iter().enumerate() {
+                assert!(AfarsTargetId::encode(k).is_some());
+                cold.latched_target_kinds[i] = Some(k);
+                cold.latched_target_deltas[i] = 0.2;
+            }
+            cold.latched_z_head[0] = 0.25;
+            cold.hoisted_initialized = false;
+        }
+        hoist_core_quads_and_readouts(&mut slab);
+        // Second call with identical deltas hits early-return fast path.
+        hoist_core_quads_and_readouts(&mut slab);
+
+        // Incremental delta update + 3 kHz slew tick covering FbPsi rotor update.
+        slab.cold_mut().latched_target_deltas[19] = 0.6; // FbPsi
+        slab.cold_mut().latched_target_deltas[0] = 0.4; // StripL::Log2Fc
+        step_control_tick_3khz(&mut slab);
+        assert!(slab.transport_quad_hot(0).current_psi > 0.0);
+        assert!(slab.lite.g_di_lr[0] > 0.0);
+        assert_ne!(slab.lite.slot31_lr_gain_fp16[0], 0);
+        assert!(slab.cold().modal_poles_dirty);
+
+        // Verify zero-zoh_rate branch in apply_dirty_global_buses.
+        slab.cold_mut().wire_quantizer.zoh_rate_hz = F32::new(0.0);
+        slab.cold_mut().latched_target_deltas[36] = 0.3;
+        hoist_core_quads_and_readouts(&mut slab);
+    }
+}

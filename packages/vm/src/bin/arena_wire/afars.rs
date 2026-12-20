@@ -616,5 +616,86 @@ mod tests {
         assert_eq!(cl3.arity, 3);
         assert_eq!(cl3.inv_span_neg[0].get(), 0.0);
         assert_eq!(cl3.inv_span_pos[2].get(), 0.0);
+
+        // Fail-closed error paths on builders, recompute_tier_target_ends, and quantize_log_inertia_v5_q8.
+        assert!(
+            ControlBusAfarsV5Wire::build_curve_1d_header(16, &[-1.0, 1.0], 0, &[1.0], None, 0, 0)
+                .is_err()
+        );
+        assert!(
+            ControlBusAfarsV5Wire::build_curve_1d_header(0, &[-1.0, 1.0], 2, &[1.0], None, 0, 0)
+                .is_err()
+        );
+        assert!(
+            ControlBusAfarsV5Wire::build_curve_1d_header(
+                0,
+                &[-1.0, 1.0],
+                0,
+                &[1.0],
+                Some((16, 1)),
+                0,
+                0
+            )
+            .is_err()
+        );
+        assert!(
+            ControlBusAfarsV5Wire::build_curve_1d_header(0, &[-1.0, 1.0], 0, &[0.0], None, 0, 0)
+                .is_err()
+        );
+        assert!(
+            ControlBusAfarsV5Wire::build_curve_1d_header(0, &[-2.0, 1.0], 0, &[1.0], None, 0, 0)
+                .is_err()
+        );
+        assert!(
+            ControlBusAfarsV5Wire::build_clique_header(&[0], &[0.0], &[1.0], &[1.0], None, 0, 0)
+                .is_err()
+        );
+        assert!(
+            ControlBusAfarsV5Wire::build_clique_header(
+                &[0, 1],
+                &[0.0, 0.0],
+                &[1.0, 1.0],
+                &[1.0, 1.0],
+                Some((0, 0)),
+                0,
+                0
+            )
+            .is_err()
+        );
+        assert!(
+            ControlBusAfarsV5Wire::build_clique_header(
+                &[0, 16],
+                &[0.0, 0.0],
+                &[1.0, 1.0],
+                &[1.0, 1.0],
+                None,
+                0,
+                0
+            )
+            .is_err()
+        );
+        assert!(
+            ControlBusAfarsV5Wire::build_clique_header(
+                &[0, 1],
+                &[0.0, 0.0],
+                &[-1.0, 1.0],
+                &[1.0, 1.0],
+                None,
+                0,
+                0
+            )
+            .is_err()
+        );
+        let mut bad_te = ControlBusAfarsV5Wire::active_empty();
+        bad_te.hdr.num_targets = 200;
+        assert!(bad_te.recompute_tier_target_ends().is_err());
+        bad_te.hdr.num_targets = 1;
+        bad_te.target_ids[0] = U16::new(0);
+        assert!(bad_te.recompute_tier_target_ends().is_err());
+
+        assert_eq!(quantize_log_inertia_v5_q8(f32::NAN), 0);
+        assert_eq!(quantize_log_inertia_v5_q8(0.0), 0);
+        assert_eq!(quantize_log_inertia_v5_q8(1.0), 255);
+        assert!(quantize_log_inertia_v5_q8(0.5) > 0 && quantize_log_inertia_v5_q8(0.5) < 255);
     }
 }

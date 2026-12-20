@@ -587,5 +587,73 @@ mod tests {
             bad_2d_hi_oct.validate(),
             Err(VmError::InvalidControlDescriptor)
         );
+
+        // Exhaustive header/table fail-closed checks.
+        let mut w = wire;
+        w.hdr.magic = *b"NOPE";
+        assert_eq!(w.validate(), Err(VmError::InvalidArenaHeader));
+        w = wire;
+        w.hdr.flags |= 0x80;
+        assert_eq!(w.validate(), Err(VmError::InvalidArenaHeader));
+        w = wire;
+        w.hdr.lfo_active_mask = 0x10;
+        assert_eq!(w.validate(), Err(VmError::InvalidArenaHeader));
+        w = wire;
+        w.hdr.lfo_base_hz[0] = F32::new(-1.0);
+        assert_eq!(w.validate(), Err(VmError::InvalidArenaHeader));
+        w = wire;
+        w.hdr.lfo_skew_fp16[0] = U16::new(0x7E00);
+        assert_eq!(w.validate(), Err(VmError::InvalidArenaHeader));
+        w = wire;
+        w.hdr.lfo_fm_lt_fp16[0] = U16::new(0x7C00);
+        assert_eq!(w.validate(), Err(VmError::InvalidArenaHeader));
+        w = wire;
+        w.hdr.dyn_gate_base_fp16[0] = U16::new(0x7E00);
+        assert_eq!(w.validate(), Err(VmError::InvalidArenaHeader));
+        w = wire;
+        w.hdr.tier_target_end[0] = 3;
+        assert_eq!(w.validate(), Err(VmError::InvalidControlDescriptor));
+        w = wire;
+        w.target_ids[5] = U16::new(1);
+        assert_eq!(w.validate(), Err(VmError::InvalidControlDescriptor));
+        w = wire;
+        w.sw_rows[0].match_mask = U16::new(0b0010); // not in switch_ctrl_mask
+        assert_eq!(w.validate(), Err(VmError::InvalidControlDescriptor));
+        w = wire;
+        w.sw_rows[0].deltas_fp16[0] = U16::new(0x7E00);
+        assert_eq!(w.validate(), Err(VmError::InvalidArenaHeader));
+        w = wire;
+        w.curves_1d[0].ctrl_idx = 0; // switch ctrl cannot have 1D curve
+        assert_eq!(w.validate(), Err(VmError::InvalidControlDescriptor));
+        w = wire;
+        w.curves_1d[0].knots_norm[1] = F32::new(-1.0); // non-strictly monotone
+        assert_eq!(w.validate(), Err(VmError::InvalidControlDescriptor));
+        w = wire;
+        w.terms_1d[0].curve_idx = 2; // mismatched curve_idx
+        assert_eq!(w.validate(), Err(VmError::InvalidControlDescriptor));
+        w = wire;
+        w.terms_1d[0].y_knots_fp16[0] = U16::new(0x7E00);
+        assert_eq!(w.validate(), Err(VmError::InvalidControlDescriptor));
+        w = wire;
+        w.cliques[0].arity = 1;
+        assert_eq!(w.validate(), Err(VmError::InvalidControlDescriptor));
+        w = wire;
+        w.clique_terms[0].coeffs_fp16[0] = U16::new(0x7E00);
+        assert_eq!(w.validate(), Err(VmError::InvalidControlDescriptor));
+        w = wire;
+        w.dyn_terms[0].dyn_ch = 12;
+        assert_eq!(w.validate(), Err(VmError::InvalidControlDescriptor));
+        w = wire;
+        w.dyn_terms[0].weight_fp16 = U16::new(0x7E00);
+        assert_eq!(w.validate(), Err(VmError::InvalidControlDescriptor));
+        w = wire;
+        w.sw_z_head_fp16[0][0] = U16::new(0x7E00);
+        assert_eq!(w.validate(), Err(VmError::InvalidArenaHeader));
+        w = wire;
+        w.curve1d_z_head_fp16[0][0][0] = U16::new(0x7E00);
+        assert_eq!(w.validate(), Err(VmError::InvalidArenaHeader));
+        w = wire;
+        w.clique_z_head_fp16[0][0][0] = U16::new(0x7E00);
+        assert_eq!(w.validate(), Err(VmError::InvalidArenaHeader));
     }
 }

@@ -296,3 +296,95 @@ pub(super) fn finalize_and_certify_bibo_in_place(
     report.violating_count = violating_count;
     report.is_bibo_safe = all_finite && z_head_ok && violating_count == 0 && !any_delay_viol;
 }
+
+#[cfg(test)]
+mod tests {
+    use zerocopy::byteorder::little_endian::U16;
+
+    use super::super::{
+        AfarsPhysicalBasesF32, audit_afars_bibo_f32, audit_afars_bibo_with_bases_f32,
+    };
+    use super::*;
+    use crate::bin::arena_wire::afars::{AFARS_FLAG_QUAD_LFO, AfarsDynTermWire};
+    use crate::math::f32_to_fp16;
+    use crate::types::Tier;
+
+    #[test]
+    fn test_certify_dyn_batches_nan_rejection_and_physical_base_delay_floor() {
+        let mut wire = ControlBusAfarsV5Wire::active_empty();
+        wire.hdr.flags |= AFARS_FLAG_QUAD_LFO;
+        wire.hdr.lfo_active_mask = 0x0F;
+        for c in 0..AFARS_DYN_CHANNELS {
+            wire.hdr.dyn_gate_base_fp16[c] = U16::new(f32_to_fp16(0.25));
+        }
+
+        let ids = [
+            AfarsTargetId::encode(AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::DelayOct,
+            })
+            .unwrap(),
+            AfarsTargetId::encode(AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::DelaySamp,
+            })
+            .unwrap(),
+            AfarsTargetId::encode(AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::LfoDepthOct,
+            })
+            .unwrap(),
+            AfarsTargetId::encode(AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::RampSpanOct,
+            })
+            .unwrap(),
+            AfarsTargetId::encode(AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::GLoop,
+            })
+            .unwrap(),
+        ];
+        for (i, id) in ids.iter().enumerate() {
+            wire.target_ids[i] = U16::new(id.raw());
+        }
+        wire.hdr.num_targets = 5;
+        wire.recompute_tier_target_ends().unwrap();
+
+        // 5 dynamic edges hit both the 4-wide SIMD batch loop and the remainder tail loop.
+        wire.hdr.num_dyn_terms = 5;
+        for e in 0..5_usize {
+            wire.dyn_terms[e] = AfarsDynTermWire {
+                target_slot: e as u8,
+                dyn_ch: e as u8,
+                weight_fp16: U16::new(f32_to_fp16(0.2)),
+            };
+        }
+
+        let mut bases = AfarsPhysicalBasesF32::default();
+        bases.quad_min_delay_48k[0] = 6.0;
+        bases.quad_max_lfo_depth[0] = 3.0;
+        bases.quad_max_ramp_span[0] = 4.0;
+        bases.quad_delay_floor[0] = 5.0;
+        let rep = audit_afars_bibo_with_bases_f32(&wire, &[], Tier::Ultra, 5.0, Some(&bases));
+        assert!(!rep.is_bibo_safe);
+        assert!(rep.quad_delay_floor_violated[0]);
+
+        // Non-finite dynamic edge in batch & tail, invalid target_id, and z_head overflow/NaN.
+        let mut bad_batch = wire;
+        bad_batch.dyn_terms[1].weight_fp16 = U16::new(0x7E00);
+        assert!(!audit_afars_bibo_f32(&bad_batch, &[], Tier::Ultra, 5.0).is_bibo_safe);
+
+        let mut bad_tail = wire;
+        bad_tail.dyn_terms[4].dyn_ch = 99;
+        assert!(!audit_afars_bibo_f32(&bad_tail, &[], Tier::Ultra, 5.0).is_bibo_safe);
+
+        let mut bad_tid = wire;
+        bad_tid.target_ids[0] = U16::new(0);
+        assert!(!audit_afars_bibo_f32(&bad_tid, &[], Tier::Ultra, 5.0).is_bibo_safe);
+
+        let mut bad_z = wire;
+        bad_z.dyn_z_head_fp16[0][0] = U16::new(0x7E00);
+        assert!(!audit_afars_bibo_f32(&bad_z, &[], Tier::Ultra, 5.0).is_bibo_safe);
+    }
+}
