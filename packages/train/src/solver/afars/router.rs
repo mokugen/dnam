@@ -6,6 +6,8 @@
 //! effect classes and synthesizes a strictly tier-sorted, deduplicated unaliased
 //! `AfarsTargetId` registry (`<= 128` targets) plus per-control active slot maps.
 
+mod invariants;
+mod multivariate;
 mod scalar_probe;
 
 use dnam_kernels::{SONA_V5_CELLS_PER_STRIP, SONA_V5_STAGES_L};
@@ -17,12 +19,11 @@ use dnam_vm::bin::{
 
 use crate::solver::model::SonaV5ModelF64;
 
-use super::board::{CircuitUnionBoardResult, StemPhysicsProfile};
+use super::board::CircuitUnionBoardResult;
 use super::stem::{AfarsControlMeta, AfarsControlStem};
-use scalar_probe::{
-    SWEEP_POST_EQ_MIN_SHAPE_DB, detect_pure_scalar_output_gain,
-    measure_sweep_spectral_shape_diff_db,
-};
+use invariants::extract_all_window_invariants;
+use multivariate::classify_controls_dual_multivariate;
+use scalar_probe::detect_pure_scalar_output_gain;
 
 /// Bitmask of audio-detected physical effect classes induced by moving one control (`REQ-1.6`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -78,160 +79,6 @@ pub struct AfarsRoutingPlan {
     pub enable_lfo_dyn: bool,
     /// Whether continuous passive `OpTQuad::FreezeMix` is routed.
     pub enable_freeze_mix: bool,
-}
-
-fn erb36_rms_diff_db(a: &[f64; 36], b: &[f64; 36]) -> f64 {
-    let mut sum_sq = 0.0_f64;
-    for i in 0..36 {
-        let d = a[i] - b[i];
-        sum_sq += d * d;
-    }
-    (sum_sq / 36.0).sqrt()
-}
-
-fn classify_single_control(
-    ctrl_idx: usize,
-    board: &CircuitUnionBoardResult,
-    stems: &[AfarsControlStem<'_>],
-    meta: &AfarsControlMeta,
-    is_stereo: bool,
-) -> ControlEffectMask {
-    let mut eff = ControlEffectMask::default();
-    let star_prof = &board.stem_profiles[board.star_idx];
-    let star_stem = &stems[board.star_idx];
-
-    if detect_pure_scalar_output_gain(ctrl_idx, star_stem, stems, meta, is_stereo) {
-        eff.pure_output_gain = true;
-        return eff;
-    }
-
-    // Collect stems where `ctrl_idx` moved (preferring pure 1-control ray/switch moves, falling
-    // back to all stems where `ctrl_idx` differs from default).
-    let mut pure_idxs = Vec::new();
-    let mut any_idxs = Vec::new();
-    for (i, s) in stems.iter().enumerate() {
-        if !s.enabled || s.is_sweep {
-            continue;
-        }
-        let moved = meta.moved_controls_from_default(&s.switch_opts, &s.u_norm);
-        if moved.contains(&ctrl_idx) {
-            any_idxs.push(i);
-            if moved.len() == 1 {
-                pure_idxs.push(i);
-            }
-        }
-    }
-    let chosen = if !pure_idxs.is_empty() {
-        &pure_idxs
-    } else {
-        &any_idxs
-    };
-    if chosen.is_empty() {
-        // Sweep-only control: infer post-EQ authority from broadband sweep windows rather than
-        // unlocking all post-clip filters blindly on flat-EQ drive sweeps.
-        let sr = board.board_model.sample_rate_hz;
-        let sweep_eq_active =
-            measure_sweep_spectral_shape_diff_db(ctrl_idx, star_stem, stems, meta, sr)
-                .is_none_or(|d| d >= SWEEP_POST_EQ_MIN_SHAPE_DB);
-        eff.pre_nonlinear = board.has_active_nonlinear
-            || (!sweep_eq_active
-                && !board.has_active_dynamics
-                && !board.has_active_transport
-                && !board.has_active_pooled_p
-                && !board.has_active_quantizer);
-        eff.post_nonlinear = sweep_eq_active;
-        eff.dynamic = board.has_active_dynamics;
-        eff.temporal = board.has_active_transport;
-        eff.carrier_lfo = board.has_active_pooled_p;
-        eff.quantizer = board.has_active_quantizer;
-        eff.parallel_dry = board.needs_parallel_gdi;
-        if !eff.any() {
-            eff.post_nonlinear = true;
-        }
-        return eff;
-    }
-
-    let mut max_d_nl = 0.0_f64;
-    let mut max_d_bla = 0.0_f64;
-    let mut max_d_crest = 0.0_f64;
-    let mut max_d_gain = 0.0_f64;
-    let mut max_d_delay = 0.0_f64;
-    let mut max_d_lfo_hz = 0.0_f64;
-    let mut max_d_lfo_depth = 0.0_f64;
-    let mut max_d_zoh = 0.0_f64;
-    let mut max_d_dry = 0.0_f64;
-
-    let compare_pair = |a: &StemPhysicsProfile,
-                        b: &StemPhysicsProfile,
-                        d_nl: &mut f64,
-                        d_bla: &mut f64,
-                        d_crest: &mut f64,
-                        d_gain: &mut f64,
-                        d_delay: &mut f64,
-                        d_lfo_hz: &mut f64,
-                        d_lfo_d: &mut f64,
-                        d_zoh: &mut f64,
-                        d_dry: &mut f64| {
-        *d_nl = d_nl.max((a.nonlinear_ratio - b.nonlinear_ratio).abs());
-        *d_bla = d_bla.max(erb36_rms_diff_db(&a.erb36_mag_db, &b.erb36_mag_db));
-        *d_crest = d_crest.max((a.crest_ratio - b.crest_ratio).abs());
-        *d_gain = d_gain.max((a.rms_gain_db - b.rms_gain_db).abs());
-        if a.delay_strength > 6.5 || b.delay_strength > 6.5 {
-            *d_delay = d_delay
-                .max((a.peak_delay_48k - b.peak_delay_48k).abs())
-                .max((a.delay_strength - b.delay_strength).abs() * 4.0);
-        }
-        *d_lfo_hz = d_lfo_hz.max((a.lfo_rate_hz - b.lfo_rate_hz).abs());
-        *d_lfo_d = d_lfo_d.max((a.lfo_depth_score - b.lfo_depth_score).abs());
-        *d_zoh = d_zoh.max((a.zoh_staircase_score - b.zoh_staircase_score).abs());
-        *d_dry = d_dry.max((a.dry_corr_r2 - b.dry_corr_r2).abs());
-    };
-
-    for &idx in chosen {
-        compare_pair(
-            &board.stem_profiles[idx],
-            star_prof,
-            &mut max_d_nl,
-            &mut max_d_bla,
-            &mut max_d_crest,
-            &mut max_d_gain,
-            &mut max_d_delay,
-            &mut max_d_lfo_hz,
-            &mut max_d_lfo_depth,
-            &mut max_d_zoh,
-            &mut max_d_dry,
-        );
-    }
-    for (ai, &i) in chosen.iter().enumerate() {
-        for &j in chosen.iter().skip(ai + 1) {
-            compare_pair(
-                &board.stem_profiles[i],
-                &board.stem_profiles[j],
-                &mut max_d_nl,
-                &mut max_d_bla,
-                &mut max_d_crest,
-                &mut max_d_gain,
-                &mut max_d_delay,
-                &mut max_d_lfo_hz,
-                &mut max_d_lfo_depth,
-                &mut max_d_zoh,
-                &mut max_d_dry,
-            );
-        }
-    }
-
-    eff.pre_nonlinear = max_d_nl > 0.04 || (board.has_active_nonlinear && max_d_gain > 3.0);
-    eff.post_nonlinear = max_d_bla > 0.35 || max_d_gain > 0.5;
-    eff.dynamic = board.has_active_dynamics && (max_d_crest > 0.06 || max_d_nl > 0.03);
-    eff.temporal = board.has_active_transport && (max_d_delay > 1.5 || max_d_bla > 1.0);
-    eff.carrier_lfo = board.has_active_pooled_p && (max_d_lfo_hz > 0.15 || max_d_lfo_depth > 0.08);
-    eff.quantizer = max_d_zoh > 0.04 || (board.has_active_quantizer && max_d_nl > 0.04);
-    eff.parallel_dry = board.needs_parallel_gdi && max_d_dry > 0.10;
-
-    if !eff.any() {
-        eff.post_nonlinear = true;
-    }
-    eff
 }
 
 fn push_kind(dst: &mut Vec<AfarsTargetKind>, kind: AfarsTargetKind) {
@@ -615,12 +462,24 @@ pub fn route_controls_from_audio_observables(
 ) -> AfarsRoutingPlan {
     let p = meta.num_controls.min(16);
     let has_freeze = stems.iter().any(|s| s.freeze_hold_window.is_some());
+    let windows = extract_all_window_invariants(board, stems, is_stereo);
+    let dual_masks = classify_controls_dual_multivariate(board, stems, meta, &windows);
+    let star_stem = &stems[board.star_idx];
+
     let mut per_ctrl_effects = Vec::with_capacity(p);
     let mut per_ctrl_kinds: Vec<Vec<AfarsTargetKind>> = Vec::with_capacity(p);
     let mut all_kinds: Vec<AfarsTargetKind> = Vec::new();
 
-    for c in 0..p {
-        let mut eff = classify_single_control(c, board, stems, meta, is_stereo);
+    for (c, &dual_eff) in dual_masks.iter().enumerate().take(p) {
+        let mut eff =
+            if detect_pure_scalar_output_gain(c, star_stem, stems, meta, is_stereo, &windows) {
+                ControlEffectMask {
+                    pure_output_gain: true,
+                    ..ControlEffectMask::default()
+                }
+            } else {
+                dual_eff
+            };
         if !eff.pure_output_gain && board.board_model.g_di_lr.iter().any(|&g| g.abs() > 1.0e-4) {
             eff.parallel_dry = true;
         }

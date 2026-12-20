@@ -7,9 +7,8 @@
 //! with `z_head == 0` so output trim composes algebraically identically across unseen `L6` corners
 //! and maintains `0.000 dB` `Live 2x <-> Master 4x` drift.
 
-use crate::losses::fft::{Radix2FftPlan, build_hann_window};
-
 use super::super::stem::{AfarsControlMeta, AfarsControlStem};
+use super::invariants::{MUTE_RMS_THRESHOLD, WindowInvariants, detect_single_varying_sweep_axis};
 
 /// Maximum relative global waveform residual `||y - g(t) * y_star||^2 / ||y||^2` (`-57 dB`)
 /// permitted for a control to classify as a pure scalar output gain / trim.
@@ -25,9 +24,6 @@ const PURE_GAIN_MIN_DELTA_DB: f64 = 0.15;
 /// warm-state `StarCenter` prefixes vs. cold-reset `MODE_A_SWEEP` filter transients cannot mask a
 /// pure post-circuit output gain control (`REQ-1.6`).
 const SWEEP_ONSET_WARMUP_FRAMES: usize = 256;
-/// Maximum allowed spectral-shape RMS deviation (dB, mean-removed) on broadband sweep windows
-/// before a sweep-only control requires post-nonlinear EQ (`StripL[4..=5]`).
-pub(super) const SWEEP_POST_EQ_MIN_SHAPE_DB: f64 = 0.45;
 
 fn solve_3x3(mut m: [[f64; 4]; 3]) -> Option<[f64; 3]> {
     for col in 0..3 {
@@ -164,221 +160,331 @@ fn check_window_scalar_proportionality(
     Some(max_abs_db)
 }
 
-/// Returns `true` iff every observed stationary stop or sweep window where ONLY `ctrl_idx` moves
-/// is an exact post-circuit multiplicative scalar multiple of `star_stem` (`0` name heuristics).
+/// Minimum allowed linear gain ratio (`-22 dB`) before rejecting `PureOutputGain` so deep-mute
+/// controls (`Master = 0%`) route via `z_head` linear-mute shift rather than clamping in `Slot31`.
+const PURE_GAIN_MIN_LINEAR_RATIO: f64 = 0.08;
+/// Maximum normalized transfer-function spectral shape residual `rho_gain` (`< 3%`) on
+/// interior-anchored within-stem single-axis sweeps for `PureOutputGain` classification.
+const WITHIN_STEM_PURE_GAIN_MAX_RHO: f64 = 0.03;
+
+fn controls_differ_only_on(
+    a_sw: &[u8; 16],
+    a_u: &[f32; 16],
+    b_sw: &[u8; 16],
+    b_u: &[f32; 16],
+    ctrl_idx: usize,
+    meta: &AfarsControlMeta,
+) -> bool {
+    let p = meta.num_controls.min(16);
+    if ctrl_idx >= p {
+        return false;
+    }
+    let mut target_differs = false;
+    for c in 0..p {
+        let differs = if meta.is_switch(c) {
+            a_sw[c] != b_sw[c]
+        } else {
+            (a_u[c] - b_u[c]).abs() > 1.0e-3
+        };
+        if c == ctrl_idx {
+            target_differs = differs;
+        } else if differs {
+            return false;
+        }
+    }
+    target_differs
+}
+
+fn companion_controls_match(
+    a_sw: &[u8; 16],
+    a_u: &[f32; 16],
+    b_sw: &[u8; 16],
+    b_u: &[f32; 16],
+    ctrl_idx: usize,
+    meta: &AfarsControlMeta,
+) -> bool {
+    let p = meta.num_controls.min(16);
+    for c in 0..p {
+        if c == ctrl_idx {
+            continue;
+        }
+        let differs = if meta.is_switch(c) {
+            a_sw[c] != b_sw[c]
+        } else {
+            (a_u[c] - b_u[c]).abs() > 1.0e-3
+        };
+        if differs {
+            return false;
+        }
+    }
+    true
+}
+
+/// Checks exact scale-invariance (`rho_gain < 0.03`, invariant THD/crest/slope/ZOH/dry-coherence,
+/// no muted or deep-cut windows) across active windows of an interior-anchored single-axis sweep.
+fn check_within_stem_sweep_pure_gain(stem_pos: usize, windows: &[WindowInvariants]) -> Option<f64> {
+    let stem_wins: Vec<&WindowInvariants> =
+        windows.iter().filter(|w| w.stem_pos == stem_pos).collect();
+    if stem_wins.len() < 2 {
+        return None;
+    }
+    // Deep mute (`< -70 dBFS`) cannot be represented by `Slot31` (`[0.0625, 16.0]`); route via
+    // `z_head` linear-mute instead.
+    if stem_wins.iter().any(|w| w.is_muted) {
+        return None;
+    }
+    let min_db = stem_wins
+        .iter()
+        .map(|w| w.rms_gain_db)
+        .fold(f64::INFINITY, f64::min);
+    let max_db = stem_wins
+        .iter()
+        .map(|w| w.rms_gain_db)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let span_db = max_db - min_db;
+    if !span_db.is_finite() || span_db < 0.60 {
+        return None;
+    }
+    // Reject > 22 dB dynamic attenuation span so `Slot31` never saturates at its -24 dB floor.
+    if 10.0_f64.powf(-span_db / 20.0) < PURE_GAIN_MIN_LINEAR_RATIO {
+        return None;
+    }
+
+    let mut compared = 0_usize;
+    for (i, wa) in stem_wins.iter().enumerate() {
+        for wb in stem_wins.iter().skip(i + 1) {
+            if (wa.rms_gain_db - wb.rms_gain_db).abs() < 0.25 {
+                continue;
+            }
+            let shared = wa.band16_valid_mask & wb.band16_valid_mask;
+            // Skip narrowband chirp/two-tone pairs without aborting broadband pairs.
+            if shared.count_ones() < 8 {
+                continue;
+            }
+            // Pool adjacent band pairs into 8 octave-spaced super-bands to suppress 1-bin
+            // low-frequency variance while remaining sensitive to >= 0.25 dB EQ tilt.
+            let mut sb_diffs = [0.0_f64; 8];
+            let mut sb_cnt = 0_usize;
+            let mut sb_sum = 0.0_f64;
+            for pair in 0..8 {
+                let k0 = pair * 2;
+                let k1 = k0 + 1;
+                let mut acc = 0.0_f64;
+                let mut n_in = 0_usize;
+                for k in [k0, k1] {
+                    if (shared & (1_u16 << k)) != 0 {
+                        acc += wa.band16_bla_db[k] - wb.band16_bla_db[k];
+                        n_in += 1;
+                    }
+                }
+                if n_in > 0 {
+                    let d = acc / (n_in as f64);
+                    sb_diffs[sb_cnt] = d;
+                    sb_sum += d;
+                    sb_cnt += 1;
+                }
+            }
+            if sb_cnt < 4 {
+                continue;
+            }
+            let mean_db = sb_sum / (sb_cnt as f64);
+            let mut err_sq = 0.0_f64;
+            for &d in &sb_diffs[..sb_cnt] {
+                let ratio = 10.0_f64.powf((d - mean_db) / 20.0);
+                err_sq += (ratio - 1.0) * (ratio - 1.0);
+            }
+            let rho_gain = (err_sq / (sb_cnt as f64)).sqrt();
+            if rho_gain >= WITHIN_STEM_PURE_GAIN_MAX_RHO {
+                return None;
+            }
+            let nl_max = wa.nonlinear_ratio.max(wb.nonlinear_ratio);
+            if (wa.nonlinear_ratio - wb.nonlinear_ratio).abs() > 0.02
+                || (nl_max > 0.025 && (wa.feat[1] - wb.feat[1]).abs() >= 0.15)
+            {
+                return None;
+            }
+            if (wa.crest_ratio - wb.crest_ratio).abs() > 0.05
+                || (wa.feat[5] - wb.feat[5]).abs() > 0.04
+                || (wa.zoh_staircase_score - wb.zoh_staircase_score).abs() > 0.02
+                || (wa.dry_corr_r2 - wb.dry_corr_r2).abs() > 0.03
+            {
+                return None;
+            }
+            compared += 1;
+        }
+    }
+    (compared > 0).then_some(span_db)
+}
+
+/// Returns `true` iff every observed stationary 1-axis pair or single-axis sweep where ONLY
+/// `ctrl_idx` varies is an exact post-circuit multiplicative scalar gain (and does not hit deep
+/// mute `< -22 dB` requiring `z_head` linear-mute origin shift; `0` name heuristics).
 pub(super) fn detect_pure_scalar_output_gain(
     ctrl_idx: usize,
     star_stem: &AfarsControlStem<'_>,
     stems: &[AfarsControlStem<'_>],
     meta: &AfarsControlMeta,
     is_stereo: bool,
+    windows: &[WindowInvariants],
 ) -> bool {
     let mut checked = 0_usize;
     let mut max_delta_db = 0.0_f64;
 
-    // 1. Stationary pure-1-control stems.
-    for s in stems
-        .iter()
-        .filter(|s| s.enabled && !s.is_sweep && !s.is_star_center)
-    {
-        let moved = meta.moved_controls_from_default(&s.switch_opts, &s.u_norm);
-        if moved.len() != 1 || moved[0] != ctrl_idx {
-            continue;
-        }
-        let n = s.aligned_len().min(star_stem.aligned_len()).min(16_384);
-        if n < 512 || s.dry_l[..n] != star_stem.dry_l[..n] {
-            return false;
-        }
-        let w = 256_usize.min(n / 4);
-        let Some(db_l) = check_window_scalar_proportionality(
-            &star_stem.target_l[w..n],
-            &s.target_l[w..n],
-            false,
-        ) else {
-            return false;
-        };
-        max_delta_db = max_delta_db.max(db_l);
-        if is_stereo {
-            let Some(db_r) = check_window_scalar_proportionality(
-                &star_stem.target_r[w..n],
-                &s.target_r[w..n],
+    // 1. Stationary pairs differing strictly in `ctrl_idx` (works at any reference pivot or
+    //    companion pose, not only `u_0 == 0`).
+    let stat_stems: Vec<&AfarsControlStem<'_>> =
+        stems.iter().filter(|s| s.enabled && !s.is_sweep).collect();
+    for (i, sa) in stat_stems.iter().enumerate() {
+        for sb in stat_stems.iter().skip(i + 1) {
+            if !controls_differ_only_on(
+                &sa.switch_opts,
+                &sa.u_norm,
+                &sb.switch_opts,
+                &sb.u_norm,
+                ctrl_idx,
+                meta,
+            ) {
+                continue;
+            }
+            let n = sa.aligned_len().min(sb.aligned_len()).min(16_384);
+            if n < 512 || sa.dry_l[..n] != sb.dry_l[..n] {
+                return false;
+            }
+            let w = 256_usize.min(n / 4);
+            let rms_a =
+                (sa.target_l[w..n].iter().map(|&v| v * v).sum::<f64>() / ((n - w) as f64)).sqrt();
+            let rms_b =
+                (sb.target_l[w..n].iter().map(|&v| v * v).sum::<f64>() / ((n - w) as f64)).sqrt();
+            if rms_a < MUTE_RMS_THRESHOLD || rms_b < MUTE_RMS_THRESHOLD {
+                return false;
+            }
+            let (ref_s, cmp_s) = if rms_a >= rms_b { (sa, sb) } else { (sb, sa) };
+            let Some(db_l) = check_window_scalar_proportionality(
+                &ref_s.target_l[w..n],
+                &cmp_s.target_l[w..n],
                 false,
             ) else {
                 return false;
             };
-            max_delta_db = max_delta_db.max(db_r);
-        }
-        checked += 1;
-    }
-
-    // 2. Single-axis MODE_A_SWEEP stems where ONLY `ctrl_idx` sweeps.
-    for s in stems.iter().filter(|s| s.enabled && s.is_sweep) {
-        let mut sweep_moved: Vec<usize> = s
-            .sweep_windows
-            .iter()
-            .flat_map(|w| meta.moved_controls_from_default(&w.switch_opts, &w.u_norm))
-            .collect();
-        sweep_moved.sort_unstable();
-        sweep_moved.dedup();
-        if sweep_moved.len() != 1 || sweep_moved[0] != ctrl_idx {
-            continue;
-        }
-        let n_shared = s.aligned_len().min(star_stem.aligned_len());
-        if n_shared < 1_024 || s.dry_l[..1_024] != star_stem.dry_l[..1_024] {
-            return false;
-        }
-        // Check BOTH explicit sweep windows AND a high-energy stride scan across the shared span
-        // (including peak-amplitude bursts) so any nonlinear drive compression is guaranteed caught.
-        let mut spans: Vec<(usize, usize)> = s
-            .sweep_windows
-            .iter()
-            .filter_map(|w| {
-                let raw_st = w.start_frame.min(n_shared);
-                let en = w.end_frame.min(n_shared);
-                let st = if raw_st < SWEEP_ONSET_WARMUP_FRAMES
-                    && en > raw_st + SWEEP_ONSET_WARMUP_FRAMES + 256
-                {
-                    SWEEP_ONSET_WARMUP_FRAMES
-                } else {
-                    raw_st
-                };
-                (en.saturating_sub(st) >= 256).then_some((st, en))
-            })
-            .collect();
-        if spans.is_empty() {
-            let w_len = 1_536_usize.min(n_shared.saturating_sub(SWEEP_ONSET_WARMUP_FRAMES));
-            let mut pos = SWEEP_ONSET_WARMUP_FRAMES.min(n_shared);
-            while w_len >= 256 && pos + w_len <= n_shared && spans.len() < 8 {
-                spans.push((pos, pos + w_len));
-                pos += (n_shared / 6).max(w_len);
-            }
-        }
-        let mut peak_win_rms = 0.0_f64;
-        for &(st, en) in &spans {
-            let e: f64 = star_stem.target_l[st..en].iter().map(|&v| v * v).sum();
-            peak_win_rms = peak_win_rms.max((e / ((en - st) as f64)).sqrt());
-        }
-        if peak_win_rms < 1.0e-5 {
-            return false;
-        }
-        for &(st, en) in &spans {
-            let e: f64 = star_stem.target_l[st..en].iter().map(|&v| v * v).sum();
-            let rms = (e / ((en - st) as f64)).sqrt();
-            if rms < 0.12 * peak_win_rms {
-                continue;
-            }
-            let Some(db_l) = check_window_scalar_proportionality(
-                &star_stem.target_l[st..en],
-                &s.target_l[st..en],
-                true,
-            ) else {
+            if 10.0_f64.powf(-db_l / 20.0) < PURE_GAIN_MIN_LINEAR_RATIO {
                 return false;
-            };
+            }
             max_delta_db = max_delta_db.max(db_l);
             if is_stereo {
                 let Some(db_r) = check_window_scalar_proportionality(
-                    &star_stem.target_r[st..en],
-                    &s.target_r[st..en],
-                    true,
+                    &ref_s.target_r[w..n],
+                    &cmp_s.target_r[w..n],
+                    false,
                 ) else {
                     return false;
                 };
+                if 10.0_f64.powf(-db_r / 20.0) < PURE_GAIN_MIN_LINEAR_RATIO {
+                    return false;
+                }
                 max_delta_db = max_delta_db.max(db_r);
             }
             checked += 1;
         }
     }
 
-    checked > 0 && max_delta_db >= PURE_GAIN_MIN_DELTA_DB
-}
-
-/// Measures the maximum mean-removed log-spectral shape difference (dB) across active broadband
-/// windows of a single-axis sweep stem relative to `star_stem`, distinguishing flat-EQ drive
-/// sweeps from spectral tone/filter sweeps without control names (`REQ-1.6`).
-pub(super) fn measure_sweep_spectral_shape_diff_db(
-    ctrl_idx: usize,
-    star_stem: &AfarsControlStem<'_>,
-    stems: &[AfarsControlStem<'_>],
-    meta: &AfarsControlMeta,
-    sample_rate_hz: f64,
-) -> Option<f64> {
-    let n_fft = 1_024_usize;
-    let plan = Radix2FftPlan::new(n_fft).ok()?;
-    let (win, _) = build_hann_window(n_fft);
-    let half = n_fft / 2;
-    let sr = sample_rate_hz.max(8_000.0);
-    let f_min = 80.0_f64;
-    let f_max = (14_000.0_f64).min(0.45 * sr);
-    let log_span = (f_max / f_min).ln().max(1.0);
-
-    let mut max_shape_db = 0.0_f64;
-    let mut found = false;
-
-    for s in stems.iter().filter(|s| s.enabled && s.is_sweep) {
-        let mut sweep_moved: Vec<usize> = s
-            .sweep_windows
-            .iter()
-            .flat_map(|w| meta.moved_controls_from_default(&w.switch_opts, &w.u_norm))
-            .collect();
-        sweep_moved.sort_unstable();
-        sweep_moved.dedup();
-        if sweep_moved.len() != 1 || sweep_moved[0] != ctrl_idx {
+    // 2. Single-axis MODE_A_SWEEP stems where ONLY `ctrl_idx` varies across sweep windows.
+    for (stem_pos, s) in stems.iter().enumerate() {
+        if detect_single_varying_sweep_axis(s, meta) != Some(ctrl_idx) {
             continue;
         }
-        let n_shared = s.aligned_len().min(star_stem.aligned_len());
-        for w in s.sweep_windows {
-            let st = w.start_frame.min(n_shared);
-            let en = w.end_frame.min(n_shared);
-            if en.saturating_sub(st) < n_fft {
-                continue;
+        let matches_star_companion = s.sweep_windows.first().is_some_and(|w| {
+            companion_controls_match(
+                &w.switch_opts,
+                &w.u_norm,
+                &star_stem.switch_opts,
+                &star_stem.u_norm,
+                ctrl_idx,
+                meta,
+            )
+        });
+        if matches_star_companion {
+            let n_shared = s.aligned_len().min(star_stem.aligned_len());
+            if n_shared < 1_024 || s.dry_l[..1_024] != star_stem.dry_l[..1_024] {
+                return false;
             }
-            let mid = st + (en - st - n_fft) / 2;
-            let mut s_re = vec![0.0_f64; n_fft];
-            let mut s_im = vec![0.0_f64; n_fft];
-            let mut w_re = vec![0.0_f64; n_fft];
-            let mut w_im = vec![0.0_f64; n_fft];
-            for i in 0..n_fft {
-                s_re[i] = star_stem.target_l[mid + i] * win[i];
-                w_re[i] = s.target_l[mid + i] * win[i];
+            let mut spans: Vec<(usize, usize)> = s
+                .sweep_windows
+                .iter()
+                .filter_map(|w| {
+                    let raw_st = w.start_frame.min(n_shared);
+                    let en = w.end_frame.min(n_shared);
+                    let st = if raw_st < SWEEP_ONSET_WARMUP_FRAMES
+                        && en > raw_st + SWEEP_ONSET_WARMUP_FRAMES + 256
+                    {
+                        SWEEP_ONSET_WARMUP_FRAMES
+                    } else {
+                        raw_st
+                    };
+                    (en.saturating_sub(st) >= 256).then_some((st, en))
+                })
+                .collect();
+            if spans.is_empty() {
+                let w_len = 1_536_usize.min(n_shared.saturating_sub(SWEEP_ONSET_WARMUP_FRAMES));
+                let mut pos = SWEEP_ONSET_WARMUP_FRAMES.min(n_shared);
+                while w_len >= 256 && pos + w_len <= n_shared && spans.len() < 8 {
+                    spans.push((pos, pos + w_len));
+                    pos += (n_shared / 6).max(w_len);
+                }
             }
-            plan.fft_in_place(&mut s_re, &mut s_im);
-            plan.fft_in_place(&mut w_re, &mut w_im);
-
-            let mut bs = [0.0_f64; 16];
-            let mut bw = [0.0_f64; 16];
-            for k in 1..half {
-                let f = (k as f64) * sr / (n_fft as f64);
-                if f < f_min || f > f_max {
+            let mut peak_win_rms = 0.0_f64;
+            for &(st, en) in &spans {
+                let e: f64 = star_stem.target_l[st..en].iter().map(|&v| v * v).sum();
+                peak_win_rms = peak_win_rms.max((e / ((en - st) as f64)).sqrt());
+            }
+            if peak_win_rms < MUTE_RMS_THRESHOLD {
+                return false;
+            }
+            for &(st, en) in &spans {
+                let e: f64 = star_stem.target_l[st..en].iter().map(|&v| v * v).sum();
+                let rms = (e / ((en - st) as f64)).sqrt();
+                if rms < 0.12 * peak_win_rms {
                     continue;
                 }
-                let b = ((((f / f_min).ln() / log_span) * 16.0).floor() as usize).min(15);
-                bs[b] += s_re[k] * s_re[k] + s_im[k] * s_im[k];
-                bw[b] += w_re[k] * w_re[k] + w_im[k] * w_im[k];
-            }
-            let peak_bs = bs.iter().copied().fold(0.0_f64, f64::max);
-            if peak_bs < 1.0e-12 {
-                continue;
-            }
-            let active_thr = peak_bs * 1.0e-3;
-            let mut diffs = Vec::new();
-            for b in 0..16 {
-                if bs[b] >= active_thr && bw[b] >= active_thr * 1.0e-3 {
-                    diffs.push(10.0 * (bw[b] / bs[b]).log10());
+                let e_wet: f64 = s.target_l[st..en].iter().map(|&v| v * v).sum();
+                if (e_wet / ((en - st) as f64)).sqrt() < MUTE_RMS_THRESHOLD {
+                    return false;
                 }
+                let Some(db_l) = check_window_scalar_proportionality(
+                    &star_stem.target_l[st..en],
+                    &s.target_l[st..en],
+                    true,
+                ) else {
+                    return false;
+                };
+                if 10.0_f64.powf(-db_l / 20.0) < PURE_GAIN_MIN_LINEAR_RATIO {
+                    return false;
+                }
+                max_delta_db = max_delta_db.max(db_l);
+                if is_stereo {
+                    let Some(db_r) = check_window_scalar_proportionality(
+                        &star_stem.target_r[st..en],
+                        &s.target_r[st..en],
+                        true,
+                    ) else {
+                        return false;
+                    };
+                    if 10.0_f64.powf(-db_r / 20.0) < PURE_GAIN_MIN_LINEAR_RATIO {
+                        return false;
+                    }
+                    max_delta_db = max_delta_db.max(db_r);
+                }
+                checked += 1;
             }
-            if diffs.len() < 8 {
-                continue; // skip narrowband windows
-            }
-            let mean_d = diffs.iter().sum::<f64>() / (diffs.len() as f64);
-            let rms_d = (diffs.iter().map(|&d| (d - mean_d).powi(2)).sum::<f64>()
-                / (diffs.len() as f64))
-                .sqrt();
-            max_shape_db = max_shape_db.max(rms_d);
-            found = true;
+        } else {
+            let Some(span_db) = check_within_stem_sweep_pure_gain(stem_pos, windows) else {
+                return false;
+            };
+            max_delta_db = max_delta_db.max(span_db);
+            checked += 1;
         }
     }
 
-    found.then_some(max_shape_db)
+    checked > 0 && max_delta_db >= PURE_GAIN_MIN_DELTA_DB
 }
 
 #[cfg(test)]
@@ -501,11 +607,11 @@ mod tests {
         ];
 
         assert!(
-            !detect_pure_scalar_output_gain(0, &stems[0], &stems, &meta, false),
+            !detect_pure_scalar_output_gain(0, &stems[0], &stems, &meta, false, &[]),
             "mild cubic drive sweep must NOT be misclassified as pure scalar output trim"
         );
         assert!(
-            detect_pure_scalar_output_gain(1, &stems[0], &stems, &meta, false),
+            detect_pure_scalar_output_gain(1, &stems[0], &stems, &meta, false, &[]),
             "exact multiplicative output trim sweep MUST route as pure scalar output gain"
         );
 
@@ -525,70 +631,21 @@ mod tests {
             stems[2],
         ];
         assert!(
-            detect_pure_scalar_output_gain(1, &stems_warm[0], &stems_warm, &meta, false),
+            detect_pure_scalar_output_gain(1, &stems_warm[0], &stems_warm, &meta, false, &[]),
             "warm-vs-cold onset transient in frames 0..64 must not mask pure scalar trim"
         );
         assert!(
-            !detect_pure_scalar_output_gain(0, &stems_warm[0], &stems_warm, &meta, false),
+            !detect_pure_scalar_output_gain(0, &stems_warm[0], &stems_warm, &meta, false, &[]),
             "cubic drive sweep must remain rejected under onset warmup skip"
         );
 
-        // Stereo scalar probe + broadband spectral shape deviation (`measure_control_max_spectral_shape_db`).
-        let mut rng = 0xCAFE_1234_5678_9ABC_u64;
-        let broadband: Vec<f64> = (0..n)
-            .map(|_| {
-                rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-                (((rng >> 33) as f64) / ((1_u64 << 31) as f64) - 1.0) * 0.4
-            })
-            .collect();
-        let mut lp_state = 0.0_f64;
-        let broadband_lp: Vec<f64> = broadband
-            .iter()
-            .map(|&x| {
-                lp_state = 0.35 * x + 0.65 * lp_state;
-                lp_state
-            })
-            .collect();
-        let bb_stems = [
-            AfarsControlStem {
-                stem_index: 0,
-                is_star_center: true,
-                is_sweep: false,
-                enabled: true,
-                stem_weight: 1.0,
-                switch_opts: [0; 16],
-                u_norm: [0.0; 16],
-                dry_l: &broadband,
-                dry_r: &broadband,
-                target_l: &broadband,
-                target_r: &broadband,
-                sweep_windows: &[],
-                freeze_hold_window: None,
-            },
-            AfarsControlStem {
-                stem_index: 1,
-                is_star_center: false,
-                is_sweep: true,
-                enabled: true,
-                stem_weight: 1.0,
-                switch_opts: [0; 16],
-                u_norm: [0.0; 16],
-                dry_l: &broadband,
-                dry_r: &broadband,
-                target_l: &broadband_lp,
-                target_r: &broadband_lp,
-                sweep_windows: &w0,
-                freeze_hold_window: None,
-            },
-        ];
         assert!(detect_pure_scalar_output_gain(
-            1, &stems[0], &stems, &meta, true
+            1,
+            &stems[0],
+            &stems,
+            &meta,
+            true,
+            &[]
         ));
-        let shape_db = measure_sweep_spectral_shape_diff_db(0, &bb_stems[0], &bb_stems, &meta, sr)
-            .expect("broadband spectral shape delta");
-        assert!(
-            shape_db > 1.5,
-            "LPF sweep must exhibit measurable spectral shape delta ({shape_db} dB)"
-        );
     }
 }
