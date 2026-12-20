@@ -30,7 +30,7 @@ use dnam_vm::math::{f32_to_fp16, fp16_to_f32};
 use dnam_vm::{ControlClampDescriptor, Tier};
 use dual_mode_helpers::{
     make_linear_sweep_windows, render_sona_vm_at_pose, rms_db_mono, shift_right, synth_4regime_dry,
-    synth_parametric_drive_signal,
+    synth_broadband_holdout_dry, synth_parametric_drive_signal,
 };
 use zerocopy::IntoBytes;
 
@@ -723,23 +723,35 @@ fn test_stage_b_and_c_dual_mode_parametric_drive_micro_oracle() {
     assert_eq!(boost_rep.decisions.len(), 3);
 
     let bin = encode_v5_model_to_dnam_bin(&final_model, Tier::Ultra).expect("encode Ultra");
-    let dry_guide = build_dry_guide_signal(&dry, &dry, true);
+    let eval_dry = synth_broadband_holdout_dry(16_384, sr);
+    let eval_dry_guide = build_dry_guide_signal(&eval_dry, &eval_dry, true);
 
     // 4. Verify REQ-5.5 Live 2x <-> Master 4x RMS parity (< 0.06 dB) at StarCenter.
-    let y_live = render_sona_vm_at_pose(&bin, Tier::Ultra, sr, false, &dry, &[0.0, 0.0, 0.0]);
-    let y_m4 = render_sona_vm_at_pose(&bin, Tier::Ultra, sr, true, &dry, &[0.0, 0.0, 0.0]);
+    let y_live = render_sona_vm_at_pose(&bin, Tier::Ultra, sr, false, &eval_dry, &[0.0, 0.0, 0.0]);
+    let y_m4 = render_sona_vm_at_pose(&bin, Tier::Ultra, sr, true, &eval_dry, &[0.0, 0.0, 0.0]);
     let rms_parity = (rms_db_mono(&y_live[128..]) - rms_db_mono(&y_m4[128..])).abs();
     assert!(
         rms_parity < 0.06,
         "REQ-5.5 Live 2x vs Master 4x RMS parity exceeded 0.06 dB: {rms_parity:.4} dB"
     );
 
-    // 5. Verify L1, switch_2_opt_1, and 1D/2D corners across Full@Live2x and Pro/Ultra@Master4x.
+    // 5. Verify L1, switch_2_opt_1, and 1D/2D corners across Full@Live2x and Pro/Ultra@Master4x
+    // on the unseen 16,384-sample (341 ms) broadband holdout waveform (`external_noise_sq = 0.0`).
     let eval_pose = |u0: f32, u1: f32, sw: u8, tier: Tier, offline: bool| {
-        let tgt = synth_parametric_drive_signal(&dry, |_| f64::from(u0), |_| f64::from(u1), sw);
-        let pred = render_sona_vm_at_pose(&bin, tier, sr, offline, &dry, &[u0, u1, f32::from(sw)]);
-        let ev = UattEvaluator::new(&dry_guide, &tgt, &tgt, sr, 64.0 / sr, false).unwrap();
-        ev.evaluate(tier, &pred, &pred, false).unwrap()
+        let tgt =
+            synth_parametric_drive_signal(&eval_dry, |_| f64::from(u0), |_| f64::from(u1), sw);
+        let pred =
+            render_sona_vm_at_pose(&bin, tier, sr, offline, &eval_dry, &[u0, u1, f32::from(sw)]);
+        let ev = UattEvaluator::new(
+            &eval_dry_guide[64..],
+            &tgt[64..],
+            &tgt[64..],
+            sr,
+            0.0,
+            false,
+        )
+        .unwrap();
+        ev.evaluate(tier, &pred[64..], &pred[64..], false).unwrap()
     };
 
     let l1_full = eval_pose(0.0, 0.0, 0, Tier::Full, false);
