@@ -6,6 +6,8 @@
 //! Falls back to exact `0-ULP` `W_ro,t = 0` pass-through (`zero_init_additive_tier`) whenever a
 //! tier is already converged or adding new strips/reflections regresses any observed stem.
 
+mod accept;
+
 use dnam_kernels::{SONA_V5_MASTER_4X_PDC, SONA_V5_MAX_STRIPS};
 use dnam_vm::bin::{ControlBusAfarsV5Wire, DnamBinView};
 use dnam_vm::math::DefaultMathBackend;
@@ -13,7 +15,7 @@ use dnam_vm::{SonaVm, Tier};
 
 use crate::error::TrainError;
 use crate::perceptual::loss::build_dry_guide_signal;
-use crate::perceptual::uatt::{UattEvaluator, UattTierSummary, is_uatt_pair_monotone};
+use crate::perceptual::uatt::{UattEvaluator, UattTierSummary};
 use crate::solver::booster::{
     enforce_lower_tier_lock, find_top_erb_residual_peaks, seed_strip_staggered_m_and_d,
     set_strip_unity_passthrough, snap_tier_to_exact_wire, tier_new_strip_range,
@@ -27,6 +29,10 @@ use crate::solver::varpro::{
 };
 
 use super::stem::{AfarsControlMeta, AfarsControlStem};
+use accept::{
+    StemModeScores, all_stems_monotone_and_non_regressing, cross_mode_pro_margin_ok,
+    star_tier_boost_improves,
+};
 
 /// Configuration for mode-matched `AFARS` progressive upper-tier boosting (`Full`, `Pro`, `Ultra`).
 #[derive(Clone, Copy, Debug)]
@@ -166,14 +172,6 @@ struct StemEvalPack {
     eval_master: bool,
 }
 
-#[derive(Clone)]
-struct StemModeScores {
-    live: UattTierSummary,
-    master: Option<UattTierSummary>,
-    rms_db_live: f64,
-    rms_db_master: Option<f64>,
-}
-
 fn signal_rms_db(l: &[f64], r: &[f64], is_stereo: bool) -> f64 {
     let n = l.len().min(r.len());
     if n == 0 {
@@ -274,67 +272,6 @@ fn evaluate_all_stems_for_tier(
         });
     }
     Some(out)
-}
-
-/// Checks strict JND non-regression (`is_uatt_pair_monotone` + non-regressing composite score +
-/// `cross_mode_full_to_pro` + `REQ-5.5` loudness parity `<= 0.045 dB`) across EVERY evaluated stem.
-fn all_stems_monotone_and_non_regressing(
-    prev: &[StemModeScores],
-    cand: &[StemModeScores],
-    tier: Tier,
-    is_stereo: bool,
-) -> bool {
-    if prev.len() != cand.len() {
-        return false;
-    }
-    const MAX_TIER_RMS_STEP_DB: f64 = 0.045;
-    for (p, c) in prev.iter().zip(cand) {
-        if !is_uatt_pair_monotone(&p.live, &c.live) {
-            return false;
-        }
-        let p_live_sc = p.live.composite_score(is_stereo, false);
-        let c_live_sc = c.live.composite_score(is_stereo, false);
-        if c_live_sc > p_live_sc + 0.03 {
-            return false;
-        }
-        if (c.rms_db_live - p.rms_db_live).abs() > MAX_TIER_RMS_STEP_DB {
-            return false;
-        }
-        match (tier, p.master.as_ref(), c.master.as_ref()) {
-            (Tier::Pro, _, Some(cm)) => {
-                if !is_uatt_pair_monotone(&p.live, cm) {
-                    return false;
-                }
-                if let Some(c_m_rms) = c.rms_db_master
-                    && (c_m_rms - p.rms_db_live).abs() > MAX_TIER_RMS_STEP_DB
-                {
-                    return false;
-                }
-                if let Some(pm) = p.master.as_ref()
-                    && (!is_uatt_pair_monotone(pm, cm)
-                        || cm.composite_score(is_stereo, false)
-                            > pm.composite_score(is_stereo, false) + 0.03)
-                {
-                    return false;
-                }
-            }
-            (Tier::Ultra, Some(pm), Some(cm)) => {
-                if !is_uatt_pair_monotone(pm, cm)
-                    || cm.composite_score(is_stereo, false)
-                        > pm.composite_score(is_stereo, false) + 0.03
-                {
-                    return false;
-                }
-                if let (Some(p_m_rms), Some(c_m_rms)) = (p.rms_db_master, c.rms_db_master)
-                    && (c_m_rms - p_m_rms).abs() > MAX_TIER_RMS_STEP_DB
-                {
-                    return false;
-                }
-            }
-            _ => {}
-        }
-    }
-    true
 }
 
 /// Progressively boosts upper tiers (`Full` in `Live 2x`, `Pro` & `Ultra` in `Master 4x` when
@@ -502,35 +439,12 @@ pub fn boost_afars_upper_tiers_monotone(
                 .enumerate()
                 .find(|(_, pk)| pk.is_star)
                 .is_none_or(|(idx, _)| {
-                    let (p_s, c_s) = match (
+                    star_tier_boost_improves(
+                        &prev_scores[idx],
+                        &existing_sc[idx],
                         tier,
-                        prev_scores[idx].master.as_ref(),
-                        existing_sc[idx].master.as_ref(),
-                    ) {
-                        (Tier::Pro | Tier::Ultra, Some(pm), Some(cm)) => (pm, cm),
-                        _ => (&prev_scores[idx].live, &existing_sc[idx].live),
-                    };
-                    let p_ref = UattTierSummary::from_domains(
-                        tier,
-                        p_s.domains.clone(),
-                        p_s.phase_coherence,
-                        p_s.env_repeat_db,
                         cfg.is_stereo,
-                        false,
                     )
-                    .meets_reference_profile;
-                    let c_ref = UattTierSummary::from_domains(
-                        tier,
-                        c_s.domains.clone(),
-                        c_s.phase_coherence,
-                        c_s.env_repeat_db,
-                        cfg.is_stereo,
-                        false,
-                    )
-                    .meets_reference_profile;
-                    let p_sc = p_s.composite_score(cfg.is_stereo, false);
-                    let c_sc = c_s.composite_score(cfg.is_stereo, false);
-                    (c_ref && !p_ref) || c_sc < p_sc - 0.005
                 });
             if star_improved {
                 prev_scores = existing_sc;
@@ -559,7 +473,7 @@ pub fn boost_afars_upper_tiers_monotone(
             )
             .meets_reference_profile;
             let cross_mode_ok = match (tier, sc.master.as_ref()) {
-                (Tier::Pro, Some(m)) => is_uatt_pair_monotone(&sc.live, m),
+                (Tier::Pro, Some(m)) => cross_mode_pro_margin_ok(&sc.live, m),
                 _ => true,
             };
             meets_target_tier && cross_mode_ok && s.domains.phase_lock_db <= cfg.converged_score_db
@@ -645,6 +559,11 @@ pub fn boost_afars_upper_tiers_monotone(
             }
             cand.strips[s_idx].w_ro_lr = [[0.0; 28]; 2];
         }
+        // Snap candidate nonlinear/filter/mixer fields to exact wire precision BEFORE extracting
+        // basis matrices so VarPro solves against exact runtime fp16/f32 columns (`REQ-5.6`).
+        let _ = snap_tier_to_exact_wire(&mut cand, tier);
+        enforce_lower_tier_lock(&mut cand, &locked_snapshot, prev_tier);
+        *cand.control_bus = saved_cb;
 
         let eval_cfg = SonaV5EvalConfig {
             tier,
@@ -737,35 +656,12 @@ pub fn boost_afars_upper_tiers_monotone(
                     .enumerate()
                     .find(|(_, pk)| pk.is_star)
                     .is_none_or(|(idx, _)| {
-                        let (p_s, c_s) = match (
+                        star_tier_boost_improves(
+                            &prev_scores[idx],
+                            &cand_scores[idx],
                             tier,
-                            prev_scores[idx].master.as_ref(),
-                            cand_scores[idx].master.as_ref(),
-                        ) {
-                            (Tier::Pro | Tier::Ultra, Some(pm), Some(cm)) => (pm, cm),
-                            _ => (&prev_scores[idx].live, &cand_scores[idx].live),
-                        };
-                        let p_ref = UattTierSummary::from_domains(
-                            tier,
-                            p_s.domains.clone(),
-                            p_s.phase_coherence,
-                            p_s.env_repeat_db,
                             cfg.is_stereo,
-                            false,
                         )
-                        .meets_reference_profile;
-                        let c_ref = UattTierSummary::from_domains(
-                            tier,
-                            c_s.domains.clone(),
-                            c_s.phase_coherence,
-                            c_s.env_repeat_db,
-                            cfg.is_stereo,
-                            false,
-                        )
-                        .meets_reference_profile;
-                        let p_sc = p_s.composite_score(cfg.is_stereo, false);
-                        let c_sc = c_s.composite_score(cfg.is_stereo, false);
-                        (c_ref && !p_ref) || c_sc < p_sc - 0.01
                     });
                 if star_improved {
                     *model = cand;

@@ -17,8 +17,8 @@ use crate::perceptual::loss::{
     UattLossConfig, UattLossEvaluator, UattLossWeights, build_dry_guide_signal,
 };
 use crate::solver::eval::{
-    SonaV5CarryState, SonaV5EvalConfig, SonaV5ForwardOutput,
-    eval_v5_model_chunked_bptt_carrying_state, eval_v5_model_forward_carrying_state,
+    SonaV5CarryState, SonaV5EvalConfig, eval_v5_model_chunked_bptt_carrying_state,
+    eval_v5_model_forward_carrying_state,
 };
 use crate::solver::model::SonaV5ModelF64;
 
@@ -27,7 +27,7 @@ use super::super::ctrl_latch::{
 };
 use super::super::gras_capsule::GRAS_MAX_RANK;
 use super::super::stem::AfarsControlStem;
-use super::z_head_varpro::project_z_head_varpro_closed_form;
+use super::z_head_varpro::{polish_strip_l_log2_fc_for_master4x, try_damped_z_head_varpro_update};
 use super::{AfarsHomotopyConfig, PerSettingSolveResult};
 
 const MAX_Z_HEAD_ABS_F64: f64 = 15.5;
@@ -115,106 +115,6 @@ pub fn afars_target_trust_bounds(kind: AfarsTargetKind) -> (f64, f64) {
         | AfarsTargetKind::StripHighwayIntertier { .. }
         | AfarsTargetKind::StripHighwayVtReturn { .. } => (-2.5, 2.5),
     }
-}
-
-struct DampedZHeadResult {
-    z_head: [f64; AFARS_Z_HEAD_DIM],
-    applied: AppliedAfarsModelF64,
-    fwd: SonaV5ForwardOutput,
-    carry: SonaV5CarryState,
-    uatt_total: f64,
-}
-
-/// Evaluates closed-form `z_head` `VarPro` projection with damped backtracking
-/// (`alpha in [1.0, 0.5, 0.25, 0.125]`) toward `z_vp` under `UATT`, returning the refreshed
-/// precision vector and the best strictly improving candidate (or `alpha = 1.0` within `1.5%`
-/// slack when `allow_dual_mode_slack` locks terminal `Live 2x <-> Master 4x` parity).
-#[allow(clippy::too_many_arguments)]
-fn try_damped_z_head_varpro_update(
-    board_model: &SonaV5ModelF64,
-    base_eval_cfg: &SonaV5EvalConfig,
-    target_kinds: &[AfarsTargetKind],
-    theta: &[f64],
-    cur_z_head: &[f64; AFARS_Z_HEAD_DIM],
-    baseline_uatt: f64,
-    dry_l: &[f64],
-    dry_r: &[f64],
-    tgt_l: &[f64],
-    tgt_r: &[f64],
-    warmup: usize,
-    carry_in: Option<&SonaV5CarryState>,
-    uatt_eval: &mut UattLossEvaluator,
-    uatt_weights: &UattLossWeights,
-    allow_dual_mode_slack: bool,
-) -> ([f32; AFARS_Z_HEAD_DIM], Option<DampedZHeadResult>) {
-    let app_z0 = apply_afars_targets_to_model_f64(
-        board_model,
-        base_eval_cfg,
-        target_kinds,
-        theta,
-        &[0.0; AFARS_Z_HEAD_DIM],
-    );
-    let (z_vp, prec_vp) =
-        project_z_head_varpro_closed_form(&app_z0, dry_l, dry_r, tgt_l, tgt_r, warmup, cur_z_head);
-    let mut best_loss = baseline_uatt;
-    let mut best: Option<DampedZHeadResult> = None;
-    for alpha in [1.0_f64, 0.5, 0.25, 0.125] {
-        let mut z_cand = [0.0_f64; AFARS_Z_HEAD_DIM];
-        for k in 0..AFARS_Z_HEAD_DIM {
-            z_cand[k] = ((1.0 - alpha) * cur_z_head[k] + alpha * z_vp[k])
-                .clamp(-MAX_Z_HEAD_ABS_F64, MAX_Z_HEAD_ABS_F64);
-        }
-        let cand_applied = apply_afars_targets_to_model_f64(
-            board_model,
-            base_eval_cfg,
-            target_kinds,
-            theta,
-            &z_cand,
-        );
-        let Ok((cand_fwd, cand_carry)) = eval_v5_model_forward_carrying_state(
-            &cand_applied.model,
-            dry_l,
-            dry_r,
-            &cand_applied.eval_cfg,
-            carry_in,
-        ) else {
-            continue;
-        };
-        let Ok(cand_bd) =
-            uatt_eval.eval_and_adjoint(&cand_fwd.out_l, &cand_fwd.out_r, uatt_weights, None, None)
-        else {
-            continue;
-        };
-        if !cand_bd.total.is_finite() {
-            continue;
-        }
-        if allow_dual_mode_slack && alpha == 1.0 && cand_bd.total <= baseline_uatt * 1.015 {
-            return (
-                prec_vp,
-                Some(DampedZHeadResult {
-                    z_head: z_cand,
-                    applied: cand_applied,
-                    fwd: cand_fwd,
-                    carry: cand_carry,
-                    uatt_total: cand_bd.total,
-                }),
-            );
-        }
-        if cand_bd.total < best_loss {
-            best_loss = cand_bd.total;
-            best = Some(DampedZHeadResult {
-                z_head: z_cand,
-                applied: cand_applied,
-                fwd: cand_fwd,
-                carry: cand_carry,
-                uatt_total: cand_bd.total,
-            });
-            if alpha == 1.0 && cand_bd.total < baseline_uatt * 0.85 {
-                break;
-            }
-        }
-    }
-    (prec_vp, best)
 }
 
 fn project_nullspace(v: &[f64], q_basis: &[Vec<f64>]) -> Vec<f64> {
@@ -776,11 +676,42 @@ pub fn solve_single_setting_with_carry(
         }
     }
 
-    // End-of-solve damped `z_head` VarPro refresh (using dual-mode `0.25 * Live 2x + 0.75 *
+    // Compensate `Live 2x` -> `Master 4x` bilinear tangent pre-warping on multi-kHz `StripL`
+    // cutoffs before the terminal dual-mode `z_head` VarPro refresh (`REQ-5.5`).
+    let dual_mode_slack = cfg.oversample_factor >= 2 && cfg.sample_rate_hz <= 100_000.0;
+    if dual_mode_slack
+        && let Some((pol_app, pol_live)) = polish_strip_l_log2_fc_for_master4x(
+            board_model,
+            &base_eval_cfg,
+            &target_kinds[..n_coords],
+            &bounds,
+            &mut theta,
+            &z_head,
+            dry_l,
+            dry_r,
+            carry_in.as_ref(),
+            &mut uatt_eval,
+            &uatt_weights,
+        )
+    {
+        applied = pol_app;
+        best_uatt = pol_live;
+        if let Ok((pf, pc)) = eval_v5_model_forward_carrying_state(
+            &applied.model,
+            dry_l,
+            dry_r,
+            &applied.eval_cfg,
+            carry_in.as_ref(),
+        ) {
+            fwd = pf;
+            final_carry = pc;
+        }
+    }
+
+    // End-of-solve damped `z_head` VarPro refresh (using dual-mode `0.15 * Live 2x + 0.85 *
     // Master 4x` normal equations at `sr <= 96 kHz` so `Pro@Master4x` stays aligned with
     // `Full@Live2x`, `REQ-5.5`, while backtracking strictly under `UATT`).
     if !lock_z_head_zero {
-        let dual_mode_slack = cfg.oversample_factor >= 2 && cfg.sample_rate_hz <= 100_000.0;
         let (prec_vp, damped_end) = try_damped_z_head_varpro_update(
             board_model,
             &base_eval_cfg,
