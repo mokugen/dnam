@@ -26,7 +26,7 @@ This specification defines linear modal atom L (strip `TPT-SVF` stages `L_0..L_5
 1. Unconditionally passive 2×2 ZDF TPT-SVF associative scans inside the Core-Only Multirate (`HB31_LIVE` 2× / Master 4×) homogeneous `[L -> M -> D -> S] × 4 + [L_4 -> M_4 -> L_5]` strips across 44.1–384 kHz.
 2. Signed `Q0.32` quadrature phasors (`[-0.49 f_s, +0.49 f_s]`) and `Q0.192` contractive control rotors (`Op-M[Ctrl]`).
 3. Pooled bus P (328 B shared once, clocked post-upsampler at `f_{s,core}` via `inc_core = inc_1x >> log2(m_core)` with `sub == 0` TSYN lock: 6-section H1 Hilbert lattice, `g_trk` LPF, and 8-feature T1+ sub-octaves).
-4. Coupled post-S_3 ZDF TPT-SVF `[L_4 -> M_4 -> L_5]` modal banks (8, 16, 32, or 64 post-S_3 biquads/ch out of 24..192 total strip biquads/ch modulated by `z_stage`, plus 16..64 unified 1× T reflections across 44.1..384 kHz).
+4. Coupled post-S_3 ZDF TPT-SVF `[L_4 -> M_4 -> L_5]` modal banks (8..64 post-S_3 biquads/ch out of 24..192 total strip biquads/ch addressed via AFARS, plus 16..64 unified 1× T reflections across 44.1..384 kHz).
 
 For requirements and architectural context, see [sona_architecture.md](../architecture/sona_architecture.md) and [REQ-1.2, REQ-1.3, REQ-2.5, REQ-6.2](../../requirements/system_goals_and_requirements.md). For mathematical derivations and counterexamples, see [ADR-0005](../../adr/0005-contractive-rotor-hilbert-and-t1-tracker.md), [ADR-0022](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [ADR-0026](../../adr/0026-core-only-multirate-offline-and-crossbar-latency-invariance.md), and [ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md).
 
@@ -379,7 +379,7 @@ The 56 B T1+ sub-harmonic and octave rotor extends the base sub-harmonic core (`
 
 $$\mathbf{feat}[0..4] = \mathrm{env-gate} \cdot \big[\cos(\theta/2), \sin(\theta/2), \cos(\theta/4), \sin(\theta/4)\big]$$
 
-This quadrature basis feeds the `ControlBus` v5 `GRA` crossbar routing gates (`op_p_to_core` and `phasor_to_core` across active quads, 0-ULP sign-flip compatible across lanes and decoupled from `Op-T` `wet_scale`), stepping unconditionally every sample even when crossbar gains are zero ([router_and_crossbar_topology.md §4](router_and_crossbar_topology.md#4-top-of-frame-causal-operator-crossbar)).
+This quadrature basis feeds the `ControlBus` v5 `AFARS` crossbar routing gates (`op_p_to_core` and `phasor_to_core` across active quads, 0-ULP sign-flip compatible across lanes and decoupled from `Op-T` `wet_scale`), stepping unconditionally every sample even when crossbar gains are zero ([router_and_crossbar_topology.md §4](router_and_crossbar_topology.md#4-top-of-frame-causal-operator-crossbar)).
 
 ---
 
@@ -446,7 +446,7 @@ Both L/R strip `[L_4 -> M_4 -> L_5]` states and L/R unified 1× `T` reflection h
 
 `r[dsp.op-m.kautz.radial-gate]`
 
-At cold load, continuous-time `(log2(fc_hz), k)` hydrates $g_{\mathrm{host}} = \tan(\pi f_c / f_{s,\mathrm{core}})$ and passive damping $k \in [0.01, 8.0]$ across 44.1–384 kHz. At 3 kHz microchunk hoists, 0-FDIV per-lane `z_stage[0..16]` modulation scales `g_eff = g_host * exp2_clamped5(oct)` and `k_eff = clamp(k_host + k_delta, 0.01, 8.0)` across all strip `L_0..L_5` stages (including cabinet voicing switches and wah sweeps on `[L_4 -> M_4 -> L_5]`) using the exact passive 2×2 ZDF `TPT-SVF` invariant (`||A_tpt||_2 <= 1`) with deterministic skip-when-idle guards:
+At cold load, continuous-time `(log2(fc_hz), k)` hydrates $g_{\mathrm{host}} = \tan(\pi f_c / f_{s,\mathrm{core}})$ and passive damping $k \in [0.01, 8.0]$ across 44.1–384 kHz. At 3 kHz microchunk hoists, 0-FDIV unaliased per-stage and per-lane AFARS targets scale `g_eff = g_host * exp2_signed_oct_f32(log2_fc_delta)` and `k_eff = clamp(k_host + k_delta, 0.01, 8.0)` independently across pre-clip L_0..L_3 and post-S_3 modal `[L_4 -> M_4 -> L_5]` (including `L_1..L_5.{env_w_g, env_w_k}` and `L_0..L_5.p_w_g`) under passive 2×2 ZDF TPT-SVF (`||A_tpt||_2 <= 1`) with deterministic skip-when-idle guards:
 
 ```text
 Immediate Snap (init / reset / tier switch):
@@ -503,4 +503,4 @@ Downstream of `CoreOversampler` decimation (`y_strips`), the unified 1× pooled 
 
 At every 4-frame-aligned `K_ctrl` control boundary (`K_ctrl = 16` at 44.1/48 kHz, `128` at 352.8/384 kHz), Op-M[Ctrl] steps the four Q0.192 control LFO accumulators with Log-u8 asymmetric inertia slew and polyrhythmic TSYN beat-phase locking (`sub == 0` locked with pooled P and T), emitting skewed quadrature `q2`. At the same boundary it latches stereo-symmetric `D_0` envelope feedback `q_env[0..4] = 0.5 * (|e_{0,L}| + |e_{0,R}|) / (K_ctrl * m_core)`.
 
-Inside unified Arena 0 D = 16 ControlBus GRA, cubic Lobatto basis (deg <= 3, `GRA_MAX_XI = 64`), `q2`, and `q_env` drive SwiGLU + Padé-[1/1] + anchored 1.5-Entmax projections, emitting 81 micro-ramped targets (84 SIMD floats: stage_targets, slot31_r, z_stage, z_head, g_strip, and op_t_q; [parametric_control_bus.md §1.1](parametric_control_bus.md#11-op-mctrl-3-khz-4-lane-symplectic-complex--ballistic-engine)).
+Inside the unified Arena 0 AFARS control table (11,968 B), inclusion-exclusion switch rows, Möbius-warped Padé-[1/1] 1D cubic Hermite curves, vanishing-boundary 2D/3D cliques, `q2`, and Padé-saturated D_0 `q_env` emit up to 128 tier-sorted unaliased micro-ramped targets plus fixed-offset dense `z_head[0..8]` ([parametric_control_bus.md §1.1](parametric_control_bus.md#11-op-mctrl-3-khz-4-lane-symplectic-complex--ballistic-engine)).

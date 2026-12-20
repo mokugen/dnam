@@ -27,7 +27,7 @@ This specification defines the nonlinear and dynamic stream atoms (`D_c` and `S_
 1. CoreOversampler (`HB31_LIVE`/`DECIM47_LIVE` 2×, Master 4× `DECIM63_MASTER` + Box2, 1× `SHARP3`) and homogeneous `[L -> M -> D -> S] × 4 + [L_4 -> M_4 -> L_5]` strips at 1, 2, 4, or 8 strips (28 features/strip).
 2. Per-cell dynamic atom `D_c`: 1-pole ballistic/signed-flux envelope, `stereo_link`, 0-FDIV `UnifiedLogKneeVca`, P -> D AM/ring-mod, dynamic bias `b_dyn * e`, causal `e_c -> L_{c+1}`, and stereo D_0 -> q_env.
 3. Pure static waveshaper `S_c`: clamped `AlgADAA1(4096, NR3)` with GL/Möbius adjoints, C² wavefolder (`wf_mix`), zero-DC g_even, delay-matched `lin_mix`, `rect_sign_mask`, and zero-DC equilibrium.
-4. Pooled bus Q (36 B shared once pre-core and post-core at 1× host rate: 4-FMA Hermite quantizer + `Q0.32` wrap ZOH) and unified Arena 0 D = 16 ControlBus GRA algebraic basis.
+4. Pooled bus Q (36 B shared once pre-core and post-core at 1× host rate: 4-FMA Hermite quantizer + `Q0.32` wrap ZOH) and unified Arena 0 AFARS control table (11,968 B) algebraic basis.
 
 ---
 
@@ -263,7 +263,7 @@ All Top-of-Frame `v_T -> Strip` returns with lag $\tau \ge 4$ host frames on tie
 
 `r[dsp.op-n.commuted.project-then-filter]`
 
-Under 3 kHz control modulation of core filters, drive nonlinearities, routing gates, and readout deltas, ControlBus v5 uses 4-frame aligned stride $K_{\text{ctrl}}(f_{s,\text{vm}}) = 4 \cdot \max(2, \mathrm{round}(f_{s,\text{vm}} / 12{,}000.0))$ (`K_ctrl(44.1 kHz) = 16`, `gcd(16, 4) = 4`, eliminating 196 Hz beat jitter and scalar peeling). It micro-ramps all 81 targets (stage_targets, slot31_r, z_stage, z_head, g_strip, op_t_q) once per 4-frame micro-chunk (`alpha_chunk = 0.25`), while recursive slews (Op-T `current_psi`) update strictly when `ctrl_sub_counter == 0`.
+Under 3 kHz control modulation of core filters, drive nonlinearities, routing gates, and readout deltas, ControlBus v5 uses 4-frame aligned stride $K_{\text{ctrl}}(f_{s,\text{vm}}) = 4 \cdot \max(2, \mathrm{round}(f_{s,\text{vm}} / 12{,}000.0))$ (`K_ctrl(44.1 kHz) = 16`, `gcd(16, 4) = 4`, eliminating 196 Hz beat jitter and scalar peeling). It micro-ramps all active tier-sorted `AFARS` targets (`0..tier_target_end[active_tier]`) and dense `z_head[0..8]` once per 4-frame micro-chunk (`alpha_chunk = 0.25`, 16..64 frames on switch toggle), while recursive slews (Op-T `current_psi`) update strictly when `ctrl_sub_counter == 0`.
 
 Hot strip, crossbar, `Q`, and `Op-T` registers latch strictly at 4-frame chunk boundaries (`(sample_tick & 3) == 0 || ctrl_sub_counter == 0`), guaranteeing 0-ULP equivalence `process(1) * N == process(4) * (N/4) == process(16) * (N/16)` across every sample rate including 44.1 kHz (`K_ctrl = 16`) with zero tile rewrites:
 
@@ -351,7 +351,7 @@ The ratio $(1 - a_{\text{atk}}^{\rho_{\text{sr}}}) / (1 - a_{\text{atk}})$ appro
 
 Each 2×2 ZDF TPT-SVF mode across all six strip filter stages (`L_0..L_5`) clamps $g \in [10^{-5}, 64.0]$, optimized in $\log_2(f_c)$ and $\log k$, with cutoff relation $f_c = (f_s/\pi)\arctan(g)$ and effective passive damping $k \in [0.01, 8.0]$. Stages L_0..L_4 fold their nodal combination into three orthogonal tone coefficients (`c_lp, c_bp, c_u`), while terminal L_5 directly feeds 12 LP/BP/HP taps into the 28-feature strip readout alongside 8 binomially delay-matched LP/BP taps from L_2 and 8 zero-delay LP/BP taps from L_4.
 
-On downstream stages `L_1..L_5`, causal envelope and pooled-carrier couplings modulate cutoff `g[n] = g_base * exp2_clamped5(w_g * e_{c-1}[n] + w_p * p_car[n])` and passive damping $k_{\mathrm{eff}}[n] = k + w_k \max(e_{c-1}[n], 0)$ with $w_k \ge 0$ (`L_0` holds `env_w_g == 0` and `env_w_k == 0`, while `L_4..L_5` read `e_3` plus 3 kHz `z_stage` shifts), guaranteeing $\Vert \mathbf{A}_{\mathrm{tpt}}[n] \Vert_2 \le 1$ and $O(\log_2 N)$ 256-thread GPU parallelism.
+On downstream stages `L_1..L_5`, causal envelope and pooled-carrier couplings modulate cutoff `g[n] = g_base * exp2_clamped5(w_g * e_{c-1}[n] + w_p * p_car[n])` and passive damping $k_{\mathrm{eff}}[n] = k + w_k \max(e_{c-1}[n], 0)$ with $w_k \ge 0$ (`L_0` holds `env_w_g == 0` and `env_w_k == 0`, while `L_1..L_5.{env_w_g, env_w_k}` and `L_0..L_5.p_w_g` are independently addressable via `AFARS` at 3 kHz), guaranteeing $\Vert \mathbf{A}_{\mathrm{tpt}}[n] \Vert_2 \le 1$ and $O(\log_2 N)$ 256-thread GPU parallelism.
 
 Because $H_{\text{LR4-Mid}}(s) = [H_{\text{HP2}}(s/\omega_{\text{lo}})\cdot H_{\text{LP2}}(s/\omega_{\text{hi}})]^2$ factors into two distinct complex-conjugate pole pairs, partial-fraction decomposition realizes $H_{\text{HP2}} \cdot H_{\text{LP2}}$ as a 2-lane parallel TPT-SVF sum in `L_0` squared in `L_1` (-285.69 dB exactness), leaving `L_2..L_3` for interleaved drive/shaping and coupled `[L_4 -> M_4 -> L_5]` for speaker/cabinet modal resonance across `[1, 2, 4, 8]` nested strips (`REQ-1.9`, `REQ-5.1`–`REQ-5.3`).
 
@@ -394,44 +394,46 @@ Fixed 4-lane pair reduction trees guarantee 0-ULP parity across same-FMA-class t
 
 ---
 
-### 4.4 4-Frame Gauge-Invariant `z_stage` Sensitivity & `W_ro_head`
+### 4.4 4-Frame Unaliased `AFARS` Hydration & `SO(8)`-Closed `W_ro_head`
 
 `r[dsp.op-n.core.control-sensitivity]`
 
-At every 3 kHz microchunk hoist, `z_stage[0..16]` projects per (cell, lane) directly into strip registers across L_0..L_5 (including `[L_4 -> M_4 -> L_5]`) at 0 B extra 48 kHz hot state, while `z_head[0..8]` modulates the single cold half-precision `W_ro_head[8][2][28]` basis and `g_strip[0..8]` scales strip outputs. Continuous SO(4)/SO(8) buyer gauge rotations pair orthogonal Q_head on z_head/W_ro_head and optional Q_stage on z_stage with 0-ULP intra-tier $SO(k)$ and signed-permutation strip-lane gauges (`rect_sign_mask` + `w_in_mid/side`) at <= -110 dB external audio null ([parametric_control_bus.md §3.1](parametric_control_bus.md#31-operator-parameter-dispatch-matrix--sensitivity-laws), [dnam_binary_format.md](../containers/dnam_binary_format.md)).
+At every 3 kHz microchunk hoist, unaliased AFARS targets (`0..tier_target_end[active_tier]`) hydrate independent pre-clip L_0..L_3, post-S_3 modal L_4..L_5, S_0..S_3, and D_0..D_3 registers at 0 B extra 48 kHz hot state, while fixed-offset dense `z_head[0..8]` modulates each retained strip's cold half-precision `W_ro_head[8][2][28]` basis and exponential `log2_g_strip[0..8]` scales strip outputs.
+
+Continuous SO(4)/SO(8) buyer gauge rotations rotate `z_head`/`W_ro_head` algebraically across all (s, u, t), paired with 0 ULP intra-tier SO(k) strip swaps and single-lane signed-permutation gauges (`b_dyn`, `beta_signed`, `g_even`, `rect_sign_mask`, `w_in_mid/side`) at <= -110 dB external audio null ([parametric_control_bus.md §3.1](parametric_control_bus.md#31-operator-parameter-dispatch-matrix--sensitivity-laws), [dnam_binary_format.md](../containers/dnam_binary_format.md)).
 
 ---
 
-## 5. `Op-N[Ctrl]`: 3 kHz Unified Arena 0 `ControlBus` (`GRA`) Algebraic Engine
+## 5. `Op-N[Ctrl]`: 3 kHz Unified Arena 0 `ControlBus` (`AFARS`) Algebraic Engine
 
 ### 5.1 Incremental Sufficient-Statistic Update
 
 `r[dsp.op-n.ctrl.incremental-update]`
 
-When control $p \in \mathcal{I}_{\text{moved}}$ moves from $u_{p,\text{old}}$ to $u_{p,\text{new}}$, Op-N[Ctrl] updates the cubic Lobatto basis (`deg = min(lobatto_degree, 3)`, `GRA_MAX_XI = 64` fail-closed) and projects `h_0 = W_in * xi` in $\mathbb{R}^{16}$ directly inside unified Arena 0 across all four tiers per [parametric_control_bus.md §2.3](parametric_control_bus.md#23-unified-arena-0-controlbus-v5-latent-scaling):
+When control $p \in \mathcal{I}_{\text{moved}}$ moves from $u_{p,\text{old}}$ to $u_{p,\text{new}}$, Op-N[Ctrl] re-evaluates only active AFARS terms attached to moved controls (`sw_rows`, `curves_1d`, `cliques`) inside unified Arena 0 (11,968 B) across all four tiers per [parametric_control_bus.md §2.3](parametric_control_bus.md#23-unified-arena-0-controlbus-v5-latent-scaling):
 
-$$\Delta\mathbf{z}_{\text{main}} = \mathbf{W}_{\text{main}, p} \cdot \big(\boldsymbol{\psi}_p(u_{p, \text{new}}) - \boldsymbol{\psi}_p(u_{p, \text{old}})\big)$$
+$$\Delta\boldsymbol{\vartheta}_{\text{stat}} = \Delta\boldsymbol{\vartheta}_p(u_{p, \text{new}} \mid \mathbf{s}) - \Delta\boldsymbol{\vartheta}_p(u_{p, \text{old}} \mid \mathbf{s})$$
 
-### 5.2 Node-Anchored Control Basis & Zero-Anchored `SwiGLU + Padé-[1/1]`
+### 5.2 Möbius-Warped `Padé-[1/1]` Cubic Hermite 1D Basis
 
 `r[dsp.op-n.ctrl.lobatto-basis]`
 
-Basis evaluation interpolates persisted observed cubic Lobatto anchor nodes and switch contributor slices (`xi == +0.0` at StarCenter, `GRA(0) == 0` exact), feeding Zero-Anchored SwiGLU (H = 16) and a Padé-[1/1] rational head (`recip_nr3_pos_vec4`) followed by anchored 1.5-Entmax residual prototypes (M = 16, m = 0 implicit StarCenter anchor, < 5 µs `O(P + M)` global BIBO across all 81 rows) per [parametric_control_bus.md §2.2](parametric_control_bus.md#22-cardinality-bounded-node-anchored-newtonlobatto-basis) and [§3.1.2](parametric_control_bus.md#312-controlbus-v5-gated-rational-attention-gra-pipeline).
+Each active 1D knob curve evaluates a single `recip_nr3_pos_f32` Möbius warp $\tilde{t}(t; w_j)$ shared across all target terms and dense `z_head[0..8]` rows, interpolating persisted knot values and slopes at 0 ULP on both segment endpoints and the origin anchor $\mathbf{u}_0$ (`y_knots_fp16[anchor_idx] === 0.0`, zero static MACs when idle) per [parametric_control_bus.md §2.2](parametric_control_bus.md#22-cardinality-bounded-node-anchored-newtonlobatto-basis) and [§3.1.2](parametric_control_bus.md#312-controlbus-v5-anchored-functional-anova-rational-simplicial-afars-pipeline).
 
 ### 5.3 Skewed Quadrature LFO Waveshaping (Second-Harmonic Chebyshev)
 
 `r[dsp.op-n.ctrl.chebyshev-lfo]`
 
-Quadrature LFO states evaluate `(c_j, s_j)` per oscillator with asymmetric Log-u8 inertia slew and live `TSYN` lock, applying learned second-degree Chebyshev harmonic skew `T_2(x) = 2x^2 - 1` weighted by `beta_j = lfo_skew_fp16[j]` in `[-1.0, 1.0]` into control vector `q2`, while higher-order Chebyshev terms $T_3(x)$ and $T_4(x)$ remain available in standalone control kernels.
+Quadrature LFO states evaluate `(c_j, s_j)` per oscillator with asymmetric Log-u8 inertia slew, 0.0 Hz brake, and live `TSYN` lock, applying learned second-degree Chebyshev harmonic skew `T_2(x) = 2x^2 - 1` weighted by `beta_j = clamp(lfo_skew_fp16[j] + LFO_SKEW_DELTA[j], -1.0, 1.0)` into control vector `q2`, while higher-order Chebyshev terms $T_3(x)$ and $T_4(x)$ remain available in standalone control kernels.
 
-### 5.4 Rank-8 FM Bilinear Interaction
+### 5.4 Vanishing-Boundary Coupled Cliques & Bilinear Dynamic Modulation
 
 `r[dsp.op-n.ctrl.fm-interaction]`
 
-Pairwise FM interactions and SwiGLU bilinear couplings (`(v, +g)` / `(v, -g)` symmetric pairs reproducing `v * g` to 1.776e-15) combine scalar embeddings (R = 8) within the unified Arena 0 ControlBus (`GRA`) pipeline ([parametric_control_bus.md §3.1.2](parametric_control_bus.md#312-controlbus-v5-gated-rational-attention-gra-pipeline)).
+Up to 4 vanishing-boundary 2D/3D coupled cliques (`cliques`, `clique_terms`, `clique_z_head_fp16`) capture multi-knob circuit loading without perturbing 1D knob trajectories, while 12-channel bilinear dynamic gates (`DYN_GATE_CH[0..12]` × `[q_lfo[0..8], e_tilde[0..4]]`) drive up to 80 sparse `dyn_terms` and `dyn_z_head_fp16` inside Arena 0 ([parametric_control_bus.md §3.1.2](parametric_control_bus.md#312-controlbus-v5-anchored-functional-anova-rational-simplicial-afars-pipeline)).
 
-### 5.5 Groupwise Trust-Region Clipping
+### 5.5 Bernstein Convex-Box Envelopes & Outward-Checked Narrowing
 
 `r[dsp.op-n.ctrl.trust-clip]`
 
-Outward-checked trust-region clipping bounds hidden vector `h_1 = trust_clip(h_0 + W_o * a)` via $\Vert \mathbf{h}_1 \Vert_2 \le R_{\text{trust}}$ to certify global `O(P + M)` convex-hull BIBO bounds across all 81 emitted targets per [parametric_control_bus.md §1.2.1](parametric_control_bus.md#121-outward-checked-trust-region-clip) and [§3.1.3](parametric_control_bus.md#313-global-op--m-convex-hull-bibo-stability).
+Converting each Möbius-warped 1D segment to four cubic Bernstein control points over $\tilde{t} \in [0, 1]$ combines with mutually-exclusive clique octant envelopes, switch envelopes under `ConditionalClampRule`, and `L1` dynamic bounds to certify global BIBO, Lyapunov, $\mathcal{H}_2$, and Zero-DC stability in under 1.5 µs, while FTZ-immune outward-checked narrowing preserves exact finite bounds per [parametric_control_bus.md §1.2.1](parametric_control_bus.md#121-outward-checked-trust-region-clip) and [§3.1.3](parametric_control_bus.md#313-global-bernstein-convex-box-bibo-stability).
