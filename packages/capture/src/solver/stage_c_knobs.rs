@@ -239,11 +239,12 @@ pub(crate) fn solve_stage_c_knobs_with_options(
         } else {
             active_len
         };
-        let stem_cap = if is_sweep || (stem.is_star_center && any_sweep_enabled) {
-            stem_active_len
-        } else {
-            stationary_fit_len.min(stem_active_len)
-        };
+        let stem_cap =
+            if is_sweep || (stem.is_star_center && (any_sweep_enabled || !options.fast_mode)) {
+                stem_active_len
+            } else {
+                stationary_fit_len.min(stem_active_len)
+            };
         let n_s = full_wet_len.min(stem_cap);
         if n_s < 128 {
             continue;
@@ -460,6 +461,7 @@ pub(crate) fn solve_stage_c_knobs_with_options(
                     warmup_frames: warmup_fit,
                     is_stereo: !mono_out,
                     max_eval_frames: stationary_fit_len,
+                    star_max_eval_frames: 0,
                     ..AfarsTierBoostConfig::default()
                 },
             );
