@@ -41,7 +41,7 @@ export function VaultControlPanel({
           </div>
           <CardDescription>
             {lastVaultSummary ??
-              `${activeCount} / ${stems.length} stems enabled · Zero-WAV STAT (< 0.2 ms) & GRAS (< 10 ms) instant re-solve`}
+              `${activeCount} / ${stems.length} stems enabled · Zero-WAV STAT (< 0.2 ms) & AFARS GRAS (7,104 B, < 10 ms) instant re-solve`}
           </CardDescription>
         </div>
         <div className="flex flex-wrap items-center gap-2">

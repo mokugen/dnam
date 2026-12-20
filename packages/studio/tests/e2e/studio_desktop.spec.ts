@@ -88,6 +88,9 @@ test.describe("DNAM Desktop Studio End-to-End (Playwright E2E)", () => {
     );
     await expect(page.getByRole("slider", { name: "AlgADAA1 Drive" })).toBeVisible();
     await expect(page.getByRole("slider", { name: "ParaLRU Blend" })).toBeVisible();
+    await expect(page.getByTestId("visualizer-control-bus")).toContainText(
+      "SONA v5.0 AFARS Control Bus",
+    );
     await expect(page.getByTestId("visualizer-clamp-audit")).toBeVisible();
     await page.getByRole("button", { name: "48.0 kHz" }).click();
 
