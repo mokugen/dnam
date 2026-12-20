@@ -74,6 +74,8 @@ Phase 1 restricts `active_options` of each discrete `switch` control $q$ to the 
 
 When multiple observed switches can be toggled concurrently into an unobserved multi-switch combination whose additive marginal sum would exceed any target interval $[L_m, U_m]$ or +6 dB `[CLAMP-HEAD-GAIN]`, the audit emits either an inline `ConditionalClampRule` or a 2-switch safety-clamping residual row $\Delta_{12}^{\text{safe}}(a, b)$ in `sw_rows` that pulls strictly the unobserved pair inside $[L_m, U_m]$ while preserving observed single switches at 0 ULP.
 
+Phase-1 conditional range-under-switch clamping (`[CLAMP-CORNER]`, emitting `ControlDescriptorJson.conditional_bounds`) applies strictly when a continuous range control exhibits a genuine multi-point narrowed sub-interval within a switch stratum satisfying `unique_vals >= 2` and `c_hi - c_lo > 1e-4` strictly inside its global observed range. Constant single-point companion poses held fixed under a switch stratum (`unique_vals == 1` or `c_hi - c_lo <= 1e-4`, such as interior active companion knobs during Orthogonal Array switch anchors or 1-knob V-fold sweeps) never trigger `[CLAMP-CORNER]` locks.
+
 #### `[CLAMP-STABILITY]` — Bernstein Convex-Box BIBO & Multi-Knob Corner Audit
 
 `r[train.audit.phase1.clamp-stability]`

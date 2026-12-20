@@ -35,9 +35,9 @@ This specification defines universal hardware excitation, two-step converter cal
 
 ```mermaid
 flowchart LR
-    Calib["1.2 Two-Step Calibration<br/>Loopback CALB (64 B Aligned)<br/>+ Clean Float32/Int Pad"] --> Plan["1.3 Star + Commutator Planner<br/>Mode-0 StarCenter + 1D Sweeps<br/>+ 54-D NW-PANAMA"]
+    Calib["1.2 Two-Step Calibration<br/>Loopback CALB (64 B Aligned)<br/>+ Clean Float32/Int Pad"] --> Plan["1.3 Hub-Free Space-Filling Planner<br/>Active Pivot w* + 9-Knot V-Fold Sweeps<br/>+ OA Switches & D-Optimal Probes"]
     Plan --> Excite["1.4 Co-Designed Excitation<br/>Disjoint-Comb + >= 32,768 Macro Tail<br/>+ Live Tail / DNWB White-Box"]
-    Excite --> Align["1.5 Multi-Regime Alignment<br/>Causal Onset Guard + HB-FIR Aware<br/>Parabolic Sub-Sample Lag"]
+    Excite --> Align["1.5 Active Alignment Cascade<br/>Interior Active Probe + HB-FIR Aware<br/>Parabolic Sub-Sample Lag"]
 ```
 
 ### 1.1 Fundamental Capture Invariants
@@ -67,19 +67,36 @@ Converter calibration measures round-trip DAC-to-ADC loopback latency $\hat{\tau
 
 Before and after toggling hardware pad switches, capture records a 400 ms (`MIC_PAD_PROBE_SAMPLES_48K = 19,200` at 48 kHz, −18 dBFS) differential probe, solving $\hat{G}_{\text{pad}} \in (0, 2.0]$, relative lag compensation, and $\gamma^2$. It tracks `input_reference_dbfs` relative to 1 dBu (0.869 Vrms, default -20.5 dBFS), warns on converter clipping (>= −0.1 dBFS, 0.988553 full scale), and stages aligned signals in unclipped 32-bit IEEE-754 float buffers (±100.0 = +40 dBFS linear headroom, REQ-7.3).
 
-### 1.3 Adaptive Star + Commutator Schedule & Null-Homing Verification
+### 1.3 Hub-Free Space-Filling & D-Optimal Schedule & Null-Homing Verification
 
-#### StarCenter + Triangular Newton 1D Schedule
+#### Hub-Free Space-Filling, V-Fold Sweeps & D-Optimal Schedule
 
 `r[train.capture.planner.schedule]`
 
-The capture planner locks `Mode-0` at the declared StarCenter reference stem (`s = 0`). It sweeps each continuous knob across Gauss–Lobatto nodes along 1D rays, steps each discrete switch across observed non-reference options, and schedules targeted 2D commutator bursts only on control pairs whose measured 1D commutator norm exceeds the noise-qualified gate ([ADR-0016](../../adr/0016-codesigned-disjoint-comb-stimulus-and-null-homing-capture.md)) alongside 54-D `NW-PANAMA` corner recommendations (`§2`).
+The capture planner operates without hub dependence on the declared default pose $(s_0, \mathbf{u}_0)$ so conditionally gated controls remain observable even when $(s_0, \mathbf{u}_0)$ sits at a muted, dry-bypassed, or gated boundary ([ADR-0016](../../adr/0016-codesigned-disjoint-comb-stimulus-and-null-homing-capture.md), [ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md)). It designates the highest-observability active operating window $w^\star$ (maximizing broadband energy, nonlinear harmonic rank, and modulation excitation) as the Reference Pivot marked with `STMC_FLAG_STAR_CENTER`.
+
+For each continuous range control $p$, the planner records an antithetic Halton interior-anchored 9-knot symmetric V-fold 1-knob sweep over `[-1, -0.5, 0, +0.5, +1, +0.5, 0, -0.5, -1]` while companion controls remain active inside $[-0.60, +0.60]^{P-1}$ . Folding forward and return legs onto the five canonical knots cancels first-order ballistic slew $-\dot{u}\tau$ , covers all five knots inside broadband and staircase Regimes 1–2, and maintains well-conditioned Functional-ANOVA normal equations.
+
+Discrete switch combinations execute exhaustively when $|\mathcal{S}| \le 8$ under declared conditional bounds, or step a deterministic Strength-2 Orthogonal Array covering every single option and pairwise switch combination uniformly across folded sweep strata and stationary OA anchors.
+
+Closed-loop Pullback Fisher (D-Optimal) follow-up evaluates posterior variance $\sigma^2(\mathbf{s}, \mathbf{u}) = \mathrm{tr}(\mathbf{J}_{\text{AFARS}}(\mathbf{s}, \mathbf{u}) \mathbf{H}_{\text{pull}}^{-1} \mathbf{J}_{\text{AFARS}}(\mathbf{s}, \mathbf{u})^\top)$ to place 1 to 2 active interior 2D/3D probes around ±0.75 alongside 54-D `NW-PANAMA` corners (§2).
+
+Whenever the declared default pose departs from the active pivot by $\Vert \mathbf{u}_0 - \mathbf{u}_{\text{pivot}} \Vert_\infty > 0.75$ , the planner records a dedicated default-boundary supervision stem at $(s_0, \mathbf{u}_0)$ to anchor idle and muted behavior directly. On manual physical-pot rigs, each switch stratum starts with a 400 ms active-signal pre-check selecting an audible interior pose whenever default is silent or dry, followed by a Gray-code minimum-pot-turn walk keeping active companion knobs open across sweeps:
+
+| Planner Mechanism | Normative Hub-Free Sampling & Studio Rule |
+| :--- | :--- |
+| **Max-Observability Reference Pivot `w⋆`** | Selects the highest-observability active window across broadband, nonlinear, and modulation rank; marks that stem with `STMC_FLAG_STAR_CENTER` to anchor `STAT` and homotopy rooting |
+| **9-Knot Symmetric V-Fold 1-Knob Sweeps** | Sweeps each range across `[-1, -0.5, 0, +0.5, +1, +0.5, 0, -0.5, -1]` with antithetic Halton companion controls in `[-0.60, +0.60]^(P-1)`, canceling `-u_dot * tau` slew while covering all 5 knots inside Regimes 1–2 |
+| **Strength-2 OA Switch Stratum Folding** | Exhaustive switch strata for `\|S\| <= 8` or Strength-2 Orthogonal Array for `\|S\| > 8`, folded across V-fold sweep strata and stationary OA anchors with zero privileged default switch |
+| **Pullback Fisher (D-Optimal) Probes** | Schedules 1–2 targeted 2D/3D active interior probes (±0.75) at `argmax tr(J_AFARS H_pull^-1 J_AFARS^T)` until residual uncertainty reaches the `R = 3` repeatability floor |
+| **Default-Boundary Supervision** | Appends a dedicated stationary supervision stem at `(s₀, u₀)` whenever `‖u₀ - u_pivot‖∞ > 0.75` so muted, dry, or extreme default boundaries are directly constrained |
+| **Manual Studio Pre-Check & Gray Walk** | Runs a 400 ms per-stratum active-signal pre-check (verifying wet energy and modulation variance) and orders 1-knob sweeps and 2-knob probes along a Gray-code minimum-pot-turn walk |
 
 #### Hardware Null-Homing & Thermal Recovery Gates
 
 `r[train.capture.planner.null-homing]`
 
-Before committing non-reference knob stems on physical hardware, the planner verifies mechanical return repeatability back to StarCenter against the reference residual envelope (`ACOUSTIC_NULL_HOMING_MAX_DB = 0.05` dB and pre-stem thermal or sag drift `THERMAL_RECOVERY_MAX_DB <= 0.15` dB). This gate isolates potentiometer backlash or thermal drift from true parametric control variation (REQ-1.7).
+On physical hardware captures, the planner verifies mechanical return repeatability using one repeated start-and-end check-pose per stratum against the Reference Pivot residual envelope (`ACOUSTIC_NULL_HOMING_MAX_DB = 0.05` dB pot-backlash and `THERMAL_RECOVERY_MAX_DB <= 0.15` dB thermal or sag drift). This gate isolates potentiometer backlash and thermal drift from parametric control variation without forcing redundant hub resets between consecutive sweeps (REQ-1.7).
 
 #### Sustain-Hold and Write-Enable Transition Capture
 
@@ -97,13 +114,15 @@ The identification solver lowers that write-hold trajectory purely from input/ou
 
 Hardware capture pairs an open-loop Two-Tier Schoukens–Pintelon 4-regime fullband excitation with the closed-loop 96 ms (4,608-sample) feedback-adaptive disjoint-comb safeguard loop (`Laws 0.A–0.F` and `Laws 1–3`, [ADR-0016](../../adr/0016-codesigned-disjoint-comb-stimulus-and-null-homing-capture.md), REQ-1.6).
 
-During active StarCenter capture (s = 0), capture streams a full 8.0–12.0 s (384,000–576,000 frames at 48 kHz) 4-regime waveform into transient `SPCM` storage to identify the Best Linear Approximation (`BLA`), separate even/odd nonlinear distortions (`bla_mag_33_db`, `even_dist_ratio_db`, `odd_dist_ratio_db`), and apply global RMS normalization for `SSM-LFO` modulation extraction ([ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md)).
+During active Reference Pivot $w^\star$ capture (`STMC_FLAG_STAR_CENTER`), capture streams a full 8.0–12.0 s (384,000–576,000 frames at 48 kHz) 4-regime waveform into transient `SPCM` storage to identify the Best Linear Approximation (`BLA`), separate even/odd nonlinear distortions (`bla_mag_33_db`, `even_dist_ratio_db`, `odd_dist_ratio_db`), and apply global RMS normalization for `SSM-LFO` modulation extraction ([ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md)).
 
-Nominal and quiet (-24 to -36 dBFS) repeatability probe bursts repeat `R = 3` identical passes to establish the device `<= 1.0 dB` repeatability guard (`ref[qual.uatt.repeatability]`), while incoherent `StarCenter` homing verifies magnitude-spectral LTAS and envelope repeatability without penalizing free-running LFO phase (`ADR-0027`).
+Nominal and quiet (-24 to -36 dBFS) repeatability probe bursts repeat `R = 3` identical passes to establish the device <= 1.0 dB repeatability guard (`ref[qual.uatt.repeatability]`), while incoherent pivot homing verifies magnitude-spectral LTAS and envelope repeatability without penalizing free-running LFO phase (`ADR-0027`).
 
 It simultaneously preserves at least 32,768-frame macro-windows for `#3` macro `EnvOT` / `TF-Sinkhorn` decay alignment while estimating Law 0.A-gated noise variance and Energy Decay Curve reverberation times, persisting `noise_var_33_lin`, `edc_t60_s`, and `law0a_ltv_flag` inside manifest `extracted_physics` (`ref[container.proj.jcs-manifest]`).
 
-Upon capsule compaction (`ref[container.proj.inpc-capsule]`), raw `SPCM` is stripped and `INPC`/`STMC` retain a 2.0–2.5 s (96,000–120,000-frame, canonically 2.5 s / 120,000 frames) Condensed 4-Regime Coreset indexed by five-entry `extracted_physics.coreset_regime_offsets` (`[0, r2_start, r3_start, r4_start, total_frames]`) verified against dry envelope onset (`16,384 + 36,000 + 24,000 + 19,616` = 96,000 at 2.0 s; `32,768 + 40,800 + 26,400 + 20,032` = 120,000 at 2.5 s) under the < 20 MB budget (REQ-3.3):
+Upon capsule compaction (`ref[container.proj.inpc-capsule]`), raw `SPCM` is stripped and `INPC`/`STMC` retain a 2.0–2.5 s (96,000–120,000-frame) Condensed 4-Regime Coreset indexed by five-entry `extracted_physics.coreset_regime_offsets` (`[0, r2_start, r3_start, r4_start, total_frames]`) verified against dry envelope onset.
+
+Standard stem counts store 120,000 frames (2.5 s: 32,768 + 40,800 + 26,400 + 20,032), whereas multi-control stereo projects adaptively select the 96,000-frame (2.0 s: 16,384 + 36,000 + 24,000 + 19,616) stereo coreset so high-control stereo `.dnam-proj` vaults up to P = 16 remain strictly under 20 MB (REQ-3.3):
 
 | Excitation Regime | Active 8–12 s `SPCM` & 2.0–2.5 s Coreset Structure | Physical Identification & Hardware Safeguard Rules |
 | :--- | :--- | :--- |
@@ -132,7 +151,9 @@ External circuit or DSP simulator processes connected over a little-endian binar
 
 `r[train.capture.alignment.multi-regime]`
 
-Given dry excitation $x[n]$ and recorded wet return $y[n]$ after subtracting loopback offset $\hat{\tau}_{\text{loop}}$, hybrid multi-regime alignment executes a strict three-step causal-preserving refinement solving integer/polarity onset, signed sub-sample lag correction $\Delta\tau \in [-1.5, +1.5]$, clock drift in ppm, and linear converter gain $\hat{g}$:
+Before aligning individual stems, the Active Alignment Probe Cascade probes a deterministic sequence of interior control poses and locks shared session fractional lag, clock drift, and wet polarity on the first active candidate clearing wet RMS at or above -60 dBFS and broadband coherence at or above 0.20. This cascade ensures reliable lag and polarity lock even when the declared default pose $(s_0, \mathbf{u}_0)$ is muted to negative infinity dBFS or gated silent, propagating the locked alignment cleanly across all stems including silent default-boundary stems.
+
+Given dry excitation $x[n]$ and recorded wet return $y[n]$ after subtracting loopback offset $\hat{\tau}_{\text{loop}}$ , hybrid multi-regime alignment executes a strict three-step causal-preserving refinement solving integer/polarity onset, signed sub-sample lag correction $\Delta\tau \in [-1.5, +1.5]$ , clock drift in ppm, and linear converter gain $\hat{g}$ :
 
 | Alignment Regime | Activation Condition | Peak Selection & Estimator |
 | :--- | :--- | :--- |
@@ -162,18 +183,18 @@ Capture pipelines directly feed deterministic offline physics seeders without cr
 
 Because excited-bin linear `BLA` measures the cascade product $H_{\text{pre}}(\omega) H_{\text{post}}(\omega)$, capture preserves Regime 1's Schoukens odd-random multisine unexcited distortion bins $\lvert Y(\omega_{\text{unexc}}) \rvert$ —where broadband intermodulation generated inside strip saturators $S_c$ traverses strictly post-clip $H_{\text{post}}(\omega)$.
 
-Combining $\lvert Y(\omega_{\text{unexc}}) \rvert$ with cross-stem common transfer invariance for $P \ge 1$ —degenerating to $\lbrace \text{StarCenter} \rbrace$ when $P = 0$ —warm-starts Strip 0 post-clip `[L_4 -> M_4 -> L_5]` (and initial 16..64 1× T continuous-lag damped reflections) with $H_{\text{post}}$ and pre-clip Strip 0 `L_0..L_1` with $H_{\text{BLA}}(\omega_{\text{exc}}) / H_{\text{post}}$, leaving all strip stages unlocked until each tier wire-snaps and locks (`ref[train.pipeline.physics-probe]`).
+Combining $\lvert Y(\omega_{\text{unexc}}) \rvert$ with cross-stem common transfer invariance anchored on active Reference Pivot $w^\star$ for $P \ge 1$ —degenerating to the single snapshot when $P = 0$ —warm-starts Strip 0 post-clip `[L_4 -> M_4 -> L_5]` (and initial 16..64 1× T continuous-lag damped reflections) with $H_{\text{post}}$ and pre-clip Strip 0 `L_0..L_1` with $H_{\text{BLA}}(\omega_{\text{exc}}) / H_{\text{post}}$ , leaving all strip stages unlocked until each tier wire-snaps and locks (`ref[train.pipeline.physics-probe]`).
 
 In parallel, capture-side physics probing detects pooled Q clocked ZOH track-and-hold sample-rate reduction (`zoh_rate_hz, zoh_hold_depth, kappa_h`) and staircase quantization bit-depth (`beta_q, gamma_bc`, routable pre-core and post-core at 1× host rate) strictly from aligned dry/wet plateau dwell statistics, high-frequency ZOH alias foldback images, and residual amplitude step spacing (`REQ-1.6`, `REQ-1.9`), handing the complete `{T, P, Q}` physics seed directly into the initial 64-bit model without blank-model resets:
 
 | Capture / Seeding Interface | Normative Telemetry & Qualification Contract |
 | :--- | :--- |
-| **Unexcited-Bin Wiener–Hammerstein `H_pre / H_post` Split** | Combines Regime 1 odd-random multisine unexcited distortion bins `\|Y(w_unexc)\|` with cross-stem common transfer invariance (`P >= 1`, or `{StarCenter}` when `P == 0`) to warm-start Strip 0 post-clip `[L_4 -> M_4 -> L_5]` (and 1× `T` reflections) with `H_post` and pre-clip Strip 0 `L_0..L_1` with `H_BLA(w_exc) / H_post` |
+| **Unexcited-Bin Wiener–Hammerstein `H_pre / H_post` Split** | Combines Regime 1 odd-random multisine unexcited distortion bins `\|Y(w_unexc)\|` with cross-stem common transfer invariance anchored at Reference Pivot `w⋆` (`P >= 1`, or single snapshot when `P == 0`) to warm-start Strip 0 post-clip `[L_4 -> M_4 -> L_5]` (and 1× `T` reflections) with `H_post` and pre-clip Strip 0 `L_0..L_1` with `H_BLA(w_exc) / H_post` |
 | **Audio-Driven Pooled `Q` ZOH / Staircase & `{T, P, Q}` Seed** | Detects clocked ZOH sample-rate reduction (`zoh_rate_hz`, `kappa_h`) and staircase quantization bit-depth (`beta_q`, `gamma_bc`) strictly from audio plateau, foldback, and residual-step telemetry (zero control-name or fixture heuristics), handing `{T, P, Q}` directly into initial 64-bit optimization |
-| **Causal Delay Seeding & `HB31_LIVE` / `DECIM47_LIVE` Compensation** | Provides aligned causal onset telemetry, subtracts active Live `D_os` (`20` at 44.1–192 kHz, `3` at 352.8–384 kHz) before two-phase 524,288-point FFT GCC-PHAT delay dictionary lookup across 1..240,000 samples (5.0 s at 48 kHz), and enforces `tau >= 4` on tier-causal `v_T -> Strip` returns |
-| **Multi-Scale Horizon Persistence (4,096 + >= 32,768 fr)** | Retains full 2.0–2.5 s `INPC`/`STMC` coresets and live tail extensions so `P >= 1` multi-scale minibatching pairs 4,096-frame transient tiles with >= 32,768-frame causal macro windows without 85 ms backbone truncation across 0.5 Hz LFOs, optical release, B+ sag, and echoes |
-| **54-D `NW-PANAMA` Active Corner Selection** | Extracts 54-D physical/modulation telemetry (38-D base + 16-D harmonic/spectral/modulation descriptors) validated under `N_int >= 2` LOOCV to schedule high-uncertainty corners inside `<= 100`-stem budgets |
+| **Causal Delay Seeding & `HB31_LIVE` / `DECIM47_LIVE` Compensation** | Provides aligned causal onset telemetry via the Active Alignment Probe Cascade, subtracts active Live `D_os` (`20` at 44.1–192 kHz, `3` at 352.8–384 kHz) before two-phase 524,288-point FFT GCC-PHAT delay dictionary lookup across 1..240,000 samples (5.0 s at 48 kHz), and enforces `tau >= 4` on tier-causal `v_T -> Strip` returns |
+| **Multi-Scale Horizon Persistence (4,096 + >= 32,768 fr)** | Retains full 2.0–2.5 s (96,000–120,000-frame) `INPC`/`STMC` coresets and live tail extensions so `P >= 1` multi-scale minibatching pairs 4,096-frame transient tiles with >= 32,768-frame causal macro windows without 85 ms backbone truncation across 0.5 Hz LFOs, optical release, B+ sag, and echoes |
+| **54-D `NW-PANAMA` Active Corner Selection** | Extracts 54-D physical/modulation telemetry (38-D base + 16-D harmonic/spectral/modulation descriptors) validated under `N_int >= 2` LOOCV to schedule high-uncertainty corners inside <= 100-stem budgets |
 | **Level-Invariant `SSM-LFO` Quad-Bus Extraction** | Excites a single 4.0 s (192,000 samples at 48 kHz, scaled 44.1..192 kHz) P = 1,024 periodic (46.875 Hz fundamental, 93.75..10,968.75 Hz) band-balanced spread-phase multisine whose settled interior certifies static time invariance directly while keeping `INPC` framing unchanged; applies synchronous P-sample boxcar averaging, 4-pole 25 Hz anti-aliasing filtering, mains-orthogonal 50/60 Hz harmonic projection, coreset stereo lag handoff (capped at 480 samples standalone), and global RMS normalization across 4 observables (Δlog E, incoherent-stereo 4-band contrast, signed ILD, signed lag-1 ITD) with aperiodic fallback, Harmonic-Manifold GLRT + BIC/MDL selection (α ≤ 1e-5), monotonic decay / brake gating, Pass 4 Log-`u8` inertia fitting (`tau_up`, `tau_dn`), and ±64 Hz shimmer detection |
-| **Multi-Stem `MODE_A_SWEEP` & Blind `OOD` Capsules** | Supplies all stationary `INPC`/`STMC` stems plus full-span warm-state causal `MODE_A_SWEEP` trajectories directly to center-free SIMO Circuit-Union seeding, parallel 2-pass star-ray `P = 0` homotopy solves, and closed-form `AFARS` assembly (`STAT` + 7,104 B `"GRAS"` pullback capsules), reserving blind `OOD` corner holdouts strictly for `T4` qualification |
+| **Hub-Free V-Fold `MODE_A_SWEEP`, OA & D-Optimal Capsules** | Supplies stationary `INPC`/`STMC` stems, Strength-2 OA strata, Pullback Fisher D-Optimal probes, and antithetic 9-knot symmetric V-fold `MODE_A_SWEEP` trajectories directly to `w⋆`-anchored SIMO Circuit-Union seeding, MST homotopy `P = 0` solves, and Helmert-gauge Joint Sparse Functional-ANOVA `AFARS` assembly (`STAT` + packed `W_s × 7,104 B` `"GRAS"` capsules), reserving blind `OOD` holdouts strictly for `T4` qualification |
 | **Creator Advisory UX (`FidelityAdvisoryReport`)** | Surfaces progressive, plain-English capture guidance (e.g., quiet noise-floor, analog harmonic spread, extreme delay tail, or phase repeatability advisories) without blocking export or signing (`ADR-0027`) |
 | **Five-Tier Pyramid (`T0..T4`) Mapping** | Capture invariants, `CALB` pad math, and causal onset alignment gate `T0`/`T1`; single-effect and coupled/multi-rate synthetic fixtures (32..384 kHz, `DNWB`) gate `T2`/`T3`; physical blind `OOD` hardware captures gate `T4` |
