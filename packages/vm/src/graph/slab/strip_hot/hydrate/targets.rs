@@ -9,14 +9,14 @@
 use dnam_kernels::{
     KernelVec4, MAX_DYN_D_B_DYN, MAX_DYN_D_BETA, MAX_DYN_D_W_P, MAX_LTV_OCT_WEIGHT,
     MAX_LTV_TPT_K_BASE, MAX_LTV_TPT_W_K, MAX_PARALRU_R_F32, MAX_SHAPE_S_DRIVE, MAX_SHAPE_S_G_EVEN,
-    SONA_V5_CELLS_PER_STRIP, SONA_V5_FEATURES_PER_STRIP, SONA_V5_STAGES_L, StripParamsV5,
-    UnifiedLogKneeVcaParamsVec4,
+    SONA_V5_CELLS_PER_STRIP, SONA_V5_FEATURES_PER_STRIP, SONA_V5_L4_READOUT_OFFSET,
+    SONA_V5_L5_READOUT_OFFSET, SONA_V5_STAGES_L, StripParamsV5, UnifiedLogKneeVcaParamsVec4,
 };
 
 use crate::bin::{AFARS_Z_HEAD_DIM, AfarsTargetKind, StripDParam, StripLParam, StripSParam};
 use crate::control::bus::laws::{eval_highway_intertier_gain_mod, eval_highway_vt_return_mod};
 use crate::math::{
-    MathBackend, clamp_finite_f32, exp2_clamped24_f32, exp2_signed_oct_f32, f32_to_fp16,
+    MathBackend, SimdVec4, clamp_finite_f32, exp2_clamped24_f32, exp2_signed_oct_f32, f32_to_fp16,
     fp16_to_f32, rcp_nr6_f64,
 };
 
@@ -25,6 +25,14 @@ use super::{
     StripColdMeta, apply_post_s3_b_modal_to_w_ro, is_w_ro_stereo_identical,
     prewarp_fc_at_core_rate, reset_strip_hot_to_bases,
 };
+
+const W_RO_VEC4_CHUNKS: usize = SONA_V5_FEATURES_PER_STRIP / 4;
+const L4_CHUNK_START: usize = SONA_V5_L4_READOUT_OFFSET / 4;
+const L5_CHUNK_START: usize = SONA_V5_L5_READOUT_OFFSET / 4;
+const _: () = assert!(SONA_V5_FEATURES_PER_STRIP == W_RO_VEC4_CHUNKS * 4);
+const _: () = assert!(SONA_V5_L4_READOUT_OFFSET == L4_CHUNK_START * 4);
+const _: () = assert!(SONA_V5_L5_READOUT_OFFSET == L5_CHUNK_START * 4);
+const _: () = assert!(L4_CHUNK_START < L5_CHUNK_START && L5_CHUNK_START < W_RO_VEC4_CHUNKS);
 
 /// Applies one unaliased `StripL` target delta onto `hot`, `decoded`, and `cold.eff_l_log2_fc_hz`
 /// (`0 FDIV`, `0 FSQRT`, `0 libm`).
@@ -350,13 +358,14 @@ pub fn apply_strip_gain_and_highway_cached<B: MathBackend>(
     hot.g_vt_scale = eval_highway_vt_return_mod(vt_oct);
     let hwy_s = <B::Vec4 as KernelVec4>::splat(hot.g_hwy_scale);
     let vt_s = <B::Vec4 as KernelVec4>::splat(hot.g_vt_scale);
-    decoded.w_hwy_mid = B::fp16x4_to_vec4(&hot.w_hwy_mid_fp16).mul(hwy_s);
-    decoded.w_hwy_side = B::fp16x4_to_vec4(&hot.w_hwy_side_fp16).mul(hwy_s);
-    decoded.w_vt_mid = B::fp16x4_to_vec4(&hot.w_vt_mid_fp16).mul(vt_s);
-    decoded.w_vt_side = B::fp16x4_to_vec4(&hot.w_vt_side_fp16).mul(vt_s);
+    decoded.w_hwy_mid = KernelVec4::mul(B::fp16x4_to_vec4(&hot.w_hwy_mid_fp16), hwy_s);
+    decoded.w_hwy_side = KernelVec4::mul(B::fp16x4_to_vec4(&hot.w_hwy_side_fp16), hwy_s);
+    decoded.w_vt_mid = KernelVec4::mul(B::fp16x4_to_vec4(&hot.w_vt_mid_fp16), vt_s);
+    decoded.w_vt_side = KernelVec4::mul(B::fp16x4_to_vec4(&hot.w_vt_side_fp16), vt_s);
 }
 
-/// Applies dense `SO(8)`-closed `z_head[0..8]` readout modulation onto `hot.w_ro_eff` and `decoded.w_ro`.
+/// Applies dense `SO(8)`-closed `z_head[0..8]` readout modulation onto `hot.w_ro_eff` and
+/// `decoded.w_ro` via `7 x 4` contiguous hardware SIMD `fp16x4` FMA tiles (`0 FDIV`, `0 libm`).
 #[inline]
 pub fn apply_strip_z_head_cached<B: MathBackend>(
     hot: &mut AtomicStripParamsHot,
@@ -364,24 +373,99 @@ pub fn apply_strip_z_head_cached<B: MathBackend>(
     cold: &StripColdMeta,
     z_head: &[f32; AFARS_Z_HEAD_DIM],
 ) {
-    let z_head_nonzero = z_head.iter().any(|&v| v != 0.0);
-    if !z_head_nonzero {
+    let mut z_san = [0.0_f32; AFARS_Z_HEAD_DIM];
+    let mut z_active_mask = 0_u8;
+    for k in 0..AFARS_Z_HEAD_DIM {
+        let zk = clamp_finite_f32(z_head[k], -64.0, 64.0, 0.0);
+        z_san[k] = zk;
+        if zk != 0.0 {
+            z_active_mask |= 1_u8 << k;
+        }
+    }
+    if z_active_mask == 0 {
         hot.w_ro_eff = cold.base_w_ro_lr;
+        apply_post_s3_b_modal_to_w_ro(&mut hot.w_ro_eff, &cold.post_s3_b_modal);
     } else {
+        let neg64 = <B::Vec4 as SimdVec4>::splat(-64.0);
+        let pos64 = <B::Vec4 as SimdVec4>::splat(64.0);
+        let b_modal_active = cold
+            .post_s3_b_modal
+            .iter()
+            .any(|&b| b.to_bits() != 1.0_f32.to_bits());
+        let bm_l4 = <B::Vec4 as SimdVec4>::load(&[
+            cold.post_s3_b_modal[0],
+            cold.post_s3_b_modal[1],
+            cold.post_s3_b_modal[2],
+            cold.post_s3_b_modal[3],
+        ]);
+        let bm_l5 = <B::Vec4 as SimdVec4>::load(&[
+            cold.post_s3_b_modal[4],
+            cold.post_s3_b_modal[5],
+            cold.post_s3_b_modal[6],
+            cold.post_s3_b_modal[7],
+        ]);
+
         for ch in 0..2 {
-            for f in 0..SONA_V5_FEATURES_PER_STRIP {
-                let mut acc = cold.base_w_ro_lr[ch][f];
-                for k in 0..AFARS_Z_HEAD_DIM {
-                    let zk = z_head[k];
-                    if zk != 0.0 {
-                        acc += zk * fp16_to_f32(cold.w_ro_head_fp16[k][ch][f]);
-                    }
+            let base = &cold.base_w_ro_lr[ch];
+            let mut acc = [
+                <B::Vec4 as SimdVec4>::load(&[base[0], base[1], base[2], base[3]]),
+                <B::Vec4 as SimdVec4>::load(&[base[4], base[5], base[6], base[7]]),
+                <B::Vec4 as SimdVec4>::load(&[base[8], base[9], base[10], base[11]]),
+                <B::Vec4 as SimdVec4>::load(&[base[12], base[13], base[14], base[15]]),
+                <B::Vec4 as SimdVec4>::load(&[base[16], base[17], base[18], base[19]]),
+                <B::Vec4 as SimdVec4>::load(&[base[20], base[21], base[22], base[23]]),
+                <B::Vec4 as SimdVec4>::load(&[base[24], base[25], base[26], base[27]]),
+            ];
+            let mut rem = z_active_mask;
+            while rem != 0 {
+                let k = rem.trailing_zeros() as usize;
+                rem &= rem - 1;
+                let zkv = <B::Vec4 as SimdVec4>::splat(z_san[k]);
+                let row = &cold.w_ro_head_fp16[k][ch];
+                for c in 0..W_RO_VEC4_CHUNKS {
+                    let o = c * 4;
+                    let w = B::fp16x4_to_vec4(&[row[o], row[o + 1], row[o + 2], row[o + 3]]);
+                    acc[c] = <B::Vec4 as SimdVec4>::fma(acc[c], w, zkv);
                 }
-                hot.w_ro_eff[ch][f] = clamp_finite_f32(acc, -64.0, 64.0, 0.0);
+            }
+            for v in &mut acc {
+                *v = <B::Vec4 as SimdVec4>::clamp(
+                    <B::Vec4 as SimdVec4>::scrub_recursive_state(*v),
+                    neg64,
+                    pos64,
+                );
+            }
+            if b_modal_active {
+                for v in &mut acc[L4_CHUNK_START..L5_CHUNK_START] {
+                    *v = <B::Vec4 as SimdVec4>::clamp(
+                        <B::Vec4 as SimdVec4>::scrub_recursive_state(<B::Vec4 as SimdVec4>::mul(
+                            *v, bm_l4,
+                        )),
+                        neg64,
+                        pos64,
+                    );
+                }
+                for v in &mut acc[L5_CHUNK_START..W_RO_VEC4_CHUNKS] {
+                    *v = <B::Vec4 as SimdVec4>::clamp(
+                        <B::Vec4 as SimdVec4>::scrub_recursive_state(<B::Vec4 as SimdVec4>::mul(
+                            *v, bm_l5,
+                        )),
+                        neg64,
+                        pos64,
+                    );
+                }
+            }
+            let dst = &mut hot.w_ro_eff[ch];
+            for c in 0..W_RO_VEC4_CHUNKS {
+                let a = <B::Vec4 as SimdVec4>::to_array(acc[c]);
+                let o = c * 4;
+                dst[o] = a[0];
+                dst[o + 1] = a[1];
+                dst[o + 2] = a[2];
+                dst[o + 3] = a[3];
             }
         }
     }
-    apply_post_s3_b_modal_to_w_ro(&mut hot.w_ro_eff, &cold.post_s3_b_modal);
     hot.mono_eligible = u8::from(cold.m_mono_eligible && is_w_ro_stereo_identical(&hot.w_ro_eff));
     decoded.w_ro = hot.w_ro_eff;
 }

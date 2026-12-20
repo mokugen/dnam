@@ -58,7 +58,7 @@ pub fn compute_pooled_q_hoisted(
 /// dense `SO(8)`-closed `z_head[0..8]` into hot `SonaHotSlab` registers (`0 FDIV`, `0 libm`).
 #[inline(always)]
 pub(crate) fn hoist_core_quads_and_readouts_inline<B: GraphBackend>(slab: &mut SonaHotSlab<'_, B>) {
-    let (n_active, force_all, active_strips, active_refl, active_q, f_s_core) = {
+    let (n_active, force_all, active_strips, active_refl, active_q, f_s_core, inv_f_s_core) = {
         let cold = slab.cold();
         (
             cold.latched_target_count.min(AFARS_MAX_TARGETS),
@@ -67,9 +67,9 @@ pub(crate) fn hoist_core_quads_and_readouts_inline<B: GraphBackend>(slab: &mut S
             cold.active_refl_banks.min(MAX_T_REFL_BANKS),
             cold.active_transport_quads.min(TRANSPORT_MAX_QUADS),
             cold.zoh.f_s_core,
+            cold.zoh.inv_f_s_core(),
         )
     };
-    let inv_f_s_core = rcp_nr6_f64(f_s_core.max(44_100.0));
 
     let z_head_dirty = if force_all {
         true
