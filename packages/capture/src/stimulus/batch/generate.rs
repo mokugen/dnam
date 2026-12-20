@@ -175,6 +175,37 @@ pub fn generate_stimulus_batch(
     );
 
     let base_ctrls = default_control_vector(manifest);
+    // Hub-free Mode-2 Sans-IO batch planner: anchor Reference Pivot at interior midpoint `u = 0.0`
+    // whenever default departs from midpoint by `> 0.15`, emit antithetic Halton 9-knot symmetric
+    // V-fold sweeps (or Mode-B stops), OA switch anchors, D-optimal probes, and default-boundary
+    // supervision (`ref[train.capture.planner.schedule]`).
+    let pivot_ctrls: Vec<f32> = manifest
+        .base
+        .controls_schema
+        .iter()
+        .enumerate()
+        .map(|(i, ctrl)| match ctrl.kind {
+            ControlKind::Range => {
+                let (lo, hi) = control_declared_bounds(ctrl);
+                let mid = 0.5 * (lo + hi);
+                let half = (0.5 * (hi - lo)).max(1.0e-6);
+                if (base_ctrls[i] - mid).abs() / half <= 0.15 {
+                    base_ctrls[i]
+                } else {
+                    mid
+                }
+            }
+            ControlKind::Switch => base_ctrls[i],
+        })
+        .collect();
+    let is_stereo_out = manifest.base.io_config.output_mode != "mono";
+    let hub_plan = crate::stimulus::pipeline::hub_free_plan::build_hub_free_capture_plan(
+        manifest,
+        &pivot_ctrls,
+        is_stereo_out,
+        crate::CORESET_FP32_CANONICAL_25S_FRAMES,
+    );
+
     let mut stems = vec![StemStimulus {
         stem_id: "star_center".to_string(),
         sample_rate_hz: sr,
@@ -182,107 +213,100 @@ pub fn generate_stimulus_batch(
         in_2: star_wave_r,
         in_3: star_aux,
         in_4: None,
-        control_values: base_ctrls.clone(),
+        control_values: pivot_ctrls.clone(),
         control_trajectories: None,
         freeze_transition_window: None,
     }];
 
-    for (p_idx, ctrl) in manifest.base.controls_schema.iter().enumerate() {
-        match ctrl.kind {
-            ControlKind::Range => {
-                let (lo, hi) = control_declared_bounds(ctrl);
-                let force_mode_b = options.prefer_mode_b;
-                if force_mode_b {
-                    let span = (hi - lo).max(1e-6);
-                    let mid_u = 0.5 * (lo + hi);
-                    let stops = if (base_ctrls[p_idx] - lo).abs() < 0.08 * span {
-                        [mid_u, hi]
-                    } else if (base_ctrls[p_idx] - hi).abs() < 0.08 * span {
-                        [lo, mid_u]
-                    } else {
-                        [lo, hi]
-                    };
-                    for (si, &u) in stops.iter().enumerate() {
-                        let mut v = base_ctrls.clone();
-                        v[p_idx] = u;
-                        stems.push(StemStimulus {
-                            stem_id: format!("stop_ctrl_{p_idx}_{si}"),
-                            sample_rate_hz: sr,
-                            in_1: base_wave_l.clone(),
-                            in_2: base_wave_r.clone(),
-                            in_3: base_aux.clone(),
-                            in_4: None,
-                            control_values: v,
-                            control_trajectories: None,
-                            freeze_transition_window: None,
-                        });
-                    }
-                } else {
-                    let n = base_wave_l.len();
-                    let settle_sr =
-                        ((CORESET_WITH_SETTLE_48K as u64 * u64::from(sr)) / 48_000).max(1) as usize;
-                    let coreset_sr =
-                        ((CORESET_A5_FRAMES_48K as u64 * u64::from(sr)) / 48_000).max(1) as usize;
-                    let mut trajs = Vec::with_capacity(base_ctrls.len());
-                    for (q, &def_v) in base_ctrls.iter().enumerate() {
-                        if q == p_idx {
-                            trajs.push(
-                                (0..n)
-                                    .map(|i| {
-                                        let frac = if i < settle_sr {
-                                            (i as f32 / (coreset_sr as f32)).clamp(0.0, 1.0)
-                                        } else {
-                                            ((i - settle_sr) as f32
-                                                / (n.saturating_sub(settle_sr).max(1) as f32))
-                                                .clamp(0.0, 1.0)
-                                        };
-                                        lo + (hi - lo) * frac
-                                    })
-                                    .collect(),
-                            );
-                        } else {
-                            trajs.push(vec![def_v; n]);
-                        }
-                    }
-                    let mut end_v = base_ctrls.clone();
-                    end_v[p_idx] = hi;
-                    stems.push(StemStimulus {
-                        stem_id: format!("sweep_ctrl_{p_idx}"),
-                        sample_rate_hz: sr,
-                        in_1: base_wave_l.clone(),
-                        in_2: base_wave_r.clone(),
-                        in_3: base_aux.clone(),
-                        in_4: None,
-                        control_values: end_v,
-                        control_trajectories: Some(trajs),
-                        freeze_transition_window: None,
-                    });
-                }
+    for sw in &hub_plan.vfold_sweeps {
+        let p_idx = sw.ctrl_idx;
+        let (lo, hi) = control_declared_bounds(&manifest.base.controls_schema[p_idx]);
+        if options.prefer_mode_b {
+            let span = (hi - lo).max(1.0e-6);
+            let mid_u = 0.5 * (lo + hi);
+            let stops = if (pivot_ctrls[p_idx] - lo).abs() < 0.08 * span {
+                [mid_u, hi]
+            } else if (pivot_ctrls[p_idx] - hi).abs() < 0.08 * span {
+                [lo, mid_u]
+            } else {
+                [lo, hi]
+            };
+            for (si, &u) in stops.iter().enumerate() {
+                let mut v = sw.companion_ctrls.clone();
+                v[p_idx] = u;
+                stems.push(StemStimulus {
+                    stem_id: format!("stop_ctrl_{p_idx}_{si}"),
+                    sample_rate_hz: sr,
+                    in_1: base_wave_l.clone(),
+                    in_2: base_wave_r.clone(),
+                    in_3: base_aux.clone(),
+                    in_4: None,
+                    control_values: v,
+                    control_trajectories: None,
+                    freeze_transition_window: None,
+                });
             }
-            ControlKind::Switch => {
-                let opts = ctrl.declared_options.as_deref().unwrap_or(&[]);
-                let def_opt =
-                    (base_ctrls[p_idx].round() as usize).min(opts.len().saturating_sub(1));
-                for opt_idx in 0..opts.len() {
-                    if opt_idx == def_opt {
-                        continue;
-                    }
-                    let mut v = base_ctrls.clone();
-                    v[p_idx] = opt_idx as f32;
-                    stems.push(StemStimulus {
-                        stem_id: format!("switch_{p_idx}_opt_{opt_idx}"),
-                        sample_rate_hz: sr,
-                        in_1: base_wave_l.clone(),
-                        in_2: base_wave_r.clone(),
-                        in_3: base_aux.clone(),
-                        in_4: None,
-                        control_values: v,
-                        control_trajectories: None,
-                        freeze_transition_window: None,
-                    });
-                }
-            }
+        } else {
+            let n = base_wave_l.len();
+            let trajs = crate::stimulus::pipeline::fullband::interpolate_uniform_knot_trajectories(
+                &sw.knot_vectors,
+                n,
+                n,
+            );
+            stems.push(StemStimulus {
+                stem_id: format!("sweep_ctrl_{p_idx}"),
+                sample_rate_hz: sr,
+                in_1: base_wave_l.clone(),
+                in_2: base_wave_r.clone(),
+                in_3: base_aux.clone(),
+                in_4: None,
+                control_values: sw.companion_ctrls.clone(),
+                control_trajectories: (!trajs.is_empty()).then_some(trajs),
+                freeze_transition_window: None,
+            });
         }
+    }
+
+    for anchor in &hub_plan.switch_anchors {
+        stems.push(StemStimulus {
+            stem_id: anchor.stem_id.clone(),
+            sample_rate_hz: sr,
+            in_1: base_wave_l.clone(),
+            in_2: base_wave_r.clone(),
+            in_3: base_aux.clone(),
+            in_4: None,
+            control_values: anchor.ctrls.clone(),
+            control_trajectories: None,
+            freeze_transition_window: None,
+        });
+    }
+
+    for probe in &hub_plan.d_optimal_probes {
+        stems.push(StemStimulus {
+            stem_id: probe.stem_id.clone(),
+            sample_rate_hz: sr,
+            in_1: base_wave_l.clone(),
+            in_2: base_wave_r.clone(),
+            in_3: base_aux.clone(),
+            in_4: None,
+            control_values: probe.ctrls.clone(),
+            control_trajectories: None,
+            freeze_transition_window: None,
+        });
+    }
+
+    if let Some(ref def_stem) = hub_plan.default_boundary_stem {
+        stems.push(StemStimulus {
+            stem_id: def_stem.stem_id.clone(),
+            sample_rate_hz: sr,
+            in_1: base_wave_l.clone(),
+            in_2: base_wave_r.clone(),
+            in_3: base_aux.clone(),
+            in_4: None,
+            control_values: def_stem.ctrls.clone(),
+            control_trajectories: None,
+            freeze_transition_window: None,
+        });
     }
 
     Ok(StemStimulusBatch {
@@ -513,7 +537,8 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(batch_b_dual.stems.len(), 1 + 6 + 2);
+        // 1 pivot + 6 Mode-B stops + 2 switch anchors + 2 D-optimal probes + 1 default-boundary stem
+        assert_eq!(batch_b_dual.stems.len(), 1 + 6 + 2 + 2 + 1);
         assert!(batch_b_dual.stems[0].in_2.is_some());
         assert!(batch_b_dual.stems[0].in_3.is_some());
         assert!(
@@ -540,6 +565,18 @@ mod tests {
                 .iter()
                 .any(|s| s.stem_id == "switch_3_opt_2")
         );
+        assert!(
+            batch_b_dual
+                .stems
+                .iter()
+                .any(|s| s.stem_id == "dopt_probe_0")
+        );
+        assert!(
+            batch_b_dual
+                .stems
+                .iter()
+                .any(|s| s.stem_id == "default_boundary_supervision")
+        );
 
         let batch_a_4cm = generate_stimulus_batch(
             &manifest,
@@ -554,15 +591,19 @@ mod tests {
         assert_eq!(batch_a_4cm.sample_rate_hz, 44_100);
         assert!(batch_a_4cm.stems[0].in_2.is_none());
         assert!(batch_a_4cm.stems[0].in_3.is_some());
-        assert!(
-            batch_a_4cm
-                .stems
-                .iter()
-                .find(|s| s.stem_id == "sweep_ctrl_0")
-                .unwrap()
-                .control_trajectories
-                .is_some()
-        );
+        let sw0_traj = batch_a_4cm
+            .stems
+            .iter()
+            .find(|s| s.stem_id == "sweep_ctrl_0")
+            .unwrap()
+            .control_trajectories
+            .as_ref()
+            .unwrap();
+        // Symmetric 9-knot V-fold sweep returns to `lo` at start and end, peaking at `hi` at midpoint!
+        let n_sw = sw0_traj[0].len();
+        assert!((sw0_traj[0][0] - 0.0).abs() < 1.0e-5);
+        assert!((sw0_traj[0][n_sw / 2] - 1.0).abs() < 1.0e-3);
+        assert!((sw0_traj[0][n_sw - 1] - 0.0).abs() < 1.0e-5);
     }
 
     #[test]

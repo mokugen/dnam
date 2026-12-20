@@ -1,33 +1,37 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs, missing_debug_implementations)]
-//! Range Sweep/Stop, Switch Option, and `Law 4D` Orthogonal Hadamard Diagonal Stem Capturers
+//! Hub-Free 9-Knot Symmetric V-Fold Sweep, Strength-2 OA Switch Anchor, Default-Boundary
+//! Supervision, and Pullback Fisher D-Optimal Multi-Control Probe Capturers
 //! (`stimulus::pipeline::sweeps`).
 
 use std::collections::BTreeMap;
 
-use dnam_engine::schema::{ControlKind, ControlSchemaDef, DnamError};
+use dnam_engine::schema::DnamError;
 
 use crate::proj::directory::StmcTrajectoryWindow;
 use crate::proj::schema::DnamProjManifest;
 use crate::proj::vault::VaultCaptureSpec;
-use crate::targets::{DistillationTarget, StemResponse};
+use crate::targets::DistillationTarget;
 
 use super::AdaptiveTrainingOptions;
-use super::fullband::{FullbandStemRequest, render_and_seal_fullband_stem};
+use super::fullband::{
+    FullbandStemRequest, FullbandVFoldStemRequest, render_and_seal_fullband_stem,
+    render_and_seal_fullband_vfold_stem,
+};
+use super::hub_free_plan::{PlannedStationaryStem, PlannedVFoldSweep, build_hub_free_capture_plan};
 use super::stems::{
     render_endpoint_probe_48k, run_single_closed_loop_stem, spectral_tilt_from_stmc_4096,
 };
+use crate::stimulus::StimulusConfig;
 use crate::stimulus::batch::{build_controls_meta_map, control_declared_bounds};
-use crate::stimulus::fft::{ADAPTIVE_FRAME_SAMPLES, CYCLIC_WINDOW_SAMPLES, DisjointCombSchedule};
+use crate::stimulus::fft::{ADAPTIVE_FRAME_SAMPLES, DisjointCombSchedule};
 use crate::stimulus::laws::{
-    HadamardLaw4dTracker, SweepExecutionMode, build_orthogonal_hadamard_diagonals,
-    classify_knob_from_endpoint_probe, compute_hadamard_sfm_ratio, select_sweep_execution_mode,
+    SweepExecutionMode, classify_knob_from_endpoint_probe, select_sweep_execution_mode,
 };
 use crate::stimulus::safeguards::CaptureWarning;
 use crate::stimulus::sealing::SharedStemAlignment;
-use crate::stimulus::{AdaptiveStimulusController, StimulusConfig};
 
-/// Shared immutable context passed across 1D Range/Switch and `Law 4D` Hadamard capture helpers.
+/// Shared immutable context passed across hub-free V-fold sweep, switch, and D-optimal capturers.
 pub(super) struct SweepCaptureContext<'a> {
     pub manifest: &'a DnamProjManifest,
     pub options: &'a AdaptiveTrainingOptions,
@@ -44,7 +48,7 @@ pub(super) struct SweepCaptureContext<'a> {
     pub noise_floor_dbfs: f32,
 }
 
-/// Captured 1D sweep/stop/switch outputs returned to the streaming Mode-1 pipeline.
+/// Captured 1D sweep/stop, switch OA, and default-boundary outputs returned to Mode-1 pipeline.
 pub(super) struct SweepStageOutput {
     pub specs: Vec<VaultCaptureSpec>,
     pub warnings: Vec<CaptureWarning>,
@@ -52,21 +56,87 @@ pub(super) struct SweepStageOutput {
     pub shape_spread_by_ctrl: Vec<f64>,
 }
 
-fn capture_range_control(
+fn capture_stationary_planned_stem(
     target: &mut dyn DistillationTarget,
     ctx: &SweepCaptureContext<'_>,
-    p_idx: usize,
-    ctrl: &ControlSchemaDef,
+    planned: &PlannedStationaryStem,
+    active_control_id: u16,
+    ctrl_kind: u8,
+    active_opt: u8,
+    u_phys: f32,
+) -> Result<(VaultCaptureSpec, Vec<CaptureWarning>), DnamError> {
+    let meta = build_controls_meta_map(ctx.manifest, &planned.ctrls, &planned.switch_map);
+    let windows = vec![StmcTrajectoryWindow {
+        control_id: active_control_id,
+        ctrl_kind,
+        active_opt,
+        u_phys,
+        window_weight: 1.0,
+        emr_velocity: 0.0,
+    }];
+    if let Some((fb_l, fb_r)) = ctx.full_dry_pair {
+        let (_, fb_spec) = render_and_seal_fullband_stem(
+            target,
+            FullbandStemRequest {
+                stem_id: &planned.stem_id,
+                sample_rate_hz: ctx.options.sample_rate_hz,
+                topology_mode: ctx.options.topology_mode,
+                seed_256: ctx.seed_256,
+                carrier_bins: &ctx.probe_sched.carrier_bins,
+                valid_frames: 6,
+                full_dry_l_48k: fb_l,
+                full_dry_r_48k: fb_r.as_deref(),
+                aux_in_3_48k: ctx.full_dry_aux.as_deref(),
+                ctrl_start: &planned.ctrls,
+                ctrl_end: None,
+                is_star_center: false,
+                windows,
+                controls_meta: meta,
+                user_metadata: BTreeMap::new(),
+                shared_align: ctx.shared_align_stereo,
+                optional_spcm: None,
+                pre_extracted_physics: None,
+                pre_rendered_aligned_wet: None,
+            },
+        )?;
+        Ok((fb_spec, Vec::new()))
+    } else {
+        let cfg = StimulusConfig {
+            stem_id: planned.stem_id.clone(),
+            sample_rate_hz: ctx.options.sample_rate_hz,
+            topology_mode: ctx.options.topology_mode,
+            control_values: planned.ctrls.clone(),
+            sweep_end_control_values: None,
+            active_control_id,
+            is_master_volume_sweep: false,
+            fixed_duration: ctx.options.fixed_duration,
+            max_frames: 6,
+            max_tail_frames: 2,
+            noise_floor_dbfs: ctx.noise_floor_dbfs,
+            seed_256: *ctx.seed_256,
+        };
+        let (_, mut cl_spec, warns, _, _, _) =
+            run_single_closed_loop_stem(target, cfg, false, meta, ctx.shared_align, None)?;
+        cl_spec.windows = windows;
+        Ok((cl_spec, warns))
+    }
+}
+
+fn capture_vfold_range_sweep(
+    target: &mut dyn DistillationTarget,
+    ctx: &SweepCaptureContext<'_>,
+    sw: &PlannedVFoldSweep,
     out: &mut SweepStageOutput,
 ) -> Result<(), DnamError> {
-    let empty_switches = BTreeMap::new();
+    let p_idx = sw.ctrl_idx;
+    let ctrl = &ctx.manifest.base.controls_schema[p_idx];
     let (lo, hi) = control_declared_bounds(ctrl);
     let probe_u = if (lo - ctx.base_ctrls[p_idx]).abs() >= (hi - ctx.base_ctrls[p_idx]).abs() {
         lo
     } else {
         hi
     };
-    let mut probe_v = ctx.base_ctrls.to_vec();
+    let mut probe_v = sw.companion_ctrls.clone();
     probe_v[p_idx] = probe_u;
     let (end_probe_wet, _) = render_endpoint_probe_48k(
         target,
@@ -87,33 +157,23 @@ fn capture_range_control(
         select_sweep_execution_mode(ep.delta_t_mem_ms, ep.knob_class, ctx.options.prefer_mode_b);
 
     if mode == SweepExecutionMode::ModeAContinuousSweep {
-        let mut start_v = ctx.base_ctrls.to_vec();
-        let mut end_v = ctx.base_ctrls.to_vec();
-        start_v[p_idx] = lo;
-        end_v[p_idx] = hi;
-        let meta = build_controls_meta_map(ctx.manifest, &end_v, &empty_switches);
-        let sweep_windows = vec![
-            StmcTrajectoryWindow {
+        let meta = build_controls_meta_map(ctx.manifest, &sw.companion_ctrls, &sw.switch_map);
+        let vfold_windows: Vec<StmcTrajectoryWindow> = sw
+            .knot_u_phys
+            .iter()
+            .map(|&u_phys| StmcTrajectoryWindow {
                 control_id: p_idx as u16,
                 ctrl_kind: 0,
                 active_opt: 0,
-                u_phys: lo,
+                u_phys,
                 window_weight: 1.0,
-                emr_velocity: 0.1,
-            },
-            StmcTrajectoryWindow {
-                control_id: p_idx as u16,
-                ctrl_kind: 0,
-                active_opt: 0,
-                u_phys: hi,
-                window_weight: 1.0,
-                emr_velocity: 0.1,
-            },
-        ];
+                emr_velocity: 0.25,
+            })
+            .collect();
         let (spec, tilt) = if let Some((fb_l, fb_r)) = ctx.full_dry_pair {
-            let (_, fb_spec) = render_and_seal_fullband_stem(
+            let (_, fb_spec) = render_and_seal_fullband_vfold_stem(
                 target,
-                FullbandStemRequest {
+                FullbandVFoldStemRequest {
                     stem_id: &format!("sweep_ctrl_{p_idx}"),
                     sample_rate_hz: ctx.options.sample_rate_hz,
                     topology_mode: ctx.options.topology_mode,
@@ -123,21 +183,19 @@ fn capture_range_control(
                     full_dry_l_48k: fb_l,
                     full_dry_r_48k: fb_r.as_deref(),
                     aux_in_3_48k: ctx.full_dry_aux.as_deref(),
-                    ctrl_start: &start_v,
-                    ctrl_end: Some(&end_v),
-                    is_star_center: false,
-                    windows: sweep_windows,
+                    knot_vectors: &sw.knot_vectors,
+                    windows: vfold_windows,
                     controls_meta: meta,
-                    user_metadata: BTreeMap::new(),
                     shared_align: ctx.shared_align_stereo,
-                    optional_spcm: None,
-                    pre_extracted_physics: None,
-                    pre_rendered_aligned_wet: None,
                 },
             )?;
             let fb_tilt = spectral_tilt_from_stmc_4096(&fb_spec.spectral_summary_4096);
             (fb_spec, fb_tilt)
         } else {
+            let mut start_v = sw.companion_ctrls.clone();
+            let mut end_v = sw.companion_ctrls.clone();
+            start_v[p_idx] = lo;
+            end_v[p_idx] = hi;
             let cfg = StimulusConfig {
                 stem_id: format!("sweep_ctrl_{p_idx}"),
                 sample_rate_hz: ctx.options.sample_rate_hz,
@@ -154,14 +212,24 @@ fn capture_range_control(
             };
             let (_, mut cl_spec, warns, cl_tilt, _, _) =
                 run_single_closed_loop_stem(target, cfg, false, meta, ctx.shared_align, None)?;
-            if cl_spec.windows.len() < 2 {
-                cl_spec.windows = sweep_windows;
-            } else {
-                cl_spec.windows[0].u_phys = lo;
-                if let Some(last_w) = cl_spec.windows.last_mut() {
-                    last_w.u_phys = hi;
-                }
-            }
+            cl_spec.windows = vec![
+                StmcTrajectoryWindow {
+                    control_id: p_idx as u16,
+                    ctrl_kind: 0,
+                    active_opt: 0,
+                    u_phys: lo,
+                    window_weight: 1.0,
+                    emr_velocity: 0.1,
+                },
+                StmcTrajectoryWindow {
+                    control_id: p_idx as u16,
+                    ctrl_kind: 0,
+                    active_opt: 0,
+                    u_phys: hi,
+                    window_weight: 1.0,
+                    emr_velocity: 0.1,
+                },
+            ];
             out.warnings.extend(warns);
             (cl_spec, cl_tilt)
         };
@@ -170,8 +238,9 @@ fn capture_range_control(
         return Ok(());
     }
 
+    // Mode B stationary stops: interior-anchored companion pose spanning full `[lo, hi]`.
     let mut tilts = Vec::new();
-    let span = (hi - lo).max(1e-6);
+    let span = (hi - lo).max(1.0e-6);
     let mid_u = 0.5 * (lo + hi);
     let stops = if (ctx.base_ctrls[p_idx] - lo).abs() < 0.08 * span {
         [mid_u, hi]
@@ -181,9 +250,9 @@ fn capture_range_control(
         [lo, hi]
     };
     for (s_idx, &stop_u) in stops.iter().enumerate() {
-        let mut v = ctx.base_ctrls.to_vec();
+        let mut v = sw.companion_ctrls.clone();
         v[p_idx] = stop_u;
-        let meta = build_controls_meta_map(ctx.manifest, &v, &empty_switches);
+        let meta = build_controls_meta_map(ctx.manifest, &v, &sw.switch_map);
         let (spec, tilt) = if let Some((fb_l, fb_r)) = ctx.full_dry_pair {
             let stop_windows = vec![StmcTrajectoryWindow {
                 control_id: p_idx as u16,
@@ -246,242 +315,101 @@ fn capture_range_control(
     Ok(())
 }
 
-fn capture_switch_control(
-    target: &mut dyn DistillationTarget,
-    ctx: &SweepCaptureContext<'_>,
-    p_idx: usize,
-    ctrl: &ControlSchemaDef,
-    out: &mut SweepStageOutput,
-) -> Result<(), DnamError> {
-    let opts = ctrl.declared_options.clone().unwrap_or_default();
-    let def_opt = (ctx.base_ctrls[p_idx].round() as usize).min(opts.len().saturating_sub(1));
-    for (opt_idx, opt_name) in opts.iter().enumerate() {
-        if opt_idx == def_opt {
-            continue;
-        }
-        let mut sw_map = BTreeMap::new();
-        sw_map.insert(p_idx, opt_name.clone());
-        let mut sw_ctrls = ctx.base_ctrls.to_vec();
-        sw_ctrls[p_idx] = opt_idx as f32;
-        let meta = build_controls_meta_map(ctx.manifest, &sw_ctrls, &sw_map);
-        let sw_windows = vec![StmcTrajectoryWindow {
-            control_id: p_idx as u16,
-            ctrl_kind: 1,
-            active_opt: opt_idx as u8,
-            u_phys: opt_idx as f32,
-            window_weight: 1.0,
-            emr_velocity: 0.0,
-        }];
-        let spec = if let Some((fb_l, fb_r)) = ctx.full_dry_pair {
-            let (_, fb_spec) = render_and_seal_fullband_stem(
-                target,
-                FullbandStemRequest {
-                    stem_id: &format!("switch_{p_idx}_opt_{opt_idx}"),
-                    sample_rate_hz: ctx.options.sample_rate_hz,
-                    topology_mode: ctx.options.topology_mode,
-                    seed_256: ctx.seed_256,
-                    carrier_bins: &ctx.probe_sched.carrier_bins,
-                    valid_frames: 6,
-                    full_dry_l_48k: fb_l,
-                    full_dry_r_48k: fb_r.as_deref(),
-                    aux_in_3_48k: ctx.full_dry_aux.as_deref(),
-                    ctrl_start: &sw_ctrls,
-                    ctrl_end: None,
-                    is_star_center: false,
-                    windows: sw_windows,
-                    controls_meta: meta,
-                    user_metadata: BTreeMap::new(),
-                    shared_align: ctx.shared_align_stereo,
-                    optional_spcm: None,
-                    pre_extracted_physics: None,
-                    pre_rendered_aligned_wet: None,
-                },
-            )?;
-            fb_spec
-        } else {
-            let cfg = StimulusConfig {
-                stem_id: format!("switch_{p_idx}_opt_{opt_idx}"),
-                sample_rate_hz: ctx.options.sample_rate_hz,
-                topology_mode: ctx.options.topology_mode,
-                control_values: sw_ctrls,
-                sweep_end_control_values: None,
-                active_control_id: p_idx as u16,
-                is_master_volume_sweep: false,
-                fixed_duration: ctx.options.fixed_duration,
-                max_frames: 6,
-                max_tail_frames: 2,
-                noise_floor_dbfs: ctx.noise_floor_dbfs,
-                seed_256: *ctx.seed_256,
-            };
-            let (_, mut cl_spec, warns, _, _, _) =
-                run_single_closed_loop_stem(target, cfg, false, meta, ctx.shared_align, None)?;
-            cl_spec.windows = sw_windows;
-            out.warnings.extend(warns);
-            cl_spec
-        };
-        out.specs.push(spec);
-    }
-    Ok(())
-}
-
-/// Captures 1D `Range` sweeps/stops and `Switch` options using signal-measured endpoint probes.
+/// Captures hub-free 9-knot symmetric V-fold `Range` sweeps (or Mode-B stops), exhaustive /
+/// Strength-2 OA `Switch` anchors, and the optional default-boundary supervision stem.
 pub(super) fn capture_range_and_switch_stems(
     target: &mut dyn DistillationTarget,
     ctx: &SweepCaptureContext<'_>,
 ) -> Result<SweepStageOutput, DnamError> {
+    let is_stereo_out = ctx.manifest.base.io_config.output_mode != "mono";
+    let plan = build_hub_free_capture_plan(
+        ctx.manifest,
+        ctx.base_ctrls,
+        is_stereo_out,
+        ctx.options.coreset_frames_48k,
+    );
     let mut out = SweepStageOutput {
         specs: Vec::new(),
         warnings: Vec::new(),
-        active_range_indices: Vec::new(),
+        active_range_indices: plan.vfold_sweeps.iter().map(|sw| sw.ctrl_idx).collect(),
         shape_spread_by_ctrl: vec![0.0_f64; ctx.manifest.base.controls_schema.len()],
     };
-    for (p_idx, ctrl) in ctx.manifest.base.controls_schema.iter().enumerate() {
-        match ctrl.kind {
-            ControlKind::Range => {
-                out.active_range_indices.push(p_idx);
-                capture_range_control(target, ctx, p_idx, ctrl, &mut out)?;
-            }
-            ControlKind::Switch => {
-                capture_switch_control(target, ctx, p_idx, ctrl, &mut out)?;
-            }
-        }
+
+    for sw in &plan.vfold_sweeps {
+        capture_vfold_range_sweep(target, ctx, sw, &mut out)?;
     }
+
+    for anchor in &plan.switch_anchors {
+        let first_sw = anchor.switch_map.keys().next().copied().unwrap_or(0);
+        let opt_val = anchor.ctrls.get(first_sw).copied().unwrap_or(0.0).round() as u8;
+        let (spec, warns) = capture_stationary_planned_stem(
+            target,
+            ctx,
+            anchor,
+            first_sw as u16,
+            1,
+            opt_val,
+            f32::from(opt_val),
+        )?;
+        out.warnings.extend(warns);
+        out.specs.push(spec);
+    }
+
+    if let Some(ref def_stem) = plan.default_boundary_stem {
+        let u0 = def_stem.ctrls.first().copied().unwrap_or(0.0);
+        let (spec, warns) = capture_stationary_planned_stem(target, ctx, def_stem, 0, 0, 0, u0)?;
+        out.warnings.extend(warns);
+        out.specs.push(spec);
+    }
+
     Ok(out)
 }
 
-/// Captures `Law 4D` commutator-pruned orthogonal Hadamard diagonal stems (`<= 2` diagonals).
+/// Captures `1..=2` Pullback Fisher D-Optimal 2D/3D active interior probes (`±0.75`) replacing
+/// boundary-clamped Hadamard diagonals while maintaining exact `L5` multi-control supervision.
 pub(super) fn capture_hadamard_diagonal_stems(
     target: &mut dyn DistillationTarget,
     ctx: &SweepCaptureContext<'_>,
     active_range_indices: &[usize],
     shape_spread_by_ctrl: &[f64],
 ) -> Result<(Vec<VaultCaptureSpec>, Vec<CaptureWarning>, usize, usize), DnamError> {
-    let controls_snapshot = &ctx.manifest.base.controls_schema;
-    let empty_switches = BTreeMap::new();
     let total_possible_pairs = if active_range_indices.len() >= 2 {
         (active_range_indices.len() * (active_range_indices.len() - 1)) / 2
     } else {
         0
     };
-    let orth_diags =
-        build_orthogonal_hadamard_diagonals(active_range_indices, shape_spread_by_ctrl);
-    let pruned_count = total_possible_pairs.saturating_sub(orth_diags.len());
-    let mut specs = Vec::with_capacity(orth_diags.len());
-    let mut warnings = Vec::new();
-    let mut hadamard_run = 0_usize;
-
-    for (diag_idx, signs) in orth_diags.iter().enumerate() {
-        let mut v0 = ctx.base_ctrls.to_vec();
-        let mut v1 = ctx.base_ctrls.to_vec();
-        let first_p = signs.first().map_or(0, |&(p, _)| p);
-        for &(p, sign) in signs {
-            let (lo, hi) = control_declared_bounds(&controls_snapshot[p]);
-            if sign >= 0.0 {
-                v0[p] = lo;
-                v1[p] = hi;
-            } else {
-                v0[p] = hi;
-                v1[p] = lo;
-            }
-        }
-
-        let meta = build_controls_meta_map(ctx.manifest, &v1, &empty_switches);
-        let had_windows: Vec<StmcTrajectoryWindow> = signs
-            .iter()
-            .flat_map(|&(p, _)| {
-                [
-                    StmcTrajectoryWindow {
-                        control_id: p as u16,
-                        ctrl_kind: 0,
-                        active_opt: 0,
-                        u_phys: v0[p],
-                        window_weight: 1.0,
-                        emr_velocity: 0.1,
-                    },
-                    StmcTrajectoryWindow {
-                        control_id: p as u16,
-                        ctrl_kind: 0,
-                        active_opt: 0,
-                        u_phys: v1[p],
-                        window_weight: 1.0,
-                        emr_velocity: 0.1,
-                    },
-                ]
-            })
-            .collect();
-        let spec = if let Some((fb_l, fb_r)) = ctx.full_dry_pair {
-            let max_fb_frames = (fb_l.len() / ADAPTIVE_FRAME_SAMPLES).max(1);
-            let valid_frames = ctx.options.max_frames_per_stem.max(12).min(max_fb_frames);
-            let (_, fb_spec) = render_and_seal_fullband_stem(
-                target,
-                FullbandStemRequest {
-                    stem_id: &format!("hadamard_diag_{diag_idx}"),
-                    sample_rate_hz: ctx.options.sample_rate_hz,
-                    topology_mode: ctx.options.topology_mode,
-                    seed_256: ctx.seed_256,
-                    carrier_bins: &ctx.probe_sched.carrier_bins,
-                    valid_frames,
-                    full_dry_l_48k: fb_l,
-                    full_dry_r_48k: fb_r.as_deref(),
-                    aux_in_3_48k: ctx.full_dry_aux.as_deref(),
-                    ctrl_start: &v0,
-                    ctrl_end: Some(&v1),
-                    is_star_center: false,
-                    windows: had_windows,
-                    controls_meta: meta,
-                    user_metadata: BTreeMap::new(),
-                    shared_align: ctx.shared_align_stereo,
-                    optional_spcm: None,
-                    pre_extracted_physics: None,
-                    pre_rendered_aligned_wet: None,
-                },
-            )?;
-            fb_spec
-        } else {
-            target.reset_state();
-            let mut ctrl = AdaptiveStimulusController::new(StimulusConfig {
-                stem_id: format!("hadamard_diag_{diag_idx}"),
-                sample_rate_hz: ctx.options.sample_rate_hz,
-                topology_mode: ctx.options.topology_mode,
-                control_values: v0.clone(),
-                sweep_end_control_values: Some(v1.clone()),
-                active_control_id: first_p as u16,
-                is_master_volume_sweep: false,
-                fixed_duration: ctx.options.fixed_duration,
-                max_frames: ctx.options.max_frames_per_stem.max(12),
-                max_tail_frames: 1,
-                noise_floor_dbfs: ctx.noise_floor_dbfs,
-                seed_256: *ctx.seed_256,
-            });
-            let mut law4d = HadamardLaw4dTracker::default();
-            let mut sfm_hist: [Option<Vec<f64>>; 2] = [None, None];
-            let mut last_resp: Option<StemResponse> = None;
-            while let Some(frame) = ctrl.next_frame(last_resp.as_ref()) {
-                if ctrl.is_entering_coreset() {
-                    target.reset_state();
-                }
-                let r = target.render_frame(&frame)?;
-                if ctrl.is_in_active_learning() && !ctx.options.fixed_duration {
-                    let (wl_48k, _) = ctrl.normalize_wet_to_48k(&r);
-                    let wet_win = &wl_48k[wl_48k.len().saturating_sub(CYCLIC_WINDOW_SAMPLES)..];
-                    let sfm = compute_hadamard_sfm_ratio(wet_win, ctrl.schedule_l(), &mut sfm_hist);
-                    if law4d.observe_frame(sfm) {
-                        ctrl.request_coreset_handoff();
-                    }
-                }
-                last_resp = Some(r);
-            }
-            warnings.extend_from_slice(ctrl.warnings());
-            let (_, mut cl_spec, _, _) =
-                ctrl.seal_inpc_and_vault_spec_with_shared_align(false, meta, ctx.shared_align)?;
-            cl_spec.windows = had_windows;
-            cl_spec
-        };
-        specs.push(spec);
-        hadamard_run += 1;
+    if active_range_indices.len() < 2 {
+        return Ok((Vec::new(), Vec::new(), 0, 0));
     }
 
-    Ok((specs, warnings, hadamard_run, pruned_count))
+    // Weight D-optimal control ranking inversely by observed 1D spread proxy (prioritizing controls
+    // with significant sensitivity while staying 100% deterministic).
+    let prec_proxy: Vec<f64> = active_range_indices
+        .iter()
+        .map(|&idx| {
+            let sp = shape_spread_by_ctrl.get(idx).copied().unwrap_or(0.0);
+            1.0 / (sp.abs() + 0.1)
+        })
+        .collect();
+    let probes = super::hub_free_plan::select_pullback_fisher_d_optimal_probes(
+        ctx.manifest,
+        ctx.base_ctrls,
+        active_range_indices,
+        Some(&prec_proxy),
+    );
+    let pruned_count = total_possible_pairs.saturating_sub(probes.len());
+    let mut specs = Vec::with_capacity(probes.len());
+    let mut warnings = Vec::new();
+    let first_r = active_range_indices[0];
+    for probe in &probes {
+        let u_p = probe.ctrls.get(first_r).copied().unwrap_or(0.0);
+        let (spec, warns) =
+            capture_stationary_planned_stem(target, ctx, probe, first_r as u16, 0, 0, u_p)?;
+        warnings.extend(warns);
+        specs.push(spec);
+    }
+    let probes_run = specs.len();
+    Ok((specs, warnings, probes_run, pruned_count))
 }
 
 #[cfg(test)]
@@ -495,8 +423,8 @@ mod tests {
     };
     use crate::stimulus::pipeline::schoukens::build_schoukens_pintelon_coreset_48k;
     use crate::stimulus::waveforms::deterministic_seed_256;
-    use crate::targets::StemStimulus;
-    use dnam_engine::schema::{ControlSchemaDef, ControlUiHints};
+    use crate::targets::{StemResponse, StemStimulus};
+    use dnam_engine::schema::{ControlKind, ControlSchemaDef, ControlUiHints};
 
     struct GainTarget;
     impl DistillationTarget for GainTarget {
@@ -539,7 +467,7 @@ mod tests {
             &mut self,
             frame: &crate::targets::StimulusFrame,
         ) -> Result<StemResponse, DnamError> {
-            self.render_stem(&crate::targets::StemStimulus {
+            self.render_stem(&StemStimulus {
                 stem_id: format!("f_{}", frame.frame_index),
                 sample_rate_hz: frame.sample_rate_hz,
                 in_1: frame.in_1.clone(),
@@ -576,7 +504,7 @@ mod tests {
     }
 
     #[test]
-    fn test_fullband_mode_a_mode_b_stops_and_hadamard_capture_without_solver() {
+    fn test_fullband_vfold_mode_a_mode_b_stops_and_d_optimal_probes_without_solver() {
         let mut manifest = DnamProjManifest::default_reference();
         manifest.base.controls_schema = vec![mk_range("a", 0.02), mk_range("b", 0.98)];
         let seed_256 = deterministic_seed_256(0x7001);
@@ -600,13 +528,13 @@ mod tests {
         probe_dry.resize(10 * ADAPTIVE_FRAME_SAMPLES, 0.0);
 
         let mut target = GainTarget;
-        let base_ctrls = [0.02_f32, 0.98];
+        let pivot_ctrls = [0.50_f32, 0.50];
         let (star_probe_wet_l, _) = render_endpoint_probe_48k(
             &mut target,
             &probe_dry,
             48_000,
             crate::stimulus::laws::TopologyProbeMode::Mono1To1,
-            &base_ctrls,
+            &pivot_ctrls,
         )
         .unwrap();
         let full_dry = build_schoukens_pintelon_coreset_48k(
@@ -618,7 +546,7 @@ mod tests {
         .dry_l;
         let pair = Some((full_dry, None));
 
-        // 1. Mode A sweep + Hadamard fixed_duration = true
+        // 1. Mode A: 9-knot symmetric V-fold sweeps + default-boundary supervision + D-optimal probe.
         let opts_a = AdaptiveTrainingOptions {
             max_frames_per_stem: 6,
             fixed_duration: true,
@@ -628,7 +556,7 @@ mod tests {
         let ctx_a = SweepCaptureContext {
             manifest: &manifest,
             options: &opts_a,
-            base_ctrls: &base_ctrls,
+            base_ctrls: &pivot_ctrls,
             seed_256: &seed_256,
             probe_sched: &probe_sched,
             probe_dry_l_48k: &probe_dry,
@@ -646,17 +574,25 @@ mod tests {
             noise_floor_dbfs: -100.0,
         };
         let sw_a = capture_range_and_switch_stems(&mut target, &ctx_a).unwrap();
-        assert_eq!(sw_a.specs.len(), 2);
-        let (had_a, _, run_a, pruned_a) = capture_hadamard_diagonal_stems(
+        // 2 V-fold sweeps + 1 default-boundary supervision stem (||u_0 - u_pivot||_inf = 0.96 > 0.75)
+        assert_eq!(sw_a.specs.len(), 3);
+        assert_eq!(sw_a.specs[0].windows.len(), 9);
+        assert_eq!(sw_a.specs[1].windows.len(), 9);
+        assert_eq!(sw_a.specs[2].stem_id, "default_boundary_supervision");
+        let (dopt_a, _, run_a, pruned_a) = capture_hadamard_diagonal_stems(
             &mut target,
             &ctx_a,
             &sw_a.active_range_indices,
             &[1.0, 1.0],
         )
         .unwrap();
-        assert_eq!((had_a.len(), run_a, pruned_a), (1, 1, 0));
+        assert_eq!((dopt_a.len(), run_a, pruned_a), (1, 1, 0));
+        assert_eq!(
+            dopt_a[0].provenance.input_pcm_sha256,
+            sw_a.specs[0].provenance.input_pcm_sha256
+        );
 
-        // 2. Mode B stops (`base_ctrls` near `lo` and `hi`) + Hadamard fixed_duration = false
+        // 2. Mode B stationary stops
         let opts_b = AdaptiveTrainingOptions {
             max_frames_per_stem: 6,
             fixed_duration: false,
@@ -668,46 +604,8 @@ mod tests {
             ..ctx_a
         };
         let sw_b = capture_range_and_switch_stems(&mut target, &ctx_b).unwrap();
-        assert_eq!(sw_b.specs.len(), 4);
+        assert_eq!(sw_b.specs.len(), 5); // 4 stops + 1 default-boundary stem
         assert_eq!(sw_b.specs[0].stem_id, "stop_ctrl_0_0");
-        assert!((sw_b.specs[0].windows[0].u_phys - 0.5).abs() < 1.0e-4);
-        assert!((sw_b.specs[3].windows[0].u_phys - 0.5).abs() < 1.0e-4);
-        let (had_b, _, run_b, _) = capture_hadamard_diagonal_stems(
-            &mut target,
-            &ctx_b,
-            &sw_b.active_range_indices,
-            &[1.0, 1.0],
-        )
-        .unwrap();
-        assert_eq!((had_b.len(), run_b), (1, 1));
-        assert_eq!(
-            had_b[0].provenance.input_pcm_sha256, sw_b.specs[0].provenance.input_pcm_sha256,
-            "fixed_duration=false Hadamard stem must share exact INPC input_pcm_sha256"
-        );
-        assert_eq!(
-            had_b[0].provenance.input_pcm_sha256,
-            had_a[0].provenance.input_pcm_sha256
-        );
-
-        // 3. Short 24,576-frame full_dry_pair coreset clamps valid_frames and matches INPC SHA-256.
-        let short_pair = Some((pair.as_ref().unwrap().0[..24_576].to_vec(), None));
-        let ctx_short = SweepCaptureContext {
-            full_dry_pair: &short_pair,
-            ..ctx_b
-        };
-        let sw_short = capture_range_and_switch_stems(&mut target, &ctx_short).unwrap();
-        let (had_short, _, run_short, _) = capture_hadamard_diagonal_stems(
-            &mut target,
-            &ctx_short,
-            &sw_short.active_range_indices,
-            &[1.0, 1.0],
-        )
-        .unwrap();
-        assert_eq!((had_short.len(), run_short), (1, 1));
-        assert_eq!(
-            had_short[0].provenance.input_pcm_sha256, sw_short.specs[0].provenance.input_pcm_sha256,
-            "short-coreset Hadamard stem must share exact INPC input_pcm_sha256"
-        );
     }
 
     #[test]

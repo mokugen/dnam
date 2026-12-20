@@ -10,7 +10,8 @@
 //! - `docs/specs/training/iterative_resume_and_caching.md` (`ref[train.cache.proj-vault]`)
 
 mod causal_probe;
-mod fullband;
+pub(crate) mod fullband;
+pub(crate) mod hub_free_plan;
 pub mod schoukens;
 mod stems;
 mod sweeps;
@@ -18,8 +19,10 @@ mod sweeps;
 pub use causal_probe::{
     build_v3_causal_probe_excitation, estimate_v3_causal_deadtime_and_polarity,
 };
+pub use fullband::{StudioPrecheckReport, evaluate_studio_active_signal_precheck_400ms};
+pub use hub_free_plan::plan_gray_code_minimum_turn_walk;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use dnam_engine::schema::DnamError;
 
@@ -39,7 +42,6 @@ use crate::solver::{
 use crate::targets::DistillationTarget;
 
 use super::StimulusConfig;
-use super::batch::{build_controls_meta_map, default_control_vector};
 use super::fft::{
     ADAPTIVE_FRAME_SAMPLES, ADC_PEAK_GOVERNOR_FS, PEDESTAL_BIN_MONO, build_disjoint_comb_schedule,
     synthesize_cyclic_comb_frame,
@@ -50,7 +52,7 @@ use super::safeguards::CaptureWarning;
 use super::sealing::SharedStemAlignment;
 use super::waveforms::deterministic_seed_256;
 use crate::CORESET_FP32_CANONICAL_25S_FRAMES;
-use stems::{render_endpoint_probe_48k, run_single_closed_loop_stem};
+use stems::run_single_closed_loop_stem;
 use sweeps::{
     SweepCaptureContext, capture_hadamard_diagonal_stems, capture_range_and_switch_stems,
 };
@@ -164,8 +166,6 @@ pub fn train_adaptive_target_with_progress(
 
     let seed_256 = deterministic_seed_256(0xACE5_2026_0001);
     let noise_floor_dbfs = options.calb.map_or(-100.0, |c| c.noise_floor_dbfs);
-    let base_ctrls = default_control_vector(&manifest);
-    let empty_switches = BTreeMap::new();
     let mut all_warnings = Vec::new();
 
     let empty_mask = BTreeSet::new();
@@ -184,18 +184,31 @@ pub fn train_adaptive_target_with_progress(
     let mut probe_dry_l_48k = probe_comb.samples;
     probe_dry_l_48k.resize(10 * ADAPTIVE_FRAME_SAMPLES, 0.0);
 
-    let (star_probe_wet_l, star_probe_wet_r) = render_endpoint_probe_48k(
+    // 0. Active Alignment Probe Cascade selecting max-observability Reference Pivot `w*` immune
+    //    to muted `-inf dBFS` or dry-bypassed defaults (`ref[train.capture.alignment.multi-regime]`).
+    let pivot_probe = fullband::run_active_alignment_probe_cascade(
         target,
-        &probe_dry_l_48k,
+        &manifest,
         options.sample_rate_hz,
         options.topology_mode,
-        &base_ctrls,
+        &probe_dry_l_48k,
     )?;
+    let base_ctrls = pivot_probe.pivot_ctrls;
+    let star_meta = pivot_probe.pivot_meta;
+    let star_probe_wet_l = pivot_probe.probe_wet_l;
+    let star_probe_wet_r = pivot_probe.probe_wet_r;
 
-    // 1. Capture StarCenter (s = 0)
+    let is_stereo_out = manifest.base.io_config.output_mode != "mono";
+    let hub_plan = hub_free_plan::build_hub_free_capture_plan(
+        &manifest,
+        &base_ctrls,
+        is_stereo_out,
+        options.coreset_frames_48k,
+    );
+
+    // 1. Capture active Reference Pivot `w*` (`STMC_FLAG_STAR_CENTER`)
     progress.emit_phase(TrainingStatus::Running, TrainingPhase::Capture, 20);
     let use_fullband = options.max_frames_per_stem >= 6;
-    let star_meta = build_controls_meta_map(&manifest, &base_ctrls, &empty_switches);
     let (
         full_dry_pair,
         full_dry_aux,
@@ -220,7 +233,7 @@ pub fn train_adaptive_target_with_progress(
                 probe_comb_wet_l: &star_probe_wet_l,
                 probe_comb_wet_r: star_probe_wet_r.as_deref(),
                 use_spcm_tier1: options.use_spcm_tier1,
-                coreset_frames_48k: options.coreset_frames_48k,
+                coreset_frames_48k: hub_plan.recommended_coreset_frames_48k,
                 calb_noise_floor_dbfs: noise_floor_dbfs,
             },
         )?;
@@ -591,6 +604,14 @@ mod tests {
             true,
         )
         .unwrap();
+        let def_ctrls = crate::solver::star_center_control_values(&view.manifest);
+        let star_ctrls = crate::solver::stage_c_knobs::parse_stem_control_values(
+            &view.manifest,
+            &star.controls_meta,
+            &def_ctrls,
+        );
+        let star_pairs: Vec<(usize, f32)> = star_ctrls.iter().copied().enumerate().collect();
+        vm.reset_and_set_controls_immediate(&star_pairs).unwrap();
         let vm_lat = vm.get_latency_samples();
         let mut pad = inpc_l[..n_eval].to_vec();
         pad.resize(n_eval + vm_lat, 0.0);

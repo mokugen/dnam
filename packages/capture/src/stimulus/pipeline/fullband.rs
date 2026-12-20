@@ -27,10 +27,17 @@ use crate::stimulus::pipeline::schoukens::{
     analyze_schoukens_pintelon_physics,
 };
 
+mod active_align;
 mod causal_guard;
 mod star_schoukens;
+mod vfold_render;
 
+pub(crate) use active_align::compute_default_departure_inf;
+pub(super) use active_align::run_active_alignment_probe_cascade;
+pub use active_align::{StudioPrecheckReport, evaluate_studio_active_signal_precheck_400ms};
 pub(super) use star_schoukens::{StarCenterCaptureRequest, capture_fullband_star_center_schoukens};
+pub(crate) use vfold_render::interpolate_uniform_knot_trajectories;
+pub(super) use vfold_render::{FullbandVFoldStemRequest, render_and_seal_fullband_vfold_stem};
 
 /// Returns the mono left channel of [`build_v3_causal_probe_excitation`] at `48 kHz`.
 #[must_use]
