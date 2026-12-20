@@ -343,6 +343,37 @@ struct ChunkCheckpoint {
     op_t_ckpts: [Option<OpTQuadChunkCheckpoint>; 4],
 }
 
+/// Complete causal carry state across adjacent warm-state `MODE_A_SWEEP` rollout windows
+/// (preserving all strip filters, envelopes, oversamplers, `T_refl`, and `Op-T` delay rings
+/// with zero `reset()` calls between windows).
+#[derive(Clone)]
+pub struct SonaV5CarryState {
+    /// Core strip/front/oversampler/reflection recursive state.
+    pub eval_state: SonaV5EvalState,
+    /// Optional per-quad `Op-T` ring/LFO/allpass checkpoints.
+    pub(crate) op_t_ckpts: [Option<OpTQuadChunkCheckpoint>; 4],
+}
+
+impl Default for SonaV5CarryState {
+    fn default() -> Self {
+        Self {
+            eval_state: SonaV5EvalState::default(),
+            op_t_ckpts: [const { None }; 4],
+        }
+    }
+}
+
+impl core::fmt::Debug for SonaV5CarryState {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SonaV5CarryState")
+            .field(
+                "active_op_t_ckpts",
+                &self.op_t_ckpts.iter().filter(|c| c.is_some()).count(),
+            )
+            .finish()
+    }
+}
+
 /// Evaluates [`SonaV5ModelF64`] forward over `(in_l, in_r)` in `f64` using direct `HB31_LIVE`
 /// `2x` (or `1x` + `SHARP3`) and automatic `1 -> 1` 4-lane mono fast path when eligible.
 pub fn eval_v5_model_forward(
@@ -351,6 +382,19 @@ pub fn eval_v5_model_forward(
     in_r: &[f64],
     cfg: &SonaV5EvalConfig,
 ) -> Result<SonaV5ForwardOutput, TrainError> {
+    let (out, _) = eval_v5_model_forward_carrying_state(model, in_l, in_r, cfg, None)?;
+    Ok(out)
+}
+
+/// Evaluates [`SonaV5ModelF64`] forward starting from an optional warm [`SonaV5CarryState`] and
+/// returns `(SonaV5ForwardOutput, next_carry_state)` for zero-reset causal window rollouts.
+pub fn eval_v5_model_forward_carrying_state(
+    model: &SonaV5ModelF64,
+    in_l: &[f64],
+    in_r: &[f64],
+    cfg: &SonaV5EvalConfig,
+    init_carry: Option<&SonaV5CarryState>,
+) -> Result<(SonaV5ForwardOutput, SonaV5CarryState), TrainError> {
     if in_l.len() != in_r.len() {
         return Err(TrainError::InvalidDimensions {
             context: "eval_v5_model_forward",
@@ -360,11 +404,22 @@ pub fn eval_v5_model_forward(
     }
     let n = in_l.len();
     let plan = ResolvedEvalPlan::build(model, cfg, in_l, in_r);
-    let mut state = SonaV5EvalState {
-        pooled_p: plan.p_params.initial_state(),
-        ..SonaV5EvalState::default()
+    let mut state = if let Some(carry) = init_carry {
+        carry.eval_state.clone()
+    } else {
+        SonaV5EvalState {
+            pooled_p: plan.p_params.initial_state(),
+            ..SonaV5EvalState::default()
+        }
     };
     let mut op_t_fwd = plan.init_op_t_bank(model, n, cfg.sample_rate_hz.max(44_100.0), false);
+    if let Some(carry) = init_carry {
+        for q in 0..plan.active_quads {
+            if let (Some(fw), Some(oc)) = (op_t_fwd[q].as_mut(), carry.op_t_ckpts[q].as_ref()) {
+                fw.restore_for_chunk_replay(oc, n.max(1));
+            }
+        }
+    }
     let mut out_l = vec![0.0_f64; n];
     let mut out_r = vec![0.0_f64; n];
     for t in 0..n {
@@ -382,12 +437,23 @@ pub fn eval_v5_model_forward(
         out_l[t] = y[0];
         out_r[t] = y[1];
     }
-    Ok(SonaV5ForwardOutput {
-        out_l,
-        out_r,
-        final_state: state,
-        used_mono_4lane: plan.mono_4lane,
-    })
+    let next_carry = SonaV5CarryState {
+        eval_state: state.clone(),
+        op_t_ckpts: core::array::from_fn(|q| {
+            op_t_fwd[q]
+                .as_ref()
+                .map(OpTQuadStepState::capture_checkpoint)
+        }),
+    };
+    Ok((
+        SonaV5ForwardOutput {
+            out_l,
+            out_r,
+            final_state: state,
+            used_mono_4lane: plan.mono_4lane,
+        },
+        next_carry,
+    ))
 }
 
 /// Evaluates [`SonaV5ModelF64`] forward and computes exact parameter gradients using streamed
@@ -400,6 +466,23 @@ pub fn eval_v5_model_chunked_bptt(
     adj_out_r: &[f64],
     cfg: &SonaV5EvalConfig,
 ) -> Result<SonaV5BpttOutput, TrainError> {
+    let (out, _) = eval_v5_model_chunked_bptt_carrying_state(
+        model, in_l, in_r, adj_out_l, adj_out_r, cfg, None,
+    )?;
+    Ok(out)
+}
+
+/// Evaluates streamed chunked-BPTT starting from an optional warm [`SonaV5CarryState`] and
+/// returning `(SonaV5BpttOutput, next_carry_state)` for zero-reset `MODE_A_SWEEP` window training.
+pub fn eval_v5_model_chunked_bptt_carrying_state(
+    model: &SonaV5ModelF64,
+    in_l: &[f64],
+    in_r: &[f64],
+    adj_out_l: &[f64],
+    adj_out_r: &[f64],
+    cfg: &SonaV5EvalConfig,
+    init_carry: Option<&SonaV5CarryState>,
+) -> Result<(SonaV5BpttOutput, SonaV5CarryState), TrainError> {
     let n = in_l.len();
     if in_r.len() != n || adj_out_l.len() != n || adj_out_r.len() != n {
         return Err(TrainError::InvalidDimensions {
@@ -410,14 +493,18 @@ pub fn eval_v5_model_chunked_bptt(
     }
     let plan = ResolvedEvalPlan::build(model, cfg, in_l, in_r);
     if n == 0 {
-        return Ok(SonaV5BpttOutput {
-            out_l: Vec::new(),
-            out_r: Vec::new(),
-            grads: SonaV5EvalGrads::zero(),
-            final_state: SonaV5EvalState::default(),
-            num_chunks: 0,
-            used_mono_4lane: plan.mono_4lane,
-        });
+        let carry = init_carry.cloned().unwrap_or_default();
+        return Ok((
+            SonaV5BpttOutput {
+                out_l: Vec::new(),
+                out_r: Vec::new(),
+                grads: SonaV5EvalGrads::zero(),
+                final_state: carry.eval_state.clone(),
+                num_chunks: 0,
+                used_mono_4lane: plan.mono_4lane,
+            },
+            carry,
+        ));
     }
 
     let sr = cfg.sample_rate_hz.max(44_100.0);
@@ -428,11 +515,22 @@ pub fn eval_v5_model_chunked_bptt(
     #[cfg(not(target_arch = "wasm32"))]
     let chunk_sz = cfg.chunk_frames.max(1);
     let num_chunks = n.div_ceil(chunk_sz);
-    let mut state = SonaV5EvalState {
-        pooled_p: plan.p_params.initial_state(),
-        ..SonaV5EvalState::default()
+    let mut state = if let Some(carry) = init_carry {
+        carry.eval_state.clone()
+    } else {
+        SonaV5EvalState {
+            pooled_p: plan.p_params.initial_state(),
+            ..SonaV5EvalState::default()
+        }
     };
     let mut op_t_fwd = plan.init_op_t_bank(model, n, sr, false);
+    if let Some(carry) = init_carry {
+        for q in 0..plan.active_quads {
+            if let (Some(fw), Some(oc)) = (op_t_fwd[q].as_mut(), carry.op_t_ckpts[q].as_ref()) {
+                fw.restore_for_chunk_replay(oc, n.max(1));
+            }
+        }
+    }
     let mut out_l = vec![0.0_f64; n];
     let mut out_r = vec![0.0_f64; n];
     let mut checkpoints = Vec::with_capacity(num_chunks);
@@ -465,6 +563,14 @@ pub fn eval_v5_model_chunked_bptt(
             out_r[t] = y[1];
         }
     }
+    let next_carry = SonaV5CarryState {
+        eval_state: state.clone(),
+        op_t_ckpts: core::array::from_fn(|q| {
+            op_t_fwd[q]
+                .as_ref()
+                .map(OpTQuadStepState::capture_checkpoint)
+        }),
+    };
     let final_state = state;
 
     // Pass 2: Reverse chunk sweep replaying only one chunk tape at a time.
@@ -562,14 +668,17 @@ pub fn eval_v5_model_chunked_bptt(
         }
     }
 
-    Ok(SonaV5BpttOutput {
-        out_l,
-        out_r,
-        grads,
-        final_state,
-        num_chunks,
-        used_mono_4lane: plan.mono_4lane,
-    })
+    Ok((
+        SonaV5BpttOutput {
+            out_l,
+            out_r,
+            grads,
+            final_state,
+            num_chunks,
+            used_mono_4lane: plan.mono_4lane,
+        },
+        next_carry,
+    ))
 }
 
 /// Monolithic single-chunk BPTT wrapper (`chunk_frames = in_l.len().max(1)`).

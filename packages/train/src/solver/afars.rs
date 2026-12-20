@@ -3,10 +3,20 @@
 //! assembly, and `7,104 B` `"GRAS"` pullback sufficiency capsule (`ADR-0030`,
 //! `docs/specs/training/webgpu_and_varpro_solver.md`).
 
+pub mod board;
 pub mod ctrl_latch;
 pub mod gras_capsule;
+pub mod homotopy;
+pub mod ro_head_svd;
+pub mod router;
+pub mod stem;
 pub mod sweep_decode;
 
+pub use board::{
+    CircuitUnionBoardConfig, CircuitUnionBoardResult, MIN_LANE_CUTOFF_GAP_OCT, StemPhysicsProfile,
+    analyze_stem_physics_profile, build_simo_circuit_union_board,
+    enforce_strict_lane_cutoff_ordering,
+};
 pub use ctrl_latch::{
     AppliedAfarsModelF64, apply_afars_targets_to_model_f64, eval_v5_afars_3khz_trajectory_forward,
     eval_v5_afars_stationary_forward, pullback_afars_targets_f64,
@@ -18,6 +28,21 @@ pub use gras_capsule::{
     GRAS_PULLBACK_B_BYTES, GRAS_SCHEMA_KIND_AFARS, GRAS_TARGET_IDS_BYTES, GRAS_THETA_BYTES,
     GRAS_WIRE_BYTES, GRAS_WIRE_VERSION, GRAS_Z_HEAD_BYTES,
 };
+pub use homotopy::sweep_rollout::{
+    MODE_A_SWEEP_SETTLED_TAIL_FRAC, SweepDynamicSummary, SweepRolloutOutput,
+    detect_coherence_drop_freeze_mix, estimate_rotary_inertia_hilbert,
+    quantize_tau_sec_to_inertia_q8, solve_mode_a_sweep_stem_warm_state,
+};
+pub use homotopy::{
+    AfarsHomotopyConfig, PerSettingSolveResult, TwoWaveHomotopyResult, afars_target_trust_bounds,
+    solve_single_setting_with_carry, solve_stems_two_wave_homotopy,
+};
+pub use ro_head_svd::{
+    RoHeadSvdSeedReport, SVD_MIN_EXPLAINED_R2, canonical_tap_mode_head_pattern_28,
+    seed_strip_w_ro_head_orthogonal_fallback, seed_strip0_w_ro_head_from_off_center_svd,
+};
+pub use router::{AfarsRoutingPlan, ControlEffectMask, route_controls_from_audio_observables};
+pub use stem::{AfarsControlMeta, AfarsControlStem, SweepWindowSlice, compute_board_digest};
 pub use sweep_decode::{
     STEM_DIV_WEIGHT_BASE, STEM_DIV_WEIGHT_KAPPA, SweepKnotSpec,
     compute_audio_only_stem_uatt_weights, decode_sweep_knots_to_3khz_ticks,

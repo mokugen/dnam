@@ -24,8 +24,9 @@ use crate::solver::pooled::op_n_pre::OpNPreGrads;
 use crate::solver::pooled::op_t_quad::OpTQuadAdjointGrads;
 
 pub use chunked::{
-    SonaV5BpttOutput, SonaV5ForwardOutput, SonaV5ParallelStemResult, StereoAdjointStem,
-    eval_v5_model_chunked_bptt, eval_v5_model_forward, eval_v5_model_forward_and_bptt,
+    SonaV5BpttOutput, SonaV5CarryState, SonaV5ForwardOutput, SonaV5ParallelStemResult,
+    StereoAdjointStem, eval_v5_model_chunked_bptt, eval_v5_model_chunked_bptt_carrying_state,
+    eval_v5_model_forward, eval_v5_model_forward_and_bptt, eval_v5_model_forward_carrying_state,
     eval_v5_model_uatt_trajectory, eval_v5_stems_parallel_0ulp,
 };
 pub use d0_front_bptt::{D0FrontGradsF64, D0FrontParamsF64, D0FrontStateF64};
