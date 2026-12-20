@@ -309,6 +309,44 @@ impl AfarsGrasCapsuleWire {
         Ok(wire)
     }
 
+    /// Parses and validates a contiguous packed `"GRAS"` chunk (`W_s * 7,104 B`, `W_s >= 1`)
+    /// directly via zero-copy `<[Self]>::ref_from_bytes`, enforcing consistent `stem_index`,
+    /// `board_digest`, `active_tier`, `num_controls`, and `target_ids` across all `W_s` records
+    /// (`ref[container.proj.stat-uplo-u]`).
+    pub fn parse_and_validate_slice(bytes: &[u8]) -> Result<&[Self], TrainError> {
+        if bytes.is_empty() || !bytes.len().is_multiple_of(GRAS_WIRE_BYTES) {
+            return Err(TrainError::InvalidDimensions {
+                context: "gras.wire_slice_bytes",
+                expected: GRAS_WIRE_BYTES,
+                actual: bytes.len(),
+            });
+        }
+        let slice = <[Self]>::ref_from_bytes(bytes).map_err(|_| TrainError::InvalidDimensions {
+            context: "gras.zerocopy_slice_cast",
+            expected: GRAS_WIRE_BYTES,
+            actual: bytes.len(),
+        })?;
+        let first = &slice[0];
+        first.validate()?;
+        let n_coords = usize::from(first.num_coords);
+        for rec in &slice[1..] {
+            rec.validate()?;
+            if rec.stem_index.get() != first.stem_index.get()
+                || rec.num_controls != first.num_controls
+                || rec.active_tier != first.active_tier
+                || rec.num_coords != first.num_coords
+                || rec.board_digest != first.board_digest
+                || rec.target_ids[..n_coords] != first.target_ids[..n_coords]
+            {
+                return Err(TrainError::InvalidControlSpec {
+                    context: "gras.wire_slice_consistency",
+                    detail: "packed GRAS records in one chunk must share stem_index, digest, tier, and target_ids",
+                });
+            }
+        }
+        Ok(slice)
+    }
+
     /// Validates magic, version, schema kind, flags, reserved bytes, bounds, finiteness, and
     /// tail zero-padding invariants.
     pub fn validate(&self) -> Result<(), TrainError> {
@@ -652,5 +690,41 @@ mod tests {
         let mut w_b_nan = *wire;
         w_b_nan.pullback_b_factors[0][0] = F32::new(f32::NAN);
         assert!(w_b_nan.validate().is_err());
+        // Multi-record packed slice (`W_s = 5`, `35,520 B`) zero-copy decode and consistency checks.
+        let mut packed_5 = Vec::with_capacity(5 * GRAS_WIRE_BYTES);
+        for k in 0..5_usize {
+            let mut u_k = [0.0_f32; 16];
+            u_k[0] = -1.0 + 0.5 * (k as f32);
+            let rec = AfarsGrasCapsuleWire::from_components(&AfarsGrasBuildInput {
+                stem_index: 7,
+                flags: GRAS_FLAG_ENABLED | GRAS_FLAG_MODE_A_SWEEP,
+                num_controls: 2,
+                active_tier: 3,
+                switch_opts: [0; 16],
+                u_norm: u_k,
+                stem_weight: 1.0,
+                uatt_loss: 0.01,
+                board_digest: [0xAB; 32],
+                target_ids: &tids,
+                theta_hat_delta: &theta,
+                z_head_hat_per_strip: [[0.0_f32; AFARS_Z_HEAD_DIM]; SONA_V5_MAX_STRIPS],
+                z_head_prec: [[1.0_f32; AFARS_Z_HEAD_DIM]; SONA_V5_MAX_STRIPS],
+                hess_diag: &hess,
+                pullback_b_rows: &[b0.as_slice()],
+            })
+            .unwrap();
+            packed_5.extend_from_slice(rec.as_bytes());
+        }
+        let decoded_5 = AfarsGrasCapsuleWire::parse_and_validate_slice(&packed_5).unwrap();
+        assert_eq!(decoded_5.len(), 5);
+        assert!((decoded_5[0].u_norm[0].get() - (-1.0)).abs() < 1e-6);
+        assert!((decoded_5[4].u_norm[0].get() - 1.0).abs() < 1e-6);
+        assert!(AfarsGrasCapsuleWire::parse_and_validate_slice(&[]).is_err());
+        assert!(AfarsGrasCapsuleWire::parse_and_validate_slice(&packed_5[..100]).is_err());
+
+        // Mismatched `stem_index` in record 2 must fail closed.
+        let mut mismatch = packed_5.clone();
+        mismatch[2 * GRAS_WIRE_BYTES + offset_of!(AfarsGrasCapsuleWire, stem_index)] ^= 0x01;
+        assert!(AfarsGrasCapsuleWire::parse_and_validate_slice(&mismatch).is_err());
     }
 }

@@ -92,18 +92,33 @@ pub(in super::super) fn detect_1d_sweep_axis(
 }
 
 /// Builds up to `5` canonical ascending `AFARS` knots spanning `[u_lo, u_hi]` and containing `anchor_u`.
+/// When `anchor_u` sits near an endpoint on a full `[-1, +1]` span (`u_hi - u_lo > 1.2`), subdivides
+/// into quarter intervals so all `5` canonical knots (`[-1, -0.5, 0, +0.5, +1]`) are represented.
 pub(super) fn build_canonical_knots(u_lo: f64, anchor_u: f64, u_hi: f64) -> (Vec<f64>, usize) {
     let mut knots = Vec::with_capacity(5);
-    if u_lo < anchor_u - 0.05 {
+    let span = u_hi - u_lo;
+    let has_left = u_lo < anchor_u - 0.05;
+    let has_right = u_hi > anchor_u + 0.05;
+    if has_left {
         knots.push(u_lo);
-        if anchor_u - u_lo > 0.35 {
+        let d_left = anchor_u - u_lo;
+        if !has_right && span > 1.2 {
+            knots.push(u_lo + 0.25 * d_left);
+            knots.push(u_lo + 0.50 * d_left);
+            knots.push(u_lo + 0.75 * d_left);
+        } else if d_left > 0.35 {
             knots.push(0.5 * (u_lo + anchor_u));
         }
     }
     let anchor_idx = knots.len();
     knots.push(anchor_u);
-    if u_hi > anchor_u + 0.05 {
-        if u_hi - anchor_u > 0.35 {
+    if has_right {
+        let d_right = u_hi - anchor_u;
+        if !has_left && span > 1.2 {
+            knots.push(anchor_u + 0.25 * d_right);
+            knots.push(anchor_u + 0.50 * d_right);
+            knots.push(anchor_u + 0.75 * d_right);
+        } else if d_right > 0.35 {
             knots.push(0.5 * (anchor_u + u_hi));
         }
         knots.push(u_hi);
@@ -411,12 +426,38 @@ fn normalized_linear_fit_rmse(pts: &[(f64, f64)]) -> f64 {
     mse.sqrt() / span
 }
 
+/// Merges symmetric V-fold forward and return window pairs sharing the same `u_val` (within
+/// `1e-3`) by averaging their linear amplitude ratios `[r_l, r_r]`, canceling first-order
+/// `-du/dt * tau` slew bias and guaranteeing strictly increasing abscissae for interpolation.
+fn merge_symmetric_vfold_slot31_windows(wins: &mut Vec<(f64, [f64; 2])>) {
+    if wins.len() < 2 {
+        return;
+    }
+    wins.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut merged: Vec<(f64, [f64; 2], usize)> = Vec::with_capacity(wins.len());
+    for &(u, r) in wins.iter() {
+        if let Some(last) = merged.last_mut()
+            && (u - last.0).abs() <= 1.0e-3
+        {
+            let cnt = last.2 as f64;
+            last.0 = (last.0 * cnt + u) / (cnt + 1.0);
+            last.1[0] = (last.1[0] * cnt + r[0]) / (cnt + 1.0);
+            last.1[1] = (last.1[1] * cnt + r[1]) / (cnt + 1.0);
+            last.2 += 1;
+        } else {
+            merged.push((u, r, 1));
+        }
+    }
+    wins.clear();
+    wins.extend(merged.into_iter().map(|(u, r, _)| (u, r)));
+}
+
 /// Computes Pass B's initial (and exact closed-form) `Slot31` free-knot octave gains from
 /// per-window linear amplitude ratios `(u_val, [r_l, r_r])`, selecting linear-amplitude vs.
 /// log2-octave taper interpolation strictly from observed-window collinearity (`REQ-1.6`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn seed_slot31_knots_from_windows(
-    wins: &mut [(f64, [f64; 2])],
+    wins: &mut Vec<(f64, [f64; 2])>,
     knots: &[f64],
     free_knot_idxs: &[usize],
     target_kinds: &[AfarsTargetKind],
@@ -425,10 +466,10 @@ pub(super) fn seed_slot31_knots_from_windows(
     sp_x: &mut [f64],
     sp_anchor: &mut [f64],
 ) {
+    merge_symmetric_vfold_slot31_windows(wins);
     if wins.len() < 2 {
         return;
     }
-    wins.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut use_linear_r = [true; 2];
     for c in 0..2 {
         if wins.len() >= 3 {
@@ -507,6 +548,33 @@ mod tests {
         let (u_knots, u_anc) = build_canonical_knots(0.0, 0.0, 1.0);
         assert_eq!(u_knots, vec![0.0, 0.5, 1.0]);
         assert_eq!(u_anc, 0);
+
+        // Full `[-1, +1]` span with endpoint default `u_0 = -1.0` still yields all 5 canonical knots.
+        let (ep_knots, ep_anc) = build_canonical_knots(-1.0, -1.0, 1.0);
+        assert_eq!(ep_knots, vec![-1.0, -0.5, 0.0, 0.5, 1.0]);
+        assert_eq!(ep_anc, 0);
+
+        // 9-knot symmetric V-fold forward+return legs with opposite-sign slew lag cancel to 0 bias.
+        let vfold_u = [-1.0_f64, -0.5, 0.0, 0.5, 1.0, 0.5, 0.0, -0.5, -1.0];
+        let mut vfold_wins: Vec<(f64, [f64; 2])> = vfold_u
+            .iter()
+            .enumerate()
+            .map(|(idx, &u)| {
+                let slew = if idx < 4 {
+                    -0.08
+                } else if idx > 4 {
+                    0.08
+                } else {
+                    0.0
+                };
+                let r = (1.0 + 0.4 * u + slew).max(0.1);
+                (u, [r, r])
+            })
+            .collect();
+        merge_symmetric_vfold_slot31_windows(&mut vfold_wins);
+        assert_eq!(vfold_wins.len(), 5);
+        assert!((vfold_wins[1].1[0] - (1.0 + 0.4 * -0.5)).abs() < 1.0e-12);
+        assert!((vfold_wins[3].1[0] - (1.0 + 0.4 * 0.5)).abs() < 1.0e-12);
 
         // Linear amplitude taper `(0.85 + 0.15 * u) / 0.85` must extrapolate to `u = +1.0` with
         // `< 1e-6` octave error, while log2 taper `2^(0.4 * u)` must also recover `< 1e-6` error.

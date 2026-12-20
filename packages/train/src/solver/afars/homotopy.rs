@@ -8,6 +8,7 @@
 //! `0-ULP` `1`-worker == `N`-worker determinism.
 
 mod lbfgs;
+mod mst;
 mod single_setting;
 mod sweep_curve;
 pub mod sweep_rollout;
@@ -30,7 +31,11 @@ use super::gras_capsule::{
 };
 use super::router::AfarsRoutingPlan;
 use super::stem::{AfarsControlMeta, AfarsControlStem};
-use sweep_rollout::{SweepDynamicSummary, solve_mode_a_sweep_stem_warm_state};
+use mst::{
+    build_control_space_mst_waves, controls_differing_from_pose, nearest_solved_stationary_pred,
+    predict_mst_child_warm_start, select_homotopy_root,
+};
+use sweep_rollout::{SweepDynamicSummary, solve_mode_a_sweep_stem_warm_state_with_anchor};
 
 /// Configuration for Stage 2B per-setting ray-homotopy natural-coordinate optimization.
 #[derive(Clone, Copy, Debug)]
@@ -168,11 +173,12 @@ pub struct TwoWaveHomotopyResult {
     pub sweep_summaries: Vec<SweepDynamicSummary>,
 }
 
-/// Collects sorted unique active target slot indices routed to the controls moved on a setting,
-/// falling back to all `0..n_coords` when `moved` is empty or has no routed slots.
+/// Collects sorted unique active target slot indices routed to `moved` controls plus any slots
+/// carrying non-zero warm-start offsets from `pred_th`, falling back to `0..n_coords` when empty.
 fn routed_slots_for_moved(
     routing: &AfarsRoutingPlan,
     moved: &[usize],
+    pred_th: &[f64],
     n_coords: usize,
 ) -> Vec<usize> {
     if moved.is_empty() {
@@ -182,6 +188,11 @@ fn routed_slots_for_moved(
     for &c in moved {
         if let Some(cs) = routing.per_ctrl_slots.get(c) {
             slots.extend(cs.iter().copied().filter(|&s| s < n_coords));
+        }
+    }
+    for (i, &v) in pred_th.iter().enumerate().take(n_coords) {
+        if v.abs() > 1.0e-5 {
+            slots.push(i);
         }
     }
     slots.sort_unstable();
@@ -234,9 +245,9 @@ fn expand_subset_result(
     sub
 }
 
-/// Solves all observed control settings via the 2-wave parallel star-ray homotopy schedule
-/// (`StarCenter` anchor -> inner ray knots & 1-switch flips -> outer endpoints & coupled 2D/3D
-/// corners + warm-state `MODE_A_SWEEP` rollout) with `0-ULP` `1`-worker == `N`-worker
+/// Solves all observed control settings via control-space MST tree-depth homotopy waves rooted at
+/// the max-observability Reference Pivot `w*` (`is_star_center`, or loudest stationary fallback)
+/// plus coupled V-fold `MODE_A_SWEEP` curve fitting with `0-ULP` `1`-worker == `N`-worker
 /// determinism (`REQ-4.3`, `ADR-0030`).
 pub fn solve_stems_two_wave_homotopy(
     board_model: &SonaV5ModelF64,
@@ -249,7 +260,6 @@ pub fn solve_stems_two_wave_homotopy(
     let zero_theta = vec![0.0_f64; n_coords];
     let zero_z = [0.0_f64; AFARS_Z_HEAD_DIM];
 
-    let mut star_idx: Option<usize> = None;
     let mut stationary_idxs = Vec::new();
     let mut sweep_idxs = Vec::new();
     for (idx, s) in stems.iter().enumerate() {
@@ -259,19 +269,17 @@ pub fn solve_stems_two_wave_homotopy(
         if s.is_sweep {
             sweep_idxs.push(idx);
         } else {
-            if s.is_star_center && star_idx.is_none() {
-                star_idx = Some(idx);
-            }
             stationary_idxs.push(idx);
         }
     }
 
+    let root_idx = select_homotopy_root(stems, &stationary_idxs);
     let mut solved_by_idx: Vec<Option<PerSettingSolveResult>> = vec![None; stems.len()];
 
-    let (star_theta, star_z) = if let Some(sidx) = star_idx {
+    let (pivot_sw, pivot_u, star_theta, star_z) = if let Some(ridx) = root_idx {
         let (res, _) = solve_single_setting_with_carry(
             board_model,
-            &stems[sidx],
+            &stems[ridx],
             &routing.target_ids,
             &routing.target_kinds,
             &zero_theta,
@@ -285,182 +293,90 @@ pub fn solve_stems_two_wave_homotopy(
         for k in 0..AFARS_Z_HEAD_DIM {
             zh[k] = f64::from(res.z_head_hat_per_strip[0][k]);
         }
-        solved_by_idx[sidx] = Some(res);
-        (th, zh)
+        solved_by_idx[ridx] = Some(res);
+        (stems[ridx].switch_opts, stems[ridx].u_norm, th, zh)
     } else {
-        (zero_theta.clone(), zero_z)
+        (
+            meta.default_switch_opts,
+            meta.default_u_norm,
+            zero_theta.clone(),
+            zero_z,
+        )
     };
 
-    let mut ray_innermost: std::collections::BTreeMap<(usize, i8), (usize, f32)> =
-        std::collections::BTreeMap::new();
-    let mut inner_batch_idxs: Vec<(usize, bool)> = Vec::new();
-    let mut outer_batch_idxs: Vec<(usize, bool)> = Vec::new();
-
-    for &idx in &stationary_idxs {
-        if Some(idx) == star_idx {
-            continue;
-        }
-        let s = &stems[idx];
-        let moved = meta.moved_controls_from_default(&s.switch_opts, &s.u_norm);
-        if moved.len() == 1 {
-            let c = moved[0];
-            if meta.is_switch(c) {
-                inner_batch_idxs.push((idx, true));
-            } else {
-                let du = s.u_norm[c] - meta.default_u_norm[c];
-                let dir = if du >= 0.0 { 1_i8 } else { -1_i8 };
-                let dist = du.abs();
-                let key = (c, dir);
-                match ray_innermost.get(&key).copied() {
-                    Some((_, best_d)) if dist >= best_d => {}
-                    _ => {
-                        ray_innermost.insert(key, (idx, dist));
+    // Execute Prim's control-space MST depth waves (`depth >= 1`) deterministically in parallel.
+    if let Some(ridx) = root_idx {
+        let waves = build_control_space_mst_waves(stems, &stationary_idxs, ridx, meta);
+        for wave in waves.iter().skip(1) {
+            if wave.is_empty() {
+                continue;
+            }
+            struct MstWaveJob {
+                idx: usize,
+                depth: usize,
+                is_sw: bool,
+                pred_th: Vec<f64>,
+                pred_z: [f64; AFARS_Z_HEAD_DIM],
+            }
+            let wave_jobs: Vec<MstWaveJob> = wave
+                .iter()
+                .map(|&node| {
+                    let s = &stems[node.stem_idx];
+                    let is_sw = (0..meta.num_controls.min(16)).any(|c| {
+                        meta.is_switch(c) && s.switch_opts[c] != meta.default_switch_opts[c]
+                    });
+                    let (pred_th, pred_z) =
+                        predict_mst_child_warm_start(node, stems, &solved_by_idx, meta, n_coords);
+                    MstWaveJob {
+                        idx: node.stem_idx,
+                        depth: node.depth,
+                        is_sw,
+                        pred_th,
+                        pred_z,
                     }
-                }
+                })
+                .collect();
+
+            let wave_out = deterministic_map_ordered(wave_jobs.len(), cfg.pool_cfg, |pos| {
+                let job = &wave_jobs[pos];
+                let s = &stems[job.idx];
+                let moved = controls_differing_from_pose(
+                    &s.switch_opts,
+                    &s.u_norm,
+                    &pivot_sw,
+                    &pivot_u,
+                    meta,
+                );
+                let carry_pred: &[f64] = if job.depth <= 1 { &[] } else { &job.pred_th };
+                let slots = routed_slots_for_moved(routing, &moved, carry_pred, n_coords);
+                let sub_ids: Vec<AfarsTargetId> =
+                    slots.iter().map(|&i| routing.target_ids[i]).collect();
+                let sub_kinds: Vec<_> = slots.iter().map(|&i| routing.target_kinds[i]).collect();
+                let sub_pred: Vec<f64> = slots.iter().map(|&i| job.pred_th[i]).collect();
+                let (res, _) = solve_single_setting_with_carry(
+                    board_model,
+                    s,
+                    &sub_ids,
+                    &sub_kinds,
+                    &sub_pred,
+                    &job.pred_z,
+                    None,
+                    job.is_sw,
+                    cfg,
+                )?;
+                Ok((
+                    job.idx,
+                    expand_subset_result(res, &slots, &routing.target_ids[..n_coords]),
+                ))
+            })?;
+            for (idx, res) in wave_out {
+                solved_by_idx[idx] = Some(res);
             }
         }
     }
-    let inner_set: std::collections::BTreeSet<usize> =
-        ray_innermost.values().map(|&(idx, _)| idx).collect();
-    for &idx in &stationary_idxs {
-        if Some(idx) == star_idx || inner_batch_idxs.iter().any(|&(w, _)| w == idx) {
-            continue;
-        }
-        let s = &stems[idx];
-        let moved = meta.moved_controls_from_default(&s.switch_opts, &s.u_norm);
-        let is_sw = moved.iter().any(|&c| meta.is_switch(c));
-        if inner_set.contains(&idx) {
-            inner_batch_idxs.push((idx, is_sw));
-        } else {
-            outer_batch_idxs.push((idx, is_sw));
-        }
-    }
 
-    // Inner homotopy batch (parallel deterministic): warm-started from StarCenter, masked strictly
-    // to the union of routed target slots for the moved control(s) (`REQ-1.6`).
-    let inner_out = deterministic_map_ordered(inner_batch_idxs.len(), cfg.pool_cfg, |pos| {
-        let (idx, is_sw) = inner_batch_idxs[pos];
-        let s = &stems[idx];
-        let moved = meta.moved_controls_from_default(&s.switch_opts, &s.u_norm);
-        let slots = routed_slots_for_moved(routing, &moved, n_coords);
-        let sub_ids: Vec<AfarsTargetId> = slots.iter().map(|&i| routing.target_ids[i]).collect();
-        let sub_kinds: Vec<_> = slots.iter().map(|&i| routing.target_kinds[i]).collect();
-        let sub_pred: Vec<f64> = slots.iter().map(|&i| star_theta[i]).collect();
-        let (res, _) = solve_single_setting_with_carry(
-            board_model,
-            s,
-            &sub_ids,
-            &sub_kinds,
-            &sub_pred,
-            &star_z,
-            None,
-            is_sw,
-            cfg,
-        )?;
-        Ok((
-            idx,
-            expand_subset_result(res, &slots, &routing.target_ids[..n_coords]),
-        ))
-    })?;
-    for (idx, res) in inner_out {
-        solved_by_idx[idx] = Some(res);
-    }
-
-    // Build ray-secant & additive-ANOVA predictors for outer ray knots & coupled corners.
-    let outer_preds: Vec<(usize, bool, Vec<f64>, [f64; AFARS_Z_HEAD_DIM])> = outer_batch_idxs
-        .iter()
-        .map(|&(idx, is_sw)| {
-            let s = &stems[idx];
-            let moved = meta.moved_controls_from_default(&s.switch_opts, &s.u_norm);
-            let mut pred_th = star_theta.clone();
-            let mut pred_z = star_z;
-
-            if moved.len() == 1 && !meta.is_switch(moved[0]) {
-                let c = moved[0];
-                let du = s.u_norm[c] - meta.default_u_norm[c];
-                let dir = if du >= 0.0 { 1_i8 } else { -1_i8 };
-                if let Some(&(in_idx, in_dist)) = ray_innermost.get(&(c, dir))
-                    && in_dist > 1.0e-4
-                    && let Some(in_res) = &solved_by_idx[in_idx]
-                {
-                    let scale = (f64::from(du.abs()) / f64::from(in_dist)).clamp(0.5, 2.5);
-                    for i in 0..n_coords {
-                        pred_th[i] =
-                            star_theta[i] + scale * (in_res.theta_hat_delta[i] - star_theta[i]);
-                    }
-                    for k in 0..AFARS_Z_HEAD_DIM {
-                        pred_z[k] = star_z[k]
-                            + scale * (f64::from(in_res.z_head_hat_per_strip[0][k]) - star_z[k]);
-                    }
-                }
-            } else {
-                for &c in &moved {
-                    if meta.is_switch(c) {
-                        if let Some((sw_idx, _)) = inner_batch_idxs.iter().find(|&&(widx, w_sw)| {
-                            w_sw && stems[widx].switch_opts[c] == s.switch_opts[c]
-                        }) && let Some(sw_res) = &solved_by_idx[*sw_idx]
-                        {
-                            for i in 0..n_coords {
-                                pred_th[i] += sw_res.theta_hat_delta[i] - star_theta[i];
-                            }
-                            for k in 0..AFARS_Z_HEAD_DIM {
-                                pred_z[k] +=
-                                    f64::from(sw_res.z_head_hat_per_strip[0][k]) - star_z[k];
-                            }
-                        }
-                    } else {
-                        let du = s.u_norm[c] - meta.default_u_norm[c];
-                        let dir = if du >= 0.0 { 1_i8 } else { -1_i8 };
-                        if let Some(&(in_idx, in_dist)) = ray_innermost.get(&(c, dir))
-                            && in_dist > 1.0e-4
-                            && let Some(in_res) = &solved_by_idx[in_idx]
-                        {
-                            let scale = (f64::from(du.abs()) / f64::from(in_dist)).clamp(0.25, 2.0);
-                            for i in 0..n_coords {
-                                pred_th[i] += scale * (in_res.theta_hat_delta[i] - star_theta[i]);
-                            }
-                            for k in 0..AFARS_Z_HEAD_DIM {
-                                pred_z[k] += scale
-                                    * (f64::from(in_res.z_head_hat_per_strip[0][k]) - star_z[k]);
-                            }
-                        }
-                    }
-                }
-            }
-            (idx, is_sw, pred_th, pred_z)
-        })
-        .collect();
-
-    // Outer homotopy batch (parallel deterministic): outer ray knots & coupled corners.
-    let outer_out = deterministic_map_ordered(outer_preds.len(), cfg.pool_cfg, |pos| {
-        let (idx, is_sw, ref pred_th, pred_z) = outer_preds[pos];
-        let s = &stems[idx];
-        let moved = meta.moved_controls_from_default(&s.switch_opts, &s.u_norm);
-        let slots = routed_slots_for_moved(routing, &moved, n_coords);
-        let sub_ids: Vec<AfarsTargetId> = slots.iter().map(|&i| routing.target_ids[i]).collect();
-        let sub_kinds: Vec<_> = slots.iter().map(|&i| routing.target_kinds[i]).collect();
-        let sub_pred: Vec<f64> = slots.iter().map(|&i| pred_th[i]).collect();
-        let (res, _) = solve_single_setting_with_carry(
-            board_model,
-            s,
-            &sub_ids,
-            &sub_kinds,
-            &sub_pred,
-            &pred_z,
-            None,
-            is_sw,
-            cfg,
-        )?;
-        Ok((
-            idx,
-            expand_subset_result(res, &slots, &routing.target_ids[..n_coords]),
-        ))
-    })?;
-    for (idx, res) in outer_out {
-        solved_by_idx[idx] = Some(res);
-    }
-
-    let mut settings: Vec<PerSettingSolveResult> = solved_by_idx.into_iter().flatten().collect();
+    let mut settings: Vec<PerSettingSolveResult> =
+        solved_by_idx.iter().flatten().cloned().collect();
     let mut sweep_summaries = Vec::with_capacity(sweep_idxs.len());
 
     for &sidx in &sweep_idxs {
@@ -468,22 +384,86 @@ pub fn solve_stems_two_wave_homotopy(
         let mut sweep_moved: Vec<usize> = s
             .sweep_windows
             .iter()
-            .flat_map(|w| meta.moved_controls_from_default(&w.switch_opts, &w.u_norm))
+            .flat_map(|w| {
+                controls_differing_from_pose(&w.switch_opts, &w.u_norm, &pivot_sw, &pivot_u, meta)
+            })
             .collect();
         sweep_moved.sort_unstable();
         sweep_moved.dedup();
-        let slots = routed_slots_for_moved(routing, &sweep_moved, n_coords);
+
+        // Check whether companion controls & switches match the Reference Pivot `w*`.
+        let companion_matches_pivot = s.sweep_windows.first().is_some_and(|w0| {
+            let p = meta.num_controls.min(16);
+            let mut varying = None;
+            for c in 0..p {
+                if !meta.is_switch(c) {
+                    let lo = s
+                        .sweep_windows
+                        .iter()
+                        .map(|w| w.u_norm[c])
+                        .fold(f32::INFINITY, f32::min);
+                    let hi = s
+                        .sweep_windows
+                        .iter()
+                        .map(|w| w.u_norm[c])
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    if hi - lo > 1.0e-3 {
+                        if varying.is_some() {
+                            return false;
+                        }
+                        varying = Some(c);
+                    }
+                }
+            }
+            let Some(axis_c) = varying else {
+                return false;
+            };
+            // Companion coords & switches must match pivot AND pivot must sit at `default_u_norm[axis_c]`.
+            (pivot_u[axis_c] - meta.default_u_norm[axis_c]).abs() <= 1.0e-3
+                && (0..p).all(|c| {
+                    if c == axis_c {
+                        true
+                    } else if meta.is_switch(c) {
+                        w0.switch_opts[c] == pivot_sw[c]
+                    } else {
+                        (w0.u_norm[c] - pivot_u[c]).abs() <= 1.0e-3
+                    }
+                })
+        });
+
+        let (init_th, init_z) = if companion_matches_pivot {
+            (star_theta.clone(), star_z)
+        } else if let Some(w0) = s.sweep_windows.first() {
+            nearest_solved_stationary_pred(
+                &w0.switch_opts,
+                &w0.u_norm,
+                stems,
+                &solved_by_idx,
+                meta,
+                n_coords,
+            )
+        } else {
+            (star_theta.clone(), star_z)
+        };
+
+        let carry_pred: &[f64] = if companion_matches_pivot {
+            &[]
+        } else {
+            &init_th
+        };
+        let slots = routed_slots_for_moved(routing, &sweep_moved, carry_pred, n_coords);
         let sub_ids: Vec<AfarsTargetId> = slots.iter().map(|&i| routing.target_ids[i]).collect();
         let sub_kinds: Vec<_> = slots.iter().map(|&i| routing.target_kinds[i]).collect();
-        let sub_pred: Vec<f64> = slots.iter().map(|&i| star_theta[i]).collect();
-        let out = solve_mode_a_sweep_stem_warm_state(
+        let sub_pred: Vec<f64> = slots.iter().map(|&i| init_th[i]).collect();
+        let out = solve_mode_a_sweep_stem_warm_state_with_anchor(
             board_model,
             s,
             meta,
             &sub_ids,
             &sub_kinds,
             &sub_pred,
-            &star_z,
+            &init_z,
+            companion_matches_pivot,
             cfg,
         )?;
         settings.extend(

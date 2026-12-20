@@ -390,6 +390,65 @@ pub fn solve_mode_a_sweep_stem_warm_state(
     initial_z_head: &[f64; AFARS_Z_HEAD_DIM],
     cfg: &AfarsHomotopyConfig,
 ) -> Result<SweepRolloutOutput, TrainError> {
+    let init_zero = initial_theta_pred.iter().all(|&v| v.abs() <= 1.0e-5)
+        && initial_z_head.iter().all(|&v| v.abs() <= 1.0e-5);
+    let pin_anchor_zero = init_zero
+        && stem.sweep_windows.first().is_some_and(|w| {
+            let p = meta.num_controls.min(16);
+            let mut varying = None;
+            for c in 0..p {
+                if !meta.is_switch(c) {
+                    let lo = stem
+                        .sweep_windows
+                        .iter()
+                        .map(|sw| sw.u_norm[c])
+                        .fold(f32::INFINITY, f32::min);
+                    let hi = stem
+                        .sweep_windows
+                        .iter()
+                        .map(|sw| sw.u_norm[c])
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    if hi - lo > 1.0e-3 {
+                        varying = Some(c);
+                        break;
+                    }
+                }
+            }
+            (0..p).all(|c| {
+                if Some(c) == varying {
+                    true
+                } else if meta.is_switch(c) {
+                    w.switch_opts[c] == meta.default_switch_opts[c]
+                } else {
+                    (w.u_norm[c] - meta.default_u_norm[c]).abs() <= 1.0e-3
+                }
+            })
+        });
+    solve_mode_a_sweep_stem_warm_state_with_anchor(
+        board_model,
+        stem,
+        meta,
+        target_ids,
+        target_kinds,
+        initial_theta_pred,
+        initial_z_head,
+        pin_anchor_zero,
+        cfg,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn solve_mode_a_sweep_stem_warm_state_with_anchor(
+    board_model: &SonaV5ModelF64,
+    stem: &AfarsControlStem<'_>,
+    meta: &AfarsControlMeta,
+    target_ids: &[AfarsTargetId],
+    target_kinds: &[AfarsTargetKind],
+    initial_theta_pred: &[f64],
+    initial_z_head: &[f64; AFARS_Z_HEAD_DIM],
+    pin_anchor_zero: bool,
+    cfg: &AfarsHomotopyConfig,
+) -> Result<SweepRolloutOutput, TrainError> {
     let n_total = stem.aligned_len();
     let windows: Vec<SweepWindowSlice> = if !stem.sweep_windows.is_empty() {
         stem.sweep_windows.to_vec()
@@ -481,10 +540,14 @@ pub fn solve_mode_a_sweep_stem_warm_state(
         let window_results = solve_mode_a_sweep_coupled_1d_curve(
             board_model,
             stem,
+            meta,
             &windows,
             &axis,
             target_ids,
             target_kinds,
+            initial_theta_pred,
+            initial_z_head,
+            pin_anchor_zero,
             &uatt_weights,
             cfg,
         )?;

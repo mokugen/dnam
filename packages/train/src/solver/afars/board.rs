@@ -563,10 +563,12 @@ pub fn build_simo_circuit_union_board(
         .fold(0.0_f64, f64::max);
     let max_dry_r2 = enabled_profiles
         .iter()
+        .filter(|p| p.rms_gain_db > -65.0)
         .map(|p| p.dry_corr_r2)
         .fold(0.0_f64, f64::max);
     let min_dry_r2 = enabled_profiles
         .iter()
+        .filter(|p| p.rms_gain_db > -65.0)
         .map(|p| p.dry_corr_r2)
         .fold(1.0_f64, f64::min);
 

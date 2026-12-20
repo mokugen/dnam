@@ -413,8 +413,10 @@ pub fn probe_series_board_constraints(
         max_nl = max_nl.max(prof.nonlinear_ratio);
         max_zoh = max_zoh.max(prof.zoh_staircase_score);
         max_delay_snr = max_delay_snr.max(prof.delay_strength);
-        max_dry_r2 = max_dry_r2.max(prof.dry_corr_r2);
-        min_dry_r2 = min_dry_r2.min(prof.dry_corr_r2);
+        if prof.rms_gain_db > -65.0 {
+            max_dry_r2 = max_dry_r2.max(prof.dry_corr_r2);
+            min_dry_r2 = min_dry_r2.min(prof.dry_corr_r2);
+        }
         if prof.dry_corr_r2 >= UNCOLORED_DRY_MIN_R2
             && erb36_std_db(&prof.erb36_mag_db) <= UNCOLORED_DRY_ERB_STD_MAX_DB
         {

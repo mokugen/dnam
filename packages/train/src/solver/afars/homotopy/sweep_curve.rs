@@ -7,6 +7,7 @@
 //! segments while emitting canonical `AFARS` knots covering the full audited control span.
 
 mod axis;
+mod pass_a;
 
 pub(super) use axis::{SweepAxis1D, detect_1d_sweep_axis};
 
@@ -23,7 +24,7 @@ use crate::solver::eval::{
 use crate::solver::model::SonaV5ModelF64;
 
 use super::super::ctrl_latch::{apply_afars_targets_to_model_f64, pullback_afars_targets_f64};
-use super::super::stem::{AfarsControlStem, SweepWindowSlice};
+use super::super::stem::{AfarsControlMeta, AfarsControlStem, SweepWindowSlice};
 use super::lbfgs::run_lbfgs_coupled;
 use super::single_setting::{afars_target_trust_bounds, build_uatt_pullback_factors};
 use super::{AfarsHomotopyConfig, PerSettingSolveResult};
@@ -31,24 +32,29 @@ use axis::{
     build_canonical_knots, estimate_closed_form_slot31_windows, prepare_sweep_windows,
     seed_slot31_knots_from_windows,
 };
+use pass_a::solve_sweep_pass_a_tangent;
 
 const MAX_Z_HEAD_ABS_F64: f64 = 15.5;
-const LINEAR_L2_LAMBDA: f64 = 1.0e-4;
 const SPLINE_CURV_LAMBDA: f64 = 5.0e-3;
 const SPLINE_ANCHOR_LAMBDA: f64 = 5.0e-4;
 const MIN_KNOT_BW_FLOOR: f64 = 0.08;
 
 /// Solves a single-axis continuous `MODE_A_SWEEP` stem via 2-pass coupled smooth spline fitting
-/// (Pass A: global linear tangent across all windows -> Pass B: curvature-regularized canonical
-/// `AFARS` knots spanning `[u_lo, u_hi]`), returning exact knot [`PerSettingSolveResult`]s.
+/// (Pass A: global linear/affine tangent across all windows -> Pass B: curvature-regularized
+/// canonical `AFARS` knots spanning `[u_lo, u_hi]`), pooling forward and return legs of `9`-knot
+/// symmetric V-fold sweeps onto `5` canonical knots to cancel first-order `-du/dt * tau` slew lag.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
     board_model: &SonaV5ModelF64,
     stem: &AfarsControlStem<'_>,
+    meta: &AfarsControlMeta,
     windows: &[SweepWindowSlice],
     axis: &SweepAxis1D,
     target_ids: &[AfarsTargetId],
     target_kinds: &[AfarsTargetKind],
+    initial_theta_pred: &[f64],
+    initial_z_head: &[f64; AFARS_Z_HEAD_DIM],
+    pin_anchor_zero: bool,
     uatt_weights: &UattLossWeights,
     cfg: &AfarsHomotopyConfig,
 ) -> Result<Vec<PerSettingSolveResult>, TrainError> {
@@ -58,7 +64,11 @@ pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
         .min(AFARS_MAX_TARGETS);
     let (knots, anchor_idx) = build_canonical_knots(axis.u_lo, axis.anchor_u, axis.u_hi);
     let n_knots = knots.len();
-    let free_knot_idxs: Vec<usize> = (0..n_knots).filter(|&k| k != anchor_idx).collect();
+    let free_knot_idxs: Vec<usize> = if pin_anchor_zero {
+        (0..n_knots).filter(|&k| k != anchor_idx).collect()
+    } else {
+        (0..n_knots).collect()
+    };
     if free_knot_idxs.is_empty() {
         return Ok(Vec::new());
     }
@@ -129,10 +139,17 @@ pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
         })
         .collect();
 
-    // Pass A: global linear tangent `theta(u) = c1 * (u - anchor_u)` jointly across all windows.
-    // For pure scalar output gain (`Slot31`-only) sweeps, compute exact closed-form per-window
-    // octave gain ratios `log2(dot(y_board, y_tgt) / dot(y_board, y_board))` to seed Pass A & B.
-    let mut lin_x = vec![0.0_f64; per_knot_dim];
+    // Pass A: global linear/affine tangent `theta(u) = c0 + c1 * (u - anchor_u)` jointly across
+    // all windows. For pure scalar output gain (`Slot31`-only) sweeps, compute exact closed-form
+    // per-window octave gain ratios to seed Pass A & B directly.
+    let mut lin_c0 = vec![0.0_f64; per_knot_dim];
+    if !pin_anchor_zero {
+        for i in 0..n_coords {
+            lin_c0[i] = initial_theta_pred.get(i).copied().unwrap_or(0.0);
+        }
+        lin_c0[n_coords..(n_coords + z_dim)].copy_from_slice(&initial_z_head[..z_dim]);
+    }
+    let mut lin_c1 = vec![0.0_f64; per_knot_dim];
     let mut closed_form_slot31_wins = if lock_z_head_zero {
         estimate_closed_form_slot31_windows(
             board_model,
@@ -141,106 +158,39 @@ pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
             &target_kinds[..n_coords],
             &bounds,
             cfg.is_stereo,
-            &mut lin_x,
+            &mut lin_c1,
         )
     } else {
         Vec::new()
     };
-    let mut lin_lo = Vec::with_capacity(per_knot_dim);
-    let mut lin_hi = Vec::with_capacity(per_knot_dim);
     let mut lin_sp = Vec::with_capacity(per_knot_dim);
     for &(lo, hi) in &bounds {
-        lin_lo.push(lo);
-        lin_hi.push(hi);
         lin_sp.push(0.25 * (hi - lo).abs().clamp(0.25, 2.0));
     }
-    for _ in 0..z_dim {
-        lin_lo.push(-MAX_Z_HEAD_ABS_F64);
-        lin_hi.push(MAX_Z_HEAD_ABS_F64);
-        lin_sp.push(0.5);
-    }
+    lin_sp.extend(core::iter::repeat_n(0.5, z_dim));
 
-    let exact_closed_form_slot31 = lock_z_head_zero && closed_form_slot31_wins.len() >= 2;
+    let exact_closed_form_slot31 =
+        lock_z_head_zero && pin_anchor_zero && closed_form_slot31_wins.len() >= 2;
     let max_iters_a = cfg.max_iters_per_setting.clamp(1, 12);
     if !exact_closed_form_slot31 {
-        let _ = run_lbfgs_coupled(
-            &mut lin_x,
-            &lin_lo,
-            &lin_hi,
-            &lin_sp,
+        let pass_a = solve_sweep_pass_a_tangent(
+            board_model,
+            &mut prep_windows,
+            &base_eval_cfg,
+            &target_kinds[..n_coords],
+            &bounds,
+            uatt_weights,
+            z_dim,
+            pin_anchor_zero,
+            &lin_c0,
+            &lin_c1,
             max_iters_a,
-            |x_cur, grad_out| {
-                grad_out.fill(0.0);
-                let mut total_loss = 0.0_f64;
-                let mut theta_w = vec![0.0_f64; n_coords];
-                let mut z_w = [0.0_f64; AFARS_Z_HEAD_DIM];
-                for pw in &mut prep_windows {
-                    for i in 0..n_coords {
-                        theta_w[i] = (x_cur[i] * pw.du).clamp(bounds[i].0, bounds[i].1);
-                    }
-                    for m in 0..z_dim {
-                        z_w[m] = (x_cur[n_coords + m] * pw.du)
-                            .clamp(-MAX_Z_HEAD_ABS_F64, MAX_Z_HEAD_ABS_F64);
-                    }
-                    let applied = apply_afars_targets_to_model_f64(
-                        board_model,
-                        &base_eval_cfg,
-                        &target_kinds[..n_coords],
-                        &theta_w,
-                        &z_w,
-                    );
-                    let (fwd, _) = eval_v5_model_forward_carrying_state(
-                        &applied.model,
-                        pw.dry_l,
-                        pw.dry_r,
-                        &applied.eval_cfg,
-                        pw.carry_in.as_ref(),
-                    )?;
-                    let n = pw.dry_l.len();
-                    let mut adj_l = vec![0.0_f64; n];
-                    let mut adj_r = vec![0.0_f64; n];
-                    let bd = pw.uatt_eval.eval_and_adjoint(
-                        &fwd.out_l,
-                        &fwd.out_r,
-                        uatt_weights,
-                        Some(&mut adj_l),
-                        Some(&mut adj_r),
-                    )?;
-                    total_loss += pw.norm_weight * bd.total;
-                    let (bptt, _) = eval_v5_model_chunked_bptt_carrying_state(
-                        &applied.model,
-                        pw.dry_l,
-                        pw.dry_r,
-                        &adj_l,
-                        &adj_r,
-                        &applied.eval_cfg,
-                        pw.carry_in.as_ref(),
-                    )?;
-                    let (g_th, g_z) = pullback_afars_targets_f64(
-                        board_model,
-                        &applied,
-                        &bptt.grads,
-                        &target_kinds[..n_coords],
-                        &theta_w,
-                    );
-                    let scale = pw.norm_weight * pw.du;
-                    for i in 0..n_coords {
-                        grad_out[i] += scale * g_th[i];
-                    }
-                    for m in 0..z_dim {
-                        grad_out[n_coords + m] += scale * g_z[m];
-                    }
-                }
-                for i in 0..per_knot_dim {
-                    total_loss += 0.5 * LINEAR_L2_LAMBDA * x_cur[i] * x_cur[i];
-                    grad_out[i] += LINEAR_L2_LAMBDA * x_cur[i];
-                }
-                Ok(total_loss)
-            },
         )?;
+        lin_c0 = pass_a.c0;
+        lin_c1 = pass_a.c1;
     }
 
-    // Pass B: coupled multi-knot smooth spline warm-started from Pass A's global linear tangent.
+    // Pass B: coupled multi-knot smooth spline warm-started from Pass A's global tangent.
     let n_free = free_knot_idxs.len();
     let total_dim = n_free * per_knot_dim;
     let mut sp_x = vec![0.0_f64; total_dim];
@@ -252,7 +202,7 @@ pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
         let du_k = knots[ki] - axis.anchor_u;
         let base = fi * per_knot_dim;
         for i in 0..n_coords {
-            let v = (lin_x[i] * du_k).clamp(bounds[i].0, bounds[i].1);
+            let v = (lin_c0[i] + lin_c1[i] * du_k).clamp(bounds[i].0, bounds[i].1);
             sp_x[base + i] = v;
             sp_anchor[base + i] = v;
             sp_lo.push(bounds[i].0);
@@ -260,7 +210,8 @@ pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
             sp_spans.push(lin_sp[i]);
         }
         for m in 0..z_dim {
-            let v = (lin_x[n_coords + m] * du_k).clamp(-MAX_Z_HEAD_ABS_F64, MAX_Z_HEAD_ABS_F64);
+            let v = (lin_c0[n_coords + m] + lin_c1[n_coords + m] * du_k)
+                .clamp(-MAX_Z_HEAD_ABS_F64, MAX_Z_HEAD_ABS_F64);
             sp_x[base + n_coords + m] = v;
             sp_anchor[base + n_coords + m] = v;
             sp_lo.push(-MAX_Z_HEAD_ABS_F64);
@@ -521,11 +472,13 @@ pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
             z_head_hat_per_strip[0][m] = z_k[m] as f32;
             z_head_prec[0][m] = 1.0;
         }
+        let is_switch_flip = (0..meta.num_controls.min(16))
+            .any(|c| meta.is_switch(c) && axis.switch_opts[c] != meta.default_switch_opts[c]);
         results.push(PerSettingSolveResult {
             stem_index: stem.stem_index,
             is_star_center: false,
             is_sweep: true,
-            is_switch_flip: false,
+            is_switch_flip,
             enabled: stem.enabled,
             stem_weight: stem.stem_weight,
             switch_opts: axis.switch_opts,
