@@ -25,7 +25,7 @@ use dnam_engine::provenance::{
 };
 use dnam_engine::schema::DnamError;
 
-use super::capsules::stat::verify_proj_gras_chunk;
+use super::capsules::stat::verify_proj_gras_slice;
 use super::directory::{
     CalbChunk64B, DnamProjPreamble, ProjAuthRecord, ProjChunkDirEntry, ProjChunkKind,
     build_proj_auth_signing_message, compute_proj_header_crc32c, parse_proj_manifest_range,
@@ -193,13 +193,15 @@ impl<'a> DnamProjView<'a> {
                     has_stat = true;
                 }
                 ProjChunkKind::Gras => {
-                    let gras = verify_proj_gras_chunk(payload)?;
-                    if u32::from(gras.stem_index.get()) != entry.chunk_id {
-                        return Err(DnamError::SchemaValidationError(format!(
-                            "GRAS stem_index ({}) != chunk directory chunk_id ({})",
-                            gras.stem_index.get(),
-                            entry.chunk_id
-                        )));
+                    let gras_slice = verify_proj_gras_slice(payload)?;
+                    for gras in gras_slice {
+                        if u32::from(gras.stem_index.get()) != entry.chunk_id {
+                            return Err(DnamError::SchemaValidationError(format!(
+                                "GRAS stem_index ({}) != chunk directory chunk_id ({})",
+                                gras.stem_index.get(),
+                                entry.chunk_id
+                            )));
+                        }
                     }
                     has_gras = true;
                 }

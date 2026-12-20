@@ -13,10 +13,11 @@ use dnam_vm::bin::{
 };
 
 use super::sweep_windows::{build_mode_a_sweep_schedule, sample_synchronous_m_max_controls};
-use super::{map_stage_err, parse_stem_control_values, star_center_control_values};
+use super::{map_stage_err, parse_stem_control_values};
 use crate::proj::capsules::verify_proj_stmc_capsule;
 use crate::proj::schema::DnamProjManifest;
 use crate::proj::{STMC_FLAG_MODE_A_SWEEP, STMC_FLAG_STEREO};
+use crate::stimulus::batch::default_control_vector;
 
 /// Packs static `AFARS` target deltas (`0..46`) and dense `SO(8)` `z_head[0..8]` (`46..54`) into
 /// one `54-D` (`PANAMA_TARGET_DIM`) feature row, mapping any `OpTQuad::DelaySamp` target into
@@ -67,7 +68,7 @@ pub(super) fn build_panama_sample_rows_from_fitted_bus(
         return Ok(Vec::new());
     }
     let tier = view.retained_tier;
-    let base_ctrls = star_center_control_values(manifest);
+    let base_ctrls = default_control_vector(manifest);
     let mut rows = Vec::new();
 
     for stem in manifest.stems_registry.iter().filter(|s| s.enabled) {

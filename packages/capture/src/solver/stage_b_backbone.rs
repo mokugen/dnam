@@ -329,7 +329,7 @@ pub fn solve_stage_b_backbone_with_pass1(
         config,
         precomputed_pass1,
         contrastive_stems,
-        star_regime_offsets: _,
+        star_regime_offsets,
         repeatability_baseline: _,
         bla_framing,
         series_constraints,
@@ -361,12 +361,19 @@ pub fn solve_stage_b_backbone_with_pass1(
             max_polish_iters, ..
         } if max_polish_iters <= 1
     );
+    // Cover all four Schoukens regimes (`R1 + R2 + R3 + R4`) on full-convergence Stage B solves
+    // so `R3` log-chirp/tritone-IMD and `R4` two-tone modulation bursts directly supervise
+    // `am_rough_db`, `fm_vib_cents`, and `spin_2d_db`, while keeping fast/zero-polish lanes short.
     let fit_samples = if zero_polish_stop {
         active_samples.min(3_072)
     } else if fast_threshold_stop {
         active_samples.min(12_288)
+    } else if let Some((_, r2_end)) = star_regime_offsets
+        && r2_end >= 48_000
+    {
+        active_samples.min(r2_end.saturating_add(48_000).min(120_000))
     } else {
-        active_samples.min(48_000)
+        active_samples.min(96_000)
     };
     let fit_start = if contrastive_stems.is_empty() && active_samples > fit_samples {
         select_broadband_fit_window_start(dry_lr, active_samples, fit_samples)

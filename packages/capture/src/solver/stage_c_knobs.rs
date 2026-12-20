@@ -278,8 +278,20 @@ pub(crate) fn solve_stage_c_knobs_with_options(
             Vec::new()
         };
         if options.fast_mode && sweep_windows.len() > 2 {
-            let last = sweep_windows[sweep_windows.len() - 1];
-            sweep_windows = vec![sweep_windows[0], last];
+            // Pick the window with maximum control excursion from window `0` (so symmetric V-fold
+            // sweeps where `u[0] == u[last] == -1.0` preserve the `-1.0 -> +1.0` span).
+            let u0 = sweep_windows[0].u_norm;
+            let best_idx = sweep_windows
+                .iter()
+                .enumerate()
+                .skip(1)
+                .max_by(|(_, a), (_, b)| {
+                    let da: f32 = a.u_norm.iter().zip(&u0).map(|(&x, &y)| (x - y).abs()).sum();
+                    let db: f32 = b.u_norm.iter().zip(&u0).map(|(&x, &y)| (x - y).abs()).sum();
+                    da.total_cmp(&db)
+                })
+                .map_or(sweep_windows.len() - 1, |(idx, _)| idx);
+            sweep_windows = vec![sweep_windows[0], sweep_windows[best_idx]];
         }
         owned_stems.push(OwnedAfarsStem {
             chunk_id: stem.chunk_id,
@@ -350,7 +362,16 @@ pub(crate) fn solve_stage_c_knobs_with_options(
         )
         .map_err(map_stage_err)?;
 
-        let (board_for_homotopy, needs_origin_shift) = if options.preserve_backbone_0ulp {
+        let star_departs_from_default =
+            afars_stems
+                .iter()
+                .find(|s| s.is_star_center)
+                .is_some_and(|s| {
+                    !meta
+                        .moved_controls_from_default(&s.switch_opts, &s.u_norm)
+                        .is_empty()
+                });
+        let (board_for_homotopy, board_needs_shift) = if options.preserve_backbone_0ulp {
             // Path 1 edit: physical backbone (`meta_and_pooled_pq`, strips `L/M/D/S/w_ro_lr`,
             // `t_reflections`, `transport_quads`) MUST stay 0-ULP bit-identical; adopt only
             // control-only `Strip 0` `w_ro_head` and `ControlBusAfarsV5Wire`.
@@ -360,6 +381,8 @@ pub(crate) fn solve_stage_c_knobs_with_options(
         } else {
             prepare_board_preserving_star_center(&model, &board_res)
         };
+        let needs_origin_shift =
+            !options.preserve_backbone_0ulp && (board_needs_shift || star_departs_from_default);
         board_res.board_model.g_di_lr = board_for_homotopy.g_di_lr;
         let routing = route_controls_from_audio_observables(
             &board_res,
@@ -388,7 +411,7 @@ pub(crate) fn solve_stage_c_knobs_with_options(
         )
         .map_err(map_stage_err)?;
 
-        if !needs_origin_shift {
+        if !board_needs_shift {
             for s in &mut homotopy_res.settings {
                 if s.is_star_center {
                     s.theta_hat_delta.fill(0.0);
@@ -433,18 +456,8 @@ pub(crate) fn solve_stage_c_knobs_with_options(
             );
         }
 
-        let (star_delta_offset, star_z_offset) = if needs_origin_shift {
-            homotopy_res
-                .settings
-                .iter()
-                .find(|s| s.is_star_center)
-                .map_or_else(
-                    || (vec![0.0; routing.target_ids.len()], [0.0; AFARS_Z_HEAD_DIM]),
-                    |s| (s.theta_hat_delta.clone(), s.z_head_hat_per_strip[0]),
-                )
-        } else {
-            (vec![0.0; routing.target_ids.len()], [0.0; AFARS_Z_HEAD_DIM])
-        };
+        let absorbed_deltas = asm.absorbed_deltas;
+        let absorbed_z_head = asm.absorbed_z_head;
 
         model = asm.model;
         *dnam_bin = encode_v5_model_to_dnam_bin(&model, Tier::Ultra).map_err(map_stage_err)?;
@@ -452,11 +465,11 @@ pub(crate) fn solve_stage_c_knobs_with_options(
         let persisted_board_digest = compute_board_digest(&decoded_persisted, Tier::Ultra);
         gras_chunks_by_id = serialize_gras_capsules_by_chunk_id(
             &homotopy_res.settings,
-            meta.num_controls,
+            &meta,
             Tier::Ultra,
             persisted_board_digest,
-            &star_delta_offset,
-            &star_z_offset,
+            &absorbed_deltas,
+            &absorbed_z_head,
         );
     } else {
         *dnam_bin = encode_v5_model_to_dnam_bin(&model, Tier::Ultra).map_err(map_stage_err)?;
@@ -496,7 +509,9 @@ mod tests {
     use crate::proj::STMC_FLAG_ENABLED;
     use crate::proj::STMC_FLAG_STAR_CENTER;
     use crate::proj::capsules::build_proj_stmc_capsule;
-    use crate::proj::capsules::stat::{resolve_proj_gras_zero_wav, verify_proj_gras_chunk};
+    use crate::proj::capsules::stat::{
+        resolve_proj_gras_zero_wav, verify_proj_gras_chunk, verify_proj_gras_slice,
+    };
     use crate::proj::directory::StmcTrajectoryWindow;
     use crate::proj::schema::{StemProvenance, StemRegistryEntry};
 
@@ -734,35 +749,43 @@ mod tests {
             "Upper sweep half u=+1.0 must recover boost beyond 4,096-frame prefix, got {g_hi:.4}"
         );
 
-        // Verify mismatched-INPC dry stem was excluded and `7,104 B` AFARS `"GRAS"` capsules verified.
+        // Verify mismatched-INPC dry stem was excluded and packed `W_s x 7,104 B` `"GRAS"` verified.
         assert!(!out.gras_chunks_by_id.contains_key(&12));
         let star_gras_raw = out.gras_chunks_by_id.get(&10).expect("star GRAS chunk");
         let sweep_gras_raw = out.gras_chunks_by_id.get(&11).expect("sweep GRAS chunk");
         assert_eq!(star_gras_raw.len(), GRAS_WIRE_BYTES);
-        assert_eq!(sweep_gras_raw.len(), GRAS_WIRE_BYTES);
-        let star_gras = verify_proj_gras_chunk(star_gras_raw).expect("valid star GRAS");
-        let sweep_gras = verify_proj_gras_chunk(sweep_gras_raw).expect("valid sweep GRAS");
-        assert_ne!(star_gras.flags.get() & GRAS_FLAG_STAR_CENTER, 0);
-        assert_eq!(
-            sweep_gras.flags.get() & (GRAS_FLAG_ENABLED | GRAS_FLAG_MODE_A_SWEEP),
-            GRAS_FLAG_ENABLED | GRAS_FLAG_MODE_A_SWEEP
-        );
-        let nc = usize::from(sweep_gras.num_coords);
-        let th_energy: f64 = sweep_gras.theta_hat_delta[..nc]
-            .iter()
-            .map(|v| v.get().powi(2))
-            .sum();
         assert!(
-            th_energy > 1.0e-3,
-            "Sweep GRAS capsule must carry non-zero solved delta, got th_energy={th_energy}"
+            sweep_gras_raw.len() >= GRAS_WIRE_BYTES && sweep_gras_raw.len() % GRAS_WIRE_BYTES == 0
         );
-        for i in 0..nc {
-            let h_ii = sweep_gras.hess_diag[i].get();
-            assert!(
-                h_ii.is_finite() && h_ii >= 0.0,
-                "Sweep GRAS diagonal H[{i}]={h_ii}"
-            );
-        }
+        let star_gras = verify_proj_gras_chunk(star_gras_raw).expect("valid star GRAS");
+        let sweep_gras_slice =
+            verify_proj_gras_slice(sweep_gras_raw).expect("valid sweep GRAS slice");
+        assert_ne!(star_gras.flags.get() & GRAS_FLAG_STAR_CENTER, 0);
+        let max_th_energy = sweep_gras_slice
+            .iter()
+            .map(|sweep_gras| {
+                assert_eq!(
+                    sweep_gras.flags.get() & (GRAS_FLAG_ENABLED | GRAS_FLAG_MODE_A_SWEEP),
+                    GRAS_FLAG_ENABLED | GRAS_FLAG_MODE_A_SWEEP
+                );
+                let nc = usize::from(sweep_gras.num_coords);
+                for i in 0..nc {
+                    let h_ii = sweep_gras.hess_diag[i].get();
+                    assert!(
+                        h_ii.is_finite() && h_ii >= 0.0,
+                        "Sweep GRAS diagonal H[{i}]={h_ii}"
+                    );
+                }
+                sweep_gras.theta_hat_delta[..nc]
+                    .iter()
+                    .map(|v| v.get().powi(2))
+                    .sum::<f64>()
+            })
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_th_energy > 1.0e-3,
+            "Sweep GRAS slice must carry non-zero solved delta, got max_th_energy={max_th_energy}"
+        );
 
         // Mute sweep via `< 10 ms` zero-WAV AFARS GRAS re-solve, then re-enable from neutral bus.
         let max_resolve_ms = if cfg!(debug_assertions) { 50.0 } else { 10.0 };
@@ -818,7 +841,10 @@ mod tests {
             "zero-WAV re-enable exceeded {max_resolve_ms} ms: {reenable_ms:.2} ms"
         );
         assert!(reenabled_res.bibo_report.vm_report.is_bibo_safe);
-        assert_eq!(reenabled_res.num_active_settings, 2);
+        assert_eq!(
+            reenabled_res.num_active_settings,
+            1 + sweep_gras_slice.len()
+        );
         let g_hi_reenabled = measure_vm_rms_gain(&reenabled_dbin, eval_dry, 1.0);
         assert!(
             g_hi_reenabled > 1.35,

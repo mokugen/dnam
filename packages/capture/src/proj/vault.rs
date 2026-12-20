@@ -191,8 +191,23 @@ pub(super) fn promote_first_enabled_star(stems: &mut [StemRegistryEntry]) {
     for entry in stems.iter_mut() {
         entry.is_star_center = false;
     }
-    if let Some(first_enabled) = stems.iter_mut().find(|s| s.enabled) {
-        first_enabled.is_star_center = true;
+    // Prefer an enabled stationary non-sweep stem (excluding boundary supervision stems if an
+    // active interior stationary stem exists), falling back to the first enabled stem.
+    let preferred_pos = stems
+        .iter()
+        .position(|s| {
+            s.enabled
+                && !s.stem_id.starts_with("sweep_")
+                && s.stem_id != "default_boundary_supervision"
+        })
+        .or_else(|| {
+            stems
+                .iter()
+                .position(|s| s.enabled && !s.stem_id.starts_with("sweep_"))
+        })
+        .or_else(|| stems.iter().position(|s| s.enabled));
+    if let Some(pos) = preferred_pos {
+        stems[pos].is_star_center = true;
     }
 }
 
@@ -579,14 +594,21 @@ pub(super) fn rebuild_vault_container_with_progress(
     {
         let final_digest = dnam_train::compute_board_digest(&final_model, Tier::Ultra);
         for (raw_gras, cached_dig) in state.gras_by_id.values_mut() {
-            if let Ok(cap) =
-                <dnam_train::AfarsGrasCapsuleWire as zerocopy::FromBytes>::mut_from_bytes(
+            if let Ok(caps) =
+                <[dnam_train::AfarsGrasCapsuleWire] as zerocopy::FromBytes>::mut_from_bytes(
                     raw_gras.as_mut_slice(),
                 )
-                && cap.board_digest != final_digest
             {
-                cap.board_digest = final_digest;
-                *cached_dig = None;
+                let mut changed = false;
+                for cap in caps {
+                    if cap.board_digest != final_digest {
+                        cap.board_digest = final_digest;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    *cached_dig = None;
+                }
             }
         }
     }

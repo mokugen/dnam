@@ -30,7 +30,7 @@ pub use bundle::{
 pub use capsules::stat::{
     pack_block_triangular_stat_uplo_u, resolve_proj_gras_zero_wav,
     resolve_proj_stat_stems_zero_wav, resolve_proj_stat_zero_wav,
-    unpack_block_triangular_stat_uplo_u, verify_proj_gras_chunk,
+    unpack_block_triangular_stat_uplo_u, verify_proj_gras_chunk, verify_proj_gras_slice,
 };
 pub use directory::{
     CalbChunk64B, DnamProjPreamble, InpcCapsuleView, ParsedProjManifestRange, ProjAuthHeaderWire,

@@ -28,11 +28,18 @@ fn map_train_err(err: impl core::fmt::Display) -> DnamError {
     DnamError::SchemaValidationError(format!("{err}"))
 }
 
-/// Validates a `64 B`-aligned `7,104 B` (`111 × 64 B`) `"GRAS"` per-stem `AFARS` pullback
+/// Validates a single `64 B`-aligned `7,104 B` (`111 × 64 B`) `"GRAS"` per-stem `AFARS` pullback
 /// sufficiency capsule (`ref[container.proj.stat-uplo-u]`), returning a zero-copy reference to
 /// [`AfarsGrasCapsuleWire`].
 pub fn verify_proj_gras_chunk(bytes: &[u8]) -> Result<&AfarsGrasCapsuleWire, DnamError> {
     AfarsGrasCapsuleWire::parse_and_validate(bytes).map_err(map_train_err)
+}
+
+/// Validates a packed multi-record `64 B`-aligned `W_s × 7,104 B` (`W_s >= 1`) `"GRAS"` slice
+/// (`W_s = 1` for stationary stems, `W_s = 5` merged canonical knots for symmetric V-fold sweeps),
+/// returning a zero-copy slice `&[AfarsGrasCapsuleWire]` (`ref[container.proj.stat-uplo-u]`).
+pub fn verify_proj_gras_slice(bytes: &[u8]) -> Result<&[AfarsGrasCapsuleWire], DnamError> {
+    AfarsGrasCapsuleWire::parse_and_validate_slice(bytes).map_err(map_train_err)
 }
 
 const fn tier_for_stat_dim(stat_dim: usize) -> Option<Tier> {
@@ -250,9 +257,19 @@ pub fn resolve_proj_gras_zero_wav(
     let mut capsules = Vec::with_capacity(gras_chunks.len());
     let mut overrides = Vec::with_capacity(gras_chunks.len());
     for &(raw, enabled, weight) in gras_chunks {
-        let cap = verify_proj_gras_chunk(raw)?;
-        overrides.push((cap.stem_index.get(), enabled, weight.max(0.0)));
-        capsules.push(cap);
+        let slice = verify_proj_gras_slice(raw)?;
+        let stem_idx = slice[0].stem_index.get();
+        overrides.push((stem_idx, enabled, weight.max(0.0)));
+        for cap in slice {
+            if cap.stem_index.get() != stem_idx {
+                return Err(DnamError::SchemaValidationError(format!(
+                    "packed GRAS chunk mixes stem_index {} and {}",
+                    cap.stem_index.get(),
+                    stem_idx
+                )));
+            }
+            capsules.push(cap);
+        }
     }
     let model = decode_dnam_bin_to_v5_model(dnam_bin_bytes).map_err(map_train_err)?;
     let meta = AfarsControlMeta::from_descriptors(view.control_descriptors);
@@ -477,5 +494,60 @@ mod tests {
         assert_eq!(view_toggled.arena1, orig_view.arena1);
         assert_eq!(view_toggled.arena2, orig_view.arena2);
         assert_eq!(view_toggled.arena3, orig_view.arena3);
+
+        // Multi-record packed `W_s = 5` `"GRAS"` sweep chunk (`5 x 7,104 = 35,520 B`) roundtrip &
+        // `0-ULP` reversible Studio stem toggle.
+        let mut packed_sweep = Vec::with_capacity(5 * dnam_train::GRAS_WIRE_BYTES);
+        for &u_val in &[-1.0_f32, -0.5, 0.0, 0.5, 1.0] {
+            let mut u_arr = [0.0_f32; 16];
+            u_arr[0] = u_val;
+            let rec = AfarsGrasCapsuleWire::from_components(&AfarsGrasBuildInput {
+                stem_index: 3,
+                flags: GRAS_FLAG_ENABLED | dnam_train::GRAS_FLAG_MODE_A_SWEEP,
+                num_controls: 1,
+                active_tier: Tier::Ultra.index() as u8,
+                switch_opts: [0; 16],
+                u_norm: u_arr,
+                stem_weight: 1.0,
+                uatt_loss: 0.02,
+                board_digest: digest,
+                target_ids: &tids,
+                theta_hat_delta: &[0.35 * f64::from(u_val), -0.2 * f64::from(u_val)],
+                z_head_hat_per_strip: [[0.0; AFARS_Z_HEAD_DIM]; 8],
+                z_head_prec: [[1.0; AFARS_Z_HEAD_DIM]; 8],
+                hess_diag: &[4.0, 4.0],
+                pullback_b_rows: &[&row1],
+            })
+            .unwrap();
+            packed_sweep.extend_from_slice(rec.as_bytes());
+        }
+        assert_eq!(packed_sweep.len(), 5 * dnam_train::GRAS_WIRE_BYTES);
+        let parsed_slice = verify_proj_gras_slice(&packed_sweep).unwrap();
+        assert_eq!(parsed_slice.len(), 5);
+
+        let (dbin_on_1, res_on_1) = resolve_proj_gras_zero_wav(
+            &[(packed_sweep.as_slice(), true, 1.0)],
+            &dbin,
+            &AfarsAssemblyConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(res_on_1.num_active_settings, 5);
+        let (dbin_off, res_off) = resolve_proj_gras_zero_wav(
+            &[(packed_sweep.as_slice(), false, 1.0)],
+            &dbin_on_1,
+            &AfarsAssemblyConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(res_off.num_active_settings, 0);
+        let (dbin_on_2, _) = resolve_proj_gras_zero_wav(
+            &[(packed_sweep.as_slice(), true, 1.0)],
+            &dbin_off,
+            &AfarsAssemblyConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            dbin_on_1, dbin_on_2,
+            "Path-1 zero-WAV packed GRAS disable -> re-enable must be 0-ULP reversible"
+        );
     }
 }

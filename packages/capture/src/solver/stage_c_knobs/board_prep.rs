@@ -93,10 +93,17 @@ pub(super) fn build_sweep_window_slices(
         .map_or(avail, |i| (i + 1).min(avail));
     let span_len = active_end.max(avail.min(1_024));
 
-    // Place `6` compact causal windows across `[0..span_len)` (`0%..100%`) so the coupled 1D
-    // sweep curve solver spans all broadband and dynamic regimes while shifting any window that
-    // lands on a silent gap onto the nearest active-energy segment.
-    let win_w = (span_len / 8).clamp(512, 1_536).min(span_len);
+    // Place `sched.m_max` uniform knot-aligned windows for multi-knot V-fold sweeps (`M_max >= 5`,
+    // covering all 9 symmetric forward/return knots `[-1, -0.5, 0, +0.5, +1, +0.5, 0, -0.5, -1]`)
+    // or `6` broadband windows for legacy 2-knot ramps.
+    let n_targets = if sched.m_max >= 5 {
+        sched.m_max.min(16)
+    } else {
+        6
+    };
+    let win_w = (span_len / n_targets.max(2))
+        .clamp(512, 1_536)
+        .min(span_len);
     if span_len < 1_024 || win_w * 2 > span_len {
         let mid = span_len / 2;
         let spans = [(0, mid), (mid, span_len)];
@@ -133,15 +140,31 @@ pub(super) fn build_sweep_window_slices(
     }
     let rms_floor = 0.15 * peak_rms;
 
-    let targets = [
-        0_usize,
-        (max_s * 18) / 100,
-        (max_s * 36) / 100,
-        (max_s * 54) / 100,
-        (max_s * 75) / 100,
-        max_s,
-    ];
-    let search_rad = (span_len / 10).max(win_w);
+    let targets: Vec<usize> = if sched.m_max >= 5 {
+        (0..n_targets)
+            .map(|k| {
+                if n_targets <= 1 {
+                    0
+                } else {
+                    (k * max_s) / (n_targets - 1)
+                }
+            })
+            .collect()
+    } else {
+        vec![
+            0_usize,
+            (max_s * 18) / 100,
+            (max_s * 36) / 100,
+            (max_s * 54) / 100,
+            (max_s * 75) / 100,
+            max_s,
+        ]
+    };
+    let search_rad = if sched.m_max >= 5 {
+        (span_len / (n_targets * 3)).max(win_w / 4)
+    } else {
+        (span_len / 10).max(win_w)
+    };
     let step = (win_w / 4).max(64);
     let mut chosen_starts: Vec<usize> = Vec::with_capacity(targets.len());
     for (idx, &tgt) in targets.iter().enumerate() {
@@ -322,55 +345,110 @@ pub(super) fn prepare_board_preserving_star_center(
     (board, needs_origin_shift)
 }
 
-fn setting_excursion_energy(res: &PerSettingSolveResult) -> f64 {
-    let th_e: f64 = res.theta_hat_delta.iter().map(|&v| v * v).sum();
-    let zh_e: f64 = res.z_head_hat_per_strip[0]
-        .iter()
-        .map(|&v| f64::from(v) * f64::from(v))
-        .sum();
-    th_e + zh_e
-}
-
+/// Merges mirror/duplicate knot observations within one `chunk_id` (such as symmetric 9-knot
+/// V-fold sweep legs) by precision-weighted averaging into `<= 5` canonical knot records so each
+/// packed `"GRAS"` chunk stays compact (`W_s x 7,104 B`, `W_s = 1` stationary, `W_s <= 5` sweep)
+/// and re-centers every record ONCE to `Theta_base` (`absorbed_deltas`, `absorbed_z_head`) for
+/// `< 2 ms` `0-ULP` reversible Path-1 Studio zero-WAV toggles (`ref[container.proj.stat-uplo-u]`).
 pub(super) fn serialize_gras_capsules_by_chunk_id(
     settings: &[PerSettingSolveResult],
-    num_controls: usize,
+    meta: &AfarsControlMeta,
     active_tier: Tier,
     board_digest: [u8; 32],
-    star_delta_offset: &[f64],
-    star_z_offset: &[f32; AFARS_Z_HEAD_DIM],
+    absorbed_deltas: &[f64],
+    absorbed_z_head: &[f64; AFARS_Z_HEAD_DIM],
 ) -> BTreeMap<u32, Vec<u8>> {
-    // Multiple MODE_A_SWEEP windows share one `stem_index` (`chunk_id`); select the highest-energy
-    // window per `chunk_id` so Path-1 zero-WAV Studio mute/re-enable preserves non-null sensitivity.
-    let mut best_by_id: BTreeMap<u32, (&PerSettingSolveResult, f64)> = BTreeMap::new();
+    let mut by_id: BTreeMap<u32, Vec<&PerSettingSolveResult>> = BTreeMap::new();
     for s in settings {
-        let cid = u32::from(s.stem_index);
-        let energy = setting_excursion_energy(s);
-        match best_by_id.get(&cid) {
-            Some(&(_, best_e)) if energy <= best_e => {}
-            _ => {
-                best_by_id.insert(cid, (s, energy));
-            }
-        }
+        by_id.entry(u32::from(s.stem_index)).or_default().push(s);
     }
 
     let mut out = BTreeMap::new();
-    for (cid, (s, _)) in best_by_id {
-        let mut shifted = s.clone();
-        for (dst, &off) in shifted.theta_hat_delta.iter_mut().zip(star_delta_offset) {
-            *dst -= off;
+    for (cid, group) in by_id {
+        // Group records within `cid` that share the same `(switch_opts, quantized u_norm)`
+        // (collapsing symmetric V-fold forward/return legs cleanly onto the 5 canonical knots).
+        let mut merged_records: Vec<PerSettingSolveResult> = Vec::new();
+        for s in group {
+            let match_pos = merged_records.iter().position(|prev| {
+                prev.switch_opts == s.switch_opts
+                    && prev
+                        .u_norm
+                        .iter()
+                        .zip(&s.u_norm)
+                        .take(meta.num_controls.min(16))
+                        .all(|(&a, &b)| (a - b).abs() <= 0.12)
+            });
+            if let Some(pos) = match_pos {
+                let dst = &mut merged_records[pos];
+                let w_old = dst.stem_weight.max(1.0e-6);
+                let w_new = s.stem_weight.max(1.0e-6);
+                let w_tot = w_old + w_new;
+                for c in 0..meta.num_controls.min(16) {
+                    dst.u_norm[c] = ((f64::from(dst.u_norm[c]) * w_old
+                        + f64::from(s.u_norm[c]) * w_new)
+                        / w_tot) as f32;
+                }
+                for i in 0..dst.theta_hat_delta.len().min(s.theta_hat_delta.len()) {
+                    let p_old = dst.hess_diag.get(i).copied().unwrap_or(1.0).max(1.0e-4) * w_old;
+                    let p_new = s.hess_diag.get(i).copied().unwrap_or(1.0).max(1.0e-4) * w_new;
+                    dst.theta_hat_delta[i] = (p_old * dst.theta_hat_delta[i]
+                        + p_new * s.theta_hat_delta[i])
+                        / (p_old + p_new);
+                    if let Some(h) = dst.hess_diag.get_mut(i) {
+                        *h = (*h + s.hess_diag.get(i).copied().unwrap_or(0.0)).min(1.0e12);
+                    }
+                }
+                for m in 0..AFARS_Z_HEAD_DIM {
+                    let p_old = f64::from(dst.z_head_prec[0][m]).max(1.0e-4) * w_old;
+                    let p_new = f64::from(s.z_head_prec[0][m]).max(1.0e-4) * w_new;
+                    dst.z_head_hat_per_strip[0][m] =
+                        ((p_old * f64::from(dst.z_head_hat_per_strip[0][m])
+                            + p_new * f64::from(s.z_head_hat_per_strip[0][m]))
+                            / (p_old + p_new)) as f32;
+                    dst.z_head_prec[0][m] =
+                        (dst.z_head_prec[0][m] + s.z_head_prec[0][m]).min(1.0e6);
+                }
+                dst.stem_weight = w_tot;
+                dst.uatt_loss = dst.uatt_loss.min(s.uatt_loss);
+            } else {
+                merged_records.push((*s).clone());
+            }
         }
-        for (dst, &off) in shifted.z_head_hat_per_strip[0]
-            .iter_mut()
-            .zip(star_z_offset)
-        {
-            *dst -= off;
+        // Cap any sweep chunk to at most `5` evenly spaced canonical knot records (`<= 35,520 B`).
+        if merged_records.len() > 5 {
+            let last = merged_records.len() - 1;
+            let kept_idx = [0, last / 4, last / 2, (3 * last) / 4, last];
+            merged_records = kept_idx
+                .into_iter()
+                .map(|i| merged_records[i].clone())
+                .collect();
         }
-        if shifted.is_star_center {
-            shifted.theta_hat_delta.fill(0.0);
-            shifted.z_head_hat_per_strip = [[0.0; AFARS_Z_HEAD_DIM]; SONA_V5_MAX_STRIPS];
+
+        let mut packed = Vec::with_capacity(merged_records.len() * dnam_train::GRAS_WIRE_BYTES);
+        for mut shifted in merged_records {
+            for (dst, &off) in shifted.theta_hat_delta.iter_mut().zip(absorbed_deltas) {
+                *dst -= off;
+            }
+            for (dst, &off) in shifted.z_head_hat_per_strip[0]
+                .iter_mut()
+                .zip(absorbed_z_head)
+            {
+                *dst -= off as f32;
+            }
+            let at_default = meta
+                .moved_controls_from_default(&shifted.switch_opts, &shifted.u_norm)
+                .is_empty();
+            if at_default && absorbed_deltas.iter().all(|&v| v.abs() <= 1.0e-9) {
+                shifted.theta_hat_delta.fill(0.0);
+                shifted.z_head_hat_per_strip = [[0.0; AFARS_Z_HEAD_DIM]; SONA_V5_MAX_STRIPS];
+            }
+            if let Ok(wire) = shifted.to_gras_capsule(meta.num_controls, active_tier, board_digest)
+            {
+                packed.extend_from_slice(wire.as_bytes());
+            }
         }
-        if let Ok(wire) = shifted.to_gras_capsule(num_controls, active_tier, board_digest) {
-            out.insert(cid, wire.as_bytes().to_vec());
+        if !packed.is_empty() {
+            out.insert(cid, packed);
         }
     }
     out
