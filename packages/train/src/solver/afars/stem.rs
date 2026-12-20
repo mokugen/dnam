@@ -146,6 +146,15 @@ impl AfarsControlMeta {
 pub fn compute_board_digest(model: &SonaV5ModelF64, tier: Tier) -> [u8; 32] {
     let mut arenas = encode_v5_model_to_arenas(model, tier);
     arenas.arena0.control_bus = ControlBusAfarsV5Wire::inactive_default();
+    let mask = !dnam_vm::bin::SONA_META_GRA_CONTROL_BUS;
+    let meta_flags = arenas.arena0.meta_and_pooled_pq.sona_meta_flags.get() & mask;
+    arenas.arena0.meta_and_pooled_pq.sona_meta_flags =
+        zerocopy::byteorder::little_endian::U32::new(meta_flags);
+    let cell_flags = arenas.arena0.meta_and_pooled_pq.cell_desc.cell_flags.get() & mask;
+    arenas.arena0.meta_and_pooled_pq.cell_desc.cell_flags =
+        zerocopy::byteorder::little_endian::U32::new(cell_flags);
+    arenas.arena0.meta_and_pooled_pq.tier_gain_trim =
+        [zerocopy::byteorder::little_endian::F32::new(1.0); 4];
     let mut hasher = Sha256::new();
     hasher.update(b"DNAM-AFARS-BOARD-V5");
     hasher.update([tier.index() as u8]);
@@ -177,6 +186,7 @@ mod tests {
 
         let mut m2 = m1.clone();
         *m2.control_bus = ControlBusAfarsV5Wire::active_empty();
+        m2.tier_gain_trim = [0.98, 1.01, 0.99, 1.02];
         assert_eq!(d1, compute_board_digest(&m2, Tier::Ultra));
 
         m2.strips[0].w_in_mid[0] = 0.5;

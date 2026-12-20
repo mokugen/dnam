@@ -6,11 +6,15 @@
 //! `fp16` knot interpolation whenever a knob has `<= 5` observed knots along its 1D ray, exact
 //! `y_knots[anchor_idx] === 0.0` anchoring at `u_{p,0}`, and Fritsch–Carlson monotone `C^1` slopes.
 
+use std::collections::BTreeMap;
+
 use dnam_vm::bin::{
     AFARS_CURVE1D_Z_HEAD_COUNT, AFARS_MAX_CURVES_1D, AFARS_MAX_KNOTS, AFARS_MAX_SEGS,
     AFARS_MAX_TERMS_1D, AFARS_Z_HEAD_DIM, AfarsSpline1DTermWire, ControlBusAfarsV5Wire,
 };
-use dnam_vm::control::afars::{afars_hermite_basis_f32, afars_mobius_warp_f32};
+use dnam_vm::control::afars::{
+    afars_hermite_basis_f32, afars_mobius_warp_f32, eval_afars_wire_point_f32,
+};
 use dnam_vm::math::{f32_to_fp16, fp16_to_f32};
 use zerocopy::FromZeros;
 use zerocopy::byteorder::little_endian::U16;
@@ -339,38 +343,15 @@ fn fit_single_1d_curve(
     })
 }
 
-/// Assembles Level 2 disjoint 1D Möbius `Padé-[1/1]` cubic Hermite splines into `wire`, fitting
-/// each continuous knob strictly from its own 1D ray observations (`0` cross-knob coupling).
-pub(super) fn assemble_level2_1d_splines(
+fn pack_fitted_1d_curves_into_wire(
     wire: &mut ControlBusAfarsV5Wire,
-    settings: &[ShiftedSettingView<'_>],
-    meta: &AfarsControlMeta,
-    n_coords: usize,
-) -> Result<usize, TrainError> {
-    let p = meta.num_controls.min(16);
-    let mut fitted_curves: Vec<FittedCurve1D> = Vec::new();
-
-    for c in 0..p {
-        if meta.is_switch(c) || fitted_curves.len() >= AFARS_MAX_CURVES_1D {
-            continue;
-        }
-        // Strictly select 1-knob settings where ONLY knob `c` moved on the default switch tuple.
-        let ray: Vec<&ShiftedSettingView<'_>> = settings
-            .iter()
-            .filter(|s| {
-                let moved = meta.moved_controls_from_default(&s.switch_opts, &s.u_norm);
-                moved.len() == 1 && moved[0] == c
-            })
-            .collect();
-        if let Some(curve) = fit_single_1d_curve(c, None, &ray, meta.default_u_norm[c], n_coords) {
-            fitted_curves.push(curve);
-        }
-    }
-
-    // Global term budget cap (`<= 128` total terms): rank all `(curve_idx, term_idx)` by
-    // pullback-metric importance if total exceeds `AFARS_MAX_TERMS_1D`.
+    fitted_curves: &mut [FittedCurve1D],
+    curve_cursor: &mut usize,
+    term_cursor: &mut usize,
+) -> Result<(), TrainError> {
+    let remaining_terms = AFARS_MAX_TERMS_1D.saturating_sub(*term_cursor);
     let total_terms: usize = fitted_curves.iter().map(|c| c.terms.len()).sum();
-    if total_terms > AFARS_MAX_TERMS_1D {
+    if total_terms > remaining_terms {
         let mut ranked: Vec<(usize, usize, f64)> = Vec::with_capacity(total_terms);
         for (ci, curve) in fitted_curves.iter().enumerate() {
             for (ti, &(_, imp, _, _)) in curve.terms.iter().enumerate() {
@@ -382,7 +363,7 @@ pub(super) fn assemble_level2_1d_splines(
                 .then_with(|| a.0.cmp(&b.0))
                 .then_with(|| a.1.cmp(&b.1))
         });
-        ranked.truncate(AFARS_MAX_TERMS_1D);
+        ranked.truncate(remaining_terms);
         let keep: std::collections::BTreeSet<(usize, usize)> =
             ranked.into_iter().map(|(ci, ti, _)| (ci, ti)).collect();
         for (ci, curve) in fitted_curves.iter_mut().enumerate() {
@@ -396,15 +377,12 @@ pub(super) fn assemble_level2_1d_splines(
         }
     }
 
-    // Pack contiguous curve headers, sparse terms, and fixed-offset `curve1d_z_head_fp16`.
-    let mut term_cursor = 0_usize;
-    let mut curve_count = 0_usize;
-    for curve in &fitted_curves {
-        if curve_count >= AFARS_MAX_CURVES_1D {
+    for curve in fitted_curves.iter() {
+        if *curve_cursor >= AFARS_MAX_CURVES_1D {
             break;
         }
-        let term_start = term_cursor as u8;
-        let term_count = curve.terms.len().min(AFARS_MAX_TERMS_1D - term_cursor) as u8;
+        let term_start = *term_cursor as u8;
+        let term_count = curve.terms.len().min(AFARS_MAX_TERMS_1D - *term_cursor) as u8;
         let hdr = ControlBusAfarsV5Wire::build_curve_1d_header(
             curve.ctrl_idx,
             &curve.knots,
@@ -418,12 +396,13 @@ pub(super) fn assemble_level2_1d_splines(
             context: "afars.assemble.curve_1d_header",
             detail: "invalid 1D spline curve header parameters",
         })?;
-        wire.curves_1d[curve_count] = hdr;
+        let ci = *curve_cursor;
+        wire.curves_1d[ci] = hdr;
 
         for &(slot, _, y_arr, s_arr) in curve.terms.iter().take(usize::from(term_count)) {
             let mut tw = AfarsSpline1DTermWire::new_zeroed();
             tw.target_slot = slot;
-            tw.curve_idx = curve_count as u8;
+            tw.curve_idx = ci as u8;
             for k in 0..curve.knots.len() {
                 tw.y_knots_fp16[k] = U16::new(if k == usize::from(curve.anchor_idx) {
                     0
@@ -432,28 +411,142 @@ pub(super) fn assemble_level2_1d_splines(
                 });
                 tw.s_knots_fp16[k] = U16::new(f32_to_fp16(s_arr[k]));
             }
-            wire.terms_1d[term_cursor] = tw;
-            term_cursor += 1;
+            wire.terms_1d[*term_cursor] = tw;
+            *term_cursor += 1;
         }
 
-        if curve_count < AFARS_CURVE1D_Z_HEAD_COUNT {
+        if ci < AFARS_CURVE1D_Z_HEAD_COUNT {
             for k in 0..curve.knots.len() {
                 for m in 0..AFARS_Z_HEAD_DIM {
-                    wire.curve1d_z_head_fp16[curve_count][k][m] =
+                    wire.curve1d_z_head_fp16[ci][k][m] =
                         U16::new(if k == usize::from(curve.anchor_idx) {
                             0
                         } else {
                             f32_to_fp16(curve.z_y[k][m])
                         });
-                    wire.curve1d_z_head_fp16[curve_count][AFARS_MAX_KNOTS + k][m] =
+                    wire.curve1d_z_head_fp16[ci][AFARS_MAX_KNOTS + k][m] =
                         U16::new(f32_to_fp16(curve.z_s[k][m]));
                 }
             }
         }
-        curve_count += 1;
+        *curve_cursor += 1;
     }
 
-    wire.hdr.num_curves_1d = curve_count as u8;
-    wire.hdr.num_terms_1d = term_cursor as u8;
-    Ok(curve_count)
+    wire.hdr.num_curves_1d = *curve_cursor as u8;
+    wire.hdr.num_terms_1d = *term_cursor as u8;
+    Ok(())
+}
+
+/// Assembles Level 2 disjoint 1D Möbius `Padé-[1/1]` cubic Hermite splines into `wire`, fitting
+/// unconditional 1D knob rays first (`0` cross-knob coupling) followed by residual
+/// switch-conditioned 1D curves for settings where one knob and one switch moved jointly.
+pub(super) fn assemble_level2_1d_splines(
+    wire: &mut ControlBusAfarsV5Wire,
+    settings: &[ShiftedSettingView<'_>],
+    meta: &AfarsControlMeta,
+    n_coords: usize,
+) -> Result<usize, TrainError> {
+    let p = meta.num_controls.min(16);
+    let mut uncond_curves: Vec<FittedCurve1D> = Vec::new();
+
+    for c in 0..p {
+        if meta.is_switch(c) || uncond_curves.len() >= AFARS_MAX_CURVES_1D {
+            continue;
+        }
+        // Strictly select 1-knob settings where ONLY knob `c` moved on the default switch tuple.
+        let ray: Vec<&ShiftedSettingView<'_>> = settings
+            .iter()
+            .filter(|s| {
+                let moved = meta.moved_controls_from_default(&s.switch_opts, &s.u_norm);
+                moved.len() == 1 && moved[0] == c
+            })
+            .collect();
+        if let Some(curve) = fit_single_1d_curve(c, None, &ray, meta.default_u_norm[c], n_coords) {
+            uncond_curves.push(curve);
+        }
+    }
+
+    let mut curve_cursor = 0_usize;
+    let mut term_cursor = 0_usize;
+    pack_fitted_1d_curves_into_wire(
+        wire,
+        &mut uncond_curves,
+        &mut curve_cursor,
+        &mut term_cursor,
+    )?;
+
+    // Second pass: fit switch-conditioned 1D residual curves (`cond_sw = Some((sw_c, 1 << opt))`)
+    // for settings where exactly one continuous knob `c` and one discrete switch `sw_c` moved.
+    if curve_cursor < AFARS_MAX_CURVES_1D && term_cursor < AFARS_MAX_TERMS_1D {
+        let mut sw_cond_groups: BTreeMap<(usize, usize, u8), Vec<ShiftedSettingView<'_>>> =
+            BTreeMap::new();
+        let zero_lfo = [0.0_f32; 8];
+        let zero_env = [0.0_f32; 4];
+        for s in settings {
+            let moved = meta.moved_controls_from_default(&s.switch_opts, &s.u_norm);
+            if moved.len() != 2 {
+                continue;
+            }
+            let (knob_c, sw_c) = if !meta.is_switch(moved[0]) && meta.is_switch(moved[1]) {
+                (moved[0], moved[1])
+            } else if meta.is_switch(moved[0]) && !meta.is_switch(moved[1]) {
+                (moved[1], moved[0])
+            } else {
+                continue;
+            };
+            let sw_opt = s.switch_opts[sw_c];
+            if sw_opt >= 16 {
+                continue;
+            }
+            let (pred_t, pred_z) =
+                eval_afars_wire_point_f32(wire, 3, &s.switch_opts, &s.u_norm, &zero_lfo, &zero_env);
+            let mut res_theta = vec![0.0_f64; n_coords];
+            for i in 0..n_coords {
+                res_theta[i] = s.theta[i] - f64::from(pred_t[i]);
+            }
+            let mut res_z = [0.0_f64; AFARS_Z_HEAD_DIM];
+            for m in 0..AFARS_Z_HEAD_DIM {
+                res_z[m] = s.z_head[m] - f64::from(pred_z[m]);
+            }
+            sw_cond_groups
+                .entry((knob_c, sw_c, sw_opt))
+                .or_default()
+                .push(ShiftedSettingView {
+                    switch_opts: s.switch_opts,
+                    u_norm: s.u_norm,
+                    effective_weight: s.effective_weight,
+                    theta: res_theta,
+                    z_head: res_z,
+                    z_prec: s.z_prec,
+                    diag_prec: s.diag_prec.clone(),
+                    _marker: core::marker::PhantomData,
+                });
+        }
+        let mut cond_curves: Vec<FittedCurve1D> = Vec::new();
+        for ((knob_c, sw_c, sw_opt), owned_ray) in &sw_cond_groups {
+            if curve_cursor + cond_curves.len() >= AFARS_MAX_CURVES_1D {
+                break;
+            }
+            let refs: Vec<&ShiftedSettingView<'_>> = owned_ray.iter().collect();
+            if let Some(curve) = fit_single_1d_curve(
+                *knob_c,
+                Some((*sw_c as u8, 1_u16 << *sw_opt)),
+                &refs,
+                meta.default_u_norm[*knob_c],
+                n_coords,
+            ) {
+                cond_curves.push(curve);
+            }
+        }
+        if !cond_curves.is_empty() {
+            pack_fitted_1d_curves_into_wire(
+                wire,
+                &mut cond_curves,
+                &mut curve_cursor,
+                &mut term_cursor,
+            )?;
+        }
+    }
+
+    Ok(curve_cursor)
 }

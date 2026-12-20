@@ -96,6 +96,9 @@ pub struct CircuitUnionBoardConfig {
     pub is_stereo: bool,
     /// Ridge regularization for `R_s^2`-weighted `W_ro_head` SVD seeding.
     pub ro_head_ridge_rel: f64,
+    /// Optional right-shift PDC offset (`samples`, e.g. `20` for `Live 2x`) already baked into
+    /// `stem.target_{l,r}` relative to `stem.dry_{l,r}`, stripped during zero-lag physics probes.
+    pub target_pdc_samples: usize,
 }
 
 impl Default for CircuitUnionBoardConfig {
@@ -107,6 +110,7 @@ impl Default for CircuitUnionBoardConfig {
             warmup_frames: 256,
             is_stereo: true,
             ro_head_ridge_rel: 1.0e-3,
+            target_pdc_samples: 0,
         }
     }
 }
@@ -291,18 +295,33 @@ pub fn analyze_stem_physics_profile(
     sample_rate_hz: f64,
     is_stereo: bool,
 ) -> StemPhysicsProfile {
-    let n = stem.aligned_len().min(BOARD_PROBE_MAX_FRAMES);
+    analyze_stem_physics_profile_with_pdc(stem, sample_rate_hz, is_stereo, 0)
+}
+
+fn analyze_stem_physics_profile_with_pdc(
+    stem: &AfarsControlStem<'_>,
+    sample_rate_hz: f64,
+    is_stereo: bool,
+    target_pdc_samples: usize,
+) -> StemPhysicsProfile {
+    let n_total = stem.aligned_len().min(BOARD_PROBE_MAX_FRAMES);
+    let pdc = if n_total > target_pdc_samples + 128 {
+        target_pdc_samples
+    } else {
+        0
+    };
+    let n = n_total - pdc;
     let dl = &stem.dry_l[..n];
     let dr = if is_stereo {
         &stem.dry_r[..n]
     } else {
         &stem.dry_l[..n]
     };
-    let tl = &stem.target_l[..n];
+    let tl = &stem.target_l[pdc..pdc + n];
     let tr = if is_stereo {
-        &stem.target_r[..n]
+        &stem.target_r[pdc..pdc + n]
     } else {
-        &stem.target_l[..n]
+        &stem.target_l[pdc..pdc + n]
     };
 
     let bla_spec = estimate_erb_bla_spectrum(dl, dr, tl, tr, sample_rate_hz, NUM_ERB_VF_BINS)
@@ -350,19 +369,46 @@ pub fn analyze_stem_physics_profile(
     let rms_gain_db = 20.0 * ((rms_w + 1.0e-9) / (rms_d + 1.0e-9)).log10();
 
     let max_lag = scaled_gcc_max_lag(n, sample_rate_hz);
-    let gcc = detect_gcc_phat_cepstrum_peaks(dl, dr, tl, tr, 0, max_lag);
     let mut peak_delay_48k = 0.0_f64;
     let mut delay_strength = 0.0_f64;
-    let scale_48k = 48_000.0 / sample_rate_hz.max(8_000.0);
-    for &(lag_samples, peak_strength) in &gcc.peaks {
-        if lag_samples >= 4.0 && peak_strength > delay_strength {
-            delay_strength = peak_strength;
-            peak_delay_48k = lag_samples * scale_48k;
+    // Strip blockwise zero-lag dry scaling (`512`-sample blocks) before GCC-PHAT so pure or
+    // time-varying gain sweeps on periodic signals cannot false-trigger Op-T while real echoes,
+    // combs, and delays remain at full contrast.
+    let mut res_l = vec![0.0_f64; n];
+    let mut res_r = vec![0.0_f64; n];
+    let mut e_res = 0.0_f64;
+    for blk in (0..n).step_by(512) {
+        let end = (blk + 512).min(n);
+        let (mut dl_dot, mut dl_e, mut dr_dot, mut dr_e) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+        for i in blk..end {
+            dl_dot += dl[i] * tl[i];
+            dl_e += dl[i] * dl[i];
+            dr_dot += dr[i] * tr[i];
+            dr_e += dr[i] * dr[i];
+        }
+        let al = if dl_e > 1.0e-12 { dl_dot / dl_e } else { 0.0 };
+        let ar = if dr_e > 1.0e-12 { dr_dot / dr_e } else { 0.0 };
+        for i in blk..end {
+            let rl = tl[i] - al * dl[i];
+            let rr = tr[i] - ar * dr[i];
+            res_l[i] = rl;
+            res_r[i] = rr;
+            e_res += rl * rl + rr * rr;
         }
     }
-    if gcc.phat_z > delay_strength && gcc.top_lag >= 4 {
-        delay_strength = gcc.phat_z;
-        peak_delay_48k = (gcc.top_lag as f64) * scale_48k;
+    if ew > 1.0e-12 && (e_res / ew) > 0.015 {
+        let gcc = detect_gcc_phat_cepstrum_peaks(dl, dr, &res_l, &res_r, 0, max_lag);
+        let scale_48k = 48_000.0 / sample_rate_hz.max(8_000.0);
+        for &(lag_samples, peak_strength) in &gcc.peaks {
+            if lag_samples >= 4.0 && peak_strength > delay_strength {
+                delay_strength = peak_strength;
+                peak_delay_48k = lag_samples * scale_48k;
+            }
+        }
+        if gcc.phat_z > delay_strength && gcc.top_lag >= 4 {
+            delay_strength = gcc.phat_z;
+            peak_delay_48k = (gcc.top_lag as f64) * scale_48k;
+        }
     }
 
     let ssm = seed_ssm_lfo_and_shimmer(dl, tl, sample_rate_hz);
@@ -513,7 +559,9 @@ pub fn build_simo_circuit_union_board(
 
     let stem_profiles: Vec<StemPhysicsProfile> = stems
         .iter()
-        .map(|s| analyze_stem_physics_profile(s, sr, cfg.is_stereo))
+        .map(|s| {
+            analyze_stem_physics_profile_with_pdc(s, sr, cfg.is_stereo, cfg.target_pdc_samples)
+        })
         .collect();
 
     let enabled_profiles: Vec<&StemPhysicsProfile> = stems
@@ -556,7 +604,8 @@ pub fn build_simo_circuit_union_board(
         .map(|p| p.dry_corr_r2)
         .fold(1.0_f64, f64::min);
 
-    let has_active_nonlinear = max_nl > 0.08;
+    // Wake S_c whenever incoherent harmonic/IMD energy exceeds -23 dB (`0.5%`, >10x above linear leakage).
+    let has_active_nonlinear = max_nl > 0.005;
     let has_active_dynamics =
         min_crest < 0.85 || max_crest > 1.18 || (max_crest - min_crest) > 0.12;
     let has_active_transport = max_delay_snr > 6.5;

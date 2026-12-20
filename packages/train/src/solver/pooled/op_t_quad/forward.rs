@@ -86,12 +86,31 @@ pub(crate) struct OpTQuadChunkCheckpoint {
     pub t_idx: usize,
 }
 
+/// Maximum `w_ring` tail frames retained across warm-state window boundaries (`Op-T` carry).
+const MAX_OP_T_CARRY_RING_FRAMES: usize = 16_384;
+/// Maximum `ap_buf` tail frames retained across warm-state window boundaries (`Op-T` allpass carry).
+const MAX_OP_T_CARRY_AP_FRAMES: usize = 2_048;
+
+/// Cross-window warm-state carry snapshot for [`OpTQuadStepState`], preserving scalar filter
+/// states, trailing delay/allpass ring histories, and continuous LFO phase frame offset while
+/// keeping per-window `t_idx` anchored at `0..n` for exact chunked BPTT alignment.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OpTQuadWindowCarry {
+    pub scalar: OpTQuadChunkCheckpoint,
+    pub carry_w_ring: Vec<[f64; 4]>,
+    pub carry_ap_buf: Vec<[f64; 4]>,
+    pub elapsed_frames: usize,
+}
+
 /// Stateful per-quad streaming evaluator used both in standalone batch calls and inside
 /// frame-coupled chunked-BPTT execution.
 pub(crate) struct OpTQuadStepState {
     pub p: OpTResolvedParams,
     pub w_ring: Vec<[f64; 4]>,
     pub ap_buf: Vec<[f64; 4]>,
+    pub carry_w_ring: Vec<[f64; 4]>,
+    pub carry_ap_buf: Vec<[f64; 4]>,
+    pub phase_frame_offset: usize,
     pub damp_state: [f64; 4],
     pub dc_x_prev: [f64; 4],
     pub dc_y_prev: [f64; 4],
@@ -112,6 +131,9 @@ impl OpTQuadStepState {
             p,
             w_ring: Vec::with_capacity(n_frames),
             ap_buf: Vec::with_capacity(n_frames),
+            carry_w_ring: Vec::new(),
+            carry_ap_buf: Vec::new(),
+            phase_frame_offset: 0,
             damp_state: [0.0; 4],
             dc_x_prev: [0.0; 4],
             dc_y_prev: [0.0; 4],
@@ -129,6 +151,49 @@ impl OpTQuadStepState {
             prev_y_dc_before_chunk: [0.0; 4],
             t_idx: 0,
         }
+    }
+
+    pub(crate) fn capture_window_carry(&self) -> OpTQuadWindowCarry {
+        let take_tail = |prev: &[[f64; 4]], cur: &[[f64; 4]], cap: usize| -> Vec<[f64; 4]> {
+            let total = prev.len() + cur.len();
+            let keep = total.min(cap);
+            let skip = total - keep;
+            let mut out = Vec::with_capacity(keep);
+            if skip < prev.len() {
+                out.extend_from_slice(&prev[skip..]);
+                out.extend_from_slice(cur);
+            } else {
+                let cur_skip = skip - prev.len();
+                out.extend_from_slice(&cur[cur_skip..]);
+            }
+            out
+        };
+        OpTQuadWindowCarry {
+            scalar: self.capture_checkpoint(),
+            carry_w_ring: take_tail(&self.carry_w_ring, &self.w_ring, MAX_OP_T_CARRY_RING_FRAMES),
+            carry_ap_buf: take_tail(&self.carry_ap_buf, &self.ap_buf, MAX_OP_T_CARRY_AP_FRAMES),
+            elapsed_frames: self.phase_frame_offset.saturating_add(self.t_idx),
+        }
+    }
+
+    pub(crate) fn restore_window_carry(&mut self, carry: &OpTQuadWindowCarry) {
+        self.w_ring.clear();
+        self.ap_buf.clear();
+        self.carry_w_ring = carry.carry_w_ring.clone();
+        self.carry_ap_buf = carry.carry_ap_buf.clone();
+        self.phase_frame_offset = carry.elapsed_frames;
+        self.damp_state = carry.scalar.damp_state;
+        self.dc_x_prev = carry.scalar.dc_x_prev;
+        self.dc_y_prev = carry.scalar.dc_y_prev;
+        self.eta_lpf_state = carry.scalar.eta_lpf_state;
+        self.wet_raw_prev = carry.scalar.wet_raw_prev;
+        self.wet_out_prev = carry.scalar.wet_out_prev;
+        self.last_wet_sums = carry.scalar.last_wet_sums;
+        self.t_idx = 0;
+        self.frame_offset = 0;
+        self.prev_v_damp_before_chunk = carry.scalar.damp_state;
+        self.prev_y_dc_before_chunk = carry.scalar.dc_y_prev;
+        self.frames.clear();
     }
 
     #[inline]
@@ -176,10 +241,10 @@ impl OpTQuadStepState {
 
     #[inline]
     pub(crate) fn prev_v_damp_at(&self, t: usize, k: usize) -> f64 {
-        if t == 0 {
-            0.0
-        } else if t == self.frame_offset {
+        if t == self.frame_offset {
             self.prev_v_damp_before_chunk[k]
+        } else if t == 0 {
+            0.0
         } else {
             self.frames[t - 1 - self.frame_offset].v_damp[k]
         }
@@ -187,12 +252,50 @@ impl OpTQuadStepState {
 
     #[inline]
     pub(crate) fn prev_y_dc_at(&self, t: usize, k: usize) -> f64 {
-        if t == 0 {
-            0.0
-        } else if t == self.frame_offset {
+        if t == self.frame_offset {
             self.prev_y_dc_before_chunk[k]
+        } else if t == 0 {
+            0.0
         } else {
             self.frames[t - 1 - self.frame_offset].y_dc[k]
+        }
+    }
+
+    #[inline]
+    fn read_w_ring_delayed(&self, t: usize, delay: usize, k: usize) -> f64 {
+        if t >= delay {
+            let idx = t - delay;
+            if idx < self.w_ring.len() {
+                self.w_ring[idx][k]
+            } else {
+                0.0
+            }
+        } else {
+            let back = delay - t;
+            if back <= self.carry_w_ring.len() {
+                self.carry_w_ring[self.carry_w_ring.len() - back][k]
+            } else {
+                0.0
+            }
+        }
+    }
+
+    #[inline]
+    fn read_ap_buf_delayed(&self, t: usize, delay: usize, k: usize) -> f64 {
+        if t >= delay {
+            let idx = t - delay;
+            if idx < self.ap_buf.len() {
+                self.ap_buf[idx][k]
+            } else {
+                0.0
+            }
+        } else {
+            let back = delay - t;
+            if back <= self.carry_ap_buf.len() {
+                self.carry_ap_buf[self.carry_ap_buf.len() - back][k]
+            } else {
+                0.0
+            }
         }
     }
 
@@ -207,22 +310,10 @@ impl OpTQuadStepState {
         let dk = (tau.floor() as usize).max(MIN_DELAY_CROSSBAR_SAMP as usize);
         let mu_frac = (tau - (dk as f64)).clamp(0.0, 1.0);
         let omt = 1.0 - mu_frac;
-        let s_m1 = if t + 1 >= dk && t + 1 - dk < self.w_ring.len() {
-            self.w_ring[t + 1 - dk][k]
-        } else {
-            0.0
-        };
-        let s_0 = if t >= dk { self.w_ring[t - dk][k] } else { 0.0 };
-        let s_1 = if t > dk {
-            self.w_ring[t - dk - 1][k]
-        } else {
-            0.0
-        };
-        let s_2 = if t >= dk + 2 {
-            self.w_ring[t - dk - 2][k]
-        } else {
-            0.0
-        };
+        let s_m1 = self.read_w_ring_delayed(t + 1, dk, k);
+        let s_0 = self.read_w_ring_delayed(t, dk, k);
+        let s_1 = self.read_w_ring_delayed(t, dk + 1, k);
+        let s_2 = self.read_w_ring_delayed(t, dk + 2, k);
         let (rr, d_mu, _) = blend_catmull_rom_with_derivs(s_m1, s_0, s_1, s_2, mu_frac, half_alpha);
         let y_curv = omt * (2.0 * s_0 - s_m1 - s_1) + mu_frac * (2.0 * s_1 - s_0 - s_2);
         (dk, mu_frac, rr, d_mu, mu_frac * omt * y_curv)
@@ -230,7 +321,7 @@ impl OpTQuadStepState {
 
     pub(crate) fn step_top_of_frame_read(&self) -> OpTTopRead {
         let t = self.t_idx;
-        let tf = t as f64;
+        let tf = (self.phase_frame_offset + t) as f64;
         let p = &self.p;
         let mut tr = OpTTopRead::default();
         let ramp_active = p.ramp_rate_hz.abs() > 1.0e-6;
@@ -341,11 +432,7 @@ impl OpTQuadStepState {
         for k in 0..4 {
             let d_ap = p.ap_delays[k];
             if d_ap > 0 {
-                let del = if t >= d_ap {
-                    self.ap_buf[t - d_ap][k]
-                } else {
-                    0.0
-                };
+                let del = self.read_ap_buf_delayed(t, d_ap, k);
                 let g_ap = p.ap_g_eff[k];
                 let v_ap = x1[k] - g_ap * del;
                 tr.ap_delayed[k] = del;

@@ -20,7 +20,7 @@ use crate::solver::model::{SonaV5ModelF64, StereoTrainingPairs};
 use crate::solver::pooled::op_n_pre::OpNPreResolved;
 use crate::solver::pooled::op_t_quad::adjoint::OpTQuadReverseState;
 use crate::solver::pooled::op_t_quad::forward::{
-    OpTQuadChunkCheckpoint, OpTQuadStepState, OpTResolvedParams,
+    OpTQuadChunkCheckpoint, OpTQuadStepState, OpTQuadWindowCarry, OpTResolvedParams,
 };
 use crate::solver::pooled::op_t_quad::grads::{OpTCbLfoContext, m_series_slot};
 use crate::solver::pooled::op_t_quad::is_op_t_quad_active;
@@ -350,8 +350,8 @@ struct ChunkCheckpoint {
 pub struct SonaV5CarryState {
     /// Core strip/front/oversampler/reflection recursive state.
     pub eval_state: SonaV5EvalState,
-    /// Optional per-quad `Op-T` ring/LFO/allpass checkpoints.
-    pub(crate) op_t_ckpts: [Option<OpTQuadChunkCheckpoint>; 4],
+    /// Optional per-quad `Op-T` cross-window ring/allpass/LFO carry snapshots.
+    pub(crate) op_t_ckpts: [Option<OpTQuadWindowCarry>; 4],
 }
 
 impl Default for SonaV5CarryState {
@@ -416,7 +416,7 @@ pub fn eval_v5_model_forward_carrying_state(
     if let Some(carry) = init_carry {
         for q in 0..plan.active_quads {
             if let (Some(fw), Some(oc)) = (op_t_fwd[q].as_mut(), carry.op_t_ckpts[q].as_ref()) {
-                fw.restore_for_chunk_replay(oc, n.max(1));
+                fw.restore_window_carry(oc);
             }
         }
     }
@@ -442,7 +442,7 @@ pub fn eval_v5_model_forward_carrying_state(
         op_t_ckpts: core::array::from_fn(|q| {
             op_t_fwd[q]
                 .as_ref()
-                .map(OpTQuadStepState::capture_checkpoint)
+                .map(OpTQuadStepState::capture_window_carry)
         }),
     };
     Ok((
@@ -527,7 +527,7 @@ pub fn eval_v5_model_chunked_bptt_carrying_state(
     if let Some(carry) = init_carry {
         for q in 0..plan.active_quads {
             if let (Some(fw), Some(oc)) = (op_t_fwd[q].as_mut(), carry.op_t_ckpts[q].as_ref()) {
-                fw.restore_for_chunk_replay(oc, n.max(1));
+                fw.restore_window_carry(oc);
             }
         }
     }
@@ -568,7 +568,7 @@ pub fn eval_v5_model_chunked_bptt_carrying_state(
         op_t_ckpts: core::array::from_fn(|q| {
             op_t_fwd[q]
                 .as_ref()
-                .map(OpTQuadStepState::capture_checkpoint)
+                .map(OpTQuadStepState::capture_window_carry)
         }),
     };
     let final_state = state;

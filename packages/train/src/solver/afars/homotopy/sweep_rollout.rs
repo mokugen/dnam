@@ -356,7 +356,7 @@ pub fn solve_mode_a_sweep_stem_warm_state(
         ..cfg.uatt_weights
     };
 
-    for (w_idx, win) in windows.iter().enumerate() {
+    for win in windows {
         let start = win.start_frame.min(n_total);
         let end = win.end_frame.min(n_total);
         if end.saturating_sub(start) < 256 {
@@ -383,12 +383,44 @@ pub fn solve_mode_a_sweep_stem_warm_state(
         }
 
         let win_len = end - start;
-        let settled_warmup = (((win_len as f64) * (1.0 - MODE_A_SWEEP_SETTLED_TAIL_FRAC)).round()
-            as usize)
-            .min(win_len.saturating_sub(128));
+        // When `cfg.max_eval_frames` caps per-window BPTT cost, roll the early unsettled prefix
+        // forward causally with zero state reset and optimize on the settled trailing span.
+        let opt_cap = if cfg.max_eval_frames > 0 {
+            cfg.max_eval_frames.max(512)
+        } else {
+            win_len
+        };
+        let opt_start = if win_len > opt_cap {
+            let prefix_end = end - opt_cap;
+            let applied_pre = apply_afars_targets_to_model_f64(
+                board_model,
+                &base_eval_cfg,
+                target_kinds,
+                &prev_theta,
+                &prev_z,
+            );
+            let (_, next_c) = eval_v5_model_forward_carrying_state(
+                &applied_pre.model,
+                &stem.dry_l[start..prefix_end],
+                &stem.dry_r[start..prefix_end],
+                &applied_pre.eval_cfg,
+                carry.as_ref(),
+            )?;
+            carry = Some(next_c);
+            prefix_end
+        } else {
+            start
+        };
+        let opt_len = end - opt_start;
+        let settled_warmup = if opt_start > start {
+            (opt_len / 5).min(opt_len.saturating_sub(128))
+        } else {
+            (((win_len as f64) * (1.0 - MODE_A_SWEEP_SETTLED_TAIL_FRAC)).round() as usize)
+                .min(win_len.saturating_sub(128))
+        };
 
         // Track sliding GCC-PHAT delay on the settled tail for BBD Doppler trajectory telemetry.
-        let tail_start = start + settled_warmup;
+        let tail_start = opt_start + settled_warmup;
         let max_lag = scaled_gcc_max_lag(end - tail_start, cfg.sample_rate_hz);
         let gcc = detect_gcc_phat_cepstrum_peaks(
             &stem.dry_l[tail_start..end],
@@ -408,23 +440,23 @@ pub fn solve_mode_a_sweep_stem_warm_state(
         let mut win_cfg = *cfg;
         win_cfg.warmup_frames = settled_warmup;
         win_cfg.uatt_weights = uatt_weights;
-        win_cfg.max_iters_per_setting = cfg.max_iters_per_setting.clamp(4, 14);
+        win_cfg.max_iters_per_setting = cfg.max_iters_per_setting.clamp(4, 16);
 
         let moved = meta.moved_controls_from_default(&win.switch_opts, &win.u_norm);
         let is_sw_flip = moved.iter().any(|&c| meta.is_switch(c));
 
         let win_stem = AfarsControlStem {
-            stem_index: stem.stem_index.saturating_add(w_idx as u16),
+            stem_index: stem.stem_index,
             is_star_center: false,
             is_sweep: true,
             enabled: stem.enabled,
             stem_weight: (stem.stem_weight * win.weight).max(1.0e-4),
             switch_opts: win.switch_opts,
             u_norm: win.u_norm,
-            dry_l: &stem.dry_l[start..end],
-            dry_r: &stem.dry_r[start..end],
-            target_l: &stem.target_l[start..end],
-            target_r: &stem.target_r[start..end],
+            dry_l: &stem.dry_l[opt_start..end],
+            dry_r: &stem.dry_r[opt_start..end],
+            target_l: &stem.target_l[opt_start..end],
+            target_r: &stem.target_r[opt_start..end],
             sweep_windows: &[],
             freeze_hold_window: stem.freeze_hold_window,
         };

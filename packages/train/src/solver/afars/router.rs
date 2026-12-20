@@ -223,7 +223,7 @@ fn collect_targets_for_effect_mask(
 
     if eff.pre_nonlinear {
         for c in 0..SONA_V5_CELLS_PER_STRIP {
-            for l in 0..2 {
+            for l in 0..4 {
                 push_kind(
                     out,
                     AfarsTargetKind::StripS {
@@ -234,24 +234,26 @@ fn collect_targets_for_effect_mask(
                     },
                 );
             }
-            push_kind(
-                out,
-                AfarsTargetKind::StripS {
-                    strip: 0,
-                    cell: c as u8,
-                    lane: 0,
-                    param: StripSParam::LinMix,
-                },
-            );
-            push_kind(
-                out,
-                AfarsTargetKind::StripS {
-                    strip: 0,
-                    cell: c as u8,
-                    lane: 0,
-                    param: StripSParam::GEven,
-                },
-            );
+            for l in 0..2 {
+                push_kind(
+                    out,
+                    AfarsTargetKind::StripS {
+                        strip: 0,
+                        cell: c as u8,
+                        lane: l as u8,
+                        param: StripSParam::LinMix,
+                    },
+                );
+                push_kind(
+                    out,
+                    AfarsTargetKind::StripS {
+                        strip: 0,
+                        cell: c as u8,
+                        lane: l as u8,
+                        param: StripSParam::GEven,
+                    },
+                );
+            }
         }
         for l in 0..4 {
             push_kind(
@@ -261,6 +263,24 @@ fn collect_targets_for_effect_mask(
                     stage: 0,
                     lane: l as u8,
                     param: StripLParam::Log2Fc,
+                },
+            );
+            push_kind(
+                out,
+                AfarsTargetKind::StripL {
+                    strip: 0,
+                    stage: 0,
+                    lane: l as u8,
+                    param: StripLParam::CLp,
+                },
+            );
+            push_kind(
+                out,
+                AfarsTargetKind::StripL {
+                    strip: 0,
+                    stage: 0,
+                    lane: l as u8,
+                    param: StripLParam::CBp,
                 },
             );
         }
@@ -287,27 +307,25 @@ fn collect_targets_for_effect_mask(
                         param: StripLParam::K,
                     },
                 );
+                push_kind(
+                    out,
+                    AfarsTargetKind::StripL {
+                        strip: 0,
+                        stage: st,
+                        lane: l as u8,
+                        param: StripLParam::CLp,
+                    },
+                );
+                push_kind(
+                    out,
+                    AfarsTargetKind::StripL {
+                        strip: 0,
+                        stage: st,
+                        lane: l as u8,
+                        param: StripLParam::CBp,
+                    },
+                );
             }
-        }
-        for l in 0..2 {
-            push_kind(
-                out,
-                AfarsTargetKind::StripL {
-                    strip: 0,
-                    stage: 4,
-                    lane: l as u8,
-                    param: StripLParam::CLp,
-                },
-            );
-            push_kind(
-                out,
-                AfarsTargetKind::StripL {
-                    strip: 0,
-                    stage: 4,
-                    lane: l as u8,
-                    param: StripLParam::CBp,
-                },
-            );
         }
     }
 
