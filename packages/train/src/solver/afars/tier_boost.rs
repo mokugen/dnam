@@ -49,8 +49,11 @@ pub struct AfarsTierBoostConfig {
     pub is_stereo: bool,
     /// Relative Cholesky ridge regularization for upper-tier `VarPro` readout projection.
     pub ridge_rel: f64,
-    /// Optional host-frame cap per stem for fast monotonicity gating (`0` = full clip).
+    /// Optional host-frame cap per off-center stem for fast monotonicity gating (`0` = full clip).
     pub max_eval_frames: usize,
+    /// Optional host-frame cap for `StarCenter` (`0` = full `R1..R4` coreset clip so `tier_boost`
+    /// never falsely trips `already_converged` on a short `R1`-only prefix).
+    pub star_max_eval_frames: usize,
     /// Composite score threshold (dB) below which a tier is considered already converged (`-42.0 dB`).
     pub converged_score_db: f64,
 }
@@ -64,6 +67,7 @@ impl Default for AfarsTierBoostConfig {
             is_stereo: true,
             ridge_rel: 1.0e-5,
             max_eval_frames: 65_536,
+            star_max_eval_frames: 0,
             converged_score_db: -42.0,
         }
     }
@@ -350,11 +354,12 @@ pub fn boost_afars_upper_tiers_monotone(
             star_stem_opt = Some(s);
         }
         let n_full = s.aligned_len();
-        let n = if cfg.max_eval_frames > 0 {
-            n_full.min(cfg.max_eval_frames)
+        let cap = if s.is_star_center {
+            cfg.star_max_eval_frames
         } else {
-            n_full
+            cfg.max_eval_frames
         };
+        let n = if cap > 0 { n_full.min(cap) } else { n_full };
         let w = cfg.warmup_frames.min(n / 4);
         if n <= w + 256 {
             continue;
@@ -498,10 +503,10 @@ pub fn boost_afars_upper_tiers_monotone(
         }
 
         let star = star_stem.expect("checked Some");
-        let n_star = if cfg.max_eval_frames > 0 {
-            star.aligned_len().min(cfg.max_eval_frames)
+        let n_star = if cfg.star_max_eval_frames > 0 {
+            star.aligned_len().min(cfg.star_max_eval_frames)
         } else {
-            star.aligned_len()
+            star.aligned_len().min(120_000)
         };
         let dl = &star.dry_l[..n_star];
         let dr = if cfg.is_stereo {
