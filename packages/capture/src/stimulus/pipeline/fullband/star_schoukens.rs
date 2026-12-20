@@ -27,7 +27,7 @@ use crate::targets::DistillationTarget;
 use super::causal_guard::{has_causal_probe_activity, refine_causal_probe_tau_coarse};
 use super::{
     FullbandStemRequest, StarPhysicsInputs, StemRenderRequest,
-    build_v3_causal_probe_excitation_48k, compute_star_schoukens_physics,
+    build_v3_causal_probe_excitation_48k, compute_star_schoukens_physics, latency_tail_pad_48k,
     probe_target_repeatability_profiles, render_and_seal_fullband_stem, render_stem_48k,
 };
 
@@ -208,12 +208,15 @@ fn align_and_analyze_fullband_render(
 
     let run_pass =
         |lag: f64, ppm: f64, inv_l: bool, inv_r: bool| -> Result<PassAlignResult, DnamError> {
-            let wl_al = realign_fractional_kaiser64(&ctx.wet_full_l_raw[..n_l], lag, ppm, inv_l);
+            let mut wl_al = realign_fractional_kaiser64(ctx.wet_full_l_raw, lag, ppm, inv_l);
+            wl_al.truncate(n_l);
             let wr_al = ctx.wet_full_r_raw.map(|wr| {
                 let n_r = wr
                     .len()
                     .min(ctx.dry_full_r.map_or(ctx.dry_full_l.len(), |r| r.len()));
-                realign_fractional_kaiser64(&wr[..n_r], lag, ppm, inv_r)
+                let mut al = realign_fractional_kaiser64(wr, lag, ppm, inv_r);
+                al.truncate(n_r);
+                al
             });
             let r1_l_refs = settled_r1_period_slices(&wl_al, ctx.total_r1_periods);
             let r1_r_vec = wr_al
@@ -376,6 +379,7 @@ pub(in crate::stimulus::pipeline) fn capture_fullband_star_center_schoukens(
             aux_in_3_48k: None,
             ctrl_start: base_ctrls,
             ctrl_end: None,
+            tail_pad_48k: 0,
         },
     )?;
     let (tau_l, has_l) = if has_causal_probe_activity(&causal_probe, &pw_l) {
@@ -426,6 +430,7 @@ pub(in crate::stimulus::pipeline) fn capture_fullband_star_center_schoukens(
                 aux_in_3_48k: exc_spcm.aux_in_3.as_deref(),
                 ctrl_start: base_ctrls,
                 ctrl_end: None,
+                tail_pad_48k: latency_tail_pad_48k(tau_coarse),
             },
         )?;
         let (core_dry_l, core_dry_r, condense_offsets) = condense_spcm_to_coreset_for_topology(
@@ -513,6 +518,7 @@ pub(in crate::stimulus::pipeline) fn capture_fullband_star_center_schoukens(
                 aux_in_3_48k: full_aux_3.as_deref(),
                 ctrl_start: base_ctrls,
                 ctrl_end: None,
+                tail_pad_48k: latency_tail_pad_48k(tau_coarse),
             },
         )?;
         let shifted_gaps: Vec<(usize, usize)> = exc_core

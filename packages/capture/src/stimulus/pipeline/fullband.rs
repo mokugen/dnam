@@ -52,6 +52,18 @@ pub(super) fn normalize_response_to_48k(ch: &[f32], resp_sr: u32) -> Vec<f32> {
     }
 }
 
+/// Computes trailing zero-flush length at `48 kHz` required so fractional Kaiser-64 left-shift
+/// alignment by `lag_samples` reads true flushed device output all the way to the final frame
+/// instead of introducing a trailing brickwall zero-cliff (`REQ-1.6`).
+#[inline]
+pub(super) fn latency_tail_pad_48k(lag_samples: f64) -> usize {
+    if !lag_samples.is_finite() || lag_samples <= 0.0 {
+        0
+    } else {
+        (lag_samples.ceil() as usize).saturating_add(64).min(2_112)
+    }
+}
+
 /// Input stem buffers and control sweeps for [`render_stem_48k`].
 #[derive(Debug)]
 pub(super) struct StemRenderRequest<'a> {
@@ -63,6 +75,7 @@ pub(super) struct StemRenderRequest<'a> {
     pub aux_in_3_48k: Option<&'a [f32]>,
     pub ctrl_start: &'a [f32],
     pub ctrl_end: Option<&'a [f32]>,
+    pub tail_pad_48k: usize,
 }
 
 /// Renders a canonical `48 kHz` multi-channel stem through `target` (resampling cleanly to/from
@@ -78,10 +91,48 @@ pub(super) fn render_stem_48k(
     );
     let fallback_aux = need_aux.then_some(req.dry_l_48k);
     let eff_aux = req.aux_in_3_48k.or(fallback_aux);
-    let (in_1, in_2, in_3) = resample_48k_channels_to_sr(sr, req.dry_l_48k, req.dry_r_48k, eff_aux);
+    let pad = req.tail_pad_48k;
+    let padded_l;
+    let padded_r;
+    let padded_aux;
+    let (dry_l_use, dry_r_use, aux_use) = if pad > 0 {
+        padded_l = {
+            let mut v = Vec::with_capacity(req.dry_l_48k.len() + pad);
+            v.extend_from_slice(req.dry_l_48k);
+            v.resize(req.dry_l_48k.len() + pad, 0.0);
+            v
+        };
+        padded_r = req.dry_r_48k.map(|r| {
+            let mut v = Vec::with_capacity(r.len() + pad);
+            v.extend_from_slice(r);
+            v.resize(r.len() + pad, 0.0);
+            v
+        });
+        padded_aux = eff_aux.map(|a| {
+            let mut v = Vec::with_capacity(a.len() + pad);
+            v.extend_from_slice(a);
+            v.resize(a.len() + pad, 0.0);
+            v
+        });
+        (
+            padded_l.as_slice(),
+            padded_r.as_deref(),
+            padded_aux.as_deref(),
+        )
+    } else {
+        (req.dry_l_48k, req.dry_r_48k, eff_aux)
+    };
+    let (in_1, in_2, in_3) = resample_48k_channels_to_sr(sr, dry_l_use, dry_r_use, aux_use);
 
     let trajs = req.ctrl_end.map(|end_c| {
         let len = in_1.len().max(1);
+        let ramp_len = if pad > 0 {
+            resampled_frame_len(req.dry_l_48k.len(), 48_000, sr)
+                .min(len)
+                .max(1)
+        } else {
+            len
+        };
         req.ctrl_start
             .iter()
             .zip(end_c.iter())
@@ -91,7 +142,8 @@ pub(super) fn render_stem_48k(
                 } else {
                     (0..len)
                         .map(|t| {
-                            let alpha = (t as f32) / ((len - 1).max(1) as f32);
+                            let alpha =
+                                ((t.min(ramp_len - 1)) as f32) / ((ramp_len - 1).max(1) as f32);
                             c0 + (c1 - c0) * alpha
                         })
                         .collect()
@@ -370,6 +422,7 @@ pub(super) fn render_and_seal_fullband_stem(
                     aux_in_3_48k: req.aux_in_3_48k,
                     ctrl_start: req.ctrl_start,
                     ctrl_end: req.ctrl_end,
+                    tail_pad_48k: latency_tail_pad_48k(req.shared_align.lag_samples),
                 },
             )?;
             (wl, wr, req.shared_align)
@@ -454,25 +507,26 @@ pub(super) fn probe_target_repeatability_profiles(
             aux_in_3_48k: None,
             ctrl_start: control_values,
             ctrl_end: None,
+            tail_pad_48k: latency_tail_pad_48k(shared_align.lag_samples),
         },
     )?;
-    let al_l = realign_fractional_kaiser64(
+    let mut al_l = realign_fractional_kaiser64(
         &wet_l_48k,
         shared_align.lag_samples,
         shared_align.clock_drift_ppm,
         shared_align.invert_l,
     );
+    al_l.truncate(dry_l.len());
     let wl: Vec<f64> = al_l.iter().map(|&v| f64::from(v)).collect();
     let wr_opt = wet_r_48k.as_deref().map(|o2| {
-        realign_fractional_kaiser64(
+        let mut al_r = realign_fractional_kaiser64(
             o2,
             shared_align.lag_samples,
             shared_align.clock_drift_ppm,
             shared_align.invert_r,
-        )
-        .into_iter()
-        .map(f64::from)
-        .collect::<Vec<f64>>()
+        );
+        al_r.truncate(dry_l.len());
+        al_r.into_iter().map(f64::from).collect::<Vec<f64>>()
     });
     let prof = TargetRepeatabilityProfile::from_r3_probe_response(
         &rep_bundle,
@@ -727,6 +781,79 @@ mod tests {
         assert_eq!(
             spec_short_r.user_metadata.get("wet_polarity_inverted"),
             Some(&serde_json::json!(true))
+        );
+    }
+
+    #[test]
+    fn test_latency_tail_pad_flushes_delayed_target_without_trailing_zero_cliff() {
+        struct DelayedTarget(usize);
+        impl DistillationTarget for DelayedTarget {
+            fn reset_state(&mut self) {}
+            fn render_stem(&mut self, s: &StemStimulus) -> Result<StemResponse, DnamError> {
+                let mut out = vec![0.0_f32; s.in_1.len()];
+                if self.0 < s.in_1.len() {
+                    out[self.0..].copy_from_slice(&s.in_1[..s.in_1.len() - self.0]);
+                }
+                Ok(StemResponse {
+                    stem_id: s.stem_id.clone(),
+                    sample_rate_hz: s.sample_rate_hz,
+                    out_1: out,
+                    out_2: None,
+                    out_3: None,
+                    out_4: None,
+                    internal_nodes: BTreeMap::new(),
+                })
+            }
+        }
+        let seed = [0x42_u8; 256];
+        let n = crate::CORESET_FP32_MIN_FRAMES_PER_STEM;
+        let dry: Vec<f32> = (0..n)
+            .map(|i| 0.35 * (std::f32::consts::TAU * 220.0 * (i as f32) / 48_000.0).sin())
+            .collect();
+        let mut target = DelayedTarget(37);
+        let (_, spec) = render_and_seal_fullband_stem(
+            &mut target,
+            FullbandStemRequest {
+                stem_id: "delayed_37",
+                sample_rate_hz: 48_000,
+                topology_mode: TopologyProbeMode::Mono1To1,
+                seed_256: &seed,
+                carrier_bins: &[23],
+                valid_frames: 6,
+                full_dry_l_48k: &dry,
+                full_dry_r_48k: None,
+                aux_in_3_48k: None,
+                ctrl_start: &[],
+                ctrl_end: None,
+                is_star_center: false,
+                windows: Vec::new(),
+                controls_meta: BTreeMap::new(),
+                user_metadata: BTreeMap::new(),
+                shared_align: SharedStemAlignment {
+                    lag_samples: 37.0,
+                    clock_drift_ppm: 0.0,
+                    invert_l: false,
+                    invert_r: false,
+                },
+                optional_spcm: None,
+                pre_extracted_physics: None,
+                pre_rendered_aligned_wet: None,
+            },
+        )
+        .unwrap();
+        let wet_f32 =
+            <[zerocopy::byteorder::little_endian::F32] as zerocopy::FromBytes>::ref_from_bytes(
+                &spec.wet_coreset_fp32,
+            )
+            .unwrap();
+        let tail_max_err = dry[n - 64..n]
+            .iter()
+            .zip(&wet_f32[n - 64..n])
+            .map(|(&d, w)| (d - w.get()).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            tail_max_err < 1.0e-4,
+            "trailing 37-sample latency flush must preserve final frames without zero cliff: max_err={tail_max_err}"
         );
     }
 }
