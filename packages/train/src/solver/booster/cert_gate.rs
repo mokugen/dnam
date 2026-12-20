@@ -91,7 +91,7 @@ impl FullCoresetCertGate {
                 &tl[..n],
                 &tr[..n],
                 cfg.sample_rate_hz,
-                (w as f64) / cfg.sample_rate_hz,
+                0.0,
                 cfg.is_stereo,
             )?)
         } else {

@@ -12,7 +12,7 @@ use core::f64::consts::{PI, TAU};
 pub(super) use dual_mode::{
     dual_mode_score, dual_mode_score_with_rms_guard, eval_master4x_aligned_uatt,
     eval_master4x_aligned_uatt_and_rms, eval_small_signal_live_master_parity_db,
-    signal_rms_db_slice, solve_dual_mode_varpro_readout, solve_master4x_varpro_readout,
+    signal_rms_db_slice, solve_dual_mode_varpro_readout_pair, solve_master4x_varpro_readout,
 };
 pub(super) use spec_probe::{
     apply_post_modal_fit_for_model, apply_post_modal_fit_to_model, spec_has_narrowband_resonance,

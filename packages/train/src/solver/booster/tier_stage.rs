@@ -20,7 +20,7 @@ use super::seeding::{
     dual_mode_score, dual_mode_score_with_rms_guard, eval_master4x_aligned_uatt,
     eval_master4x_aligned_uatt_and_rms, eval_small_signal_live_master_parity_db,
     find_top_erb_residual_peaks, seed_strip_at_erb_peak, signal_rms_db_slice,
-    solve_dual_mode_varpro_readout, solve_master4x_varpro_readout,
+    solve_dual_mode_varpro_readout_pair, solve_master4x_varpro_readout,
 };
 use super::wire_snap::{
     enforce_lower_tier_lock, prepare_unfrozen_additive_t_reflections, snap_tier_to_exact_wire,
@@ -151,8 +151,8 @@ pub(super) fn optimize_single_tier_candidate_scored(
         lock_g_di_zero: ctx.lock_g_di_zero,
     };
     refresh_closed_form_readouts(&mut cand, ctx, &vp_ctx, &vp_cfg)?;
-    let cand_init_dual =
-        solve_dual_mode_varpro_readout(&cand, ctx.locked_base, pairs, &ctx.eval_cfg, &vp_cfg)?;
+    let (cand_init_dual, cand_init_dual_ss) =
+        solve_dual_mode_varpro_readout_pair(&cand, ctx.locked_base, pairs, &ctx.eval_cfg, &vp_cfg)?;
     let cand_init_m4 =
         solve_master4x_varpro_readout(&cand, ctx.locked_base, pairs, &ctx.eval_cfg, &vp_cfg)?;
 
@@ -171,7 +171,7 @@ pub(super) fn optimize_single_tier_candidate_scored(
     //    Live 2x, Master 4x, and joint dual-mode (`0.5 * Live 2x + 0.5 * Master 4x`, `REQ-5.5`).
     let mut cand_wire_pre = cand.clone();
     snap_tier_to_exact_wire(&mut cand_wire_pre, tier)?;
-    let cand_fin_dual = solve_dual_mode_varpro_readout(
+    let (cand_fin_dual, cand_fin_dual_ss) = solve_dual_mode_varpro_readout_pair(
         &cand_wire_pre,
         ctx.locked_base,
         pairs,
@@ -194,10 +194,16 @@ pub(super) fn optimize_single_tier_candidate_scored(
     if let Some(m) = cand_fin_dual {
         raw_models.push(m);
     }
+    if let Some(m) = cand_fin_dual_ss {
+        raw_models.push(m);
+    }
     if let Some(m) = cand_fin_m4 {
         raw_models.push(m);
     }
     if let Some(m) = cand_init_dual {
+        raw_models.push(m);
+    }
+    if let Some(m) = cand_init_dual_ss {
         raw_models.push(m);
     }
     if let Some(m) = cand_init_m4 {
@@ -261,6 +267,7 @@ pub(super) fn optimize_single_tier_candidate_scored(
             let m4_ok = match (prev_master_summary, m4_pair.as_ref()) {
                 (Some(pm), Some((cm, _))) => {
                     is_uatt_pair_monotone(pm, cm)
+                        && (tier != Tier::Full || is_uatt_pair_monotone(s, cm))
                         && cm.composite_score(ctx.is_stereo, false)
                             <= pm.composite_score(ctx.is_stereo, false) * 0.995
                 }
