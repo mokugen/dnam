@@ -99,6 +99,7 @@ pub(super) struct OutOfSampleLevelInput<'a> {
     pub n_out: usize,
     pub holdout_frames_48k: usize,
     pub star_align: StarAlignmentParams,
+    pub default_ctrls: &'a [f32],
     pub star_ctrls: &'a [f32],
     pub star_profiles: &'a [TargetRepeatabilityProfile; 2],
     pub cases: &'a [OutOfSampleControlCase],
@@ -129,13 +130,13 @@ pub(super) fn evaluate_out_of_sample_control_cases<M: BlackBoxModel>(
         check_star_center_zero_ulp_invariance(
             inp.ultra_dnam,
             inp.lite_stripped_dnam,
-            inp.star_ctrls,
+            inp.default_ctrls,
             &inp.cases[0].control_values,
             &dry_l,
             dry_r.as_deref(),
             inp.n_out,
         )
-        .expect("0-ULP StarCenter invariance check")
+        .expect("0-ULP declared-default invariance check")
     } else {
         true
     };

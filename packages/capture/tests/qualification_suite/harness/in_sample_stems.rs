@@ -107,13 +107,12 @@ fn stem_departing_control_arity(
     star_ctrls: &[f32],
 ) -> usize {
     let p_count = star_ctrls.len();
-    let mut moved = vec![false; p_count];
-    for p in 0..p_count.min(base_ctrls.len()) {
-        if (base_ctrls[p] - star_ctrls[p]).abs() > 1.0e-4 {
-            moved[p] = true;
-        }
-    }
     if is_sweep {
+        // For hub-free 9-knot symmetric V-fold sweeps anchored at interior companion poses,
+        // classify arity by the number of distinct control axes that actually vary within the
+        // sweep trajectory (`1` -> L3 single-axis V-fold sweep; `>= 2` -> L5 multi-axis sweep).
+        let mut min_v = vec![f32::INFINITY; p_count];
+        let mut max_v = vec![f32::NEG_INFINITY; p_count];
         for w in windows {
             let p = usize::from(w.control_id);
             if p >= p_count || !w.window_weight.is_finite() || w.window_weight <= 0.0 {
@@ -124,9 +123,22 @@ fn stem_departing_control_arity(
             } else {
                 w.u_phys
             };
-            if val.is_finite() && (val - star_ctrls[p]).abs() > 1.0e-4 {
-                moved[p] = true;
+            if val.is_finite() {
+                min_v[p] = min_v[p].min(val);
+                max_v[p] = max_v[p].max(val);
             }
+        }
+        let varying_axes = (0..p_count)
+            .filter(|&p| min_v[p].is_finite() && (max_v[p] - min_v[p]).abs() > 1.0e-4)
+            .count();
+        if varying_axes > 0 {
+            return varying_axes;
+        }
+    }
+    let mut moved = vec![false; p_count];
+    for p in 0..p_count.min(base_ctrls.len()) {
+        if (base_ctrls[p] - star_ctrls[p]).abs() > 1.0e-4 {
+            moved[p] = true;
         }
     }
     moved.into_iter().filter(|&b| b).count()

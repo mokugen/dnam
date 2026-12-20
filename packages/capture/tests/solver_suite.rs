@@ -3,6 +3,8 @@
 
 #[path = "solver_suite/adversaries_and_topologies.rs"]
 mod adversaries_and_topologies;
+#[path = "solver_suite/dead_default_gated_controls.rs"]
+mod dead_default_gated_controls;
 #[path = "solver_suite/oracles.rs"]
 mod oracles;
 #[path = "solver_suite/pillar5_stage_c_divergence.rs"]

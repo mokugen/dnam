@@ -21,7 +21,7 @@ use dnam_capture::proj::{
     DnamProjView, PROJ_FLAG_HAS_AUTH, PROJ_VERSION_MAJOR, ProjChunkKind,
     attach_proj_auth_signature, export_runtime_dnam, export_runtime_dnam_bin,
     export_runtime_dnam_with_crypto, resolve_proj_gras_zero_wav, resolve_proj_stat_stems_zero_wav,
-    resolve_proj_stat_zero_wav, unpack_block_triangular_stat_uplo_u, verify_proj_gras_chunk,
+    resolve_proj_stat_zero_wav, unpack_block_triangular_stat_uplo_u, verify_proj_gras_slice,
     verify_proj_stat_uplo_u,
 };
 use dnam_capture::solver::{
@@ -228,10 +228,10 @@ fn check_stat_and_gras_zero_wav(
         return (stat_ms, None, ok);
     }
     for &(cid, raw) in &gras_slices {
-        if let Err(e) = verify_proj_gras_chunk(raw) {
+        if let Err(e) = verify_proj_gras_slice(raw) {
             ok = false;
             failures.push(format!(
-                "structural REQ-5.3: invalid GRAS chunk {cid}: {e:?}"
+                "structural REQ-5.3: invalid packed GRAS chunk {cid}: {e:?}"
             ));
             return (stat_ms, None, ok);
         }
@@ -283,6 +283,22 @@ fn check_stat_and_gras_zero_wav(
                     ok = false;
                     failures.push(
                         "structural REQ-5.3: zero-WAV GRAS stem-toggle mutated lower-tier strip/acoustic/transport arenas"
+                            .to_string(),
+                    );
+                }
+                // Verify 0-ULP reversible toggle (all-enabled -> disable -> all-enabled bit-exact).
+                let all_enabled: Vec<(&[u8], bool, f64)> = gras_slices
+                    .iter()
+                    .map(|&(_, raw)| (raw, true, 1.0))
+                    .collect();
+                if let (Ok((en_a, _)), Ok((en_b, _))) = (
+                    resolve_proj_gras_zero_wav(&all_enabled, dbin_bytes, &cfg),
+                    resolve_proj_gras_zero_wav(&all_enabled, &updated_gras_dbin, &cfg),
+                ) && en_a != en_b
+                {
+                    ok = false;
+                    failures.push(
+                        "structural REQ-5.3: zero-WAV GRAS disable -> re-enable was not 0-ULP reversible"
                             .to_string(),
                     );
                 }

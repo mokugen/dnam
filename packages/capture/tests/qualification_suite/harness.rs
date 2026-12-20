@@ -58,7 +58,7 @@ use super::adapter::{
 };
 use super::excitations::{
     AuditedControlDomain, build_l4_single_knob_cases, build_l6_multi_knob_cases,
-    build_unseen_holdout_excitation_48k, quiet_probe_frame_range,
+    build_unseen_holdout_excitation_48k, parse_manifest_stem_controls, quiet_probe_frame_range,
 };
 use super::oracle::ChainCertificationSpec;
 use in_sample_stems::{InSampleStemsContext, evaluate_stored_l3_and_l5_stems};
@@ -362,7 +362,18 @@ where
 
     let proj_view = DnamProjView::from_bytes(&trained.proj_bytes, &crypto).unwrap();
     let star_align = extract_star_alignment(&trained.proj_bytes).unwrap();
-    let star_ctrls = star_center_control_values(&proj_view.manifest);
+    let default_ctrls = star_center_control_values(&proj_view.manifest);
+    let star_entry = proj_view
+        .manifest
+        .stems_registry
+        .iter()
+        .find(|s| s.enabled && s.is_star_center)
+        .unwrap();
+    let star_ctrls = parse_manifest_stem_controls(
+        &proj_view.manifest,
+        &star_entry.controls_meta,
+        &default_ctrls,
+    );
     let star_profiles = measure_empirical_repeatability_at_setting(
         &mut adapter,
         topo,
@@ -384,16 +395,10 @@ where
         &star_ctrls,
     );
 
-    // L1 (0 Knobs Moved, In-Sample StarCenter from the single unified .dnam-proj).
+    // L1 (0 Knobs Moved, In-Sample Active Reference Pivot `w*` from the single unified .dnam-proj).
     let inpc_view =
         verify_proj_inpc_capsule(proj_view.chunk_slice(ProjChunkKind::Inpc, 0).unwrap()).unwrap();
     let (inpc_l, inpc_r) = decode_proj_inpc_f32(&inpc_view);
-    let star_entry = proj_view
-        .manifest
-        .stems_registry
-        .iter()
-        .find(|s| s.enabled && s.is_star_center)
-        .unwrap();
     let stmc_view = verify_proj_stmc_capsule(
         proj_view
             .chunk_slice(ProjChunkKind::Stmc, star_entry.chunk_id)
@@ -615,6 +620,7 @@ where
                     n_out,
                     holdout_frames_48k: config.holdout_frames_48k,
                     star_align,
+                    default_ctrls: &default_ctrls,
                     star_ctrls: &star_ctrls,
                     star_profiles: &star_profiles,
                     cases: &l4_cases,
@@ -642,6 +648,7 @@ where
                     n_out,
                     holdout_frames_48k: config.holdout_frames_48k,
                     star_align,
+                    default_ctrls: &default_ctrls,
                     star_ctrls: &star_ctrls,
                     star_profiles: &star_profiles,
                     cases: &l6_cases,

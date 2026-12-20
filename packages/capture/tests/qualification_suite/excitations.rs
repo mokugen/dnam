@@ -108,7 +108,15 @@ impl AuditedControlDomain {
         let manifest = &proj_view.manifest;
         let schema = manifest.base.controls_schema.clone();
         let p_count = schema.len();
-        let star_values = star_center_control_values(manifest);
+        let default_values = star_center_control_values(manifest);
+        let star_values = manifest
+            .stems_registry
+            .iter()
+            .find(|s| s.enabled && s.is_star_center)
+            .map_or_else(
+                || default_values.clone(),
+                |s| parse_manifest_stem_controls(manifest, &s.controls_meta, &default_values),
+            );
         let mut range_indices = Vec::new();
         let mut switch_indices = Vec::new();
         let mut observed_knots = vec![Vec::new(); p_count];

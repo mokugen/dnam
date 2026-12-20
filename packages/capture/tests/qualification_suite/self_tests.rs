@@ -12,7 +12,7 @@ use dnam_capture::proj::capsules::{
     verify_proj_stmc_capsule,
 };
 use dnam_capture::proj::directory::ProjChunkKind;
-use dnam_capture::proj::verify_proj_gras_chunk;
+use dnam_capture::proj::verify_proj_gras_slice;
 use dnam_capture::solver::{ComputeBackendPreference, SolverQualityMode, canonical_eval_warmup};
 use dnam_capture::stimulus::TopologyProbeMode;
 use dnam_capture::{
@@ -711,7 +711,7 @@ fn test_sona_v5_unified_single_capture_l1_to_l6_plumbing_and_structural_contract
         .collect();
     assert!(!gras_entries.is_empty());
     for gras_entry in gras_entries {
-        let _ = verify_proj_gras_chunk(
+        let _ = verify_proj_gras_slice(
             view.chunk_slice(ProjChunkKind::Gras, gras_entry.chunk_id)
                 .unwrap(),
         )
