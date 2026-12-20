@@ -277,21 +277,30 @@ pub(crate) fn solve_stage_c_knobs_with_options(
         } else {
             Vec::new()
         };
-        if options.fast_mode && sweep_windows.len() > 2 {
-            // Pick the window with maximum control excursion from window `0` (so symmetric V-fold
-            // sweeps where `u[0] == u[last] == -1.0` preserve the `-1.0 -> +1.0` span).
-            let u0 = sweep_windows[0].u_norm;
-            let best_idx = sweep_windows
-                .iter()
-                .enumerate()
-                .skip(1)
-                .max_by(|(_, a), (_, b)| {
-                    let da: f32 = a.u_norm.iter().zip(&u0).map(|(&x, &y)| (x - y).abs()).sum();
-                    let db: f32 = b.u_norm.iter().zip(&u0).map(|(&x, &y)| (x - y).abs()).sum();
-                    da.total_cmp(&db)
-                })
-                .map_or(sweep_windows.len() - 1, |(idx, _)| idx);
-            sweep_windows = vec![sweep_windows[0], sweep_windows[best_idx]];
+        if options.fast_mode && sweep_windows.len() > 5 {
+            // Deduplicate symmetric V-fold return legs while preserving all 5 unique canonical
+            // knots (`[-1, -0.5, 0, +0.5, +1]`) so fast-mode routing and spline fits supervise
+            // every interior knot even when an endpoint is muted (`Master = 0%`).
+            let mut dedup: Vec<SweepWindowSlice> = Vec::with_capacity(5);
+            for w in &sweep_windows {
+                let is_dup = dedup.iter().any(|prev| {
+                    prev.switch_opts == w.switch_opts
+                        && prev
+                            .u_norm
+                            .iter()
+                            .zip(&w.u_norm)
+                            .all(|(&a, &b)| (a - b).abs() <= 1.0e-3)
+                });
+                if !is_dup {
+                    dedup.push(*w);
+                    if dedup.len() == 5 {
+                        break;
+                    }
+                }
+            }
+            if dedup.len() >= 2 {
+                sweep_windows = dedup;
+            }
         }
         owned_stems.push(OwnedAfarsStem {
             chunk_id: stem.chunk_id,
@@ -398,7 +407,7 @@ pub(crate) fn solve_stage_c_knobs_with_options(
             oversample_factor: 2,
             warmup_frames: warmup_fit,
             is_stereo: !mono_out,
-            max_iters_per_setting: if options.fast_mode { 2 } else { 32 },
+            max_iters_per_setting: if options.fast_mode { 4 } else { 32 },
             max_eval_frames: stationary_fit_len,
             ..AfarsHomotopyConfig::default()
         };
@@ -755,7 +764,8 @@ mod tests {
         let sweep_gras_raw = out.gras_chunks_by_id.get(&11).expect("sweep GRAS chunk");
         assert_eq!(star_gras_raw.len(), GRAS_WIRE_BYTES);
         assert!(
-            sweep_gras_raw.len() >= GRAS_WIRE_BYTES && sweep_gras_raw.len() % GRAS_WIRE_BYTES == 0
+            sweep_gras_raw.len() >= GRAS_WIRE_BYTES
+                && sweep_gras_raw.len().is_multiple_of(GRAS_WIRE_BYTES)
         );
         let star_gras = verify_proj_gras_chunk(star_gras_raw).expect("valid star GRAS");
         let sweep_gras_slice =
