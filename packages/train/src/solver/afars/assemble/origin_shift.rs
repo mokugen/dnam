@@ -21,7 +21,7 @@ pub use linear_mute::ensure_strip_linear_mute_head_span;
 
 use crate::control::clamp::dynamic::{DYNAMIC_ALLPASS_G_MAX, DYNAMIC_DAMP_POLE_MAX};
 use crate::solver::model::{MAX_LOG2_FC_HZ, MIN_LOG2_FC_HZ, SonaV5ModelF64};
-use linear_mute::LINEAR_MUTE_NORM_RATIO_THRESHOLD;
+use linear_mute::{LINEAR_MUTE_NORM_RATIO_THRESHOLD, propagate_linear_mute_to_upper_strips};
 
 /// Minimum strictly positive `S_c.drive` retained after origin shift whenever `Log2Drive` is active
 /// (prevents `0 * 2^delta == 0` multiplicative dead-zone at clean `StarCenter`).
@@ -105,6 +105,7 @@ pub fn shift_board_origin_to_default_pose(
         pre_ro_norm > 1.0e-6 && post_ro_norm < LINEAR_MUTE_NORM_RATIO_THRESHOLD * pre_ro_norm;
     if strip0_linear_mute && post_ro_norm < 1.0e-3 * pre_ro_norm {
         model.strips[0].w_ro_lr = [[0.0; SONA_V5_FEATURES_PER_STRIP]; 2];
+        propagate_linear_mute_to_upper_strips(&mut model.strips, &absorbed_z);
     }
 
     // Step 2: Absorb each natural target delta `delta_0[i]` into `model`, returning the exact

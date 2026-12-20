@@ -6,7 +6,7 @@
 //! `z_head[0] = -1.0` yields exact `base_w_ro_lr === 0.0` at muted defaults with linear wake-up
 //! across `Master = 0%..100%` and zero multiplicative `0 * 2^delta == 0` dead-zones.
 
-use dnam_kernels::SONA_V5_FEATURES_PER_STRIP;
+use dnam_kernels::{SONA_V5_FEATURES_PER_STRIP, SONA_V5_MAX_STRIPS};
 use dnam_vm::bin::AFARS_Z_HEAD_DIM;
 
 use crate::solver::afars::ro_head_svd::canonical_tap_mode_head_pattern_28;
@@ -94,6 +94,46 @@ pub fn ensure_strip_linear_mute_head_span(strip: &mut SonaV5StripF64) {
     }
 }
 
+/// Propagates `Strip 0` linear-mute origin shifting (`w_ro_lr[0] -> 0.0` via `absorbed_z`)
+/// algebraically to all upper strips (`s = 1..SONA_V5_MAX_STRIPS`), embedding each active upper
+/// strip's readout along `-absorbed_z / ||absorbed_z||^2` in `w_ro_head[s][0..8]` and zeroing
+/// `base_w_ro_lr[s]`.
+///
+/// At muted default `(s_0, u_0)` (`z_afars === 0`), every tier (`Lite`, `Full`, `Pro`, `Ultra`)
+/// yields exact `w_ro_eff[s] === 0.0` (`-inf dBFS`), while at active Reference Pivot `w*`
+/// (`z_afars === -absorbed_z`), `sum_k (-absorbed_z[k]) * w_ro_head[s][k] === w_ro_board[s]`.
+pub(super) fn propagate_linear_mute_to_upper_strips(
+    strips: &mut [SonaV5StripF64; SONA_V5_MAX_STRIPS],
+    absorbed_z: &[f64; AFARS_Z_HEAD_DIM],
+) {
+    let z_norm_sq: f64 = absorbed_z.iter().map(|&z| z * z).sum();
+    if z_norm_sq <= 1.0e-6 {
+        return;
+    }
+    for strip in strips.iter_mut().skip(1) {
+        let upper_norm: f64 = strip
+            .w_ro_lr
+            .iter()
+            .flatten()
+            .map(|&v| v * v)
+            .sum::<f64>()
+            .sqrt();
+        if upper_norm <= 1.0e-9 {
+            continue;
+        }
+        let orig = strip.w_ro_lr;
+        for k in 0..AFARS_Z_HEAD_DIM {
+            let coeff = -absorbed_z[k] / z_norm_sq;
+            for ch in 0..2 {
+                for f in 0..SONA_V5_FEATURES_PER_STRIP {
+                    strip.w_ro_head[k][ch][f] = coeff * orig[ch][f];
+                }
+            }
+        }
+        strip.w_ro_lr = [[0.0; SONA_V5_FEATURES_PER_STRIP]; 2];
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use dnam_vm::Tier;
@@ -110,6 +150,8 @@ mod tests {
         board.strips[0].w_ro_lr[1][16] = 0.85;
         board.strips[0].w_ro_lr[0][20] = -0.30;
         board.strips[0].w_ro_lr[1][20] = 0.25;
+        board.strips[1].w_ro_lr[0][16] = 0.18;
+        board.strips[1].w_ro_lr[1][16] = -0.14;
         board.g_di_lr = [0.40, 0.40];
         board.temporal_route.opt_to_lr[0] = [0.50, 0.50];
         ensure_strip_linear_mute_head_span(&mut board.strips[0]);
@@ -161,6 +203,17 @@ mod tests {
         );
         assert_eq!(shifted.absorbed_deltas[0], 0.0);
         assert!((shifted.shifted_board.strips[0].w_ro_head[0][0][16] - 0.85).abs() < 1.0e-12);
+        // Upper strips (`Full`/`Pro`/`Ultra`) must also mute to exact 0.0 at `(s_0, u_0)` and
+        // preserve exact Stage B readout at `z_afars = +1.0` (`w*`).
+        assert!(
+            shifted.shifted_board.strips[1]
+                .w_ro_lr
+                .iter()
+                .flatten()
+                .all(|&v| v == 0.0)
+        );
+        assert!((shifted.shifted_board.strips[1].w_ro_head[0][0][16] - 0.18).abs() < 1.0e-12);
+        assert!((shifted.shifted_board.strips[1].w_ro_head[0][1][16] + 0.14).abs() < 1.0e-12);
         assert!(
             shifted
                 .shifted_board
