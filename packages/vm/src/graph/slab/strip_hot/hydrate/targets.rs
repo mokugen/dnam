@@ -73,7 +73,7 @@ pub fn apply_strip_l_target_cached<B: MathBackend>(
             pole_dirty = true;
         }
         StripLParam::K => {
-            let k_delta = clamp_finite_f32(delta, -0.8, 2.0, 0.0);
+            let k_delta = clamp_finite_f32(delta, -MAX_LTV_TPT_K_BASE, MAX_LTV_TPT_K_BASE, 0.0);
             let k_eff = (cold.base_l_k[stage][lane] + k_delta).clamp(0.01, MAX_LTV_TPT_K_BASE);
             hot.l_k_fp16[stage][lane] = f32_to_fp16(k_eff);
             let kv = B::fp16x4_to_vec4(&hot.l_k_fp16[stage]);
@@ -179,9 +179,8 @@ pub fn apply_strip_s_target_cached<B: MathBackend>(
             decoded.cells[cell].s.drive = B::fp16x4_to_vec4(&hot.s_drive_fp16[cell]);
         }
         StripSParam::GEven => {
-            let eff = (cold.base_s_g_even[cell][lane]
-                + clamp_finite_f32(delta, -MAX_SHAPE_S_G_EVEN, MAX_SHAPE_S_G_EVEN, 0.0))
-            .clamp(-MAX_SHAPE_S_G_EVEN, MAX_SHAPE_S_G_EVEN);
+            let eff = (cold.base_s_g_even[cell][lane] + clamp_finite_f32(delta, -4.0, 4.0, 0.0))
+                .clamp(-MAX_SHAPE_S_G_EVEN, MAX_SHAPE_S_G_EVEN);
             hot.s_g_even_fp16[cell][lane] = f32_to_fp16(eff);
             decoded.cells[cell].s.g_even = B::fp16x4_to_vec4(&hot.s_g_even_fp16[cell]);
         }
@@ -316,7 +315,7 @@ pub fn apply_strip_d_tau_cached<B: MathBackend>(
     } else {
         atk_oct
     };
-    let clamped_oct = clamp_finite_f32(tau_oct, -4.0, 4.0, 0.0);
+    let clamped_oct = clamp_finite_f32(tau_oct, -6.0, 6.0, 0.0);
     let alpha = if clamped_oct == 0.0 {
         cold.base_d_alpha[cell][lane]
     } else {
@@ -327,7 +326,7 @@ pub fn apply_strip_d_tau_cached<B: MathBackend>(
             let arg = (-core::f32::consts::LOG2_E
                 * base_rate
                 * inv_f_s_core_f32
-                * exp2_signed_oct_f32(-clamped_oct))
+                * exp2_clamped24_f32(-clamped_oct))
             .clamp(-24.0, 0.0);
             exp2_clamped24_f32(arg).clamp(0.0, MAX_PARALRU_R_F32)
         }
@@ -605,7 +604,69 @@ mod tests {
     use super::*;
     use crate::bin::SonaV5AtomicStripWire;
     use crate::graph::slab::strip_hot::hydrate_strip_from_wire;
-    use crate::math::ScalarBackend;
+    use crate::math::{ScalarBackend, ScalarVec4};
+
+    struct StripLatchRig {
+        hot: AtomicStripParamsHot,
+        cold: StripColdMeta,
+        decoded: StripParamsV5<ScalarVec4>,
+        inv_fs: f64,
+    }
+
+    impl StripLatchRig {
+        fn l(&mut self, stage: usize, lane: usize, p: StripLParam, d: f32) -> bool {
+            apply_strip_l_target_cached::<ScalarBackend>(
+                &mut self.hot,
+                &mut self.decoded,
+                &mut self.cold,
+                stage,
+                lane,
+                p,
+                d,
+                96_000.0,
+                self.inv_fs,
+            )
+        }
+        fn s(&mut self, cell: usize, lane: usize, p: StripSParam, d: f32) {
+            apply_strip_s_target_cached::<ScalarBackend>(
+                &mut self.hot,
+                &mut self.decoded,
+                &self.cold,
+                cell,
+                lane,
+                p,
+                d,
+            );
+        }
+        fn d(&mut self, cell: usize, lane: usize, p: StripDParam, d: f32) {
+            apply_strip_d_target_cached::<ScalarBackend>(
+                &mut self.hot,
+                &mut self.decoded,
+                &mut self.cold,
+                cell,
+                lane,
+                p,
+                d,
+            );
+        }
+        fn tau(&mut self, cell: usize, atk: f32, rel: f32) -> f32 {
+            apply_strip_d_tau_cached::<ScalarBackend>(
+                &mut self.hot,
+                &mut self.decoded,
+                &self.cold,
+                cell,
+                0,
+                atk,
+                rel,
+                self.inv_fs as f32,
+            );
+            if cell < SONA_V5_CELLS_PER_STRIP {
+                self.hot.d_alpha[cell][0]
+            } else {
+                0.0
+            }
+        }
+    }
 
     #[test]
     fn test_all_strip_afars_target_kinds_and_ctrl_latch_variants() {
@@ -633,50 +694,20 @@ mod tests {
         wire.w_ro_head_fp16[1][0][16] = U16::new(f32_to_fp16(0.3));
         wire.w_ro_head_fp16[1][1][16] = U16::new(f32_to_fp16(0.3));
 
-        let (mut hot, mut cold) = hydrate_strip_from_wire(&wire, 96_000.0);
-        let mut decoded = hot.decode_to_kernel_params::<ScalarBackend>(&cold);
-        let inv_fs = rcp_nr6_f64(96_000.0);
+        let (hot, cold) = hydrate_strip_from_wire(&wire, 96_000.0);
+        let decoded = hot.decode_to_kernel_params::<ScalarBackend>(&cold);
+        let mut rig = StripLatchRig {
+            hot,
+            cold,
+            decoded,
+            inv_fs: rcp_nr6_f64(96_000.0),
+        };
 
         // Out-of-bounds guards return cleanly.
-        assert!(!apply_strip_l_target_cached::<ScalarBackend>(
-            &mut hot,
-            &mut decoded,
-            &mut cold,
-            6,
-            0,
-            StripLParam::Log2Fc,
-            0.5,
-            96_000.0,
-            inv_fs,
-        ));
-        apply_strip_s_target_cached::<ScalarBackend>(
-            &mut hot,
-            &mut decoded,
-            &cold,
-            4,
-            0,
-            StripSParam::Log2Drive,
-            0.5,
-        );
-        apply_strip_d_target_cached::<ScalarBackend>(
-            &mut hot,
-            &mut decoded,
-            &mut cold,
-            4,
-            0,
-            StripDParam::BDyn,
-            0.1,
-        );
-        apply_strip_d_tau_cached::<ScalarBackend>(
-            &mut hot,
-            &mut decoded,
-            &cold,
-            4,
-            0,
-            0.1,
-            0.1,
-            inv_fs as f32,
-        );
+        assert!(!rig.l(6, 0, StripLParam::Log2Fc, 0.5));
+        rig.s(4, 0, StripSParam::Log2Drive, 0.5);
+        rig.d(4, 0, StripDParam::BDyn, 0.1);
+        assert_eq!(rig.tau(4, 0.1, 0.1), 0.0);
 
         // Exercise every StripLParam across stages 0, 1, 4, 5 (including zero-delta Log2Fc).
         for stage in [0_usize, 1, 4, 5] {
@@ -690,31 +721,11 @@ mod tests {
                 StripLParam::EnvWK,
                 StripLParam::PWG,
             ] {
-                let dirty = apply_strip_l_target_cached::<ScalarBackend>(
-                    &mut hot,
-                    &mut decoded,
-                    &mut cold,
-                    stage,
-                    0,
-                    param,
-                    0.25,
-                    96_000.0,
-                    inv_fs,
-                );
+                let dirty = rig.l(stage, 0, param, 0.25);
                 assert_eq!(dirty, matches!(param, StripLParam::Log2Fc | StripLParam::K));
             }
         }
-        assert!(apply_strip_l_target_cached::<ScalarBackend>(
-            &mut hot,
-            &mut decoded,
-            &mut cold,
-            0,
-            0,
-            StripLParam::Log2Fc,
-            0.0,
-            96_000.0,
-            inv_fs,
-        ));
+        assert!(rig.l(0, 0, StripLParam::Log2Fc, 0.0));
 
         // Exercise every StripSParam including LinMix bypass toggle on/off and zero Log2Drive.
         for &(param, d) in &[
@@ -724,38 +735,14 @@ mod tests {
             (StripSParam::WfMix, 0.2),
             (StripSParam::LinMix, 0.2),
         ] {
-            apply_strip_s_target_cached::<ScalarBackend>(
-                &mut hot,
-                &mut decoded,
-                &cold,
-                0,
-                0,
-                param,
-                d,
-            );
+            rig.s(0, 0, param, d);
         }
         for lane in 0..4 {
-            apply_strip_s_target_cached::<ScalarBackend>(
-                &mut hot,
-                &mut decoded,
-                &cold,
-                0,
-                lane,
-                StripSParam::LinMix,
-                1.0,
-            );
+            rig.s(0, lane, StripSParam::LinMix, 1.0);
         }
-        assert_ne!(hot.lin_bypass_mask & 1, 0);
-        apply_strip_s_target_cached::<ScalarBackend>(
-            &mut hot,
-            &mut decoded,
-            &cold,
-            0,
-            0,
-            StripSParam::LinMix,
-            -0.5,
-        );
-        assert_eq!(hot.lin_bypass_mask & 1, 0);
+        assert_ne!(rig.hot.lin_bypass_mask & 1, 0);
+        rig.s(0, 0, StripSParam::LinMix, -0.5);
+        assert_eq!(rig.hot.lin_bypass_mask & 1, 0);
 
         // Exercise every StripDParam across cells 0 and 1 (VCA active -> idle transitions + tau).
         for cell in [0_usize, 1] {
@@ -771,46 +758,33 @@ mod tests {
                 StripDParam::Log2TauAtk,
                 StripDParam::Log2TauRel,
             ] {
-                apply_strip_d_target_cached::<ScalarBackend>(
-                    &mut hot,
-                    &mut decoded,
-                    &mut cold,
-                    cell,
-                    0,
-                    param,
-                    0.25,
-                );
+                rig.d(cell, 0, param, 0.25);
             }
-            assert_ne!(hot.vca_active_mask & (1 << cell), 0);
+            assert_ne!(rig.hot.vca_active_mask & (1 << cell), 0);
             for &p in &[StripDParam::VcaSlope, StripDParam::VcaBMakeup] {
-                apply_strip_d_target_cached::<ScalarBackend>(
-                    &mut hot,
-                    &mut decoded,
-                    &mut cold,
-                    cell,
-                    0,
-                    p,
-                    0.0,
-                );
+                rig.d(cell, 0, p, 0.0);
             }
-            assert_eq!(hot.vca_active_mask & (1 << cell), 0);
+            assert_eq!(rig.hot.vca_active_mask & (1 << cell), 0);
         }
 
-        // Exercise tau ZOH branches (rel > 0 with rel=0 fallback to atk, atk-only, zero delta, base_rate=0).
-        cold.base_d_tau_inv_hz[2][0] = 0.0;
+        // Exercise tau ZOH branches + full ±6.0 oct retiming (`target_id/decode.rs` `(-6.0, 6.0)`).
+        rig.cold.base_d_tau_inv_hz[2][0] = 0.0;
         for &(cell, atk, rel) in &[(0, 0.5, 0.0), (1, 0.5, 0.0), (0, 0.0, 0.0), (2, 0.5, 0.5)] {
-            apply_strip_d_tau_cached::<ScalarBackend>(
-                &mut hot,
-                &mut decoded,
-                &cold,
-                cell,
-                0,
-                atk,
-                rel,
-                inv_fs as f32,
-            );
+            rig.tau(cell, atk, rel);
         }
-        assert_eq!(hot.d_alpha[2][0], 0.0);
+        assert_eq!(rig.hot.d_alpha[2][0], 0.0);
+        assert!(rig.tau(0, -6.0, -6.0) < rig.tau(0, -4.0, -4.0));
+        assert!(rig.tau(0, 6.0, 6.0) > rig.tau(0, 4.0, 4.0));
+
+        // Full-range StripLParam::K (-1.9, +3.5 from k_base=2.0) and StripSParam::GEven (+0.8 -> -0.8).
+        rig.cold.base_l_k[0][0] = 2.0;
+        rig.l(0, 0, StripLParam::K, -1.9);
+        assert!((fp16_to_f32(rig.hot.l_k_fp16[0][0]) - 0.1).abs() < 1.0e-3);
+        rig.l(0, 0, StripLParam::K, 3.5);
+        assert!((fp16_to_f32(rig.hot.l_k_fp16[0][0]) - 5.5).abs() < 1.0e-2);
+        rig.cold.base_s_g_even[0][0] = 0.8;
+        rig.s(0, 0, StripSParam::GEven, -1.6);
+        assert!((fp16_to_f32(rig.hot.s_g_even_fp16[0][0]) + 0.8).abs() < 2.0e-3);
 
         // Exercise apply_strip_ctrl_latch with every strip/highway target variant + fallback fs + z_head.
         let kinds = [
@@ -859,16 +833,16 @@ mod tests {
         z_hd[0] = 1.0;
         z_hd[1] = 0.5;
         apply_strip_ctrl_latch::<ScalarBackend>(
-            &mut hot,
-            &mut decoded,
-            &mut cold,
+            &mut rig.hot,
+            &mut rig.decoded,
+            &mut rig.cold,
             0,
             (&kinds, &deltas, &z_hd),
             0.0,
         );
         // Post-S_3 b_modal = 0.5 scales both L4 (feat 8: (0.4 + 0.2) * 0.5 = 0.3) and L5 (feat 16: (0.6 + 0.15) * 0.5 = 0.375).
-        assert!((hot.w_ro_eff[0][8] - 0.3).abs() < 1.0e-4);
-        assert!((hot.w_ro_eff[0][16] - 0.375).abs() < 1.0e-4);
-        assert_eq!(decoded.w_ro, hot.w_ro_eff);
+        assert!((rig.hot.w_ro_eff[0][8] - 0.3).abs() < 1.0e-4);
+        assert!((rig.hot.w_ro_eff[0][16] - 0.375).abs() < 1.0e-4);
+        assert_eq!(rig.decoded.w_ro, rig.hot.w_ro_eff);
     }
 }
