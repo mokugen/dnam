@@ -21,9 +21,10 @@ use dnam_engine::schema::DnamError;
 use dnam_train::perceptual::UattRepeatabilityBaseline;
 use dnam_train::{
     AfarsControlMeta, AfarsControlStem, BlaStimulusFraming, CircuitUnionBoardConfig,
-    SonaV5EvalConfig, apply_block_triangular_stat_to_model, build_simo_circuit_union_board,
-    contract_v5_stat_from_basis, decode_dnam_bin_to_v5_model, extract_v5_basis_matrix_1x,
-    filter_basis_by_t_reflections, run_constructive_strip_booster, uplo_u_packed_len,
+    SeriesBoardConstraints, SonaV5EvalConfig, apply_block_triangular_stat_to_model,
+    build_simo_circuit_union_board, contract_v5_stat_from_basis, decode_dnam_bin_to_v5_model,
+    extract_v5_basis_matrix_1x, filter_basis_by_t_reflections, probe_series_board_constraints,
+    run_constructive_strip_booster, uplo_u_packed_len,
 };
 use dnam_vm::SonaVm;
 use dnam_vm::Tier;
@@ -135,6 +136,9 @@ pub struct StageBBackboneSpec {
     /// Optional explicit stimulus framing metadata (`period_fft_len`, `sample_range`,
     /// `excited_bins`) for zero-leakage periodic multisine Pass-1 BLA estimation.
     pub bla_framing: Option<BlaStimulusFraming>,
+    /// Optional multi-stem series-topology & memory-dynamics constraints probed across all enabled
+    /// stems (stationary + sweep) prior to Stage B (`lock_g_di_zero`, `lock_dynamics_dormant`).
+    pub series_constraints: Option<SeriesBoardConstraints>,
 }
 
 /// Executes Stage B (`Constructive Strip Booster` or white-box preservation) and contracts the
@@ -190,6 +194,7 @@ pub fn solve_stage_b_backbone_with_progress(
             star_regime_offsets: None,
             repeatability_baseline: None,
             bla_framing: None,
+            series_constraints: None,
         },
         progress,
     )
@@ -327,6 +332,7 @@ pub fn solve_stage_b_backbone_with_pass1(
         star_regime_offsets: _,
         repeatability_baseline: _,
         bla_framing,
+        series_constraints,
     } = spec;
     validate_ultra_dnam_bin(dnam_bin)?;
     let timer = now_ms_token();
@@ -459,7 +465,54 @@ pub fn solve_stage_b_backbone_with_pass1(
         if !manifest.base.controls_schema.is_empty()
             && let Ok(descs) = manifest.base.compile_clamp_descriptors()
         {
-            booster_cfg.controls = descs.iter().map(|d| d.to_wire()).collect();
+            let wire_descs: Vec<_> = descs.iter().map(|d| d.to_wire()).collect();
+            booster_cfg.controls = wire_descs.clone();
+            let resolved_sc = series_constraints.unwrap_or_else(|| {
+                let meta = AfarsControlMeta::from_descriptors(&wire_descs);
+                let mut stems = Vec::with_capacity(1 + contrastive_stems.len());
+                stems.push(AfarsControlStem {
+                    stem_index: 0,
+                    is_star_center: true,
+                    is_sweep: false,
+                    enabled: true,
+                    stem_weight: 1.0,
+                    switch_opts: [0; 16],
+                    u_norm: [0.0; 16],
+                    dry_l: &in_l,
+                    dry_r: &in_r,
+                    target_l: &tgt_l_phys,
+                    target_r: &tgt_r_phys,
+                    sweep_windows: &[],
+                    freeze_hold_window: None,
+                });
+                let off = contrastive_stems::prepare_contrastive_stem_buffers(
+                    &contrastive_stems,
+                    mono_out,
+                    fit_samples,
+                    warmup.min(fit_samples / 4),
+                );
+                for (i, b) in off.iter().enumerate() {
+                    let nb = b.len.min(in_l.len());
+                    stems.push(AfarsControlStem {
+                        stem_index: (i + 1) as u16,
+                        is_star_center: false,
+                        is_sweep: false,
+                        enabled: true,
+                        stem_weight: 1.0,
+                        switch_opts: [0; 16],
+                        u_norm: [0.0; 16],
+                        dry_l: &in_l[..nb],
+                        dry_r: &in_r[..nb],
+                        target_l: &b.target_l[..nb],
+                        target_r: &b.target_r[..nb],
+                        sweep_windows: &[],
+                        freeze_hold_window: None,
+                    });
+                }
+                probe_series_board_constraints(&stems, &meta, sr_hz, !mono_out, 0)
+            });
+            booster_cfg.lock_g_di_zero = resolved_sc.lock_g_di_zero;
+            booster_cfg.lock_dynamics_dormant = resolved_sc.lock_dynamics_dormant;
         }
         populate_stage_b_seed_and_wh_handoff(
             &mut booster_cfg,

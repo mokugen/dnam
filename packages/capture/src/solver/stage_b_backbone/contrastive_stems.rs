@@ -4,6 +4,10 @@
 
 use std::collections::BTreeMap;
 
+use dnam_train::{
+    AfarsControlMeta, AfarsControlStem, SeriesBoardConstraints, probe_series_board_constraints,
+};
+
 use crate::proj::capsules::verify_proj_stmc_capsule;
 use crate::proj::schema::DnamProjManifest;
 use crate::proj::{STMC_FLAG_MODE_A_SWEEP, STMC_FLAG_STEREO};
@@ -117,6 +121,122 @@ pub(crate) fn extract_star_regime_offsets(
     } else {
         None
     }
+}
+
+/// Probes `StarCenter` and all enabled off-center stems (both stationary and `MODE_A_SWEEP`) in
+/// `< 3 ms` to infer Stage-B series `G_di` lock and dormant `D_c` constraints (`REQ-1.6`).
+#[must_use]
+pub(crate) fn collect_series_board_constraints(
+    manifest: &DnamProjManifest,
+    stmc_by_id: &BTreeMap<u32, Vec<u8>>,
+    dry_lr: &[[f32; 2]],
+    star_wet_lr: &[[f32; 2]],
+    active_frames: usize,
+) -> SeriesBoardConstraints {
+    if manifest.base.controls_schema.is_empty() {
+        return SeriesBoardConstraints::default();
+    }
+    let Ok(descs) = manifest.base.compile_clamp_descriptors() else {
+        return SeriesBoardConstraints::default();
+    };
+    let wire_descs: Vec<_> = descs.iter().map(|d| d.to_wire()).collect();
+    let meta = AfarsControlMeta::from_descriptors(&wire_descs);
+    let mono_out = manifest.base.io_config.output_mode == "mono";
+    let dual_in = manifest.base.io_config.inputs >= 2;
+    let keep_in_r = dual_in || !mono_out;
+    let sr_hz = f64::from(manifest.base.sample_rate_train_hz.max(8_000));
+
+    let max_probe = 65_536_usize;
+    let avail = dry_lr.len();
+    let cap_n = if active_frames > 0 {
+        active_frames.min(avail)
+    } else {
+        avail
+    };
+    let star_n = cap_n.min(star_wet_lr.len()).min(max_probe);
+    if star_n < 256 {
+        return SeriesBoardConstraints::default();
+    }
+
+    let mut owned: Vec<(bool, bool, Vec<f64>, Vec<f64>)> = Vec::new();
+    let mut max_len = star_n;
+    let star_l: Vec<f64> = star_wet_lr[..star_n]
+        .iter()
+        .map(|lr| f64::from(lr[0]))
+        .collect();
+    let star_r: Vec<f64> = star_wet_lr[..star_n]
+        .iter()
+        .map(|lr| f64::from(if mono_out { lr[0] } else { lr[1] }))
+        .collect();
+    owned.push((true, false, star_l, star_r));
+
+    for stem in manifest
+        .stems_registry
+        .iter()
+        .filter(|s| s.enabled && !s.is_star_center)
+    {
+        let Some(stmc_raw) = stmc_by_id.get(&stem.chunk_id) else {
+            continue;
+        };
+        let Ok(view) = verify_proj_stmc_capsule(stmc_raw) else {
+            continue;
+        };
+        let ch = if (view.flags & STMC_FLAG_STEREO) != 0 {
+            2
+        } else {
+            1
+        };
+        let is_sweep = (view.flags & STMC_FLAG_MODE_A_SWEEP) != 0;
+        let wet_lr = decode_coreset_lr(view.wet_coreset_fp32, ch);
+        let n_s = wet_lr
+            .len()
+            .min(cap_n)
+            .min(if is_sweep { cap_n } else { max_probe });
+        if n_s < 256 {
+            continue;
+        }
+        max_len = max_len.max(n_s);
+        let tl: Vec<f64> = wet_lr[..n_s].iter().map(|lr| f64::from(lr[0])).collect();
+        let tr: Vec<f64> = wet_lr[..n_s]
+            .iter()
+            .map(|lr| f64::from(if mono_out { lr[0] } else { lr[1] }))
+            .collect();
+        owned.push((false, is_sweep, tl, tr));
+    }
+
+    let dry_len = max_len.min(avail);
+    let in_l: Vec<f64> = dry_lr[..dry_len]
+        .iter()
+        .map(|lr| f64::from(lr[0]))
+        .collect();
+    let in_r: Vec<f64> = dry_lr[..dry_len]
+        .iter()
+        .map(|lr| f64::from(if keep_in_r { lr[1] } else { lr[0] }))
+        .collect();
+
+    let stems: Vec<AfarsControlStem<'_>> = owned
+        .iter()
+        .enumerate()
+        .map(|(idx, (is_star, is_sweep, tl, tr))| {
+            let n = tl.len().min(dry_len);
+            AfarsControlStem {
+                stem_index: idx as u16,
+                is_star_center: *is_star,
+                is_sweep: *is_sweep,
+                enabled: true,
+                stem_weight: 1.0,
+                switch_opts: [0; 16],
+                u_norm: [0.0; 16],
+                dry_l: &in_l[..n],
+                dry_r: &in_r[..n],
+                target_l: &tl[..n],
+                target_r: &tr[..n],
+                sweep_windows: &[],
+                freeze_hold_window: None,
+            }
+        })
+        .collect();
+    probe_series_board_constraints(&stems, &meta, sr_hz, !mono_out, 0)
 }
 
 /// Converts valid off-center [`ContrastiveStemAudio`] stems to `f64` target buffers honoring

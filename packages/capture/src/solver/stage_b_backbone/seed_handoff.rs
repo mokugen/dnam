@@ -289,6 +289,7 @@ mod tests {
                 star_regime_offsets: None,
                 repeatability_baseline: None,
                 bla_framing: None,
+                series_constraints: None,
             },
             &TrainerProgressHandle::default(),
         )
@@ -350,6 +351,7 @@ mod tests {
                 star_regime_offsets: None,
                 repeatability_baseline: None,
                 bla_framing: None,
+                series_constraints: None,
             },
             &TrainerProgressHandle::default(),
         )
@@ -407,6 +409,7 @@ mod tests {
                 star_regime_offsets: None,
                 repeatability_baseline: None,
                 bla_framing: None,
+                series_constraints: None,
             },
             &TrainerProgressHandle::default(),
         )
@@ -597,6 +600,7 @@ mod tests {
                 star_regime_offsets: None,
                 repeatability_baseline: None,
                 bla_framing: None,
+                series_constraints: None,
             },
             &TrainerProgressHandle::default(),
         )
@@ -616,6 +620,7 @@ mod tests {
                 star_regime_offsets: None,
                 repeatability_baseline: None,
                 bla_framing: None,
+                series_constraints: None,
             },
             &TrainerProgressHandle::default(),
         )

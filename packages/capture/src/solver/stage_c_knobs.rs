@@ -265,7 +265,7 @@ pub(crate) fn solve_stage_c_knobs_with_options(
         let phys_f32 = parse_stem_control_values(manifest, &stem.controls_meta, &base_ctrls);
         let (switch_opts, u_norm) =
             normalize_phys_controls_to_sw_and_u(&compiled_descs, &meta, &phys_f32);
-        let sweep_windows = if is_sweep {
+        let mut sweep_windows = if is_sweep {
             build_sweep_window_slices(
                 &sv.windows,
                 &phys_f32,
@@ -277,6 +277,10 @@ pub(crate) fn solve_stage_c_knobs_with_options(
         } else {
             Vec::new()
         };
+        if options.fast_mode && sweep_windows.len() > 2 {
+            let last = sweep_windows[sweep_windows.len() - 1];
+            sweep_windows = vec![sweep_windows[0], last];
+        }
         owned_stems.push(OwnedAfarsStem {
             chunk_id: stem.chunk_id,
             is_star_center: stem.is_star_center,
@@ -371,7 +375,7 @@ pub(crate) fn solve_stage_c_knobs_with_options(
             oversample_factor: 2,
             warmup_frames: warmup_fit,
             is_stereo: !mono_out,
-            max_iters_per_setting: if options.fast_mode { 6 } else { 32 },
+            max_iters_per_setting: if options.fast_mode { 2 } else { 32 },
             max_eval_frames: stationary_fit_len,
             ..AfarsHomotopyConfig::default()
         };

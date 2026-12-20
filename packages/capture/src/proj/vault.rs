@@ -407,6 +407,22 @@ pub(super) fn rebuild_vault_container_with_progress(
                 )
             };
 
+            let series_constraints = if stage_a_rep.preserved_backbone
+                || state.manifest.base.controls_schema.is_empty()
+            {
+                None
+            } else {
+                Some(
+                    crate::solver::stage_b_backbone::contrastive_stems::collect_series_board_constraints(
+                        &state.manifest,
+                        &state.stmc_by_id,
+                        &dry_lr,
+                        &wet_lr,
+                        active_frames,
+                    ),
+                )
+            };
+
             // Stage B: Constructive Strip Booster, Anchor Co-Training & Block-Triangular STAT
             let stage_b = solve_stage_b_backbone_with_pass1(
                 &state.manifest,
@@ -428,6 +444,7 @@ pub(super) fn rebuild_vault_container_with_progress(
                     star_regime_offsets,
                     repeatability_baseline: None,
                     bla_framing,
+                    series_constraints,
                 },
                 &progress.subrange(120, 760),
             )?;
