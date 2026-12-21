@@ -5,6 +5,7 @@
 
 mod obs_ridge;
 mod pissa_dora;
+pub mod spinquant;
 
 use dnam_kernels::SONA_V5_FEATURES_PER_STRIP;
 use dnam_vm::bin::AFARS_Z_HEAD_DIM;
@@ -26,6 +27,13 @@ use pissa_dora::{MetricWhitener, assemble_pissa_dora_heads, regularize_metric_gr
 
 pub use pissa_dora::{
     METRIC_GRAM_REL_RIDGE, PISSA_DORA_MAX_HEAD_ABS, quantize_strip_w_ro_head_babai_fp16,
+};
+pub use spinquant::{
+    DEFAULT_SPINQUANT_CAYLEY_ITERS, SPINQUANT_CAYLEY_PARAMS, SPINQUANT_SO7_DIM,
+    SpinQuantGaugeConfig, SpinQuantGaugeReport, SpinQuantRotationResult,
+    apply_so7_spinquant_gauge_and_dual_babai, build_so7_hadamard_init, cayley_so7_from_params,
+    cayley_so7_from_skew, eval_directional_readout_product_snr_db, optimize_so7_spinquant_rotation,
+    so7_determinant, so7_identity, so7_orthogonality_error,
 };
 
 pub(super) const SVD_PROBE_MAX_FRAMES: usize = 8_192;

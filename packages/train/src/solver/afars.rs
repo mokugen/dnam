@@ -82,10 +82,15 @@ pub use homotopy::{
     solve_stems_two_wave_homotopy, split_uatt_four_domain_groups, uatt_four_group_root_residuals,
 };
 pub use ro_head_svd::{
-    METRIC_GRAM_REL_RIDGE, PISSA_DORA_MAX_HEAD_ABS, RoHeadSvdSeedReport, SVD_MIN_EXPLAINED_R2,
-    canonical_tap_mode_head_pattern_28, compute_strip0_regularized_metric_gram,
-    quantize_strip_w_ro_head_babai_fp16, seed_strip_w_ro_head_orthogonal_fallback,
-    seed_strip0_w_ro_head_from_off_center_svd,
+    DEFAULT_SPINQUANT_CAYLEY_ITERS, METRIC_GRAM_REL_RIDGE, PISSA_DORA_MAX_HEAD_ABS,
+    RoHeadSvdSeedReport, SPINQUANT_CAYLEY_PARAMS, SPINQUANT_SO7_DIM, SVD_MIN_EXPLAINED_R2,
+    SpinQuantGaugeConfig, SpinQuantGaugeReport, SpinQuantRotationResult,
+    apply_so7_spinquant_gauge_and_dual_babai, build_so7_hadamard_init,
+    canonical_tap_mode_head_pattern_28, cayley_so7_from_params, cayley_so7_from_skew,
+    compute_strip0_regularized_metric_gram, eval_directional_readout_product_snr_db,
+    optimize_so7_spinquant_rotation, quantize_strip_w_ro_head_babai_fp16,
+    seed_strip_w_ro_head_orthogonal_fallback, seed_strip0_w_ro_head_from_off_center_svd,
+    so7_determinant, so7_identity, so7_orthogonality_error,
 };
 pub use router::{AfarsRoutingPlan, ControlEffectMask, route_controls_from_audio_observables};
 pub use stem::{AfarsControlMeta, AfarsControlStem, SweepWindowSlice, compute_board_digest};
