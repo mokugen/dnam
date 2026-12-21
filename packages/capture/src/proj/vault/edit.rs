@@ -117,10 +117,10 @@ fn push_capture_into_vault_state(
     let stem_idx = u16::try_from(next_chunk_id).map_err(|_| {
         DnamError::SchemaValidationError("chunk_id exceeds u16 STMC stem_index".to_string())
     })?;
-    let is_new_star = capture.is_star_center && capture.enabled;
+    let is_new_star = capture.is_reference_pivot && capture.enabled;
     if is_new_star {
         for prev in &mut state.manifest.stems_registry {
-            prev.is_star_center = false;
+            prev.is_reference_pivot = false;
         }
     }
     let stmc_bytes = capture.to_stmc_bytes(stem_idx)?;
@@ -141,7 +141,7 @@ fn push_capture_into_vault_state(
         stem_id: capture.stem_id,
         chunk_id: next_chunk_id,
         enabled: capture.enabled,
-        is_star_center: capture.is_star_center,
+        is_reference_pivot: capture.is_reference_pivot,
         controls_meta: capture.controls_meta,
         provenance: capture.provenance,
         user_metadata: capture.user_metadata,
@@ -151,8 +151,8 @@ fn push_capture_into_vault_state(
 }
 
 /// Inserts a new capture into the `.dnam-proj` Capture Vault (`add_capture`), executing Path 1
-/// (incremental fast-path, `0.000000 ULP` on `StarCenter`) when `StarCenter` is unchanged or Path 2
-/// (deterministic full `STAT` + backbone re-pool) when adding a new `StarCenter` (`r[train.cache.proj-vault]`).
+/// (incremental fast-path, `0.000000 ULP` on `ReferencePivot`) when `ReferencePivot` is unchanged or Path 2
+/// (deterministic full `STAT` + backbone re-pool) when adding a new `ReferencePivot` (`r[train.cache.proj-vault]`).
 pub fn add_capture(
     proj_bytes: &[u8],
     capture: VaultCaptureSpec,
@@ -274,7 +274,7 @@ pub fn solve_captures_batch_with_progress(
         .manifest
         .stems_registry
         .iter()
-        .any(|s| s.enabled && s.is_star_center)
+        .any(|s| s.enabled && s.is_reference_pivot)
     {
         promote_first_enabled_star(&mut state.manifest.stems_registry);
         any_new_star = true;
@@ -316,7 +316,7 @@ pub fn remove_capture_with_options(
     let touched =
         collect_touched_control_indices(&state.manifest, &removed.controls_meta, &windows);
 
-    let was_active_star = removed.is_star_center && removed.enabled;
+    let was_active_star = removed.is_reference_pivot && removed.enabled;
     if was_active_star {
         state.stat = None;
         promote_first_enabled_star(&mut state.manifest.stems_registry);
@@ -350,12 +350,12 @@ pub fn remove_capture_with_options(
 
 fn clear_other_stars(stems: &mut [StemRegistryEntry], keep_pos: usize) {
     for (i, entry) in stems.iter_mut().enumerate() {
-        entry.is_star_center = i == keep_pos;
+        entry.is_reference_pivot = i == keep_pos;
     }
 }
 
 /// Replaces `stem_id` in-place inside the `.dnam-proj` Capture Vault (`replace_capture`), running
-/// Path 1 when `StarCenter` is unchanged or Path 2 when `StarCenter` is replaced (`r[train.cache.proj-vault]`).
+/// Path 1 when `ReferencePivot` is unchanged or Path 2 when `ReferencePivot` is replaced (`r[train.cache.proj-vault]`).
 pub fn replace_capture(
     proj_bytes: &[u8],
     stem_id: &str,
@@ -392,9 +392,9 @@ pub fn replace_capture_with_options(
     let stem_idx = u16::try_from(chunk_id).map_err(|_| {
         DnamError::SchemaValidationError("chunk_id exceeds u16 STMC stem_index".to_string())
     })?;
-    let old_was_star = state.manifest.stems_registry[pos].is_star_center
+    let old_was_star = state.manifest.stems_registry[pos].is_reference_pivot
         && state.manifest.stems_registry[pos].enabled;
-    let new_is_star = replacement.is_star_center && replacement.enabled;
+    let new_is_star = replacement.is_reference_pivot && replacement.enabled;
     let old_windows = state
         .stmc_by_id
         .get(&chunk_id)
@@ -434,7 +434,7 @@ pub fn replace_capture_with_options(
         stem_id: replacement.stem_id,
         chunk_id,
         enabled: replacement.enabled,
-        is_star_center: replacement.is_star_center,
+        is_reference_pivot: replacement.is_reference_pivot,
         controls_meta: replacement.controls_meta,
         provenance: replacement.provenance,
         user_metadata: replacement.user_metadata,
@@ -492,7 +492,7 @@ pub fn set_capture_enabled_with_options(
         &stmc_view.windows,
     );
 
-    let was_active_star = state.manifest.stems_registry[pos].is_star_center
+    let was_active_star = state.manifest.stems_registry[pos].is_reference_pivot
         && state.manifest.stems_registry[pos].enabled;
     state.manifest.stems_registry[pos].enabled = enabled;
     let mut force_full_repool = false;
@@ -506,8 +506,8 @@ pub fn set_capture_enabled_with_options(
             .stems_registry
             .iter()
             .enumerate()
-            .any(|(i, s)| i != pos && s.enabled && s.is_star_center);
-        if state.manifest.stems_registry[pos].is_star_center || !other_active_star {
+            .any(|(i, s)| i != pos && s.enabled && s.is_reference_pivot);
+        if state.manifest.stems_registry[pos].is_reference_pivot || !other_active_star {
             clear_other_stars(&mut state.manifest.stems_registry, pos);
             state.stat = None;
             force_full_repool = true;
@@ -533,7 +533,7 @@ mod tests {
         VaultCaptureSpec {
             stem_id: id.to_string(),
             enabled: true,
-            is_star_center: star,
+            is_reference_pivot: star,
             is_stereo: false,
             pad_gain_f32: 1.0,
             fractional_lag_samples_f32: 0.0,
@@ -594,7 +594,7 @@ mod tests {
             stem_id: "s0".into(),
             chunk_id: 0,
             enabled: true,
-            is_star_center: true,
+            is_reference_pivot: true,
             controls_meta: BTreeMap::new(),
             provenance: spec0.provenance.clone(),
             user_metadata: BTreeMap::new(),

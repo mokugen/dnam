@@ -383,7 +383,7 @@ pub fn solve_from_responses_with_options_and_progress(
             let (inpc, mut spec, lag, pol) = align_full_stem_and_seal_vault_with_override(
                 StemSealRequest {
                     stem_id: &stim.stem_id,
-                    is_star_center: is_star,
+                    is_reference_pivot: is_star,
                     seed_256: &seed_256,
                     carrier_bins: &sched.carrier_bins,
                     valid_frames: 2,
@@ -635,7 +635,7 @@ mod tests {
         );
 
         let short_resps = vec![StemResponse {
-            stem_id: "star_center".to_string(),
+            stem_id: "reference_pivot".to_string(),
             sample_rate_hz: 48_000,
             out_1: vec![0.0; 128],
             out_2: None,

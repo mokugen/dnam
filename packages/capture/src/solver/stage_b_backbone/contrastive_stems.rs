@@ -23,7 +23,7 @@ pub struct ContrastiveStemAudio {
     pub stem_id: String,
     /// Physical control coordinates parsed from `controls_meta`.
     pub phys_controls: Vec<f64>,
-    /// Stereo (`[L, R]`) target waveform decoded from an enabled non-`StarCenter` `STMC` capsule.
+    /// Stereo (`[L, R]`) target waveform decoded from an enabled non-`ReferencePivot` `STMC` capsule.
     pub wet_lr: Vec<[f32; 2]>,
 }
 
@@ -35,7 +35,7 @@ pub(super) struct ContrastiveStemF64 {
     pub(super) target_r: Vec<f64>,
 }
 
-/// Extracts enabled, verified, stationary (`!STMC_FLAG_MODE_A_SWEEP`) non-`StarCenter` stems from
+/// Extracts enabled, verified, stationary (`!STMC_FLAG_MODE_A_SWEEP`) non-`ReferencePivot` stems from
 /// `manifest` + `stmc_by_id` using purely audio/flag metadata (`0` control-name heuristics).
 #[must_use]
 pub(crate) fn collect_contrastive_offcenter_stems(
@@ -46,12 +46,12 @@ pub(crate) fn collect_contrastive_offcenter_stems(
     if manifest.base.controls_schema.is_empty() {
         return Vec::new();
     }
-    let base_ctrls = crate::solver::stage_c_knobs::star_center_control_values(manifest);
+    let base_ctrls = crate::solver::stage_c_knobs::default_origin_control_values(manifest);
     let mut out = Vec::new();
     for stem in manifest
         .stems_registry
         .iter()
-        .filter(|s| s.enabled && !s.is_star_center)
+        .filter(|s| s.enabled && !s.is_reference_pivot)
     {
         let Some(stmc_raw) = stmc_by_id.get(&stem.chunk_id) else {
             continue;
@@ -90,7 +90,7 @@ pub(crate) fn collect_contrastive_offcenter_stems(
     out
 }
 
-/// Extracts valid `StarCenter` Regime-2 frame offsets `(r2, r3)` from `extracted_physics` when
+/// Extracts valid `ReferencePivot` Regime-2 frame offsets `(r2, r3)` from `extracted_physics` when
 /// available and bounded by `active_frames`.
 #[must_use]
 pub(crate) fn extract_star_regime_offsets(
@@ -100,7 +100,7 @@ pub(crate) fn extract_star_regime_offsets(
     let star = manifest
         .stems_registry
         .iter()
-        .find(|s| s.enabled && s.is_star_center)?;
+        .find(|s| s.enabled && s.is_reference_pivot)?;
     let ep = star.extracted_physics.as_ref()?;
     let o = ep.coreset_regime_offsets;
     let bound = if active_frames > 0 {
@@ -123,7 +123,7 @@ pub(crate) fn extract_star_regime_offsets(
     }
 }
 
-/// Probes `StarCenter` and all enabled off-center stems (both stationary and `MODE_A_SWEEP`) in
+/// Probes `ReferencePivot` and all enabled off-center stems (both stationary and `MODE_A_SWEEP`) in
 /// `< 3 ms` to infer Stage-B series `G_di` lock and dormant `D_c` constraints (`REQ-1.6`).
 #[must_use]
 pub(crate) fn collect_series_board_constraints(
@@ -173,7 +173,7 @@ pub(crate) fn collect_series_board_constraints(
     for stem in manifest
         .stems_registry
         .iter()
-        .filter(|s| s.enabled && !s.is_star_center)
+        .filter(|s| s.enabled && !s.is_reference_pivot)
     {
         let Some(stmc_raw) = stmc_by_id.get(&stem.chunk_id) else {
             continue;
@@ -274,14 +274,14 @@ mod tests {
     use super::*;
     use crate::proj::capsules::{StmcTrajectoryWindow, build_proj_stmc_capsule};
     use crate::proj::schema::{ExtractedPhysics, StemProvenance, StemRegistryEntry};
-    use crate::proj::{STMC_FLAG_ENABLED, STMC_FLAG_STAR_CENTER};
+    use crate::proj::{STMC_FLAG_ENABLED, STMC_FLAG_REFERENCE_PIVOT};
     use dnam_engine::schema::ControlSchemaDef;
 
     fn mk_stem_entry(chunk_id: u32, is_star: bool, enabled: bool) -> StemRegistryEntry {
         StemRegistryEntry {
             stem_id: format!("stem_{chunk_id}"),
             chunk_id,
-            is_star_center: is_star,
+            is_reference_pivot: is_star,
             enabled,
             provenance: StemProvenance {
                 input_pcm_sha256: "a".repeat(64),
@@ -336,7 +336,7 @@ mod tests {
             0,
             mk_capsule(
                 0,
-                STMC_FLAG_ENABLED | STMC_FLAG_STEREO | STMC_FLAG_STAR_CENTER,
+                STMC_FLAG_ENABLED | STMC_FLAG_STEREO | STMC_FLAG_REFERENCE_PIVOT,
                 &samples,
             ),
         );

@@ -188,7 +188,7 @@ mod tests {
         DnamProjManifest, ProjChunkInput, StemProvenance, StemRegistryEntry, StmcTrajectoryWindow,
         build_dnam_proj_container, build_dnam_proj_container_with_dnam_bin,
         build_proj_inpc_capsule, build_proj_stmc_capsule, pack_block_triangular_stat_uplo_u,
-        set_stmc_capsule_star_center_flag,
+        set_stmc_capsule_reference_pivot_flag,
     };
     use dnam_capture::solver::{
         BlockTriangularStatPayload, SonaV5ModelF64, encode_v5_model_to_dnam_bin,
@@ -372,7 +372,7 @@ mod tests {
             &wet_fp32,
         )
         .expect("build star STMC");
-        set_stmc_capsule_star_center_flag(&mut stmc_star, true).expect("set star flag");
+        set_stmc_capsule_reference_pivot_flag(&mut stmc_star, true).expect("set pivot flag");
         let stmc_axis = build_proj_stmc_capsule(
             1,
             1,
@@ -401,7 +401,7 @@ mod tests {
                 stem_id: "stem_star".into(),
                 chunk_id: 0,
                 enabled: true,
-                is_star_center: true,
+                is_reference_pivot: true,
                 controls_meta: BTreeMap::new(),
                 provenance: StemProvenance {
                     input_pcm_sha256: sha.clone(),
@@ -415,7 +415,7 @@ mod tests {
                 stem_id: "stem_axis".into(),
                 chunk_id: 1,
                 enabled: true,
-                is_star_center: false,
+                is_reference_pivot: false,
                 controls_meta: BTreeMap::new(),
                 provenance: StemProvenance {
                     input_pcm_sha256: sha.clone(),

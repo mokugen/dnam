@@ -76,7 +76,7 @@ pub struct NullHomingReport {
 pub struct ThermalRecoveryReport {
     /// True when `drift_db <= THERMAL_RECOVERY_MAX_DB` (`0.15 dB`).
     pub recovered: bool,
-    /// Absolute RMS/spectral return drift relative to `StarCenter` in dB.
+    /// Absolute RMS/spectral return drift relative to `ReferencePivot` in dB.
     pub drift_db: f64,
 }
 
@@ -339,21 +339,21 @@ pub fn rescale_padded_stem(
         .collect())
 }
 
-/// Evaluates live `< 0.05 dB` acoustic null homing when returning a physical knob to `StarCenter`
+/// Evaluates live `< 0.05 dB` acoustic null homing when returning a physical knob to `ReferencePivot`
 /// (`ref[train.capture.planner.null-homing]`).
 pub fn evaluate_acoustic_null_homing(
-    star_center_ref_wet: &[f32],
+    reference_pivot_ref_wet: &[f32],
     live_probe_wet: &[f32],
     noise_floor_rms: f64,
 ) -> Result<NullHomingReport, AlignError> {
-    let align = estimate_multiregime_alignment(star_center_ref_wet, live_probe_wet, 48_000, 8)?;
+    let align = estimate_multiregime_alignment(reference_pivot_ref_wet, live_probe_wet, 48_000, 8)?;
     let aligned_live =
         realign_fractional_kaiser64(live_probe_wet, align.total_lag_samples, 0.0, false);
-    let n = star_center_ref_wet.len() as f64;
+    let n = reference_pivot_ref_wet.len() as f64;
     let mut e_ref = 0.0_f64;
     let mut e_live = 0.0_f64;
     let mut e_err = 0.0_f64;
-    for (&r, &l) in star_center_ref_wet.iter().zip(&aligned_live) {
+    for (&r, &l) in reference_pivot_ref_wet.iter().zip(&aligned_live) {
         let r64 = f64::from(r);
         let l64 = f64::from(l);
         e_ref += r64 * r64;
@@ -363,7 +363,7 @@ pub fn evaluate_acoustic_null_homing(
     }
     if e_ref <= 1.0e-18 {
         return Err(AlignError::InvalidAlignmentInput(
-            "star_center_ref_wet has near-zero energy".to_string(),
+            "reference_pivot_ref_wet has near-zero energy".to_string(),
         ));
     }
     let floor_var = if noise_floor_rms.is_finite() && noise_floor_rms > 0.0 {
@@ -389,25 +389,33 @@ pub fn evaluate_acoustic_null_homing(
     })
 }
 
-/// Evaluates live `< 0.05 dB` acoustic null homing when returning a physical knob to `StarCenter`,
+/// Evaluates live `< 0.05 dB` acoustic null homing when returning a physical knob to `ReferencePivot`,
 /// switching to phase-invariant `ERBlet` `tone_ltas_db` / `dyn_env_db` comparison when
 /// `phase_coherence <= 0.15` (chaotic fuzz / free-running LFO / diffuse tail) while preserving
 /// exact sample-aligned null homing when `phase_coherence > 0.15`
 /// (`ref[train.capture.planner.null-homing]`).
 pub fn evaluate_acoustic_null_homing_with_coherence(
-    star_center_ref_wet: &[f32],
+    reference_pivot_ref_wet: &[f32],
     live_probe_wet: &[f32],
     noise_floor_rms: f64,
     phase_coherence: f64,
 ) -> Result<NullHomingReport, AlignError> {
     if !phase_coherence.is_finite() || phase_coherence > 0.15 {
-        return evaluate_acoustic_null_homing(star_center_ref_wet, live_probe_wet, noise_floor_rms);
+        return evaluate_acoustic_null_homing(
+            reference_pivot_ref_wet,
+            live_probe_wet,
+            noise_floor_rms,
+        );
     }
-    let n = star_center_ref_wet.len().min(live_probe_wet.len());
+    let n = reference_pivot_ref_wet.len().min(live_probe_wet.len());
     if n < 64 {
-        return evaluate_acoustic_null_homing(star_center_ref_wet, live_probe_wet, noise_floor_rms);
+        return evaluate_acoustic_null_homing(
+            reference_pivot_ref_wet,
+            live_probe_wet,
+            noise_floor_rms,
+        );
     }
-    let ref64: Vec<f64> = star_center_ref_wet[..n]
+    let ref64: Vec<f64> = reference_pivot_ref_wet[..n]
         .iter()
         .map(|&v| f64::from(v))
         .collect();
@@ -416,7 +424,7 @@ pub fn evaluate_acoustic_null_homing_with_coherence(
     let e_live: f64 = live64.iter().map(|&v| v * v).sum();
     if !e_ref.is_finite() || !e_live.is_finite() || e_ref <= 1.0e-18 {
         return Err(AlignError::InvalidAlignmentInput(
-            "star_center_ref_wet has near-zero energy".to_string(),
+            "reference_pivot_ref_wet has near-zero energy".to_string(),
         ));
     }
     let ext_noise_sq = if noise_floor_rms.is_finite() && noise_floor_rms > 0.0 {
@@ -453,32 +461,35 @@ pub fn evaluate_acoustic_null_homing_with_coherence(
     })
 }
 
-/// Evaluates the pre-stem `<= 0.15 dB` thermal/sag recovery gate back to `StarCenter`
+/// Evaluates the pre-stem `<= 0.15 dB` thermal/sag recovery gate back to `ReferencePivot`
 /// (`ref[train.capture.planner.null-homing]`).
 pub fn evaluate_thermal_recovery_gate(
-    star_center_ref_wet: &[f32],
+    reference_pivot_ref_wet: &[f32],
     current_return_wet: &[f32],
     noise_floor_rms: f64,
 ) -> Result<ThermalRecoveryReport, AlignError> {
-    let report =
-        evaluate_acoustic_null_homing(star_center_ref_wet, current_return_wet, noise_floor_rms)?;
+    let report = evaluate_acoustic_null_homing(
+        reference_pivot_ref_wet,
+        current_return_wet,
+        noise_floor_rms,
+    )?;
     Ok(ThermalRecoveryReport {
         recovered: report.error_db <= THERMAL_RECOVERY_MAX_DB,
         drift_db: report.error_db,
     })
 }
 
-/// Evaluates the pre-stem `<= 0.15 dB` thermal/sag recovery gate back to `StarCenter`, using the
+/// Evaluates the pre-stem `<= 0.15 dB` thermal/sag recovery gate back to `ReferencePivot`, using the
 /// phase-invariant ERBlet `tone_ltas_db` / `dyn_env_db` fallback when `phase_coherence <= 0.15`
 /// (`ref[train.capture.planner.null-homing]`).
 pub fn evaluate_thermal_recovery_gate_with_coherence(
-    star_center_ref_wet: &[f32],
+    reference_pivot_ref_wet: &[f32],
     current_return_wet: &[f32],
     noise_floor_rms: f64,
     phase_coherence: f64,
 ) -> Result<ThermalRecoveryReport, AlignError> {
     let report = evaluate_acoustic_null_homing_with_coherence(
-        star_center_ref_wet,
+        reference_pivot_ref_wet,
         current_return_wet,
         noise_floor_rms,
         phase_coherence,

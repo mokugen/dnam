@@ -76,7 +76,7 @@ pub struct AdaptiveTrainingOptions {
     pub null_test_autopatch_threshold_db: f32,
     /// Optional Phase-0 `CALB` loopback calibration chunk to embed in `.dnam-proj`.
     pub calb: Option<CalbChunk64B>,
-    /// Capture full Tier-1 `9.0 s` (`432,000`-frame) `SPCM` on `StarCenter` ahead of compaction (`default = false`).
+    /// Capture full Tier-1 `9.0 s` (`432,000`-frame) `SPCM` on `ReferencePivot` ahead of compaction (`default = false`).
     pub use_spcm_tier1: bool,
     /// Condensed coreset frame length (`96_000..=120_000`, `% 16 == 0`; `default = 120_000` / `2.5 s`).
     pub coreset_frames_48k: usize,
@@ -206,7 +206,7 @@ pub fn train_adaptive_target_with_progress(
         options.coreset_frames_48k,
     );
 
-    // 1. Capture active Reference Pivot `w*` (`STMC_FLAG_STAR_CENTER`)
+    // 1. Capture active Reference Pivot `w*` (`STMC_FLAG_REFERENCE_PIVOT`)
     progress.emit_phase(TrainingStatus::Running, TrainingPhase::Capture, 20);
     let use_fullband = options.max_frames_per_stem >= 6;
     let (
@@ -219,9 +219,9 @@ pub fn train_adaptive_target_with_progress(
         shared_align,
         rep_profiles,
     ) = if use_fullband {
-        let star_cap = fullband::capture_fullband_star_center_schoukens(
+        let star_cap = fullband::capture_fullband_reference_pivot_schoukens(
             target,
-            fullband::StarCenterCaptureRequest {
+            fullband::ReferencePivotCaptureRequest {
                 sample_rate_hz: options.sample_rate_hz,
                 topology_mode: options.topology_mode,
                 seed_256: &seed_256,
@@ -250,7 +250,7 @@ pub fn train_adaptive_target_with_progress(
         )
     } else {
         let star_cfg = StimulusConfig {
-            stem_id: "star_center".to_string(),
+            stem_id: "reference_pivot".to_string(),
             sample_rate_hz: options.sample_rate_hz,
             topology_mode: options.topology_mode,
             control_values: base_ctrls.clone(),
@@ -557,7 +557,7 @@ mod tests {
             .manifest
             .stems_registry
             .iter()
-            .find(|s| s.enabled && s.is_star_center)
+            .find(|s| s.enabled && s.is_reference_pivot)
             .unwrap();
         let stmc_bytes = view
             .chunk_slice(ProjChunkKind::Stmc, star.chunk_id)
@@ -604,7 +604,7 @@ mod tests {
             true,
         )
         .unwrap();
-        let def_ctrls = crate::solver::star_center_control_values(&view.manifest);
+        let def_ctrls = crate::solver::default_origin_control_values(&view.manifest);
         let star_ctrls = crate::solver::stage_c_knobs::parse_stem_control_values(
             &view.manifest,
             &star.controls_meta,

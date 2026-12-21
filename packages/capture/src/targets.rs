@@ -34,7 +34,7 @@ pub struct StimulusFrame {
 /// hardware capture or white-box/grey-box target distillation.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StemStimulus {
-    /// Unique stem identifier (e.g. `"star_center"`, `"sweep_ctrl_0"`, `"hadamard_diag_0"`).
+    /// Unique stem identifier (e.g. `"reference_pivot"`, `"sweep_ctrl_0"`, `"hadamard_diag_0"`).
     pub stem_id: String,
     /// Sample rate in Hz (`48_000` canonical).
     pub sample_rate_hz: u32,

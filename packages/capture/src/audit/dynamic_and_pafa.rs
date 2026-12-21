@@ -48,7 +48,7 @@ fn push_unique_tag(tags: &mut Vec<String>, tag: &str) {
 }
 
 /// Runs closed-form `< 1.5 µs` `[CLAMP-DYNAMIC]` cubic-Bernstein BIBO projection and extreme-corner
-/// excursion verification (`0-ULP StarCenter` invariance), followed by `256`-frame extreme-corner
+/// excursion verification (`0-ULP DefaultOrigin` invariance), followed by `256`-frame extreme-corner
 /// `[STAB-ZERO-DC]` runtime certification across `Lite` and (when present) `Ultra`
 /// (`ref[train.audit.phase3.clamp-dynamic]`, `ref[train.audit.phase3.numeric-envelope]`).
 pub fn audit_dynamic_corners_and_zero_dc(

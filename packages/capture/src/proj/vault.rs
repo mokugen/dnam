@@ -38,7 +38,7 @@ use super::directory::{
 };
 use super::schema::{DnamProjManifest, ExtractedPhysics, StemProvenance, StemRegistryEntry};
 use super::{
-    STMC_FLAG_ENABLED, STMC_FLAG_MODE_A_SWEEP, STMC_FLAG_STAR_CENTER, STMC_FLAG_STEREO,
+    STMC_FLAG_ENABLED, STMC_FLAG_MODE_A_SWEEP, STMC_FLAG_REFERENCE_PIVOT, STMC_FLAG_STEREO,
     STMC_FLAG_WET_POLARITY_INVERTED,
 };
 
@@ -54,8 +54,8 @@ pub use edit::{
 pub struct VaultCaptureSpec {
     /// Unique stem identifier within the project.
     pub stem_id: String,
-    /// True if this stem is the `StarCenter` (`s = 0`) anchor backing `STAT`.
-    pub is_star_center: bool,
+    /// True if this stem is the `ReferencePivot` (`w*`) anchor backing `STAT`.
+    pub is_reference_pivot: bool,
     /// Initial enable state (`true` = active in solve & Phase-1 audit).
     pub enabled: bool,
     /// True if wet audio in `wet_coreset_fp32` is interleaved stereo (`2` channels).
@@ -92,8 +92,8 @@ impl VaultCaptureSpec {
         if self.enabled {
             flags |= STMC_FLAG_ENABLED;
         }
-        if self.is_star_center {
-            flags |= STMC_FLAG_STAR_CENTER;
+        if self.is_reference_pivot {
+            flags |= STMC_FLAG_REFERENCE_PIVOT;
         }
         if self.windows.len() > 1 {
             flags |= STMC_FLAG_MODE_A_SWEEP;
@@ -189,7 +189,7 @@ pub(super) fn find_stem_pos(
 
 pub(super) fn promote_first_enabled_star(stems: &mut [StemRegistryEntry]) {
     for entry in stems.iter_mut() {
-        entry.is_star_center = false;
+        entry.is_reference_pivot = false;
     }
     // Prefer an enabled stationary non-sweep stem (excluding boundary supervision stems if an
     // active interior stationary stem exists), falling back to the first enabled stem.
@@ -207,7 +207,7 @@ pub(super) fn promote_first_enabled_star(stems: &mut [StemRegistryEntry]) {
         })
         .or_else(|| stems.iter().position(|s| s.enabled));
     if let Some(pos) = preferred_pos {
-        stems[pos].is_star_center = true;
+        stems[pos].is_reference_pivot = true;
     }
 }
 
@@ -293,10 +293,10 @@ pub(super) fn rebuild_vault_container_with_progress(
             } else {
                 new_flags &= !STMC_FLAG_ENABLED;
             }
-            if stem.is_star_center {
-                new_flags |= STMC_FLAG_STAR_CENTER;
+            if stem.is_reference_pivot {
+                new_flags |= STMC_FLAG_REFERENCE_PIVOT;
             } else {
-                new_flags &= !STMC_FLAG_STAR_CENTER;
+                new_flags &= !STMC_FLAG_REFERENCE_PIVOT;
             }
             if new_flags != cur_flags {
                 hdr.flags = U16::new(new_flags);
@@ -317,7 +317,7 @@ pub(super) fn rebuild_vault_container_with_progress(
         .manifest
         .stems_registry
         .iter()
-        .find(|s| s.enabled && s.is_star_center)
+        .find(|s| s.enabled && s.is_reference_pivot)
         .cloned();
 
     let need_path2 =
@@ -489,7 +489,7 @@ pub(super) fn rebuild_vault_container_with_progress(
         .manifest
         .stems_registry
         .iter()
-        .filter(|s| s.enabled && !s.is_star_center)
+        .filter(|s| s.enabled && !s.is_reference_pivot)
         .map(|s| s.chunk_id)
         .collect();
     let can_zero_wav_gras_resume = !need_path2

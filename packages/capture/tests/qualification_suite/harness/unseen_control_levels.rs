@@ -29,10 +29,10 @@ use super::eval::{
 };
 use super::{FlushedLiveStemSpec, StarAlignmentParams, render_and_align_flushed_live_stem};
 
-/// Verifies `0-ULP` `StarCenter` invariance (`GRA(0) === 0`) across untouched equilibrium,
+/// Verifies `0-ULP` `ReferencePivot` invariance (`GRA(0) === 0`) across untouched equilibrium,
 /// explicit `star_ctrls`, and `unseen_ctrls -> reset -> star_ctrls` on both `Ultra` and the
 /// `REQ-5.6` `Lite`-stripped `.dnam` container.
-fn check_star_center_zero_ulp_invariance(
+fn check_reference_pivot_zero_ulp_invariance(
     ultra_dnam: &[u8],
     lite_stripped_dnam: &[u8],
     star_ctrls: &[f32],
@@ -127,7 +127,7 @@ pub(super) fn evaluate_out_of_sample_control_cases<M: BlackBoxModel>(
     let warmup = canonical_eval_warmup(dry_l.len());
 
     let zero_ulp_ok = if inp.check_zero_ulp_reset {
-        check_star_center_zero_ulp_invariance(
+        check_reference_pivot_zero_ulp_invariance(
             inp.ultra_dnam,
             inp.lite_stripped_dnam,
             inp.default_ctrls,
@@ -163,7 +163,7 @@ pub(super) fn evaluate_out_of_sample_control_cases<M: BlackBoxModel>(
         warmup,
         false,
     )
-    .expect("frozen StarCenter 4-tier render");
+    .expect("frozen ReferencePivot 4-tier render");
     let frozen_lite_chs = render_single_dnam_container(SingleContainerRenderSpec {
         dnam_bytes: inp.lite_stripped_dnam,
         tier: Tier::Lite,
@@ -281,7 +281,7 @@ pub(super) fn evaluate_out_of_sample_control_cases<M: BlackBoxModel>(
         );
         if check_z && !zero_ulp_ok {
             eval.failure_reasons.push(format!(
-                "{}: StarCenter 0-ULP reset invariance (GRA(0) === 0) failed across Ultra/Lite",
+                "{}: ReferencePivot 0-ULP reset invariance (GRA(0) === 0) failed across Ultra/Lite",
                 inp.level_prefix
             ));
             eval.passes = false;
@@ -352,7 +352,7 @@ pub(super) fn evaluate_out_of_sample_control_cases<M: BlackBoxModel>(
         {
             active_control_response_ok = false;
             eval.failure_reasons.push(format!(
-                "{}:{} Ultra ControlBus failed active response: UattScore(active)={active_ultra_score:.4} >= UattScore(frozen_StarCenter)={frozen_ultra_score:.4}",
+                "{}:{} Ultra ControlBus failed active response: UattScore(active)={active_ultra_score:.4} >= UattScore(frozen_ReferencePivot)={frozen_ultra_score:.4}",
                 inp.level_prefix, case.label
             ));
             eval.passes = false;
@@ -363,7 +363,7 @@ pub(super) fn evaluate_out_of_sample_control_cases<M: BlackBoxModel>(
         {
             active_control_response_ok = false;
             eval.failure_reasons.push(format!(
-                "{}:{} REQ-5.6 Lite-stripped ControlBus failed active response: UattScore(active)={active_lite_score:.4} >= UattScore(frozen_StarCenter)={frozen_lite_score:.4}",
+                "{}:{} REQ-5.6 Lite-stripped ControlBus failed active response: UattScore(active)={active_lite_score:.4} >= UattScore(frozen_ReferencePivot)={frozen_lite_score:.4}",
                 inp.level_prefix, case.label
             ));
             eval.passes = false;

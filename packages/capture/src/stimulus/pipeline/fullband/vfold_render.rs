@@ -168,7 +168,7 @@ pub(in crate::stimulus::pipeline) fn render_and_seal_fullband_vfold_stem(
     let (inpc, spec, _, _) = seal_coresets_to_inpc_and_vault_with_full_align(
         StemSealRequest {
             stem_id: req.stem_id,
-            is_star_center: false,
+            is_reference_pivot: false,
             seed_256: req.seed_256,
             carrier_bins: req.carrier_bins,
             valid_frames: req.valid_frames,

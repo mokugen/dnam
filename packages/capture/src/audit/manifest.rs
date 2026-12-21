@@ -308,7 +308,7 @@ mod tests {
             stem_id: format!("stem-{chunk_id}"),
             chunk_id,
             enabled,
-            is_star_center: chunk_id == 1,
+            is_reference_pivot: chunk_id == 1,
             controls_meta: meta
                 .iter()
                 .map(|(k, v)| ((*k).to_string(), v.clone()))

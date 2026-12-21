@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use dnam_capture::CORESET_FP32_FRAMES_PER_STEM;
 use dnam_capture::proj::{
-    DnamProjManifest, STMC_FLAG_ENABLED, STMC_FLAG_STAR_CENTER, STMC_FLAG_STEREO,
+    DnamProjManifest, STMC_FLAG_ENABLED, STMC_FLAG_REFERENCE_PIVOT, STMC_FLAG_STEREO,
     build_proj_stmc_capsule, verify_dnam_bin_zero_dc,
 };
 use dnam_capture::solver::{
@@ -528,7 +528,7 @@ fn test_pillar5_spectral_bus_composite_uatt_gate_and_ultra_regression_guard() {
     }
     let stmc = build_proj_stmc_capsule(
         0,
-        STMC_FLAG_ENABLED | STMC_FLAG_STAR_CENTER | STMC_FLAG_STEREO,
+        STMC_FLAG_ENABLED | STMC_FLAG_REFERENCE_PIVOT | STMC_FLAG_STEREO,
         1.0,
         0.0,
         &[0u8; 88],

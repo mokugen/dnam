@@ -90,14 +90,14 @@ pub struct EndpointProbeMetrics {
     pub knob_class: KnobAcousticClass,
     /// Measured impulse/tail memory change $\Delta T_{\text{mem}}(p)$ in milliseconds.
     pub delta_t_mem_ms: f64,
-    /// Normalized spectral transfer shape spread relative to `StarCenter`.
+    /// Normalized spectral transfer shape spread relative to `ReferencePivot`.
     pub spectral_shape_spread: f64,
     /// True if signal exhibits pure post-nonlinearity output/master scaling (`Law 0.F` Case B).
     pub is_master_volume_stage: bool,
 }
 
 /// Classifies a continuous control purely from signal responses (`active_comb_samples` followed by
-/// optional silent tail samples) at `StarCenter` vs an endpoint (`ref[train.capture.invariants]`).
+/// optional silent tail samples) at `ReferencePivot` vs an endpoint (`ref[train.capture.invariants]`).
 #[must_use]
 pub fn classify_knob_from_endpoint_probe(
     star_wet_48k: &[f32],

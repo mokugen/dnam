@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! Unified Arena 0 `ControlBusAfarsV5Wire` `< 1.5 µs` cubic-Bernstein convex-box BIBO projection
-//! and `0-ULP StarCenter` contraction helpers for `[CLAMP-DYNAMIC]` and `[STAB-ZERO-DC]` auditing
+//! and `0-ULP DefaultOrigin` contraction helpers for `[CLAMP-DYNAMIC]` and `[STAB-ZERO-DC]` auditing
 //! (`dnam_capture::audit::dynamic_and_pafa::contract`).
 
 use dnam_engine::schema::DnamError;
@@ -60,7 +60,7 @@ fn scale_fp16_slot(slot: &mut U16, scale: f32) -> bool {
 }
 
 /// Applies `< 1.5 µs` cubic-Bernstein convex-box BIBO projection directly to unified Arena 0
-/// `ControlBusAfarsV5Wire`, preserving `0-ULP StarCenter` invariance (`AFARS(s_0, u_0) === 0`
+/// `ControlBusAfarsV5Wire`, preserving `0-ULP DefaultOrigin` invariance (`AFARS(s_0, u_0) === 0`
 /// and zero mutations on strips, `1x` `T` reflections, and `Op-T` arenas).
 pub(super) fn project_v5_control_bus_bibo(dnam_bin: &mut Vec<u8>) -> Result<bool, DnamError> {
     let view = DnamBinView::parse(dnam_bin).map_err(map_err)?;

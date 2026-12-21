@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! In-sample stored non-`StarCenter` `STMC` capsule evaluation for the symmetric 6-level ladder:
+//! In-sample stored non-`ReferencePivot` `STMC` capsule evaluation for the symmetric 6-level ladder:
 //! - **`L3` (`1` Knob Moved, `\|u - u_0\|_0 = 1`, In-Sample Single-Knob):** Evaluates stored
 //!   single-knob / single-switch enabled stems (`sweep_ctrl_*`, `stop_ctrl_*`, `switch_*`) against
 //!   stored `INPC[..n_s]` (`0` extra captures), isolating 1-D Lobatto marginal `phi_p(u_p)` fit.
@@ -162,7 +162,7 @@ pub(super) struct InSampleStemsContext<'a> {
     pub eval_l5: bool,
 }
 
-/// Evaluates stored non-`StarCenter` enabled stems in `.dnam-proj`, partitioning them cleanly into
+/// Evaluates stored non-`ReferencePivot` enabled stems in `.dnam-proj`, partitioning them cleanly into
 /// `L3` (`arity == 1` single-knob/switch stems) and `L5` (`arity >= 2` multi-knob diagonal stems).
 pub(super) fn evaluate_stored_l3_and_l5_stems(
     ctx: &InSampleStemsContext<'_>,
@@ -183,7 +183,7 @@ pub(super) fn evaluate_stored_l3_and_l5_stems(
         .manifest
         .stems_registry
         .iter()
-        .filter(|s| s.enabled && !s.is_star_center)
+        .filter(|s| s.enabled && !s.is_reference_pivot)
     {
         let Some(raw_stmc) = ctx
             .proj_view
@@ -322,7 +322,7 @@ pub(super) fn evaluate_stored_l3_and_l5_stems(
             warmup,
             check_zero_dc_passive: false,
         })
-        .expect("in-sample frozen StarCenter render");
+        .expect("in-sample frozen ReferencePivot render");
         let frozen_lite_chs: Vec<Vec<f64>> = (0..ctx.n_out.clamp(1, 2))
             .map(|c| frozen_render.models_by_channel[c][0].clone())
             .collect();
@@ -421,7 +421,7 @@ pub(super) fn evaluate_stored_l3_and_l5_stems(
         {
             active_control_response_ok = false;
             eval.failure_reasons.push(format!(
-                "{level_prefix}:{} Ultra ControlBus failed active response: UattScore(active)={active_ultra_score:.4} >= UattScore(frozen_StarCenter)={frozen_ultra_score:.4}",
+                "{level_prefix}:{} Ultra ControlBus failed active response: UattScore(active)={active_ultra_score:.4} >= UattScore(frozen_ReferencePivot)={frozen_ultra_score:.4}",
                 stem.stem_id
             ));
             eval.passes = false;
@@ -432,7 +432,7 @@ pub(super) fn evaluate_stored_l3_and_l5_stems(
         {
             active_control_response_ok = false;
             eval.failure_reasons.push(format!(
-                "{level_prefix}:{} REQ-5.6 Lite-stripped ControlBus failed active response: UattScore(active)={active_lite_score:.4} >= UattScore(frozen_StarCenter)={frozen_lite_score:.4}",
+                "{level_prefix}:{} REQ-5.6 Lite-stripped ControlBus failed active response: UattScore(active)={active_lite_score:.4} >= UattScore(frozen_ReferencePivot)={frozen_lite_score:.4}",
                 stem.stem_id
             ));
             eval.passes = false;

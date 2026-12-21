@@ -692,7 +692,7 @@ fn test_oracles_01_02_03_and_cases_08_09_19_engine_trainer_harnesses() {
         "N=5 max colluder Z-score {max_colluder_z} failed separation vs innocent {z_colluded_innocent}"
     );
 
-    // 2. Oracle-02-GRA-ArbitraryP-And-StarCenter (P = 6 and P = 16 controls, StarCenter 0 ULP)
+    // 2. Oracle-02-GRA-ArbitraryP-And-ReferencePivot (P = 6 and P = 16 controls, ReferencePivot 0 ULP)
     for num_controls in [6usize, 16usize] {
         let desc = ControlClampDescriptor::range(0.0, 10.0, 5.0, 3, [0.0, -1.0, 1.0]);
         for _p in 0..num_controls {
@@ -701,7 +701,7 @@ fn test_oracles_01_02_03_and_cases_08_09_19_engine_trainer_harnesses() {
         }
     }
 
-    // 3. Oracle-03-Zero-WAV-Project-Resume (267,264 B StarCenter STAT + < 0.2 ms runtime export)
+    // 3. Oracle-03-Zero-WAV-Project-Resume (267,264 B ReferencePivot STAT + < 0.2 ms runtime export)
     let stat_zero = vec![0u8; PROJ_STAT_BYTES_ULTRA];
     verify_proj_stat_uplo_u(&stat_zero).unwrap();
     let mut dense_g0 = vec![0.0_f64; 64 * 64];

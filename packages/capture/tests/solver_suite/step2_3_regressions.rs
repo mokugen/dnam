@@ -53,7 +53,7 @@ pub(super) fn make_spec(
 ) -> VaultCaptureSpec {
     VaultCaptureSpec {
         stem_id: id.to_string(),
-        is_star_center: is_star,
+        is_reference_pivot: is_star,
         enabled: true,
         is_stereo: false,
         pad_gain_f32: 1.0,
@@ -380,7 +380,7 @@ fn test_vault_path1_stride_autodetect_w_ctrl_preservation_and_with_options_apis(
     let vp2 = DnamBinView::parse(dbin_p2).unwrap();
     let vp1 = DnamBinView::parse(dbin_p1).unwrap();
 
-    // Path 1 must preserve lower-tier StarCenter strip states and T reflections bit-identically.
+    // Path 1 must preserve lower-tier ReferencePivot strip states and T reflections bit-identically.
     assert_eq!(
         vp1.arena0.strip_0.w_ro_lr_f32.as_bytes(),
         vp2.arena0.strip_0.w_ro_lr_f32.as_bytes()

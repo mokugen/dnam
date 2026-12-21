@@ -9,7 +9,7 @@ use dnam_capture::metrics::{MAX_TIER_LOUDNESS_STEP_LU, check_uatt_adjacent_monot
 use dnam_capture::proj::bundle::{DnamProjView, export_runtime_dnam};
 use dnam_capture::solver::{
     ComputeBackendPreference, canonical_eval_warmup, compute_integrated_lufs,
-    star_center_control_values,
+    default_origin_control_values,
 };
 use dnam_capture::{
     AdaptiveTrainingOptions, DistillationTarget, StemStimulus, TopologyProbeMode,
@@ -108,7 +108,7 @@ fn test_t4_multirate_192khz_fixture_qualification() {
 
     let crypto = DefaultCryptoProvider::default();
     let view = DnamProjView::from_bytes(&trained.proj_bytes, &crypto).unwrap();
-    let star_ctrls = star_center_control_values(&view.manifest);
+    let star_ctrls = default_origin_control_values(&view.manifest);
     let align = extract_star_alignment(&trained.proj_bytes).unwrap();
     let prof = measure_empirical_repeatability_at_setting(
         &mut adapter,

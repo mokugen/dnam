@@ -34,7 +34,7 @@ pub fn append_pafa_prescriptions(
     let pivot_meta = manifest
         .stems_registry
         .iter()
-        .find(|s| s.enabled && s.is_star_center)
+        .find(|s| s.enabled && s.is_reference_pivot)
         .map(|s| &s.controls_meta);
 
     let controls: Vec<PafaControlDesc> = manifest
@@ -192,7 +192,7 @@ mod tests {
             stem_id: "s0".into(),
             chunk_id: 1,
             enabled: true,
-            is_star_center: true,
+            is_reference_pivot: true,
             controls_meta,
             provenance: StemProvenance {
                 input_pcm_sha256: "a".repeat(64),

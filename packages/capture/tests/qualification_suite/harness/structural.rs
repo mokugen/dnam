@@ -172,7 +172,7 @@ fn check_stat_and_gras_zero_wav(
                 Ok(_) => {
                     ok = false;
                     failures.push(
-                        "structural REQ-5.3: muted second STAT stem altered StarCenter readout"
+                        "structural REQ-5.3: muted second STAT stem altered ReferencePivot readout"
                             .to_string(),
                     );
                 }
@@ -240,7 +240,7 @@ fn check_stat_and_gras_zero_wav(
         .manifest
         .stems_registry
         .iter()
-        .find(|s| s.enabled && s.is_star_center)
+        .find(|s| s.enabled && s.is_reference_pivot)
         .map_or(0, |s| s.chunk_id);
     let toggle_target = gras_slices
         .iter()

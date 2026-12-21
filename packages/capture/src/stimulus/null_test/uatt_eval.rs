@@ -16,7 +16,7 @@ pub(super) const INCOHERENT_PHASE_LOCK_SENTINEL_DB: f32 = -120.0;
 /// `fidelity_profile` is omitted (`-120.0 + 0.5`).
 pub(super) const INCOHERENT_CORESET_PHASE_LOCK_SENTINEL_DB: f32 =
     INCOHERENT_PHASE_LOCK_SENTINEL_DB + 0.5;
-/// Rig-drift threshold relative to `Stage D` `StarCenter` `Ultra` `phase_lock_db`.
+/// Rig-drift threshold relative to `Stage D` `ReferencePivot` `Ultra` `phase_lock_db`.
 pub(super) const RIG_DRIFT_DELTA_DB: f32 = 6.0;
 /// Minimum post-patch `phase_lock_db` improvement required to invoke the `rig_drifted` bypass.
 const RIG_DRIFT_IMPROVE_DB: f32 = 1.0;
@@ -24,9 +24,9 @@ const RIG_DRIFT_IMPROVE_DB: f32 = 1.0;
 const OOS_TONE_LTAS_REGRESS_TOL_DB: f64 = 0.03;
 /// Maximum allowed out-of-sample `dyn_env_db` regression after Cholesky patching.
 const OOS_DYN_ENV_REGRESS_TOL_DB: f64 = 0.05;
-/// Maximum allowed `StarCenter` coreset tier regression across `Lite..Ultra` in dB.
+/// Maximum allowed `ReferencePivot` coreset tier regression across `Lite..Ultra` in dB.
 const CORESET_TIER_REGRESS_TOL_DB: f32 = 0.05;
-/// Maximum allowed non-monotonicity slack between adjacent `StarCenter` tiers in dB.
+/// Maximum allowed non-monotonicity slack between adjacent `ReferencePivot` tiers in dB.
 const CORESET_TIER_MONO_TOL_DB: f32 = 1.0e-2;
 /// Maximum allowed inter-tier loudness mismatch against `Ultra` in LU.
 const CORESET_LUFS_TOL_LU: f64 = 0.05;
@@ -54,7 +54,7 @@ pub(super) fn canonical_eval_warmup(n_frames: usize) -> usize {
 }
 
 /// Resolves `phase_coherence` from `Ultra` `fidelity_profile`, falling back to `Stage D`
-/// `prev_coreset_phase_lock[3]` (`<= -119.5`) or `StarCenter` `extracted_physics.law0a_ltv_flag`
+/// `prev_coreset_phase_lock[3]` (`<= -119.5`) or `ReferencePivot` `extracted_physics.law0a_ltv_flag`
 /// when `fidelity_profile` is absent.
 #[must_use]
 pub(super) fn resolve_phase_coherence(
@@ -75,7 +75,7 @@ pub(super) fn resolve_phase_coherence(
     let star_ltv = manifest
         .stems_registry
         .iter()
-        .find(|s| s.enabled && s.is_star_center)
+        .find(|s| s.enabled && s.is_reference_pivot)
         .and_then(|s| s.extracted_physics.as_ref())
         .is_some_and(|ep| ep.law0a_ltv_flag);
     if coreset_incoherent || star_ltv {
@@ -161,7 +161,7 @@ pub(super) fn eval_uatt_fast_cert(
 }
 
 /// Coherent patch retention check over out-of-sample `UATT` (`phase_lock_db`, `tone_ltas_db`,
-/// `dyn_env_db`) and `StarCenter` coreset tier monotonicity / non-regression / LUFS parity.
+/// `dyn_env_db`) and `ReferencePivot` coreset tier monotonicity / non-regression / LUFS parity.
 pub(super) fn coherent_patch_retained(
     pre: &UattFastCertMetrics,
     post: &UattFastCertMetrics,
@@ -235,12 +235,12 @@ mod tests {
             1.0
         );
 
-        // Fallback 2: enabled StarCenter stem law0a_ltv_flag -> 0.0
+        // Fallback 2: enabled ReferencePivot stem law0a_ltv_flag -> 0.0
         manifest.stems_registry.push(StemRegistryEntry {
-            stem_id: "star_center".into(),
+            stem_id: "reference_pivot".into(),
             chunk_id: 0,
             enabled: true,
-            is_star_center: true,
+            is_reference_pivot: true,
             controls_meta: BTreeMap::new(),
             provenance: StemProvenance {
                 input_pcm_sha256: "0".repeat(64),

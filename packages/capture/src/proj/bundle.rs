@@ -184,8 +184,10 @@ impl<'a> DnamProjView<'a> {
                             stmc.stem_index, entry.chunk_id
                         )));
                     }
-                    stmc_flags_by_id
-                        .insert(entry.chunk_id, (stmc.is_enabled(), stmc.is_star_center()));
+                    stmc_flags_by_id.insert(
+                        entry.chunk_id,
+                        (stmc.is_enabled(), stmc.is_reference_pivot()),
+                    );
                     has_stmc = true;
                 }
                 ProjChunkKind::Stat => {
@@ -265,10 +267,10 @@ impl<'a> DnamProjView<'a> {
                         stem.enabled, stem.stem_id
                     )));
                 }
-                if stmc_star != stem.is_star_center {
+                if stmc_star != stem.is_reference_pivot {
                     return Err(DnamError::SchemaValidationError(format!(
-                        "STMC star_center bit ({stmc_star}) != manifest.stems_registry.is_star_center ({}) on '{}'",
-                        stem.is_star_center, stem.stem_id
+                        "STMC reference_pivot bit ({stmc_star}) != manifest.stems_registry.is_reference_pivot ({}) on '{}'",
+                        stem.is_reference_pivot, stem.stem_id
                     )));
                 }
             }

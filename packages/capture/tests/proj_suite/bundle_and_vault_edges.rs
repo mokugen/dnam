@@ -401,7 +401,7 @@ fn mk_stereo_vault_spec(
     VaultCaptureSpec {
         stem_id: id.to_string(),
         enabled: true,
-        is_star_center: star,
+        is_reference_pivot: star,
         is_stereo: true,
         pad_gain_f32: 1.0,
         fractional_lag_samples_f32: 0.0,
@@ -492,8 +492,8 @@ fn test_proj_vault_star_promotion_and_mute_unmute() {
     )
     .unwrap();
     let v2 = DnamProjView::from_bytes(&p2, &crypto).unwrap();
-    assert!(!v2.manifest.stems_registry[0].is_star_center);
-    assert!(v2.manifest.stems_registry[1].is_star_center);
+    assert!(!v2.manifest.stems_registry[0].is_reference_pivot);
+    assert!(v2.manifest.stems_registry[1].is_reference_pivot);
 
     let p2_muted = set_capture_enabled_with_options(&p2, "s1", false, fast_opts).unwrap();
     let p2_unmuted = set_capture_enabled_with_options(&p2_muted, "s1", true, fast_opts).unwrap();
@@ -531,7 +531,7 @@ fn test_proj_vault_replace_and_remove_to_empty() {
     let p4 = remove_capture_with_options(&p3, "s1_rep", fast_opts).unwrap();
     let v4 = DnamProjView::from_bytes(&p4, &crypto).unwrap();
     assert_eq!(v4.manifest.stems_registry.len(), 1);
-    assert!(v4.manifest.stems_registry[0].is_star_center);
+    assert!(v4.manifest.stems_registry[0].is_reference_pivot);
 
     let p_empty = remove_capture_with_options(&p4, "s0", fast_opts).unwrap();
     let v_empty = DnamProjView::from_bytes(&p_empty, &crypto).unwrap();
@@ -690,7 +690,7 @@ fn test_forged_header_crc_and_bijection_tamper_rejections() {
             stem_id: "s0".to_string(),
             chunk_id: 7,
             enabled: true,
-            is_star_center: false,
+            is_reference_pivot: false,
             controls_meta: BTreeMap::new(),
             provenance: StemProvenance {
                 input_pcm_sha256: valid_sha.to_string(),

@@ -6,7 +6,7 @@
 //! - Front-loaded `64 B` Preamble + `64 B * N` Chunk Directory (`crc32c` + `sha256`) + RFC 8785 JCS
 //!   `DnamProjManifest` at byte `0` for `HTTP Range: bytes=0-65535` inspection (`parse_proj_manifest_range`).
 //! - `CALB`, `SPCM`, `INPC` (`384,640 B` / `768,640 B`), `STMC` (`388,800 B` / `772,800 B`), `STAT`
-//!   (`267,264 B` `StarCenter` `uplo='U'` Block-Triangular), `GRAS` (`7,104 B` per-stem `AFARS`
+//!   (`267,264 B` `ReferencePivot` `uplo='U'` Block-Triangular), `GRAS` (`7,104 B` per-stem `AFARS`
 //!   pullback sufficiency capsule), `WGHT` (`v5.0` `"sona"` `.dnam` wrapping `.dnam-bin`), and `AUTH` chunks.
 //! - `< 1 ms` `compact_to_capsules`, `< 0.2 ms` `export_runtime_dnam` & zero-WAV `STAT` re-solve,
 //!   `< 2 ms` zero-WAV `GRAS` stem-toggle / corner-append re-solve, and Two-Path Capture Vault
@@ -37,9 +37,9 @@ pub use directory::{
     ProjAuthRecord, ProjChunkDirEntry, ProjChunkKind, StmcCapsuleView, StmcTrajectoryWindow,
     build_proj_auth_signing_message, build_proj_inpc_capsule, build_proj_stmc_capsule,
     compute_proj_header_crc32c, decode_proj_inpc_f32, decode_proj_stmc_f32,
-    parse_proj_manifest_range, set_stmc_capsule_enabled_flag, set_stmc_capsule_star_center_flag,
-    verify_proj_auth_chunk, verify_proj_inpc_capsule, verify_proj_stat_uplo_u,
-    verify_proj_stmc_capsule,
+    parse_proj_manifest_range, set_stmc_capsule_enabled_flag,
+    set_stmc_capsule_reference_pivot_flag, verify_proj_auth_chunk, verify_proj_inpc_capsule,
+    verify_proj_stat_uplo_u, verify_proj_stmc_capsule,
 };
 pub use dnam_train::{AfarsGrasCapsuleWire, GRAS_CHUNK_MAGIC, GRAS_WIRE_BYTES};
 pub use schema::{
@@ -113,7 +113,7 @@ pub const PROJ_FLAG_HAS_CALIBRATION: u32 = 1 << 0;
 pub const PROJ_FLAG_HAS_RAW_STEMS: u32 = 1 << 1;
 /// Bit 2: `INPC` + `STMC` non-destructive Capture Vault capsules are present.
 pub const PROJ_FLAG_HAS_CAPSULES: u32 = 1 << 2;
-/// Bit 3: `STAT` `StarCenter` `uplo='U'` sufficient-statistics chunk is present.
+/// Bit 3: `STAT` `ReferencePivot` `uplo='U'` sufficient-statistics chunk is present.
 pub const PROJ_FLAG_HAS_STAT: u32 = 1 << 3;
 /// Bit 4: `WGHT` solved runtime `.dnam` weights chunk is present.
 pub const PROJ_FLAG_HAS_WGHT: u32 = 1 << 4;
@@ -145,8 +145,8 @@ const _: () = assert!(PROJ_FLAG_KNOWN_MASK == 0x01FF);
 
 /// Bit 0: Stem is enabled (`true` = included in active solve and 3-Phase audit).
 pub const STMC_FLAG_ENABLED: u16 = 1 << 0;
-/// Bit 1: Stem is the `StarCenter` (`s = 0`) anchor backing `STAT`.
-pub const STMC_FLAG_STAR_CENTER: u16 = 1 << 1;
+/// Bit 1: Stem is the `ReferencePivot` (`w*`) anchor backing `STAT`.
+pub const STMC_FLAG_REFERENCE_PIVOT: u16 = 1 << 1;
 /// Bit 2: Stem is a time-varying Mode A continuous sweep (`R > 1` windows).
 pub const STMC_FLAG_MODE_A_SWEEP: u16 = 1 << 2;
 /// Bit 3: Stem wet coreset has stereo (`2`) channels (`fp32`).
@@ -156,7 +156,7 @@ pub const STMC_FLAG_WET_POLARITY_INVERTED: u16 = 1 << 4;
 
 /// Bitmask of all defined `STMC_FLAG_*` bits in `v5.0` (`0x001F`).
 pub const STMC_FLAG_KNOWN_MASK: u16 = STMC_FLAG_ENABLED
-    | STMC_FLAG_STAR_CENTER
+    | STMC_FLAG_REFERENCE_PIVOT
     | STMC_FLAG_MODE_A_SWEEP
     | STMC_FLAG_STEREO
     | STMC_FLAG_WET_POLARITY_INVERTED;
@@ -164,7 +164,7 @@ pub const STMC_FLAG_KNOWN_MASK: u16 = STMC_FLAG_ENABLED
 const _: () = assert!(STMC_FLAG_KNOWN_MASK == 0x001F);
 
 // ============================================================================
-// `STAT` `StarCenter` `uplo='U'` Byte Lengths (`r[container.proj.stat-uplo-u]`)
+// `STAT` `ReferencePivot` `uplo='U'` Byte Lengths (`r[container.proj.stat-uplo-u]`)
 // ============================================================================
 
 /// `Lite` (`N = 64`): `2,080 * 8 B` (`16,640 B`) `G_0` + `1,024 B` stereo `C_0` = `17,664 B` (`276 × 64 B`).

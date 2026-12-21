@@ -255,7 +255,7 @@ pub fn pass1_hint_from_manifest(manifest: &DnamProjManifest) -> Pass1PhysicsHint
     let stem_opt = manifest
         .stems_registry
         .iter()
-        .find(|s| s.enabled && s.is_star_center)
+        .find(|s| s.enabled && s.is_reference_pivot)
         .or_else(|| manifest.stems_registry.iter().find(|s| s.enabled));
     let Some(stem) = stem_opt else {
         return hint;
@@ -610,10 +610,10 @@ mod tests {
         manifest
             .stems_registry
             .push(crate::proj::schema::StemRegistryEntry {
-                stem_id: "star_center".to_string(),
+                stem_id: "reference_pivot".to_string(),
                 chunk_id: 0,
                 enabled: true,
-                is_star_center: true,
+                is_reference_pivot: true,
                 controls_meta: Default::default(),
                 provenance: crate::proj::schema::StemProvenance {
                     input_pcm_sha256: "0".repeat(64),

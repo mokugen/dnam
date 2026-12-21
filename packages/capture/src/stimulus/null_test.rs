@@ -302,7 +302,7 @@ mod tests {
         StemRegistryEntry,
     };
     use crate::proj::vault::initialize_backbone_dnam_bin_if_needed;
-    use crate::proj::{PROJ_STAT_BYTES_ULTRA, STMC_FLAG_ENABLED, STMC_FLAG_STAR_CENTER};
+    use crate::proj::{PROJ_STAT_BYTES_ULTRA, STMC_FLAG_ENABLED, STMC_FLAG_REFERENCE_PIVOT};
     use crate::targets::StemResponse;
     use crate::targets::StemStimulus;
 
@@ -409,7 +409,7 @@ mod tests {
         let inpc = build_proj_inpc_capsule(1, &seed, &[0u8; 320], &dry_bytes).unwrap();
         let stmc = build_proj_stmc_capsule(
             0,
-            STMC_FLAG_ENABLED | STMC_FLAG_STAR_CENTER,
+            STMC_FLAG_ENABLED | STMC_FLAG_REFERENCE_PIVOT,
             1.0,
             0.0,
             &[0u8; 88],
@@ -438,10 +438,10 @@ mod tests {
             fidelity_advisory: None,
         });
         m.stems_registry.push(StemRegistryEntry {
-            stem_id: "star_center".into(),
+            stem_id: "reference_pivot".into(),
             chunk_id: 0,
             enabled: true,
-            is_star_center: true,
+            is_reference_pivot: true,
             controls_meta: BTreeMap::new(),
             provenance: StemProvenance {
                 input_pcm_sha256: "0".repeat(64),
@@ -554,7 +554,7 @@ mod tests {
         );
         assert!(rep.post_patch_phase_lock_db < rep.pre_patch_phase_lock_db - 10.0);
 
-        // 2. When a patched readout degrades StarCenter coreset phase-lock (simulated by a
+        // 2. When a patched readout degrades ReferencePivot coreset phase-lock (simulated by a
         //    tightly locked -60 dB baseline facing a mismatched drifted live target), UATT
         //    non-regression gates MUST reject and roll back cleanly with 0-byte mutation.
         let backbone_dbin = initialize_backbone_dnam_bin_if_needed(None).unwrap();

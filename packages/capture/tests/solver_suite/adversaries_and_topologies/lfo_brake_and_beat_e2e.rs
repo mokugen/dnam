@@ -299,7 +299,7 @@ fn test_static_sandwich_asym_clip_haas_zero_lfos_fast_contract() {
         .manifest
         .stems_registry
         .iter()
-        .find(|s| s.enabled && s.is_star_center)
+        .find(|s| s.enabled && s.is_reference_pivot)
         .unwrap();
     let lfos = &star.extracted_physics.as_ref().unwrap().lfo_freqs_hz;
     assert!(lfos.is_empty(), "static sandwich TI got LFOs {lfos:?}");
@@ -352,7 +352,7 @@ fn test_t2_braked_with_tri_control_bus_plumbing_fast() {
         .manifest
         .stems_registry
         .iter()
-        .find(|s| s.enabled && s.is_star_center)
+        .find(|s| s.enabled && s.is_reference_pivot)
         .unwrap();
     let ep = star.extracted_physics.as_ref().unwrap();
     for tgt in [1.3, 3.7, 6.4] {

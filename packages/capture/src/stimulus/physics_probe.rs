@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Pure-Audio Signal-Driven Physics Extractor (`REQ-1.6` Blind Identification).
 //!
-//! Analyzes `StarCenter` dry/wet coreset, periodic disjoint-comb, and zero-input decay tail
+//! Analyzes `ReferencePivot` dry/wet coreset, periodic disjoint-comb, and zero-input decay tail
 //! responses to measure linear coherence, harmonic odd/even asymmetry, sub-harmonic / shimmer
 //! excess, dynamic compression / gating, resonant filter envelope sensitivity, stereo decorrelation,
 //! delay-line echoes, LFO modulation rates, and reverb decay (`ExtractedPhysics`) without any
@@ -25,7 +25,7 @@ use self::tail::{DecayTailInput, analyze_decay_tail, detect_short_delay_and_chor
 
 const SR_48K: f64 = 48_000.0;
 
-/// Full signal-driven `StarCenter` physics bundle attached to `.dnam-proj` `stems_registry`.
+/// Full signal-driven `ReferencePivot` physics bundle attached to `.dnam-proj` `stems_registry`.
 #[derive(Debug, Clone, Default)]
 pub struct StarPhysicsAnalysis {
     pub extracted: ExtractedPhysics,

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! `ControlBusAfarsV5Wire` resting reset, physical/switch stem coordinate parsing, `<f4` coreset PCM
-//! decoding, and `StarCenter` Quad-LFO physics projection helpers (`solver::stage_c_knobs::bus_helpers`).
+//! decoding, and `ReferencePivot` Quad-LFO physics projection helpers (`solver::stage_c_knobs::bus_helpers`).
 
 use std::collections::BTreeMap;
 
@@ -44,9 +44,9 @@ pub(crate) fn clear_dnam_bin_control_bus_state(dnam_bin: &mut Vec<u8>) -> Result
     Ok(())
 }
 
-/// Returns the default `StarCenter` (`s = 0`) physical/index control vector `[0..P]` from `manifest`.
+/// Returns the `DefaultOrigin` (`(s_0, u_0)`) physical/index control vector `[0..P]` from `manifest`.
 #[must_use]
-pub fn star_center_control_values(manifest: &DnamProjManifest) -> Vec<f32> {
+pub fn default_origin_control_values(manifest: &DnamProjManifest) -> Vec<f32> {
     manifest
         .base
         .controls_schema
@@ -126,7 +126,7 @@ pub(crate) fn parse_stem_control_values(
     out
 }
 
-/// Projects data-driven `StarCenter` extracted Quad-LFO rates, skews, active bitmask, and
+/// Projects data-driven `ReferencePivot` extracted Quad-LFO rates, skews, active bitmask, and
 /// brake/inertia slew coefficients from `manifest.stems_registry` onto `ControlBusAfarsV5Wire`
 /// (`REQ-1.6`, `REQ-1.9`).
 pub(super) fn apply_extracted_lfo_physics_to_control_bus(
@@ -136,7 +136,7 @@ pub(super) fn apply_extracted_lfo_physics_to_control_bus(
     let Some(star) = manifest
         .stems_registry
         .iter()
-        .find(|s| s.enabled && s.is_star_center)
+        .find(|s| s.enabled && s.is_reference_pivot)
     else {
         return false;
     };

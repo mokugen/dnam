@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! Stage A -> Stage B [`StageAPhysicsSeed`] (`{T, P, Q}`) and cross-stem
-//! `anchor_bla_spectra` (`{StarCenter} U K_anchor`) handoff for
+//! `anchor_bla_spectra` (`{ReferencePivot} U K_anchor`) handoff for
 //! [`super::solve_stage_b_backbone_with_pass1`] (`ADR-0030`, `REQ-1.6`, `REQ-1.9`,
 //! `ref[train.pipeline.physics-probe]`, `ref[train.pipeline.backbone-trajectory-opt]`).
 
@@ -20,7 +20,7 @@ use super::stat_helpers::{
 const MAX_ANCHOR_BLA_STEMS: usize = 16;
 const MAX_WELCH_STEM_FRAMES: usize = 16_384;
 
-/// Full-length and fit-windowed `StarCenter` audio coordinates passed to
+/// Full-length and fit-windowed `ReferencePivot` audio coordinates passed to
 /// [`populate_stage_b_seed_and_wh_handoff`].
 pub(super) struct StageBHandoffAudio<'a> {
     pub(super) dry_lr: &'a [[f32; 2]],

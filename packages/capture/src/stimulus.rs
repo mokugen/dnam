@@ -67,7 +67,7 @@ pub use waveforms::{
 /// Configuration for [`AdaptiveStimulusController`].
 #[derive(Debug, Clone)]
 pub struct StimulusConfig {
-    /// Stem identifier (e.g. `"star_center"`, `"sweep_ctrl_0"`).
+    /// Stem identifier (e.g. `"reference_pivot"`, `"sweep_ctrl_0"`).
     pub stem_id: String,
     /// Target device sample rate in Hz (`48_000` canonical; `8_000..=384_000` auto-resampled).
     pub sample_rate_hz: u32,
@@ -77,7 +77,7 @@ pub struct StimulusConfig {
     pub control_values: Vec<f32>,
     /// Optional ending control values `[0..P]` when executing a continuous `Mode A` sweep.
     pub sweep_end_control_values: Option<Vec<f32>>,
-    /// Active swept control index `p` (`0` for `StarCenter`).
+    /// Active swept control index `p` (`0` for `ReferencePivot`).
     pub active_control_id: u16,
     /// True if sweeping a Master / Output Volume stage (`Law 0.F` Case B).
     pub is_master_volume_sweep: bool,
@@ -96,7 +96,7 @@ pub struct StimulusConfig {
 impl Default for StimulusConfig {
     fn default() -> Self {
         Self {
-            stem_id: "star_center".to_string(),
+            stem_id: "reference_pivot".to_string(),
             sample_rate_hz: 48_000,
             topology_mode: TopologyProbeMode::Mono1To1,
             control_values: Vec::new(),

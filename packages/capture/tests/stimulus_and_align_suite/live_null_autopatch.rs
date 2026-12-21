@@ -241,5 +241,5 @@ fn test_mode1_streaming_prefer_mode_b_stationary_stops() {
         },
     )
     .expect("Mode 1 prefer_mode_b");
-    assert_eq!(rep_b.stem_count, 3); // StarCenter + 2 stationary stops
+    assert_eq!(rep_b.stem_count, 3); // ReferencePivot + 2 stationary stops
 }

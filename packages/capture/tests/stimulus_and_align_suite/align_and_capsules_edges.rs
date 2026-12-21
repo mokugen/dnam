@@ -230,7 +230,7 @@ fn test_proj_manifest_schema_validation_and_jcs_edges() {
             stem_id: id.to_string(),
             chunk_id: cid,
             enabled: en,
-            is_star_center: star,
+            is_reference_pivot: star,
             controls_meta: BTreeMap::new(),
             provenance: StemProvenance {
                 input_pcm_sha256: sha.to_string(),

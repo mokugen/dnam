@@ -22,10 +22,10 @@ use dnam_capture::align::{
 use dnam_capture::metrics::canonical_ltas_33_intervals_hz;
 use dnam_capture::proj::{
     DnamProjView, ExtractedPhysics, PROJ_STAT_BYTES_ULTRA, ProjChunkInput, ProjChunkKind,
-    STMC_FLAG_ENABLED, STMC_FLAG_STAR_CENTER, STMC_FLAG_STEREO, StemProvenance, StemRegistryEntry,
-    StmcTrajectoryWindow, VaultCaptureSpec, build_dnam_proj_container, build_proj_inpc_capsule,
-    build_proj_stmc_capsule, compact_to_capsules, decode_proj_stmc_f32, verify_proj_inpc_capsule,
-    verify_proj_stmc_capsule,
+    STMC_FLAG_ENABLED, STMC_FLAG_REFERENCE_PIVOT, STMC_FLAG_STEREO, StemProvenance,
+    StemRegistryEntry, StmcTrajectoryWindow, VaultCaptureSpec, build_dnam_proj_container,
+    build_proj_inpc_capsule, build_proj_stmc_capsule, compact_to_capsules, decode_proj_stmc_f32,
+    verify_proj_inpc_capsule, verify_proj_stmc_capsule,
 };
 use dnam_capture::solver::{
     build_v3_causal_probe_excitation, estimate_v3_causal_deadtime_and_polarity,
@@ -421,10 +421,10 @@ fn test_cases_09_18_schoukens_regimes_bla_even_odd_law0a_edc_and_topologies() {
     legacy_meta.insert("phys_odd_harm".to_string(), serde_json::json!(0.8));
     legacy_meta.insert("phys_even_harm".to_string(), serde_json::json!(0.8));
     manifest.stems_registry.push(StemRegistryEntry {
-        stem_id: "star_center".to_string(),
+        stem_id: "reference_pivot".to_string(),
         chunk_id: 0,
         enabled: true,
-        is_star_center: true,
+        is_reference_pivot: true,
         controls_meta: BTreeMap::new(),
         provenance: StemProvenance {
             input_pcm_sha256: "0".repeat(64),
@@ -649,7 +649,7 @@ fn test_cases_19_25_spcm_tier1_compaction_recapture_sweeps_and_e2e() {
         .manifest
         .stems_registry
         .iter()
-        .find(|s| s.stem_id == "star_center")
+        .find(|s| s.stem_id == "reference_pivot")
         .unwrap();
     let ep = star_entry.extracted_physics.as_ref().unwrap();
     assert_eq!(ep.coreset_regime_offsets, SCHOUKENS_CORESET_25S_OFFSETS);
@@ -720,8 +720,8 @@ fn test_cases_19_25_spcm_tier1_compaction_recapture_sweeps_and_e2e() {
     let padded: Vec<f32> = probe.iter().map(|&v| 0.316_227_76 * v).collect();
     let (psd_88, spec_4096) = compute_stmc_psd_88_and_spectral_4096(&wl_sw, None);
     let mut bad_spec = VaultCaptureSpec {
-        stem_id: "star_center".to_string(),
-        is_star_center: true,
+        stem_id: "reference_pivot".to_string(),
+        is_reference_pivot: true,
         enabled: true,
         is_stereo: false,
         pad_gain_f32: 1.0,
@@ -738,17 +738,29 @@ fn test_cases_19_25_spcm_tier1_compaction_recapture_sweeps_and_e2e() {
         optional_spcm: None,
     };
     assert!(matches!(
-        recapture_clipped_stem(&compacted, "star_center", &probe, &padded, bad_spec.clone()),
+        recapture_clipped_stem(
+            &compacted,
+            "reference_pivot",
+            &probe,
+            &padded,
+            bad_spec.clone()
+        ),
         Err(DnamError::SchemaValidationError(_))
     ));
     bad_spec.is_stereo = true; // STMC_FLAG_STEREO mismatch against mono target stem
     assert!(matches!(
-        recapture_clipped_stem(&compacted, "star_center", &probe, &padded, bad_spec.clone()),
+        recapture_clipped_stem(
+            &compacted,
+            "reference_pivot",
+            &probe,
+            &padded,
+            bad_spec.clone()
+        ),
         Err(DnamError::SchemaValidationError(_))
     ));
     bad_spec.is_stereo = false;
     bad_spec.stem_id = sw_entry.stem_id.clone();
-    bad_spec.is_star_center = false;
+    bad_spec.is_reference_pivot = false;
     let nonzero_short: Vec<u8> = vec![0.15_f32; 48_000]
         .into_iter()
         .flat_map(f32::to_le_bytes)
@@ -776,7 +788,7 @@ fn test_cases_19_25_spcm_tier1_compaction_recapture_sweeps_and_e2e() {
     ));
     let sw_spec = VaultCaptureSpec {
         stem_id: sw_entry.stem_id.clone(),
-        is_star_center: false,
+        is_reference_pivot: false,
         enabled: true,
         is_stereo: false,
         pad_gain_f32: 1.0,
@@ -842,7 +854,7 @@ fn test_case_26_sixteen_stem_25s_stereo_proj_container_under_20mb() {
     }];
     for stem_idx in 0..16_u16 {
         let stem_flags = if stem_idx == 0 {
-            STMC_FLAG_ENABLED | STMC_FLAG_STEREO | STMC_FLAG_STAR_CENTER
+            STMC_FLAG_ENABLED | STMC_FLAG_STEREO | STMC_FLAG_REFERENCE_PIVOT
         } else {
             STMC_FLAG_ENABLED | STMC_FLAG_STEREO
         };
@@ -865,13 +877,13 @@ fn test_case_26_sixteen_stem_25s_stereo_proj_container_under_20mb() {
         });
         manifest.stems_registry.push(StemRegistryEntry {
             stem_id: if stem_idx == 0 {
-                "star_center".to_string()
+                "reference_pivot".to_string()
             } else {
                 format!("stem_{stem_idx}")
             },
             chunk_id: u32::from(stem_idx),
             enabled: true,
-            is_star_center: stem_idx == 0,
+            is_reference_pivot: stem_idx == 0,
             controls_meta: BTreeMap::new(),
             provenance: StemProvenance {
                 input_pcm_sha256: "0".repeat(64),

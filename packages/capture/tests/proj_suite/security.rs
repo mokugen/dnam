@@ -12,7 +12,7 @@ use dnam_capture::proj::{
     CalbChunk64B, DnamProjManifest, DnamProjView, ExtractedPhysics, INPC_MONO_BYTES,
     INPC_STEREO_BYTES, PROJ_FLAG_COMPACTED_CAPSULES, PROJ_FLAG_HAS_CALIBRATION,
     PROJ_FLAG_HAS_RAW_STEMS, PROJ_FLAG_HAS_WGHT, PROJ_STAT_BYTES_ULTRA, ProjChunkInput,
-    ProjChunkKind, STMC_FLAG_ENABLED, STMC_FLAG_MODE_A_SWEEP, STMC_FLAG_STAR_CENTER,
+    ProjChunkKind, STMC_FLAG_ENABLED, STMC_FLAG_MODE_A_SWEEP, STMC_FLAG_REFERENCE_PIVOT,
     STMC_FLAG_STEREO, STMC_MONO_BYTES, STMC_STEREO_BYTES, StemProvenance, StemRegistryEntry,
     StmcTrajectoryWindow, VaultCaptureSpec, add_capture_with_options, build_dnam_proj_container,
     build_dnam_proj_container_from_arenas, build_proj_inpc_capsule, build_proj_stmc_capsule,
@@ -177,7 +177,7 @@ fn test_dnam_proj_lifecycle_range_parse_capsules_and_zero_dc_guards() {
     let spec_4k = [0u8; 4_096];
     let mut stmc_mono = build_proj_stmc_capsule(
         0,
-        STMC_FLAG_ENABLED | STMC_FLAG_STAR_CENTER | STMC_FLAG_MODE_A_SWEEP,
+        STMC_FLAG_ENABLED | STMC_FLAG_REFERENCE_PIVOT | STMC_FLAG_MODE_A_SWEEP,
         1.0,
         0.25,
         &band_psd,
@@ -221,7 +221,7 @@ fn test_dnam_proj_lifecycle_range_parse_capsules_and_zero_dc_guards() {
         stem_id: String::from("anchor_0"),
         chunk_id: 0,
         enabled: true,
-        is_star_center: true,
+        is_reference_pivot: true,
         controls_meta: BTreeMap::from([(String::from("gain"), serde_json::json!(5.0))]),
         provenance: StemProvenance {
             input_pcm_sha256: compute_pcm_sha256(&dry),
@@ -427,7 +427,7 @@ fn test_two_path_capture_vault_editing_and_wav_subsample_alignment() {
     assert!((align_est.total_lag_samples - 7.35).abs() < 0.15);
     assert!((align_est.signed_gain - 0.5).abs() < 0.05);
 
-    // 2. Two-Path Capture Vault: StarCenter Path 2 -> Off-Center Path 1 (`0.000000 ULP` Mode 0) ->
+    // 2. Two-Path Capture Vault: ReferencePivot Path 2 -> Off-Center Path 1 (`0.000000 ULP` Mode 0) ->
     //    set_capture_enabled -> remove_capture -> replace_capture
     let mut manifest = DnamProjManifest::default_reference();
     manifest.base.controls_schema = vec![
@@ -465,7 +465,7 @@ fn test_two_path_capture_vault_editing_and_wav_subsample_alignment() {
         &empty_proj,
         VaultCaptureSpec {
             stem_id: String::from("star_0"),
-            is_star_center: true,
+            is_reference_pivot: true,
             enabled: true,
             is_stereo: false,
             pad_gain_f32: 1.0,
@@ -555,7 +555,7 @@ fn test_two_path_capture_vault_editing_and_wav_subsample_alignment() {
         &proj_s0,
         VaultCaptureSpec {
             stem_id: String::from("off_1"),
-            is_star_center: false,
+            is_reference_pivot: false,
             enabled: true,
             is_stereo: false,
             pad_gain_f32: 1.0,
@@ -695,7 +695,7 @@ fn test_two_path_capture_vault_editing_and_wav_subsample_alignment() {
     let view_removed = DnamProjView::from_bytes(&proj_removed, &crypto).unwrap();
     assert_eq!(view_removed.manifest.stems_registry.len(), 1);
 
-    // Path 2 Full Re-Pool: replacing StarCenter updates STAT & Mode 0 WGHT
+    // Path 2 Full Re-Pool: replacing ReferencePivot updates STAT & Mode 0 WGHT
     let wet_0_new: Vec<f32> = dry_0.iter().map(|&x| 0.4 * x).collect();
     let new_win = StmcTrajectoryWindow {
         control_id: 0,
@@ -710,7 +710,7 @@ fn test_two_path_capture_vault_editing_and_wav_subsample_alignment() {
         "star_0",
         VaultCaptureSpec {
             stem_id: String::from("star_0"),
-            is_star_center: true,
+            is_reference_pivot: true,
             enabled: true,
             is_stereo: false,
             pad_gain_f32: 1.0,

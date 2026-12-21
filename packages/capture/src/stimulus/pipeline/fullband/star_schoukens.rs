@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs, missing_debug_implementations)]
-//! `StarCenter` Two-Tier `Schoukens–Pintelon` Capture, Causal Probe Pre-Ringing Guard,
+//! `ReferencePivot` Two-Tier `Schoukens–Pintelon` Capture, Causal Probe Pre-Ringing Guard,
 //! Two-Pass `Law 0.A`/`PPM` Alignment & Physics Extraction (`stimulus::pipeline::fullband::star_schoukens`).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,7 +41,7 @@ fn prepend_with_r1_prefix(src: &[f32], prepend_periods: usize) -> Vec<f32> {
     out
 }
 
-/// Complete `StarCenter` Two-Tier `Schoukens–Pintelon` capture outputs and shared stem buffers.
+/// Complete `ReferencePivot` Two-Tier `Schoukens–Pintelon` capture outputs and shared stem buffers.
 #[derive(Debug)]
 pub(in crate::stimulus::pipeline) struct FullbandStarCapture {
     pub inpc_bytes: Vec<u8>,
@@ -324,9 +324,9 @@ fn align_and_analyze_fullband_render(
     })
 }
 
-/// Request parameters for [`capture_fullband_star_center_schoukens`].
+/// Request parameters for [`capture_fullband_reference_pivot_schoukens`].
 #[derive(Debug)]
-pub(in crate::stimulus::pipeline) struct StarCenterCaptureRequest<'a> {
+pub(in crate::stimulus::pipeline) struct ReferencePivotCaptureRequest<'a> {
     pub sample_rate_hz: u32,
     pub topology_mode: TopologyProbeMode,
     pub seed_256: &'a [u8; 256],
@@ -342,15 +342,15 @@ pub(in crate::stimulus::pipeline) struct StarCenterCaptureRequest<'a> {
     pub calb_noise_floor_dbfs: f32,
 }
 
-/// Captures `StarCenter` via the `v3` causal deadtime/polarity probe + Two-Tier
+/// Captures `ReferencePivot` via the `v3` causal deadtime/polarity probe + Two-Tier
 /// `Schoukens–Pintelon` excitation (`9.0 s` `SPCM` optional or default `2.0–2.5 s` coreset),
 /// solving hybrid sub-sample/PPM alignment, physics descriptors, conditional repeatability profiles,
 /// and sealed `INPC`/`VaultCaptureSpec`.
-pub(in crate::stimulus::pipeline) fn capture_fullband_star_center_schoukens(
+pub(in crate::stimulus::pipeline) fn capture_fullband_reference_pivot_schoukens(
     target: &mut dyn DistillationTarget,
-    req: StarCenterCaptureRequest<'_>,
+    req: ReferencePivotCaptureRequest<'_>,
 ) -> Result<FullbandStarCapture, DnamError> {
-    let StarCenterCaptureRequest {
+    let ReferencePivotCaptureRequest {
         sample_rate_hz,
         topology_mode,
         seed_256,
@@ -422,7 +422,7 @@ pub(in crate::stimulus::pipeline) fn capture_fullband_star_center_schoukens(
         let (wet_spcm_l, wet_spcm_r) = render_stem_48k(
             target,
             StemRenderRequest {
-                stem_id: "star_center_spcm",
+                stem_id: "reference_pivot_spcm",
                 sample_rate_hz,
                 topology_mode,
                 dry_l_48k: &exc_spcm.dry_l,
@@ -510,7 +510,7 @@ pub(in crate::stimulus::pipeline) fn capture_fullband_star_center_schoukens(
         let (wet_full_l, wet_full_r) = render_stem_48k(
             target,
             StemRenderRequest {
-                stem_id: "star_center_full",
+                stem_id: "reference_pivot_full",
                 sample_rate_hz,
                 topology_mode,
                 dry_l_48k: &full_dry_l,
@@ -582,7 +582,7 @@ pub(in crate::stimulus::pipeline) fn capture_fullband_star_center_schoukens(
     let (inpc_bytes, star_spec) = render_and_seal_fullband_stem(
         target,
         FullbandStemRequest {
-            stem_id: "star_center",
+            stem_id: "reference_pivot",
             sample_rate_hz,
             topology_mode,
             seed_256,
@@ -593,7 +593,7 @@ pub(in crate::stimulus::pipeline) fn capture_fullband_star_center_schoukens(
             aux_in_3_48k: core_aux_3.as_deref(),
             ctrl_start: base_ctrls,
             ctrl_end: None,
-            is_star_center: true,
+            is_reference_pivot: true,
             windows: vec![StmcTrajectoryWindow {
                 control_id: 0,
                 ctrl_kind: 0,
@@ -735,9 +735,9 @@ mod tests {
         let bins = [23_usize, 57];
 
         let run_cap_opts = |t: &mut SynthStarTarget, mode, comb_r: bool, spcm: bool, frames| {
-            capture_fullband_star_center_schoukens(
+            capture_fullband_reference_pivot_schoukens(
                 t,
-                StarCenterCaptureRequest {
+                ReferencePivotCaptureRequest {
                     sample_rate_hz: 48_000,
                     topology_mode: mode,
                     seed_256: &seed,

@@ -46,11 +46,11 @@ const ALL_TIERS: [Tier; 4] = [Tier::Lite, Tier::Full, Tier::Pro, Tier::Ultra];
 /// Options controlling Stage D 3-Phase audit depth and inter-tier loudness calibration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StageDAuditOptions {
-    /// `true` on Path 2 (`StarCenter` re-pool); `false` on Path 1 (`0-ULP` `StarCenter` invariance).
+    /// `true` on Path 2 (`ReferencePivot` re-pool); `false` on Path 1 (`0-ULP` `ReferencePivot` invariance).
     pub full_backbone_audit: bool,
     /// `true` on Path 2 to calibrate `<= 0.05 LU` inter-tier `tier_gain_trim` multipliers.
     pub calibrate_tier_trims: bool,
-    /// `true` to re-run mode-matched v5.0 `StarCenter` loudness trim re-emission during Stage D.
+    /// `true` to re-run mode-matched v5.0 `ReferencePivot` loudness trim re-emission during Stage D.
     pub reemit_pass5_backbone: bool,
     /// `true` to cap post-Stage-B `eval_tiers_via_vm` evaluation length to `16_384` samples in fast threshold-stop mode.
     pub fast_eval_cap: bool,
@@ -64,7 +64,7 @@ impl StageDAuditOptions {
         reemit_pass5_backbone: true,
         fast_eval_cap: false,
     };
-    /// Path 2 full audit after Stage B already certified `StarCenter` trims,
+    /// Path 2 full audit after Stage B already certified `ReferencePivot` trims,
     /// avoiding post-Stage-C `tier_gain_trim` mutations.
     pub const PATH2_POST_STAGE_B_CERTIFIED: Self = Self {
         full_backbone_audit: true,
@@ -80,7 +80,7 @@ impl StageDAuditOptions {
         reemit_pass5_backbone: false,
         fast_eval_cap: true,
     };
-    /// Path 1 incremental head-only audit preserving existing trims and `StarCenter` outputs.
+    /// Path 1 incremental head-only audit preserving existing trims and `ReferencePivot` outputs.
     pub const PATH1_HEAD_ONLY: Self = Self {
         full_backbone_audit: false,
         calibrate_tier_trims: false,
@@ -94,13 +94,13 @@ impl StageDAuditOptions {
 pub struct StageDSolveOutput {
     /// Wall-clock Stage D execution time in milliseconds.
     pub elapsed_ms: f32,
-    /// Post-warmup `[Lite, Full, Pro, Ultra]` `StarCenter` `PhaseLock_dB` in dB
+    /// Post-warmup `[Lite, Full, Pro, Ultra]` `ReferencePivot` `PhaseLock_dB` in dB
     /// (`Lite`/`Full` rendered in `RenderMode::Live`; `Pro`/`Ultra` in `RenderMode::Master`).
     pub tier_phase_lock_db: [f32; 4],
-    /// Post-warmup `[Lite, Full, Pro, Ultra]` `StarCenter` integrated loudness in LUFS.
+    /// Post-warmup `[Lite, Full, Pro, Ultra]` `ReferencePivot` integrated loudness in LUFS.
     pub tier_lufs: [f64; 4],
     /// Adjacent-tier psychoacoustic-JND monotonicity verdict (`check_uatt_adjacent_monotone`)
-    /// when `StarCenter` UATT summaries were evaluated (`[Lite->Full, Full->Pro, Pro->Ultra]`).
+    /// when `ReferencePivot` UATT summaries were evaluated (`[Lite->Full, Full->Pro, Pro->Ultra]`).
     pub adjacent_monotone_ok: Option<bool>,
     /// Measured single-weight `REQ-5.5` `Live 2x <-> Master 4x` passband (`0..20 kHz`) delta in dB
     /// on the retained top tier when audio evaluation was active.
@@ -342,7 +342,7 @@ fn calibrate_v5_lufs_trims_in_place(
 pub struct StageDFinalizeInputs<'a> {
     /// Aligned dry reference frames `[L, R]`.
     pub dry_lr: &'a [[f32; 2]],
-    /// Optional aligned `StarCenter` target wet frames `[L, R]` (required for `Path 2` trims).
+    /// Optional aligned `ReferencePivot` target wet frames `[L, R]` (required for `Path 2` trims).
     pub star_wet_lr: Option<&'a [[f32; 2]]>,
     /// Fallback per-tier `PhaseLock_dB` values when no audio evaluation window is supplied.
     pub fallback_phase_lock: Option<[f32; 4]>,

@@ -29,11 +29,11 @@ use dnam_vm::bin::AFARS_Z_HEAD_DIM;
 
 use self::board_prep::{
     build_sweep_window_slices, normalize_phys_controls_to_sw_and_u,
-    prepare_board_preserving_star_center, serialize_gras_capsules_by_chunk_id,
+    prepare_board_preserving_reference_pivot, serialize_gras_capsules_by_chunk_id,
 };
 use self::bus_helpers::apply_extracted_lfo_physics_to_control_bus;
 pub(crate) use self::bus_helpers::{clear_dnam_bin_control_bus_state, parse_stem_control_values};
-pub use self::bus_helpers::{decode_coreset_lr, star_center_control_values};
+pub use self::bus_helpers::{decode_coreset_lr, default_origin_control_values};
 
 use crate::metrics::TargetRepeatabilityProfile;
 use crate::proj::bundle::compile_tsyn_entries_from_schema;
@@ -84,7 +84,7 @@ fn map_stage_err(err: impl core::fmt::Display) -> DnamError {
 
 struct OwnedAfarsStem {
     chunk_id: u32,
-    is_star_center: bool,
+    is_reference_pivot: bool,
     is_sweep: bool,
     target_l: Vec<f64>,
     target_r: Vec<f64>,
@@ -95,7 +95,7 @@ struct OwnedAfarsStem {
 
 /// Runs Stage C (SIMO Circuit-Union board + 2-batch ray-homotopy solver + `< 10 ms` closed-form
 /// `AFARS` assembly + `7,104 B` `"GRAS"` capsule emission), guaranteeing `0-ULP` invariance at
-/// `StarCenter` (`AFARS(s_0, u_0) === 0`) and `< 1.5 µs` cubic-Bernstein BIBO safety (`REQ-4.2`,
+/// `DefaultOrigin` (`AFARS(s_0, u_0) === 0`) and `< 1.5 µs` cubic-Bernstein BIBO safety (`REQ-4.2`,
 /// `REQ-5.3`, `REQ-5.6`).
 pub fn solve_stage_c_knobs(
     manifest: &DnamProjManifest,
@@ -178,11 +178,11 @@ pub(crate) fn solve_stage_c_knobs_with_options(
     }
 
     let keep_in_r = dual_in || !mono_out;
-    let base_ctrls = star_center_control_values(manifest);
+    let base_ctrls = default_origin_control_values(manifest);
     let star_input_sha = manifest
         .stems_registry
         .iter()
-        .find(|s| s.enabled && s.is_star_center)
+        .find(|s| s.enabled && s.is_reference_pivot)
         .map(|s| s.provenance.input_pcm_sha256.as_str())
         .filter(|h| !h.is_empty());
     let matches_inpc_dry = |stem: &crate::proj::schema::StemRegistryEntry| -> bool {
@@ -230,7 +230,7 @@ pub(crate) fn solve_stage_c_knobs_with_options(
             active_len
         };
         let stem_cap =
-            if is_sweep || (stem.is_star_center && (any_sweep_enabled || !options.fast_mode)) {
+            if is_sweep || (stem.is_reference_pivot && (any_sweep_enabled || !options.fast_mode)) {
                 stem_active_len
             } else {
                 stationary_fit_len.min(stem_active_len)
@@ -295,7 +295,7 @@ pub(crate) fn solve_stage_c_knobs_with_options(
         }
         owned_stems.push(OwnedAfarsStem {
             chunk_id: stem.chunk_id,
-            is_star_center: stem.is_star_center,
+            is_reference_pivot: stem.is_reference_pivot,
             is_sweep,
             target_l,
             target_r,
@@ -315,7 +315,7 @@ pub(crate) fn solve_stage_c_knobs_with_options(
         .map(|lr| f64::from(if keep_in_r { lr[1] } else { lr[0] }))
         .collect();
 
-    let has_non_star = owned_stems.iter().any(|s| !s.is_star_center);
+    let has_non_star = owned_stems.iter().any(|s| !s.is_reference_pivot);
     let mut gras_chunks_by_id = BTreeMap::new();
 
     if has_non_star {
@@ -325,7 +325,7 @@ pub(crate) fn solve_stage_c_knobs_with_options(
                 let n = s.target_l.len().min(decode_dry_len);
                 AfarsControlStem {
                     stem_index: s.chunk_id as u16,
-                    is_reference_pivot: s.is_star_center,
+                    is_reference_pivot: s.is_reference_pivot,
                     is_sweep: s.is_sweep,
                     enabled: true,
                     stem_weight: 1.0,
@@ -378,7 +378,7 @@ pub(crate) fn solve_stage_c_knobs_with_options(
             b.strips[0].w_ro_head = board_res.board_model.strips[0].w_ro_head;
             (b, false)
         } else {
-            prepare_board_preserving_star_center(&model, &board_res)
+            prepare_board_preserving_reference_pivot(&model, &board_res)
         };
         let needs_origin_shift =
             !options.preserve_backbone_0ulp && (board_needs_shift || star_departs_from_default);
@@ -438,7 +438,7 @@ pub(crate) fn solve_stage_c_knobs_with_options(
 
         // Audit existing Stage B upper tiers and progressively boost (`Live 2x` Full / `Master 4x`
         // Pro & Ultra) with strict cross-stem JND & LUFS non-regression, falling back to `0-ULP`
-        // `W_ro,t = 0` whenever any upper tier regresses `StarCenter` or an off-center stem.
+        // `W_ro,t = 0` whenever any upper tier regresses `ReferencePivot` or an off-center stem.
         if !options.fast_mode && !options.preserve_backbone_0ulp {
             let _ = boost_afars_upper_tiers_monotone(
                 &mut asm.model,
@@ -500,7 +500,7 @@ mod tests {
     use super::*;
     use crate::CORESET_FP32_MIN_FRAMES_PER_STEM;
     use crate::proj::STMC_FLAG_ENABLED;
-    use crate::proj::STMC_FLAG_STAR_CENTER;
+    use crate::proj::STMC_FLAG_REFERENCE_PIVOT;
     use crate::proj::capsules::build_proj_stmc_capsule;
     use crate::proj::capsules::stat::{
         resolve_proj_gras_zero_wav, verify_proj_gras_chunk, verify_proj_gras_slice,
@@ -574,7 +574,7 @@ mod tests {
         let dry_lr: Vec<[f32; 2]> = dry_mono.iter().map(|&x| [x, x]).collect();
 
         // Hardware response across `[0..active_sweep_frames]` (`8,192` frames, `2x` past `4,096`)
-        // is identical to StarCenter across the first `4,505` frames (`u <= +0.10`) and boosts
+        // is identical to ReferencePivot across the first `4,505` frames (`u <= +0.10`) and boosts
         // strictly in the upper sweep tail `4,506..8,192` (`u in (+0.10, +1.0] -> 1.85x`).
         let star_wet: Vec<f32> = dry_mono.clone();
         let sweep_wet: Vec<f32> = dry_mono
@@ -593,7 +593,7 @@ mod tests {
 
         let star_stmc = build_proj_stmc_capsule(
             0,
-            STMC_FLAG_ENABLED | STMC_FLAG_STAR_CENTER,
+            STMC_FLAG_ENABLED | STMC_FLAG_REFERENCE_PIVOT,
             1.0,
             0.0,
             &[0_u8; 88],
@@ -643,10 +643,10 @@ mod tests {
 
         manifest.stems_registry = vec![
             StemRegistryEntry {
-                stem_id: "star_center".to_string(),
+                stem_id: "reference_pivot".to_string(),
                 chunk_id: 10,
                 enabled: true,
-                is_star_center: true,
+                is_reference_pivot: true,
                 controls_meta: BTreeMap::from([("boost".to_string(), serde_json::json!(0.0))]),
                 provenance: dummy_provenance(n_frames),
                 user_metadata: BTreeMap::new(),
@@ -656,7 +656,7 @@ mod tests {
                 stem_id: "sweep_ctrl_0".to_string(),
                 chunk_id: 11,
                 enabled: true,
-                is_star_center: false,
+                is_reference_pivot: false,
                 controls_meta: BTreeMap::from([("boost".to_string(), serde_json::json!(1.0))]),
                 provenance: dummy_provenance(n_frames),
                 user_metadata: BTreeMap::new(),
@@ -666,7 +666,7 @@ mod tests {
                 stem_id: "mismatched_dry_stem".to_string(),
                 chunk_id: 12,
                 enabled: true,
-                is_star_center: false,
+                is_reference_pivot: false,
                 controls_meta: BTreeMap::from([("boost".to_string(), serde_json::json!(-1.0))]),
                 provenance: StemProvenance {
                     input_pcm_sha256: "f".repeat(64),
@@ -727,11 +727,11 @@ mod tests {
         let g_center = measure_vm_rms_gain(&dnam_bin, eval_dry, 0.0);
         let g_hi = measure_vm_rms_gain(&dnam_bin, eval_dry, 1.0);
 
-        // 0-ULP StarCenter lock (`AFARS(s_0, u_0) === 0`) while recovering upper-half `+1.0` boost
+        // 0-ULP DefaultOrigin lock (`AFARS(s_0, u_0) === 0`) while recovering upper-half `+1.0` boost
         // (`~1.75x`) strictly beyond the `4,096`-frame stationary prefix.
         assert!(
             (g_center - g_star_before).abs() < 1.0e-6,
-            "StarCenter gain shifted: before={g_star_before:.6}, after={g_center:.6}"
+            "ReferencePivot gain shifted: before={g_star_before:.6}, after={g_center:.6}"
         );
         assert!(
             (g_lo - 1.0).abs() < 0.18,
@@ -808,7 +808,7 @@ mod tests {
         let g_hi_muted = measure_vm_rms_gain(&muted_dbin, eval_dry, 1.0);
         assert!(
             (g_hi_muted - 1.0).abs() < 0.01,
-            "muting all non-center stems must clamp +1.0 back to StarCenter, got {g_hi_muted:.4}"
+            "muting all non-center stems must clamp +1.0 back to ReferencePivot, got {g_hi_muted:.4}"
         );
 
         let mut cleared_dbin = muted_dbin;

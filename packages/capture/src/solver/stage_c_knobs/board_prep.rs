@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Stage C control normalization, `MODE_A_SWEEP` window slicing, `0-ULP` `StarCenter`-preserving
+//! Stage C control normalization, `MODE_A_SWEEP` window slicing, `0-ULP` `ReferencePivot`-preserving
 //! board preparation, and per-stem `7,104 B` `"GRAS"` capsule serialization
 //! (`solver::stage_c_knobs::board_prep`).
 
@@ -256,10 +256,10 @@ pub(super) fn detect_active_tier(model: &SonaV5ModelF64) -> Tier {
     }
 }
 
-/// Builds the Stage C homotopy board from Stage B's converged `StarCenter` model while adopting
+/// Builds the Stage C homotopy board from Stage B's converged `ReferencePivot` model while adopting
 /// `R_s^2`-weighted SVD `w_ro_head[0..8]` and performing `0-ULP`-safe wakes for any dormant
 /// operators needed by off-center stems. Returns `(board_model, needs_star_origin_shift)`.
-pub(super) fn prepare_board_preserving_star_center(
+pub(super) fn prepare_board_preserving_reference_pivot(
     seed_model: &SonaV5ModelF64,
     board_res: &CircuitUnionBoardResult,
 ) -> (SonaV5ModelF64, bool) {
@@ -271,7 +271,7 @@ pub(super) fn prepare_board_preserving_star_center(
         st.w_ro_head = [[[0.0; 28]; 2]; 8];
     }
 
-    // Wake S_c drive on pure-linear bypass lanes (`lin_mix >= 0.999` -> 0-ULP at StarCenter).
+    // Wake S_c drive on pure-linear bypass lanes (`lin_mix >= 0.999` -> 0-ULP at ReferencePivot).
     if board_res.has_active_nonlinear {
         for c in 0..SONA_V5_CELLS_PER_STRIP {
             for l in 0..4 {
@@ -304,7 +304,7 @@ pub(super) fn prepare_board_preserving_star_center(
         }
     }
 
-    // Wake Pooled Q routing at zero crush depth (0-ULP at StarCenter while gamma_bc == zoh == 0).
+    // Wake Pooled Q routing at zero crush depth (0-ULP at ReferencePivot while gamma_bc == zoh == 0).
     if board_res.has_active_quantizer
         && board.pooled_q.pre_mix <= 0.0
         && board.pooled_q.post_mix <= 0.0
@@ -331,7 +331,7 @@ pub(super) fn prepare_board_preserving_star_center(
         board.pooled_p.carrier_basis_w = board_res.board_model.pooled_p.carrier_basis_w;
     }
 
-    // Wake dormant Op-T Quad 0 only when StarCenter was dry and off-center stems have transport.
+    // Wake dormant Op-T Quad 0 only when ReferencePivot was dry and off-center stems have transport.
     let mut needs_origin_shift = false;
     if board_res.has_active_transport && !is_op_t_quad_active(&board.transport_quads[0]) {
         board.transport_quads[0] = board_res.board_model.transport_quads[0];

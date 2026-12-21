@@ -118,9 +118,13 @@ fn test_oracle_03_zero_wav_dnam_proj_vault_fastpath_and_clamping() {
     let dnam_added = export_runtime_dnam(&proj_added, Some(Tier::Ultra)).unwrap();
     let audio_star_after_add =
         render_stereo_dnam(&dnam_added, Tier::Ultra, &dry[..512], &star_ctrls);
-    assert_0_ulp_stereo(&audio_star_orig, &audio_star_after_add, "Path 1 StarCenter");
+    assert_0_ulp_stereo(
+        &audio_star_orig,
+        &audio_star_after_add,
+        "Path 1 ReferencePivot",
+    );
 
-    // Zero-WAV Path-1 stem toggle uses persisted GRAS chunks without mutating StarCenter.
+    // Zero-WAV Path-1 stem toggle uses persisted GRAS chunks without mutating ReferencePivot.
     let proj_muted =
         set_capture_enabled_with_options(&proj_added, "off_lead_9", false, fast_opts).unwrap();
     let muted_view = DnamProjView::from_bytes(&proj_muted, &crypto).unwrap();
@@ -136,7 +140,7 @@ fn test_oracle_03_zero_wav_dnam_proj_vault_fastpath_and_clamping() {
     assert_0_ulp_stereo(
         &audio_star_orig,
         &audio_star_after_mute,
-        "Path 1 GRAS toggle StarCenter 0-ULP",
+        "Path 1 GRAS toggle ReferencePivot 0-ULP",
     );
     let proj_removed = remove_capture_with_options(&proj_muted, "off_lead_9", fast_opts).unwrap();
 

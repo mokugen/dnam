@@ -177,7 +177,7 @@ pub(super) fn render_hardware_and_align(
     })
 }
 
-/// Extracts `(dry_coreset_lr, wet_coreset_lr)` for the enabled `StarCenter` stem if present.
+/// Extracts `(dry_coreset_lr, wet_coreset_lr)` for the enabled `ReferencePivot` stem if present.
 pub(super) fn extract_star_coreset_pair(
     view: &DnamProjView<'_>,
     manifest: &DnamProjManifest,
@@ -187,7 +187,7 @@ pub(super) fn extract_star_coreset_pair(
     let star_entry = manifest
         .stems_registry
         .iter()
-        .find(|s| s.enabled && s.is_star_center)?;
+        .find(|s| s.enabled && s.is_reference_pivot)?;
     let stmc_raw = view.chunk_slice(ProjChunkKind::Stmc, star_entry.chunk_id)?;
     let stmc_view = verify_proj_stmc_capsule(stmc_raw).ok()?;
     let dry_core_lr = decode_coreset_lr(

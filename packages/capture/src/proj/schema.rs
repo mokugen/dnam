@@ -168,9 +168,9 @@ pub struct StemRegistryEntry {
     /// Non-destructive Capture Vault mute/enable flag (`true` = included in active solve & audit).
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// True if this capture is the `StarCenter` (`s = 0`) anchor backing the `STAT` chunk.
+    /// True if this capture is the `ReferencePivot` (`w*`) anchor backing the `STAT` chunk.
     #[serde(default)]
-    pub is_star_center: bool,
+    pub is_reference_pivot: bool,
     /// Physical control coordinates (`control_id -> f64 | String`) active during this capture.
     #[serde(default)]
     pub controls_meta: BTreeMap<String, serde_json::Value>,
@@ -391,7 +391,7 @@ impl DnamProjManifest {
                     stem.chunk_id
                 )));
             }
-            if stem.is_star_center && stem.enabled {
+            if stem.is_reference_pivot && stem.enabled {
                 star_count += 1;
             }
             if !is_valid_lower_hex_64(&stem.provenance.input_pcm_sha256)
@@ -409,7 +409,7 @@ impl DnamProjManifest {
         }
         if star_count > 1 {
             return Err(DnamError::SchemaValidationError(
-                "at most one enabled stem may be marked is_star_center".to_string(),
+                "at most one enabled stem may be marked is_reference_pivot".to_string(),
             ));
         }
 
@@ -568,7 +568,7 @@ mod tests {
         }))
         .expect("minimal stem defaults");
         assert!(stem.enabled);
-        assert!(!stem.is_star_center);
+        assert!(!stem.is_reference_pivot);
     }
 
     #[test]
@@ -613,7 +613,7 @@ mod tests {
             stem_id: "star".to_string(),
             chunk_id: 0,
             enabled: true,
-            is_star_center: true,
+            is_reference_pivot: true,
             controls_meta: BTreeMap::new(),
             provenance: StemProvenance {
                 input_pcm_sha256: "a".repeat(64),

@@ -58,7 +58,7 @@ fn test_quad_lfo_skew_and_static_ti_fast_contract() {
         .manifest
         .stems_registry
         .iter()
-        .find(|s| s.enabled && s.is_star_center)
+        .find(|s| s.enabled && s.is_reference_pivot)
         .unwrap();
     let ep = star.extracted_physics.as_ref().unwrap();
     assert!(
@@ -123,7 +123,7 @@ fn test_t2_leslie122_control_bus_plumbing_fast() {
         .manifest
         .stems_registry
         .iter()
-        .find(|s| s.enabled && s.is_star_center)
+        .find(|s| s.enabled && s.is_reference_pivot)
         .unwrap();
     let ep = star.extracted_physics.as_ref().unwrap();
     assert_eq!(ep.lfo_freqs_hz.len(), 2, "got {:?}", ep.lfo_freqs_hz);
@@ -174,7 +174,7 @@ fn test_t2_chain07_polyrhythm_and_inertia_plumbing_fast() {
         .manifest
         .stems_registry
         .iter()
-        .find(|s| s.enabled && s.is_star_center)
+        .find(|s| s.enabled && s.is_reference_pivot)
         .unwrap();
     let ep = star.extracted_physics.as_ref().unwrap();
     assert!(
@@ -235,7 +235,7 @@ fn test_t2_chain01_chain09_static_ti_zero_lfo_plumbing_fast() {
             .manifest
             .stems_registry
             .iter()
-            .find(|s| s.enabled && s.is_star_center)
+            .find(|s| s.enabled && s.is_reference_pivot)
             .unwrap();
         let ep = star.extracted_physics.as_ref().unwrap();
         assert!(ep.lfo_freqs_hz.is_empty(), "got {:?}", ep.lfo_freqs_hz);

@@ -2,9 +2,9 @@
 //! Unified 1-Capture-Per-Chain SONA v5.0 Symmetric 6-Level (`L1`–`L6`) Black-Box Qualification
 //! Harness (`ADR-0030`, `psychoacoustic_quality_and_tiers.md` §4).
 //!
-//! Because SONA v5.0 guarantees `GRA(0) === 0` (`0-ULP` `StarCenter` invariance), one canonical
+//! Because SONA v5.0 guarantees `GRA(0) === 0` (`0-ULP` `ReferencePivot` invariance), one canonical
 //! `.dnam-proj` v5.0 container per fixture simultaneously certifies:
-//! - `L1` (`0` knobs, in-sample `StarCenter`),
+//! - `L1` (`0` knobs, in-sample `ReferencePivot`),
 //! - `L2` (`0` knobs, out-of-sample unseen holdout + `-24..-36 dBFS` quiet probe),
 //! - `L3` (`1` knob, in-sample stored single-knob/switch `STMC` stems),
 //! - `L4` (`1` knob, out-of-sample single-knob corners, interior off-knot points & 1-D `MODE_A_SWEEP`),
@@ -39,8 +39,8 @@ use dnam_capture::proj::capsules::{
 use dnam_capture::proj::directory::ProjChunkKind;
 use dnam_capture::realign_fractional_kaiser64;
 use dnam_capture::solver::{
-    ComputeBackendPreference, SolverQualityMode, canonical_eval_warmup, resolve_eval_active_len,
-    star_center_control_values,
+    ComputeBackendPreference, SolverQualityMode, canonical_eval_warmup,
+    default_origin_control_values, resolve_eval_active_len,
 };
 use dnam_capture::{
     AdaptiveTrainingOptions, CORESET_FP32_CANONICAL_25S_FRAMES, CORESET_FP32_MIN_FRAMES_PER_STEM,
@@ -64,7 +64,7 @@ use super::oracle::ChainCertificationSpec;
 use in_sample_stems::{InSampleStemsContext, evaluate_stored_l3_and_l5_stems};
 use unseen_control_levels::{OutOfSampleLevelInput, evaluate_out_of_sample_control_cases};
 
-/// Extracted `StarCenter` subsample alignment parameters stored in `.dnam-proj`.
+/// Extracted `ReferencePivot` subsample alignment parameters stored in `.dnam-proj`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct StarAlignmentParams {
     pub lag_samples: f64,
@@ -175,7 +175,7 @@ pub(crate) struct QualifyWithProjOutput {
     pub proj_bytes: Vec<u8>,
 }
 
-/// Extracts `StarCenter` alignment parameters (`lag`, `ppm`, `invert_l`, `invert_r`) from `.dnam-proj`.
+/// Extracts `ReferencePivot` alignment parameters (`lag`, `ppm`, `invert_l`, `invert_r`) from `.dnam-proj`.
 pub(crate) fn extract_star_alignment(proj_bytes: &[u8]) -> Result<StarAlignmentParams, DnamError> {
     let crypto = DefaultCryptoProvider::default();
     let proj_view = DnamProjView::from_bytes(proj_bytes, &crypto)?;
@@ -183,15 +183,17 @@ pub(crate) fn extract_star_alignment(proj_bytes: &[u8]) -> Result<StarAlignmentP
         .manifest
         .stems_registry
         .iter()
-        .find(|s| s.enabled && s.is_star_center)
+        .find(|s| s.enabled && s.is_reference_pivot)
         .ok_or_else(|| {
-            DnamError::SchemaValidationError("missing enabled StarCenter stem in manifest".into())
+            DnamError::SchemaValidationError(
+                "missing enabled ReferencePivot stem in manifest".into(),
+            )
         })?;
     let star_stmc = verify_proj_stmc_capsule(
         proj_view
             .chunk_slice(ProjChunkKind::Stmc, star_entry.chunk_id)
             .ok_or_else(|| {
-                DnamError::SchemaValidationError("missing StarCenter STMC chunk".into())
+                DnamError::SchemaValidationError("missing ReferencePivot STMC chunk".into())
             })?,
     )?;
     let lag_samples = f64::from(star_stmc.fractional_lag_samples_f32);
@@ -362,12 +364,12 @@ where
 
     let proj_view = DnamProjView::from_bytes(&trained.proj_bytes, &crypto).unwrap();
     let star_align = extract_star_alignment(&trained.proj_bytes).unwrap();
-    let default_ctrls = star_center_control_values(&proj_view.manifest);
+    let default_ctrls = default_origin_control_values(&proj_view.manifest);
     let star_entry = proj_view
         .manifest
         .stems_registry
         .iter()
-        .find(|s| s.enabled && s.is_star_center)
+        .find(|s| s.enabled && s.is_reference_pivot)
         .unwrap();
     let star_ctrls = parse_manifest_stem_controls(
         &proj_view.manifest,
@@ -478,7 +480,7 @@ where
     );
     log_level_summary(&fixture_id, &level1, "");
 
-    // L2 (0 Knobs Moved, Out-of-Sample Unseen Holdout + -24..-36 dBFS Quiet Probe at StarCenter).
+    // L2 (0 Knobs Moved, Out-of-Sample Unseen Holdout + -24..-36 dBFS Quiet Probe at ReferencePivot).
     let level2 = if max_level < 2 {
         LevelEvaluationReport::skipped("L2", min_certified_tier)
     } else {

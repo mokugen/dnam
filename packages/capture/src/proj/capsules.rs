@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Binary Builders & Verifiers for `.dnam-proj` (`DNPJ`, `v5.0`) Payload Capsules (`proj::capsules`):
 //! `CALB` (`64 B`), `INPC` (`2.0–2.5 s` `fp32`), `STMC` (`4,800 B` header + `2.0–2.5 s` `fp32`),
-//! `STAT` (`uplo='U'` Block-Triangular `StarCenter` sufficient statistics), and `GRAS` (`15,808 B`
+//! `STAT` (`uplo='U'` Block-Triangular `ReferencePivot` sufficient statistics), and `GRAS` (`15,808 B`
 //! per-stem `81-D` Gauss-Newton `GRA` summaries).
 //!
 //! Canonical Reference: `docs/specs/containers/project_container_format.md`
@@ -22,7 +22,7 @@ use crate::{CORESET_FP32_MAX_FRAMES_PER_STEM, CORESET_FP32_MIN_FRAMES_PER_STEM};
 use super::{
     INPC_MAGIC, PROJ_STAT_BYTES_FULL, PROJ_STAT_BYTES_LITE, PROJ_STAT_BYTES_PRO,
     PROJ_STAT_BYTES_ULTRA, PROJ_VERSION_MAJOR, STMC_FLAG_ENABLED, STMC_FLAG_KNOWN_MASK,
-    STMC_FLAG_STAR_CENTER, STMC_FLAG_STEREO, STMC_MAGIC, STMC_MAX_TRAJECTORY_WINDOWS,
+    STMC_FLAG_REFERENCE_PIVOT, STMC_FLAG_STEREO, STMC_MAGIC, STMC_MAX_TRAJECTORY_WINDOWS,
 };
 
 /// Declarative `64 B` wire struct for a `CALB` loopback calibration chunk.
@@ -565,10 +565,10 @@ impl StmcCapsuleView<'_> {
         (self.flags & STMC_FLAG_ENABLED) != 0
     }
 
-    /// Returns `true` if `STMC_FLAG_STAR_CENTER` (`Bit 1`) is set.
+    /// Returns `true` if `STMC_FLAG_REFERENCE_PIVOT` (`Bit 1`) is set.
     #[must_use]
-    pub const fn is_star_center(&self) -> bool {
-        (self.flags & STMC_FLAG_STAR_CENTER) != 0
+    pub const fn is_reference_pivot(&self) -> bool {
+        (self.flags & STMC_FLAG_REFERENCE_PIVOT) != 0
     }
 }
 
@@ -658,16 +658,16 @@ pub fn set_stmc_capsule_enabled_flag(
     Ok(())
 }
 
-/// Toggles `STMC_FLAG_STAR_CENTER` (`Bit 1`) in-place inside a validated `STMC` capsule byte buffer.
-pub fn set_stmc_capsule_star_center_flag(
+/// Toggles `STMC_FLAG_REFERENCE_PIVOT` (`Bit 1`) in-place inside a validated `STMC` capsule byte buffer.
+pub fn set_stmc_capsule_reference_pivot_flag(
     stmc_bytes: &mut [u8],
-    is_star_center: bool,
+    is_reference_pivot: bool,
 ) -> Result<(), DnamError> {
     let view = verify_proj_stmc_capsule(stmc_bytes)?;
-    let new_flags = if is_star_center {
-        view.flags | STMC_FLAG_STAR_CENTER
+    let new_flags = if is_reference_pivot {
+        view.flags | STMC_FLAG_REFERENCE_PIVOT
     } else {
-        view.flags & !STMC_FLAG_STAR_CENTER
+        view.flags & !STMC_FLAG_REFERENCE_PIVOT
     };
     let stmc_bytes_len = stmc_bytes.len();
     let (hdr, _) =
@@ -782,7 +782,7 @@ pub fn verify_proj_stmc_capsule(bytes: &[u8]) -> Result<StmcCapsuleView<'_>, Dna
     })
 }
 
-/// Validates a `STAT` `StarCenter` `uplo='U'` sufficient-statistics chunk (`r[container.proj.stat-uplo-u]`),
+/// Validates a `STAT` `ReferencePivot` `uplo='U'` sufficient-statistics chunk (`r[container.proj.stat-uplo-u]`),
 /// returning the retained tier dimension (`64`, `128`, `192`, or `256`).
 pub fn verify_proj_stat_uplo_u(bytes: &[u8]) -> Result<usize, DnamError> {
     let dim = match bytes.len() {

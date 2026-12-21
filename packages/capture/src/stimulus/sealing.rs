@@ -49,7 +49,7 @@ pub(super) const SETTLE_PAD_SAMPLES_48K: usize = CORESET_WITH_SETTLE_48K - CORES
 /// Cohesive inputs for encoding `INPC` dry provenance and `STMC` `VaultCaptureSpec` metadata.
 pub(crate) struct StemSealRequest<'a> {
     pub stem_id: &'a str,
-    pub is_star_center: bool,
+    pub is_reference_pivot: bool,
     pub seed_256: &'a [u8; 256],
     pub carrier_bins: &'a [usize],
     pub valid_frames: usize,
@@ -122,7 +122,7 @@ fn build_inpc_and_vault_spec(
 
     let spec = VaultCaptureSpec {
         stem_id: req.stem_id.to_string(),
-        is_star_center: req.is_star_center,
+        is_reference_pivot: req.is_reference_pivot,
         enabled: true,
         is_stereo: slices.wet_r.is_some(),
         pad_gain_f32: 1.0,
@@ -335,7 +335,7 @@ mod tests {
         let (inpc_a, spec_a, _, _) = seal_coresets_to_inpc_and_vault_with_override(
             StemSealRequest {
                 stem_id: "seal_a",
-                is_star_center: true,
+                is_reference_pivot: true,
                 seed_256: &seed,
                 carrier_bins: &[6, 12],
                 valid_frames: 2,
@@ -359,7 +359,7 @@ mod tests {
         let (inpc_lead, spec_lead, _, _) = align_full_stem_and_seal_vault_with_override(
             StemSealRequest {
                 stem_id: "seal_lead",
-                is_star_center: false,
+                is_reference_pivot: false,
                 seed_256: &seed,
                 carrier_bins: &[6, 12],
                 valid_frames: 3,

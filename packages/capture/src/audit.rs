@@ -531,7 +531,7 @@ pub fn run_full_3phase_arena_audit(manifest: &mut DnamProjManifest, dnam_bin: &m
     run_3phase_audit_inner(manifest, dnam_bin, true);
 }
 
-/// Runs the head-gain + dynamic rail 3-Phase audit while keeping `StarCenter` backbone weights
+/// Runs the head-gain + dynamic rail 3-Phase audit while keeping `ReferencePivot` backbone weights
 /// untouched (`Path 1`).
 pub fn run_head_only_3phase_arena_audit(manifest: &mut DnamProjManifest, dnam_bin: &mut Vec<u8>) {
     run_3phase_audit_inner(manifest, dnam_bin, false);

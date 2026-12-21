@@ -500,7 +500,7 @@ mod tests {
         let (inpc, spec_mono, _, _) = seal_coresets_to_inpc_and_vault_with_override(
             StemSealRequest {
                 stem_id: "clip_stem",
-                is_star_center: true,
+                is_reference_pivot: true,
                 seed_256: &seed,
                 carrier_bins: &[8, 24],
                 valid_frames: 2,
@@ -556,7 +556,7 @@ mod tests {
         let (inpc_st, spec_stereo, _, _) = seal_coresets_to_inpc_and_vault_with_override(
             StemSealRequest {
                 stem_id: "clip_stem",
-                is_star_center: true,
+                is_reference_pivot: true,
                 seed_256: &seed,
                 carrier_bins: &[8, 24],
                 valid_frames: 2,
@@ -687,7 +687,7 @@ mod tests {
 
     fn spec_for_recapture_25s(
         stem_id: &str,
-        is_star_center: bool,
+        is_reference_pivot: bool,
         num_frames: usize,
         l: &[f32],
         r: Option<&[f32]>,
@@ -697,7 +697,7 @@ mod tests {
         let (psd, spec4k) = compute_stmc_psd_88_and_spectral_4096(l, r);
         VaultCaptureSpec {
             stem_id: stem_id.to_string(),
-            is_star_center,
+            is_reference_pivot,
             enabled: true,
             is_stereo: r.is_some(),
             pad_gain_f32: 1.0,

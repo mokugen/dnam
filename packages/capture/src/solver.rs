@@ -36,7 +36,7 @@ pub use stage_b_backbone::{
     solve_stage_b_backbone_with_pass1, solve_stage_b_backbone_with_progress,
 };
 pub use stage_c_knobs::{
-    StageCKnobsOutput, decode_coreset_lr, solve_stage_c_knobs, star_center_control_values,
+    StageCKnobsOutput, decode_coreset_lr, default_origin_control_values, solve_stage_c_knobs,
 };
 pub use stage_d_audit::{
     BuyerWatermarkConfig, REQ_5_5_LIVE_MASTER_PARITY_MAX_DB, StageDAuditOptions,
@@ -174,7 +174,7 @@ impl SolverOptions {
 
 use dnam_engine::Tier;
 
-/// Resolves the active evaluation frame length for Stage B and Stage D from `StarCenter`
+/// Resolves the active evaluation frame length for Stage B and Stage D from `ReferencePivot`
 /// `extracted_physics.coreset_regime_offsets[4]` when present and valid, else trims any trailing
 /// silent zero-pad from short coresets while keeping `<= available_frames` (`ref[train.capture.excitation.codesigned]`).
 #[must_use]
@@ -193,7 +193,7 @@ pub fn resolve_eval_active_len(
     if let Some(star) = manifest
         .stems_registry
         .iter()
-        .find(|s| s.enabled && s.is_star_center)
+        .find(|s| s.enabled && s.is_reference_pivot)
         && let Some(ref ep) = star.extracted_physics
     {
         let o = ep.coreset_regime_offsets;
@@ -394,10 +394,10 @@ mod tests {
         manifest
             .stems_registry
             .push(crate::proj::schema::StemRegistryEntry {
-                stem_id: "star_center".to_string(),
+                stem_id: "reference_pivot".to_string(),
                 chunk_id: 0,
                 enabled: true,
-                is_star_center: true,
+                is_reference_pivot: true,
                 controls_meta: Default::default(),
                 provenance: crate::proj::schema::StemProvenance {
                     input_pcm_sha256: "0".repeat(64),

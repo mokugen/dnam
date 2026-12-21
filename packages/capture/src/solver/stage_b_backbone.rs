@@ -5,7 +5,7 @@
 //! Delegates all mathematical system identification cleanly onto `dnam-train`:
 //! - `< 5 ms` ERB Vector Fitting + Zone/ERB `VarPro` + Constructive Wire-Snapped
 //!   `[1, 2, 4, 8]` Strip Booster + Block-Triangular `STAT` (`ADR-0030`).
-//! - Anchor Co-Training (`{StarCenter} U K_anchor` when `P >= 1` and off-center stems are
+//! - Anchor Co-Training (`{ReferencePivot} U K_anchor` when `P >= 1` and off-center stems are
 //!   present) before locking `Arena 0`.
 //!
 //! Canonical Reference: `docs/specs/training/webgpu_and_varpro_solver.md`
@@ -80,11 +80,11 @@ pub struct StageBOutputs {
     pub elapsed_ms: f32,
     /// Canonical `267,264 B` `uplo='U'` `STAT` chunk payload (`PROJ_STAT_BYTES_ULTRA`).
     pub stat_bytes: Vec<u8>,
-    /// Packed upper-triangular `256 × 256` `StarCenter` Gram matrix (`32,896` elements).
+    /// Packed upper-triangular `256 × 256` `ReferencePivot` Gram matrix (`32,896` elements).
     pub packed_gram_256: Vec<f64>,
-    /// `256 × 2` stereo `StarCenter` feature-target cross-correlations.
+    /// `256 × 2` stereo `ReferencePivot` feature-target cross-correlations.
     pub cross_256: [[f64; 2]; 256],
-    /// Post-warmup `[Lite, Full, Pro, Ultra]` `StarCenter` `PhaseLock_dB` in dB.
+    /// Post-warmup `[Lite, Full, Pro, Ultra]` `ReferencePivot` `PhaseLock_dB` in dB.
     pub prefix_phase_lock_db: [f32; 4],
 }
 
@@ -129,7 +129,7 @@ pub struct StageBBackboneSpec {
     pub precomputed_pass1: Option<StageAPhysicsSeed>,
     /// Optional stationary off-center stems for Anchor Co-Training (`P >= 1`).
     pub contrastive_stems: Vec<ContrastiveStemAudio>,
-    /// Optional `StarCenter` Regime-2 frame range `(start, end)` from `coreset_regime_offsets`.
+    /// Optional `ReferencePivot` Regime-2 frame range `(start, end)` from `coreset_regime_offsets`.
     pub star_regime_offsets: Option<(usize, usize)>,
     /// Optional lossless empirical `R = 3` repeatability baseline.
     pub repeatability_baseline: Option<UattRepeatabilityBaseline>,
@@ -560,7 +560,7 @@ pub fn solve_stage_b_backbone_with_pass1(
         // If `P >= 1` and stationary off-center stems exist, prepare the SIMO Circuit-Union board
         // (`Theta_board`): wake dormant off-center operators, seed `Strip 0` `w_ro_head[0..8]` via
         // `R_s^2`-weighted SVD + tap-mode-orthogonal complement, and activate resting `AFARS`
-        // (`0-ULP` transparent at `StarCenter`; `ADR-0030`).
+        // (`0-ULP` transparent at `ReferencePivot`; `ADR-0030`).
         if !manifest.base.controls_schema.is_empty()
             && !contrastive_stems.is_empty()
             && let Ok(descs) = manifest.base.compile_clamp_descriptors()
@@ -665,7 +665,7 @@ pub fn solve_stage_b_backbone_with_pass1(
                     },
                 ) {
                     // Adopt `R_s^2`-weighted SVD `w_ro_head[0..8]` and active resting `AFARS`
-                    // while keeping locked Stage-B StarCenter strips 0-ULP invariant (`z_head == 0`).
+                    // while keeping locked Stage-B ReferencePivot strips 0-ULP invariant (`z_head == 0`).
                     boosted.model.strips[0].w_ro_head = board_res.board_model.strips[0].w_ro_head;
                     *boosted.model.control_bus = ControlBusAfarsV5Wire::active_empty();
                     boosted.model.control_bus.hdr.switch_ctrl_mask =

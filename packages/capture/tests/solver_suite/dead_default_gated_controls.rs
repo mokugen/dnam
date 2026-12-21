@@ -11,7 +11,7 @@
 //! 2. Phase-1 audit produces zero spurious `[CLAMP-RANGE]`, `[CLAMP-CORNER]`, or `[CLAMP-SWITCH]`.
 //! 3. `Master = 0%` declared default `(s_0, u_0)` outputs `< -120 dBFS` (`AFARS(s_0, u_0) === 0`
 //!    `0-ULP` idle invariance) and wakes monotonically across `Master = 25%, 50%, 75%, 100%`.
-//! 4. Active Reference Pivot `w*` (`STMC_FLAG_STAR_CENTER`) achieves strong broadband accuracy.
+//! 4. Active Reference Pivot `w*` (`STMC_FLAG_REFERENCE_PIVOT`) achieves strong broadband accuracy.
 //! 5. All 4 controls record 9-knot symmetric V-fold sweeps with active interior companion poses
 //!    and clear active control response on unseen single-knob perturbations around `w*`.
 //! 6. Unseen active multi-control poses (`Master=80%, Mix=60%, Tone=70%, Drive=75%`) beat frozen
@@ -29,7 +29,8 @@ use dnam_capture::proj::{
     verify_proj_gras_slice, verify_proj_inpc_capsule, verify_proj_stmc_capsule,
 };
 use dnam_capture::solver::{
-    ComputeBackendPreference, SolverQualityMode, canonical_eval_warmup, star_center_control_values,
+    ComputeBackendPreference, SolverQualityMode, canonical_eval_warmup,
+    default_origin_control_values,
 };
 use dnam_capture::{
     AdaptiveTrainingOptions, CORESET_FP32_MIN_FRAMES_PER_STEM, DistillationTarget, StemResponse,
@@ -223,7 +224,7 @@ fn test_hub_free_dead_default_gated_controls_alignment_mute_wake_and_gras_revers
         .manifest
         .stems_registry
         .iter()
-        .find(|s| s.enabled && s.is_star_center)
+        .find(|s| s.enabled && s.is_reference_pivot)
         .expect("active Reference Pivot stem");
     let star_stmc = verify_proj_stmc_capsule(
         view.chunk_slice(ProjChunkKind::Stmc, star_entry.chunk_id)
@@ -274,7 +275,7 @@ fn test_hub_free_dead_default_gated_controls_alignment_mute_wake_and_gras_revers
 
     let ultra_dnam = export_runtime_dnam(&rep.proj_bytes, Some(Tier::Ultra)).unwrap();
     let lite_stripped = strip_container_to_tier(&ultra_dnam, Tier::Lite).unwrap();
-    let default_ctrls = star_center_control_values(&view.manifest);
+    let default_ctrls = default_origin_control_values(&view.manifest);
     assert_eq!(default_ctrls, vec![0.0, 0.0, 0.5, 0.0]);
 
     let inpc_view =

@@ -29,7 +29,7 @@ pub use repeatability::{
 
 use dnam_engine::Tier;
 
-/// Maximum allowed loudness step between adjacent tiers at `StarCenter`: `0.05 LU`
+/// Maximum allowed loudness step between adjacent tiers at `ReferencePivot`: `0.05 LU`
 /// (`ref[qual.tiers.benchmark-matrix]`).
 pub const MAX_TIER_LOUDNESS_STEP_LU: f64 = 0.05;
 

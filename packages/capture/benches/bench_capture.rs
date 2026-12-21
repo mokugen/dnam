@@ -167,7 +167,7 @@ fn bench_5stage_proj_vault_solver(c: &mut Criterion) {
         let wet: Vec<f32> = dry.iter().map(|&x| ((0.5 + 0.25 * g) * x).tanh()).collect();
         VaultCaptureSpec {
             stem_id: id.to_string(),
-            is_star_center: is_star,
+            is_reference_pivot: is_star,
             enabled: true,
             is_stereo: false,
             pad_gain_f32: 1.0,

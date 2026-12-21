@@ -48,7 +48,7 @@ impl Default for BatchStimulusOptions {
     }
 }
 
-/// Mode 2 (Pass 1): Synthesizes a deterministic [`StemStimulusBatch`] (`StarCenter` + 1D sweeps/stops
+/// Mode 2 (Pass 1): Synthesizes a deterministic [`StemStimulusBatch`] (`ReferencePivot` + 1D sweeps/stops
 /// + discrete `Switch` options + explicit freeze-transition windows) for offline/parallel runners.
 pub fn generate_stimulus_batch(
     manifest: &DnamProjManifest,
@@ -207,7 +207,7 @@ pub fn generate_stimulus_batch(
     );
 
     let mut stems = vec![StemStimulus {
-        stem_id: "star_center".to_string(),
+        stem_id: "reference_pivot".to_string(),
         sample_rate_hz: sr,
         in_1: star_wave_l,
         in_2: star_wave_r,

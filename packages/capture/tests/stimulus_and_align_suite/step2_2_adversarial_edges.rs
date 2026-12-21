@@ -587,7 +587,7 @@ fn test_mode2_batch_96khz_switches_mode_b_controls_and_bulk_latency_alignment() 
         stems: batch
             .stems
             .iter()
-            .filter(|s| s.stem_id == "star_center" || s.stem_id == "stop_ctrl_1_0")
+            .filter(|s| s.stem_id == "reference_pivot" || s.stem_id == "stop_ctrl_1_0")
             .cloned()
             .collect(),
     };

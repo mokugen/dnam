@@ -2,15 +2,15 @@
 //! Adversarial boundary & regression suite for `.dnam-proj` (`DNPJ`, `v2.0`) containers,
 //! `STAT` PSD diagonal checks, strict JCS duplicate-key rejection, `STMC` bijection guards,
 //! `P > 8` multi-control Mode A `R = 36` trajectory sweeps, two-step `> 64 KB` `HTTP Range`
-//! header parsing, compacted `StarCenter` mute/promote/all-muted lifecycles, and growable
+//! header parsing, compacted `ReferencePivot` mute/promote/all-muted lifecycles, and growable
 //! `DMU1` + `control_user_metadata` runtime `.dnam` exports.
 
 use dnam_capture::align::compute_pcm_sha256;
 use dnam_capture::proj::{
     DnamProjManifest, DnamProjView, PROJ_FLAG_COMPACTED_CAPSULES, PROJ_FLAG_HAS_STAT,
-    PROJ_STAT_BYTES_LITE, ProjChunkInput, ProjChunkKind, STMC_FLAG_ENABLED, STMC_FLAG_STAR_CENTER,
-    StemProvenance, StemRegistryEntry, StmcTrajectoryWindow, VaultCaptureSpec,
-    add_capture_with_options, build_dnam_proj_container, build_proj_inpc_capsule,
+    PROJ_STAT_BYTES_LITE, ProjChunkInput, ProjChunkKind, STMC_FLAG_ENABLED,
+    STMC_FLAG_REFERENCE_PIVOT, StemProvenance, StemRegistryEntry, StmcTrajectoryWindow,
+    VaultCaptureSpec, add_capture_with_options, build_dnam_proj_container, build_proj_inpc_capsule,
     build_proj_stmc_capsule, compact_to_capsules, export_runtime_dnam, parse_proj_manifest_range,
     replace_capture_with_options, set_capture_enabled_with_options, verify_proj_stat_uplo_u,
     verify_proj_stmc_capsule,
@@ -100,7 +100,7 @@ fn test_stat_psd_diagonal_duplicate_json_keys_and_stmc_bijection_guards() {
     );
     assert!(DnamProjManifest::validate_and_normalize_json_str(&bom_json).is_err());
 
-    // 3. STMC stem_index, STMC_FLAG_STAR_CENTER, non-empty stems_registry chunk presence, and
+    // 3. STMC stem_index, STMC_FLAG_REFERENCE_PIVOT, non-empty stems_registry chunk presence, and
     //    compact_to_capsules raw-only rejection
     let valid_sha = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
     let mono_fp32 = vec![0u8; CORESET_FP32_MONO_BYTES];
@@ -119,7 +119,7 @@ fn test_stat_psd_diagonal_duplicate_json_keys_and_stmc_bijection_guards() {
         stem_id: String::from("s0"),
         chunk_id: 2,
         enabled: true,
-        is_star_center: true,
+        is_reference_pivot: true,
         controls_meta: BTreeMap::new(),
         provenance: StemProvenance {
             input_pcm_sha256: valid_sha.to_string(),
@@ -149,7 +149,7 @@ fn test_stat_psd_diagonal_duplicate_json_keys_and_stmc_bijection_guards() {
     // STMC stem_index=0 != directory chunk_id=2 must fail closed
     let stmc_wrong_idx = build_proj_stmc_capsule(
         0,
-        STMC_FLAG_ENABLED | STMC_FLAG_STAR_CENTER,
+        STMC_FLAG_ENABLED | STMC_FLAG_REFERENCE_PIVOT,
         1.0,
         0.0,
         &[0; 88],
@@ -178,7 +178,7 @@ fn test_stat_psd_diagonal_duplicate_json_keys_and_stmc_bijection_guards() {
         .is_err()
     );
 
-    // STMC stem_index=2 matches chunk_id=2, but missing STMC_FLAG_STAR_CENTER disagrees with manifest
+    // STMC stem_index=2 matches chunk_id=2, but missing STMC_FLAG_REFERENCE_PIVOT disagrees with manifest
     let stmc_wrong_star = build_proj_stmc_capsule(
         2,
         STMC_FLAG_ENABLED,
@@ -284,7 +284,7 @@ fn test_p12_mode_a_r36_sweep_and_large_64kb_two_step_http_range() {
         &empty_proj,
         VaultCaptureSpec {
             stem_id: String::from("mode_a_sweep_0"),
-            is_star_center: true,
+            is_reference_pivot: true,
             enabled: true,
             is_stereo: false,
             pad_gain_f32: 1.0,
@@ -402,7 +402,7 @@ fn build_compacted_star_and_sweep_fixture() -> (DefaultCryptoProvider, Vec<f32>,
         &empty_proj,
         VaultCaptureSpec {
             stem_id: String::from("star_0"),
-            is_star_center: true,
+            is_reference_pivot: true,
             enabled: true,
             is_stereo: false,
             pad_gain_f32: 1.0,
@@ -439,7 +439,7 @@ fn build_compacted_star_and_sweep_fixture() -> (DefaultCryptoProvider, Vec<f32>,
         &p1,
         VaultCaptureSpec {
             stem_id: String::from("sweep_1"),
-            is_star_center: false,
+            is_reference_pivot: false,
             enabled: true,
             is_stereo: false,
             pad_gain_f32: 1.0,
@@ -486,7 +486,7 @@ fn build_compacted_star_and_sweep_fixture() -> (DefaultCryptoProvider, Vec<f32>,
 }
 
 #[test]
-fn test_compacted_star_center_mute_promote_and_all_muted() {
+fn test_compacted_reference_pivot_mute_promote_and_all_muted() {
     // verify[container.proj.lifecycle-states]
     // verify[train.cache.proj-vault]
     let (crypto, _dry, _wet_alt, compacted) = build_compacted_star_and_sweep_fixture();
@@ -500,8 +500,8 @@ fn test_compacted_star_center_mute_promote_and_all_muted() {
         .unwrap()
         .to_vec();
 
-    // 1. Muting active StarCenter ("star_0") must preserve PROJ_FLAG_COMPACTED_CAPSULES,
-    //    promote "sweep_1" to StarCenter (in both manifest and STMC flags), and recompute STAT!
+    // 1. Muting active ReferencePivot ("star_0") must preserve PROJ_FLAG_COMPACTED_CAPSULES,
+    //    promote "sweep_1" to ReferencePivot (in both manifest and STMC flags), and recompute STAT!
     let fast_opts = SolverOptions::fast_threshold_stop();
     let p_star_muted =
         set_capture_enabled_with_options(&compacted, "star_0", false, fast_opts).unwrap();
@@ -510,12 +510,12 @@ fn test_compacted_star_center_mute_promote_and_all_muted() {
         v_star_muted.preamble.lifecycle_flags & PROJ_FLAG_COMPACTED_CAPSULES,
         0
     );
-    assert!(!v_star_muted.manifest.stems_registry[0].is_star_center);
-    assert!(v_star_muted.manifest.stems_registry[1].is_star_center);
+    assert!(!v_star_muted.manifest.stems_registry[0].is_reference_pivot);
+    assert!(v_star_muted.manifest.stems_registry[1].is_reference_pivot);
     let stmc_1 =
         verify_proj_stmc_capsule(v_star_muted.chunk_slice(ProjChunkKind::Stmc, 1).unwrap())
             .unwrap();
-    assert!(stmc_1.is_star_center());
+    assert!(stmc_1.is_reference_pivot());
     assert_ne!(
         v_star_muted.chunk_slice(ProjChunkKind::Stat, 0).unwrap(),
         stat_star0.as_slice()
@@ -536,7 +536,7 @@ fn test_compacted_star_center_mute_promote_and_all_muted() {
         Arena0LiteWire::ref_from_prefix(wght_muted.arena_storage.as_bytes()).unwrap();
     assert!(!a0_muted.control_bus.is_active());
 
-    // 3. Re-enabling "star_0" promotes it back to active StarCenter and restores STAT; then re-enable "sweep_1"
+    // 3. Re-enabling "star_0" promotes it back to active ReferencePivot and restores STAT; then re-enable "sweep_1"
     let p_star_back =
         set_capture_enabled_with_options(&p_all_muted, "star_0", true, fast_opts).unwrap();
     let p_both_back =
@@ -559,7 +559,7 @@ fn test_compacted_replace_capture_and_grown_dmu1_export() {
     //    stem refreshes gain ("control_id = 0") via old_windows so gain clamps back to [5.0, 5.0] (deg = 0)!
     let mut tone_spec = VaultCaptureSpec {
         stem_id: String::from("star_0"),
-        is_star_center: false,
+        is_reference_pivot: false,
         enabled: true,
         is_stereo: false,
         pad_gain_f32: 1.0,

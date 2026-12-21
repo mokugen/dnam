@@ -23,7 +23,7 @@ pub use super::capsules::{
     CalbChunk64B, CalbChunk64BWire, InpcCapsuleView, InpcHeader64BWire, StmcCapsuleView,
     StmcHeader128BWire, StmcTrajectoryWindow, StmcTrajectoryWindowWire, build_proj_inpc_capsule,
     build_proj_stmc_capsule, decode_proj_inpc_f32, decode_proj_stmc_f32,
-    set_stmc_capsule_enabled_flag, set_stmc_capsule_star_center_flag, verify_proj_inpc_capsule,
+    set_stmc_capsule_enabled_flag, set_stmc_capsule_reference_pivot_flag, verify_proj_inpc_capsule,
     verify_proj_stat_uplo_u, verify_proj_stmc_capsule,
 };
 use super::schema::DnamProjManifest;
@@ -43,7 +43,7 @@ pub enum ProjChunkKind {
     Inpc,
     /// `b"STMC"`: `StemCaptureRecord` capsule (`4,800 B` header + `2.0–2.5 s` `fp32` wet coreset).
     Stmc,
-    /// `b"STAT"`: `StarCenter` `uplo='U'` `G_0` + `C_0` Block-Triangular sufficient statistics (`267,264 B` at `Ultra`).
+    /// `b"STAT"`: `ReferencePivot` `uplo='U'` `G_0` + `C_0` Block-Triangular sufficient statistics (`267,264 B` at `Ultra`).
     Stat,
     /// `b"GRAS"`: Per-stem `64 B`-aligned `AFARS` pullback sufficiency capsule (`7,104 B`, `chunk_id == stem_index`).
     Gras,

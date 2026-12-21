@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Correctness & Isomorphism Audit Regressions (`Wide192Accum` narrow-span/mantissa cancellation,
 //! subnormal/extreme-exponent `two_prod_dekker`, Boldo-Melquiond `round-to-odd`, non-centered
-//! `StarCenter` control synchronization, Block-Triangular `STAT` strided consistency, silent
+//! `ReferencePivot` control synchronization, Block-Triangular `STAT` strided consistency, silent
 //! target safety, and steep filter `48 kHz` monotone progression).
 
 use std::collections::BTreeMap;
@@ -96,7 +96,7 @@ fn make_spec(
 ) -> VaultCaptureSpec {
     VaultCaptureSpec {
         stem_id: id.to_string(),
-        is_star_center: is_star,
+        is_reference_pivot: is_star,
         enabled: true,
         is_stereo: false,
         pad_gain_f32: 1.0,
@@ -326,10 +326,10 @@ fn test_non_centered_star_control_and_dynamic_w_ctrl_isomorphism_and_repool() {
     let esr_db = 10.0 * (err_e / sig_e.max(1e-18)).max(1e-18).log10();
     assert!(
         esr_db < -25.0,
-        "non-centered StarCenter isomorphism ESR must be < -25 dB, got {esr_db} dB"
+        "non-centered ReferencePivot isomorphism ESR must be < -25 dB, got {esr_db} dB"
     );
 
-    // Replace StarCenter with clear_dynamic_w_ctrl = true and verify mode-matched LUFS parity
+    // Replace ReferencePivot with clear_dynamic_w_ctrl = true and verify mode-matched LUFS parity
     let wet_scaled: Vec<f32> = dry_mono.iter().map(|&x| 0.42 * x).collect();
     let proj3 = replace_capture_with_options(
         &proj2,

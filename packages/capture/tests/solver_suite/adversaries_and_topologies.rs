@@ -17,7 +17,7 @@ use dnam_capture::proj::{
     verify_wght_zero_dc,
 };
 use dnam_capture::solver::{
-    canonical_eval_warmup, compute_integrated_lufs, star_center_control_values,
+    canonical_eval_warmup, compute_integrated_lufs, default_origin_control_values,
 };
 use dnam_capture::stimulus::{
     AdaptiveTrainingOptions, BatchStimulusOptions, TopologyProbeMode, generate_stimulus_batch,
@@ -459,7 +459,7 @@ fn assert_case_09_multirate_sr(capture_sr: u32) {
         .manifest
         .stems_registry
         .iter()
-        .find(|s| s.enabled && s.is_star_center)
+        .find(|s| s.enabled && s.is_reference_pivot)
         .unwrap();
     let stmc_view = verify_proj_stmc_capsule(
         view.chunk_slice(ProjChunkKind::Stmc, star_entry.chunk_id)
@@ -474,7 +474,7 @@ fn assert_case_09_multirate_sr(capture_sr: u32) {
     let w_start = canonical_eval_warmup(n_common);
     let w_end = n_common;
     let warmup_start = 0usize;
-    let star_ctrls = star_center_control_values(&view.manifest);
+    let star_ctrls = default_origin_control_values(&view.manifest);
     let mono_only = view.manifest.base.io_config.output_mode == "mono";
     let mut live_lu_arr = [0.0_f32; 4];
     for (t_idx, tier) in [Tier::Lite, Tier::Full, Tier::Pro, Tier::Ultra]

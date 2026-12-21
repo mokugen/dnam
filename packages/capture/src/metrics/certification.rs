@@ -106,7 +106,7 @@ pub fn classify_and_verify_quiet_or_muted_stem(
 }
 
 /// Verifies cross-tier loudness parity (`<= 0.05 LU` step across `Lite`, `Full`, `Pro`, `Ultra`
-/// at `StarCenter`, rejecting zero/negative/non-finite RMS levels, `ref[qual.tiers.benchmark-matrix]`).
+/// at `ReferencePivot`, rejecting zero/negative/non-finite RMS levels, `ref[qual.tiers.benchmark-matrix]`).
 #[must_use]
 pub fn verify_cross_tier_loudness_parity(tier_rms_levels: [f64; 4]) -> (f64, bool) {
     if !tier_rms_levels.iter().all(|&r| r.is_finite() && r > 0.0) {

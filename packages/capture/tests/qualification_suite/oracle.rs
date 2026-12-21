@@ -84,7 +84,7 @@ impl VmOracleConfig {
     }
 }
 
-/// Measured 4-tier (`Lite..Ultra`) theoretical VM DOF expressiveness ceiling report at `StarCenter`.
+/// Measured 4-tier (`Lite..Ultra`) theoretical VM DOF expressiveness ceiling report at `ReferencePivot`.
 #[derive(Clone, Debug)]
 pub(crate) struct VmExpressivenessOracleReport {
     /// Fixture identifier (`FixtureDeviceMetadata::id`).
@@ -201,7 +201,7 @@ fn combine_profiles(
 }
 
 /// Runs `dnam-train`'s direct `ConstructiveBooster` on clean aligned `(dry, wet)` trajectories at
-/// `StarCenter` (bypassing outer capture framing and vault persistence) to measure each tier's
+/// `ReferencePivot` (bypassing outer capture framing and vault persistence) to measure each tier's
 /// (`Lite..Ultra`) theoretical VM DOF expressiveness ceiling in `< 30 s`.
 pub(crate) fn prove_vm_tier_expressiveness_oracle<M, F>(
     factory: F,
@@ -228,7 +228,7 @@ where
 
     let mut adapter = FixtureDistillationAdapter::from_model(model);
 
-    // 1. Measure causal deadtime & polarity directly from causal probe at StarCenter.
+    // 1. Measure causal deadtime & polarity directly from causal probe at ReferencePivot.
     let probe_lr = build_v3_causal_probe_excitation();
     let probe_l: Vec<f32> = probe_lr.iter().map(|lr| lr[0]).collect();
     let probe_r: Option<Vec<f32>> = (n_in >= 2).then(|| probe_lr.iter().map(|lr| lr[1]).collect());
@@ -250,7 +250,7 @@ where
         estimate_v3_causal_deadtime_and_polarity(&probe_l, o2).1
     });
 
-    // 2. Measure empirical R = 3 repeatability baseline at StarCenter (or deterministic fast baseline).
+    // 2. Measure empirical R = 3 repeatability baseline at ReferencePivot (or deterministic fast baseline).
     let prof = if cfg.probe_repeatability {
         let profiles = measure_empirical_repeatability_at_setting(
             &mut adapter,
@@ -263,7 +263,7 @@ where
         TargetRepeatabilityProfile::deterministic()
     };
 
-    // 3. Render clean aligned full-bandwidth trajectory at StarCenter.
+    // 3. Render clean aligned full-bandwidth trajectory at ReferencePivot.
     let n_frames = cfg.fit_frames_48k.max(2_048);
     let (dry_l_f32, dry_r_opt) =
         build_unseen_holdout_excitation_48k(0x564D_4F52_4143_4C45, topo, n_frames);

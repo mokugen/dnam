@@ -38,8 +38,8 @@ pub(crate) const JND_SKEW_SLOPE_ERR: f64 = 0.03;
 pub(crate) const JND_SPIN_2D_DB: f64 = 0.03;
 pub(crate) const JND_ARTIFACTS_DB: f64 = 0.25;
 
-/// Perceptual JND composite `UattScore` excursion threshold above the `StarCenter` baseline floor
-/// beyond which active `ControlBus` `GRA(u)` must outperform `frozen_StarCenter`.
+/// Perceptual JND composite `UattScore` excursion threshold above the `ReferencePivot` baseline floor
+/// beyond which active `ControlBus` `GRA(u)` must outperform `frozen_ReferencePivot`.
 pub(crate) const CONTROL_RESPONSE_JND_SCORE_MARGIN: f64 = 0.10;
 
 const _: () = assert!(
@@ -125,9 +125,9 @@ pub(crate) struct FixtureQualificationReport {
     pub backend: ComputeBackendPreference,
     pub max_evaluated_level: u8,
     pub structural: ContainerStructuralReport,
-    /// `L1`: `0` Knobs Moved, In-Sample (`StarCenter` stored `INPC`/`STMC`).
+    /// `L1`: `0` Knobs Moved, In-Sample (`ReferencePivot` stored `INPC`/`STMC`).
     pub level1: LevelEvaluationReport,
-    /// `L2`: `0` Knobs Moved, Out-of-Sample (`StarCenter` unseen holdout + `-24..-36 dBFS` quiet probe).
+    /// `L2`: `0` Knobs Moved, Out-of-Sample (`ReferencePivot` unseen holdout + `-24..-36 dBFS` quiet probe).
     pub level2: LevelEvaluationReport,
     /// `L3`: `1` Knob Moved (`\|u - u_0\|_0 = 1`), In-Sample stored single-knob/switch `STMC` stems.
     pub level3: Option<Vec<ParametricCaseReport>>,
@@ -465,7 +465,7 @@ pub(crate) fn eval_single_tier_uatt(
 }
 
 /// Returns `true` iff the target hardware response at `u` diverges perceptually from the target
-/// hardware response at `StarCenter` above empirical `R = 3` repeatability + `1 JND`.
+/// hardware response at `ReferencePivot` above empirical `R = 3` repeatability + `1 JND`.
 #[must_use]
 pub(crate) fn target_diverges_from_star_jnd(div: &UattSummary) -> bool {
     let d = &div.domains;

@@ -275,7 +275,7 @@ pub fn resolve_proj_gras_zero_wav(
     let meta = AfarsControlMeta::from_descriptors(view.control_descriptors);
     let mut resolve_cfg = *config;
     resolve_cfg.tier = view.retained_tier;
-    // Persisted GRAS capsules are already origin-shifted relative to WGHT, keeping StarCenter
+    // Persisted GRAS capsules are already origin-shifted relative to WGHT, keeping ReferencePivot
     // arenas 0-ULP invariant across Path-1 Studio stem toggles.
     resolve_cfg.enable_origin_shift = false;
     let resolved = resolve_afars_from_vault_gras_zero_wav(
@@ -400,7 +400,7 @@ mod tests {
     }
 
     #[test]
-    fn test_gras_zero_wav_stem_toggle_preserves_star_center_bit_exact() {
+    fn test_gras_zero_wav_stem_toggle_preserves_reference_pivot_bit_exact() {
         let mut model = SonaV5ModelF64::new(48_000.0);
         model.controls = vec![
             dnam_vm::control::ControlClampDescriptor::range(0.0, 10.0, 5.0, 3, [0.0, -1.0, 1.0])

@@ -80,7 +80,7 @@ pub(super) fn validate_ultra_dnam_bin(dnam_bin: &[u8]) -> Result<(), DnamError> 
 /// Live `2x` (`DECIM47_LIVE`) core oversampling PDC in `1x` host samples (`20` @ `48..192 kHz`).
 pub(crate) const TRAIN_CORE_PDC_LIVE_2X: usize = CORE_PDC_LIVE_2X;
 
-/// Builds explicit [`BlaStimulusFraming`] metadata when `manifest`'s `StarCenter` stem records a
+/// Builds explicit [`BlaStimulusFraming`] metadata when `manifest`'s `ReferencePivot` stem records a
 /// canonical `16,384`-period `Schoukens–Pintelon` `Regime 1` odd-random multisine in
 /// `coreset_regime_offsets` and `inpc_seed_256` is available (`None` for broadband/musical stems).
 #[must_use]
@@ -93,7 +93,7 @@ pub(crate) fn build_bla_stimulus_framing_from_manifest(
     let star = manifest
         .stems_registry
         .iter()
-        .find(|s| s.enabled && s.is_star_center)
+        .find(|s| s.enabled && s.is_reference_pivot)
         .or_else(|| manifest.stems_registry.iter().find(|s| s.enabled))?;
     let ep = star.extracted_physics.as_ref()?;
     let o = ep.coreset_regime_offsets;
@@ -200,7 +200,7 @@ fn augment_bla_spec_with_regime3_chirp(
     let Some(star) = manifest
         .stems_registry
         .iter()
-        .find(|s| s.enabled && s.is_star_center)
+        .find(|s| s.enabled && s.is_reference_pivot)
         .or_else(|| manifest.stems_registry.iter().find(|s| s.enabled))
     else {
         return;
@@ -674,10 +674,10 @@ mod tests {
         manifest
             .stems_registry
             .push(crate::proj::schema::StemRegistryEntry {
-                stem_id: "star_center".into(),
+                stem_id: "reference_pivot".into(),
                 chunk_id: 0,
                 enabled: true,
-                is_star_center: true,
+                is_reference_pivot: true,
                 controls_meta: Default::default(),
                 provenance: crate::proj::schema::StemProvenance {
                     input_pcm_sha256: "0".repeat(64),

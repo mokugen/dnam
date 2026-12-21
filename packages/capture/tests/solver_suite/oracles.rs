@@ -205,7 +205,7 @@ pub(super) fn pcm_sha256_hex(samples: &[f32]) -> String {
 
 pub(super) fn make_vault_spec(
     stem_id: &str,
-    is_star_center: bool,
+    is_reference_pivot: bool,
     meta: BTreeMap<String, serde_json::Value>,
     dry: &[f32],
     wet_interleaved: &[f32],
@@ -217,7 +217,7 @@ pub(super) fn make_vault_spec(
     wet_padded[..copy_len].copy_from_slice(&wet_interleaved[..copy_len]);
     VaultCaptureSpec {
         stem_id: stem_id.to_string(),
-        is_star_center,
+        is_reference_pivot,
         enabled: true,
         is_stereo: true,
         controls_meta: meta,

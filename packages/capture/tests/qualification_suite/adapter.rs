@@ -285,7 +285,7 @@ fn base_manifest_for_model<M: BlackBoxModel>(model: &M, tag: &str) -> DnamProjMa
 /// Builds a fixed-setting (`controls_schema = []`) [`DnamProjManifest`] for `P == 0` models.
 #[must_use]
 pub(crate) fn build_star_manifest_for_model<M: BlackBoxModel>(model: &M) -> DnamProjManifest {
-    let mut manifest = base_manifest_for_model(model, "StarCenter");
+    let mut manifest = base_manifest_for_model(model, "ReferencePivot");
     manifest.base.controls_schema = Vec::new();
     manifest
 }

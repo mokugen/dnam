@@ -35,7 +35,9 @@ mod vfold_render;
 pub(crate) use active_align::compute_default_departure_inf;
 pub(super) use active_align::run_active_alignment_probe_cascade;
 pub use active_align::{StudioPrecheckReport, evaluate_studio_active_signal_precheck_400ms};
-pub(super) use star_schoukens::{StarCenterCaptureRequest, capture_fullband_star_center_schoukens};
+pub(super) use star_schoukens::{
+    ReferencePivotCaptureRequest, capture_fullband_reference_pivot_schoukens,
+};
 pub(crate) use vfold_render::interpolate_uniform_knot_trajectories;
 pub(super) use vfold_render::{FullbandVFoldStemRequest, render_and_seal_fullband_vfold_stem};
 
@@ -194,7 +196,7 @@ pub(super) struct FullbandStemRequest<'a> {
     pub aux_in_3_48k: Option<&'a [f32]>,
     pub ctrl_start: &'a [f32],
     pub ctrl_end: Option<&'a [f32]>,
-    pub is_star_center: bool,
+    pub is_reference_pivot: bool,
     pub windows: Vec<StmcTrajectoryWindow>,
     pub controls_meta: BTreeMap<String, serde_json::Value>,
     pub user_metadata: BTreeMap<String, serde_json::Value>,
@@ -444,7 +446,7 @@ pub(super) fn render_and_seal_fullband_stem(
     let (inpc, mut spec, _, _) = seal_coresets_to_inpc_and_vault_with_full_align(
         StemSealRequest {
             stem_id: req.stem_id,
-            is_star_center: req.is_star_center,
+            is_reference_pivot: req.is_reference_pivot,
             seed_256: req.seed_256,
             carrier_bins: req.carrier_bins,
             valid_frames: req.valid_frames,
@@ -611,7 +613,7 @@ mod tests {
                 aux_in_3_48k: None,
                 ctrl_start: &[],
                 ctrl_end: None,
-                is_star_center: true,
+                is_reference_pivot: true,
                 windows: win,
                 controls_meta: BTreeMap::new(),
                 user_metadata: BTreeMap::new(),
@@ -628,7 +630,7 @@ mod tests {
         assert_eq!(dl.len(), SCHOUKENS_CORESET_25S_OFFSETS[4] as usize);
 
         let stmc_bytes = {
-            let mut f = crate::proj::STMC_FLAG_ENABLED | crate::proj::STMC_FLAG_STAR_CENTER;
+            let mut f = crate::proj::STMC_FLAG_ENABLED | crate::proj::STMC_FLAG_REFERENCE_PIVOT;
             if spec.is_stereo {
                 f |= crate::proj::STMC_FLAG_STEREO;
             }
@@ -688,7 +690,7 @@ mod tests {
                 aux_in_3_48k: exc.aux_in_3.as_deref(),
                 ctrl_start: &[0.25],
                 ctrl_end: Some(&[0.75]),
-                is_star_center: false,
+                is_reference_pivot: false,
                 windows: win.clone(),
                 controls_meta: BTreeMap::new(),
                 user_metadata: BTreeMap::new(),
@@ -768,7 +770,7 @@ mod tests {
                 aux_in_3_48k: None,
                 ctrl_start: &[],
                 ctrl_end: None,
-                is_star_center: true,
+                is_reference_pivot: true,
                 windows: win,
                 controls_meta: BTreeMap::new(),
                 user_metadata: BTreeMap::new(),
@@ -832,7 +834,7 @@ mod tests {
                 aux_in_3_48k: None,
                 ctrl_start: &[],
                 ctrl_end: None,
-                is_star_center: false,
+                is_reference_pivot: false,
                 windows: Vec::new(),
                 controls_meta: BTreeMap::new(),
                 user_metadata: BTreeMap::new(),

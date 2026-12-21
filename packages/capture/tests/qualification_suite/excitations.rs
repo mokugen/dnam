@@ -14,7 +14,7 @@ use dnam_capture::proj::DnamProjManifest;
 use dnam_capture::proj::bundle::DnamProjView;
 use dnam_capture::proj::capsules::verify_proj_stmc_capsule;
 use dnam_capture::proj::directory::ProjChunkKind;
-use dnam_capture::solver::star_center_control_values;
+use dnam_capture::solver::default_origin_control_values;
 use dnam_capture::stimulus::TopologyProbeMode;
 use dnam_capture::stimulus::waveforms::{
     deterministic_seed_256, synthesize_a5_musical_transient_coreset,
@@ -36,11 +36,11 @@ const _: () = assert!(
 pub(crate) struct OutOfSampleControlCase {
     /// Human-readable label for logs and failure diagnostics.
     pub label: String,
-    /// Number of controls departing from `StarCenter` (`1` for `L4`, `>= 2` for `L6`).
+    /// Number of controls departing from `ReferencePivot` (`1` for `L4`, `>= 2` for `L6`).
     pub active_control_arity: usize,
     /// True when this case carries a continuous `[P][num_frames]` `MODE_A_SWEEP` trajectory.
     pub is_continuous_sweep: bool,
-    /// True when at least one discrete switch departs from its `StarCenter` default index.
+    /// True when at least one discrete switch departs from its `ReferencePivot` default index.
     pub flips_switch: bool,
     /// Stationary `[range..., switch_idx...]` control vector (or frame-0 initial vector for sweeps).
     pub control_values: Vec<f32>,
@@ -53,7 +53,7 @@ pub(crate) struct OutOfSampleControlCase {
 pub(crate) struct AuditedControlDomain {
     /// Ordered schema entries (`len == P`).
     pub schema: Vec<ControlSchemaDef>,
-    /// `StarCenter` control values (`u_0`, `len == P`).
+    /// `ReferencePivot` control values (`u_0`, `len == P`).
     pub star_values: Vec<f32>,
     /// Schema indices of continuous `ControlKind::Range` controls.
     pub range_indices: Vec<usize>,
@@ -108,11 +108,11 @@ impl AuditedControlDomain {
         let manifest = &proj_view.manifest;
         let schema = manifest.base.controls_schema.clone();
         let p_count = schema.len();
-        let default_values = star_center_control_values(manifest);
+        let default_values = default_origin_control_values(manifest);
         let star_values = manifest
             .stems_registry
             .iter()
-            .find(|s| s.enabled && s.is_star_center)
+            .find(|s| s.enabled && s.is_reference_pivot)
             .map_or_else(
                 || default_values.clone(),
                 |s| parse_manifest_stem_controls(manifest, &s.controls_meta, &default_values),
@@ -300,7 +300,7 @@ pub(crate) fn build_l4_single_knob_cases(
         }
     }
 
-    // 2. Single-switch observed option flips with all range knobs held at StarCenter.
+    // 2. Single-switch observed option flips with all range knobs held at ReferencePivot.
     for &sw_idx in &domain.switch_indices {
         let star_opt = domain.star_values[sw_idx].round().max(0.0) as usize;
         if let Some(&alt_opt) = domain.active_switch_options[sw_idx]
@@ -309,7 +309,7 @@ pub(crate) fn build_l4_single_knob_cases(
         {
             let mut u = domain.star_values.clone();
             u[sw_idx] = alt_opt as f32;
-            // Verify every range control's StarCenter value lies inside conditional_bounds at alt_opt.
+            // Verify every range control's ReferencePivot value lies inside conditional_bounds at alt_opt.
             let star_valid_at_switch = domain.range_indices.iter().all(|&rp| {
                 let (lo, hi) = domain.safe_range_at(rp, &u);
                 u[rp] >= lo - 1.0e-4 && u[rp] <= hi + 1.0e-4
@@ -327,7 +327,7 @@ pub(crate) fn build_l4_single_knob_cases(
         }
     }
 
-    // 3. Single-knob unseen interior off-knot points (u_p strictly between StarCenter and corner).
+    // 3. Single-knob unseen interior off-knot points (u_p strictly between ReferencePivot and corner).
     for &p in domain.range_indices.iter().take(4) {
         let (lo, hi) = domain.safe_range_at(p, &domain.star_values);
         let star_p = domain.star_values[p];

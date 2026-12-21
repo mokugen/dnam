@@ -96,7 +96,7 @@ pub(super) fn render_endpoint_probe_48k(
 pub(super) fn run_single_closed_loop_stem(
     target: &mut dyn DistillationTarget,
     cfg: StimulusConfig,
-    is_star_center: bool,
+    is_reference_pivot: bool,
     controls_meta: BTreeMap<String, serde_json::Value>,
     shared_align: Option<(f64, bool)>,
     star_probe: Option<StarProbe<'_>>,
@@ -112,11 +112,11 @@ pub(super) fn run_single_closed_loop_stem(
     }
     let warnings = ctrl.warnings().to_vec();
     let (inpc, mut spec, lag, pol) = ctrl.seal_inpc_and_vault_spec_with_shared_align(
-        is_star_center,
+        is_reference_pivot,
         controls_meta,
         shared_align,
     )?;
-    if is_star_center
+    if is_reference_pivot
         && let Some((probe_dry_l, probe_wet_l, probe_wet_r, carrier_bins)) = star_probe
     {
         let (cdl, cdr, cwl, cwr) = ctrl.coreset_buffers_48k();
@@ -228,7 +228,7 @@ mod tests {
         assert!(out_4cm_r.is_none());
 
         let cfg = StimulusConfig {
-            stem_id: "star_center".to_string(),
+            stem_id: "reference_pivot".to_string(),
             sample_rate_hz: 48_000,
             topology_mode: TopologyProbeMode::TrueStereo2To2,
             max_frames: 6,

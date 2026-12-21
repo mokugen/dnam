@@ -272,7 +272,7 @@ mod tests {
             stem_id: "s0".into(),
             chunk_id: 1,
             enabled: true,
-            is_star_center: true,
+            is_reference_pivot: true,
             controls_meta: BTreeMap::new(),
             provenance: StemProvenance {
                 input_pcm_sha256: "a".repeat(64),

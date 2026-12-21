@@ -17,17 +17,20 @@ impl AdaptiveStimulusController {
     /// and sub-sample-aligned [`VaultCaptureSpec`] (`STMC` `fp32`) from recorded audio.
     pub fn seal_inpc_and_vault_spec(
         &self,
-        is_star_center: bool,
+        is_reference_pivot: bool,
         controls_meta: BTreeMap<String, serde_json::Value>,
     ) -> Result<(Vec<u8>, VaultCaptureSpec), DnamError> {
-        let (bytes, spec, _, _) =
-            self.seal_inpc_and_vault_spec_with_shared_align(is_star_center, controls_meta, None)?;
+        let (bytes, spec, _, _) = self.seal_inpc_and_vault_spec_with_shared_align(
+            is_reference_pivot,
+            controls_meta,
+            None,
+        )?;
         Ok((bytes, spec))
     }
 
     pub(crate) fn seal_inpc_and_vault_spec_with_shared_align(
         &self,
-        is_star_center: bool,
+        is_reference_pivot: bool,
         controls_meta: BTreeMap<String, serde_json::Value>,
         shared_align: Option<(f64, bool)>,
     ) -> Result<(Vec<u8>, VaultCaptureSpec, f64, bool), DnamError> {
@@ -57,7 +60,7 @@ impl AdaptiveStimulusController {
         batch::seal_coresets_to_inpc_and_vault_with_override(
             sealing::StemSealRequest {
                 stem_id: &self.config.stem_id,
-                is_star_center,
+                is_reference_pivot,
                 seed_256: &self.config.seed_256,
                 carrier_bins: &self.schedule_l.carrier_bins,
                 valid_frames: self.laws.valid_frames,

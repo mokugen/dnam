@@ -6,7 +6,7 @@
 
 use dnam_capture::proj::bundle::DnamProjView;
 use dnam_capture::solver::{
-    ComputeBackendPreference, canonical_eval_warmup, star_center_control_values,
+    ComputeBackendPreference, canonical_eval_warmup, default_origin_control_values,
 };
 use dnam_engine::provenance::DefaultCryptoProvider;
 use dnam_engine::schema::DnamError;
@@ -309,11 +309,11 @@ fn verify_bounded_cpu_vs_wgpu_e2e_parity<M: BlackBoxModel>(
     let warmup = canonical_eval_warmup(dry_l.len());
     let crypto = DefaultCryptoProvider::default();
     let cpu_view = DnamProjView::from_bytes(&cpu_out.proj_bytes, &crypto).unwrap();
-    let star_ctrls = star_center_control_values(&cpu_view.manifest);
+    let star_ctrls = default_origin_control_values(&cpu_view.manifest);
 
     assert_rendered_waveform_parity(WaveformParityCheck {
         fixture_id: expected_id,
-        level_label: "L2_StarCenter",
+        level_label: "L2_ReferencePivot",
         cpu_proj: &cpu_out.proj_bytes,
         gpu_proj: &gpu_out.proj_bytes,
         n_out,
