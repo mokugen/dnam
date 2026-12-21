@@ -29,9 +29,22 @@ pub const PISSA_DORA_MAX_HEAD_ABS: f64 = 4.0;
 
 const MIN_ACTIVE_BASE_NORM: f64 = 1.0e-6;
 const HEAD_VEC_LEN: usize = 2 * SONA_V5_FEATURES_PER_STRIP;
+/// Minimum non-collinear residual variance fraction `R_{ii}^2 / \tilde{G}_{ii} = 1 / VIF_i`
+/// (`VIF_i <= 4.0`) for a column to count as an independent active audio pivot.
+const NON_COLLINEAR_PIVOT_FRAC_SQ: f64 = 0.25;
+/// Minimum independent active feature columns (`>= 50%` of the 28-feature strip = `14`) required
+/// to unwhiten zero-base (`w_base == 0`) canonical tap completions through `R^{-1}` without
+/// amplifying collinear zero-drive post-saturation tap duplicates (`c=8..27`, leaving only `<= 8`
+/// independent pre-drive taps).
+const MIN_WHITENED_ZERO_BASE_ACTIVE_COLS: usize = SONA_V5_FEATURES_PER_STRIP / 2;
 
 const _: () = assert!(METRIC_GRAM_REL_RIDGE > 0.0 && METRIC_GRAM_REL_RIDGE <= 0.1);
 const _: () = assert!(PISSA_DORA_MAX_HEAD_ABS >= 1.0 && PISSA_DORA_MAX_HEAD_ABS <= 16.0);
+const _: () = assert!(NON_COLLINEAR_PIVOT_FRAC_SQ > 0.0 && NON_COLLINEAR_PIVOT_FRAC_SQ < 1.0);
+const _: () = assert!(
+    MIN_WHITENED_ZERO_BASE_ACTIVE_COLS > AFARS_Z_HEAD_DIM
+        && MIN_WHITENED_ZERO_BASE_ACTIVE_COLS < SONA_V5_FEATURES_PER_STRIP
+);
 
 /// Adds `METRIC_GRAM_REL_RIDGE * max_i G_{ii}` diagonal regularization to an unregularized
 /// `28 x 28` `uplo='U'` channel Gram matrix, returning `\tilde{G}_c` and its `max_diag`.
@@ -136,6 +149,28 @@ impl MetricWhitener {
         } else {
             SONA_V5_FEATURES_PER_STRIP
         }
+    }
+
+    /// Counts excited, non-collinear Cholesky columns (`\tilde{G}_{ii} > 2 * lambda_metric` and
+    /// scale-invariant `R_{ii}^2 / \tilde{G}_{ii} = 1 - R_{mult,i}^2 = 1 / VIF_i >= 0.25`,
+    /// `VIF_i <= 4.0`) to distinguish identical-lane collinearity from diagonal scale spread.
+    pub(super) fn active_gram_rank(&self) -> usize {
+        let floor_sq = 2.0 * METRIC_GRAM_REL_RIDGE * self.max_diag.max(1.0e-12);
+        let is_independent_active = |r: &[f64], i: usize| -> bool {
+            let mut g_ii = 0.0_f64;
+            for k in 0..=i {
+                let rik = r[uplo_u_index(k, i)];
+                g_ii += rik * rik;
+            }
+            let r_ii = r[uplo_u_index(i, i)];
+            g_ii > floor_sq && (r_ii * r_ii) >= NON_COLLINEAR_PIVOT_FRAC_SQ * g_ii
+        };
+        (0..SONA_V5_FEATURES_PER_STRIP)
+            .filter(|&i| {
+                is_independent_active(&self.r_l, i)
+                    || (self.is_stereo && is_independent_active(&self.r_r, i))
+            })
+            .count()
     }
 
     /// Maps physical `(dw_l, dw_r)` into whitened coordinates `\tilde{v} = R v`.
@@ -275,6 +310,107 @@ pub(super) fn assemble_pissa_dora_heads(
             basis_u.push(cand);
             empirical_count += 1;
         }
+    }
+
+    if u0_whitened.is_none() && whitener.active_gram_rank() < MIN_WHITENED_ZERO_BASE_ACTIVE_COLS {
+        // When `w_base == 0` over a collinear strip seed (`< 50%` of the 28 features independently
+        // excited — e.g. zero-drive unity passthrough where the 20 post-drive/nonlinear taps
+        // duplicate the 8 pre-drive filter taps), `R^{-1}` amplifies nullspace tap completions by
+        // `1 / sqrt(lambda_metric) = 10x`. Keep empirical novelty directions unwhitened and
+        // complete remaining slots in physical tap-mode space at canonical unit norm (`0.25 * sqrt(8)`).
+        let target_norm = (AFARS_Z_HEAD_DIM as f64).sqrt() * 0.25;
+        let mut phys_basis: Vec<Vec<f64>> = Vec::with_capacity(AFARS_Z_HEAD_DIM);
+        for u in basis_u.iter() {
+            let (bl, br) = whitener.unwhiten_to_lr(u);
+            let mut v = Vec::with_capacity(dim);
+            v.extend_from_slice(&bl);
+            if whitener.is_stereo {
+                v.extend_from_slice(&br);
+            }
+            orthogonalize_against(&mut v, &phys_basis);
+            let nrm = v.iter().map(|&x| x * x).sum::<f64>().sqrt();
+            if nrm > 1.0e-9 {
+                for x in &mut v {
+                    *x /= nrm;
+                }
+                phys_basis.push(v);
+            }
+        }
+        let mut canonical_phys: Vec<Vec<f64>> = Vec::with_capacity(2 * AFARS_Z_HEAD_DIM);
+        for p_idx in 0..AFARS_Z_HEAD_DIM {
+            let p28 = canonical_tap_mode_head_pattern_28(p_idx);
+            let mut v = Vec::with_capacity(dim);
+            v.extend_from_slice(&p28);
+            if whitener.is_stereo {
+                v.extend_from_slice(&p28);
+            }
+            canonical_phys.push(v);
+        }
+        if whitener.is_stereo {
+            for p_idx in 0..AFARS_Z_HEAD_DIM {
+                let p28 = canonical_tap_mode_head_pattern_28(p_idx);
+                let mut v = Vec::with_capacity(dim);
+                v.extend_from_slice(&p28);
+                for &x in &p28 {
+                    v.push(-x);
+                }
+                canonical_phys.push(v);
+            }
+        }
+        let mut used_phys = vec![false; canonical_phys.len()];
+        while phys_basis.len() < AFARS_Z_HEAD_DIM {
+            let mut best_idx = None;
+            let mut best_norm = -1.0_f64;
+            let mut best_vec = Vec::new();
+            for (idx, pat) in canonical_phys.iter().enumerate() {
+                if used_phys[idx] {
+                    continue;
+                }
+                let mut cand = pat.clone();
+                let raw_nrm = cand.iter().map(|&x| x * x).sum::<f64>().sqrt().max(1.0e-12);
+                for x in &mut cand {
+                    *x /= raw_nrm;
+                }
+                orthogonalize_against(&mut cand, &phys_basis);
+                let nrm = cand.iter().map(|&x| x * x).sum::<f64>().sqrt();
+                if nrm > best_norm {
+                    best_norm = nrm;
+                    best_idx = Some(idx);
+                    best_vec = cand;
+                }
+            }
+            if let Some(idx) = best_idx
+                && best_norm > 1.0e-6
+            {
+                used_phys[idx] = true;
+                for x in &mut best_vec {
+                    *x /= best_norm;
+                }
+                phys_basis.push(best_vec);
+            } else {
+                break;
+            }
+        }
+        let inv_s2 = if whitener.is_stereo {
+            1.0
+        } else {
+            core::f64::consts::FRAC_1_SQRT_2
+        };
+        for (k, v) in phys_basis.iter().take(AFARS_Z_HEAD_DIM).enumerate() {
+            for f in 0..SONA_V5_FEATURES_PER_STRIP {
+                let vl = v[f] * target_norm * inv_s2;
+                let vr = if whitener.is_stereo {
+                    v[SONA_V5_FEATURES_PER_STRIP + f] * target_norm
+                } else {
+                    vl
+                };
+                strip.w_ro_head[k][0][f] =
+                    vl.clamp(-PISSA_DORA_MAX_HEAD_ABS, PISSA_DORA_MAX_HEAD_ABS);
+                strip.w_ro_head[k][1][f] =
+                    vr.clamp(-PISSA_DORA_MAX_HEAD_ABS, PISSA_DORA_MAX_HEAD_ABS);
+            }
+        }
+        return empirical_count;
     }
 
     // Complete remaining directional heads via greedy \tilde{G}_0-Gram-Schmidt over whitened
@@ -527,5 +663,44 @@ mod tests {
             cond8 <= 1.05,
             "zero-base 8-head kappa expected ~1.0, got {cond8:.4}"
         );
+        assert!(
+            whitener.active_gram_rank() >= MIN_WHITENED_ZERO_BASE_ACTIVE_COLS,
+            "non-collinear correlated Gram with scale spread must retain >= {MIN_WHITENED_ZERO_BASE_ACTIVE_COLS} active cols, got {}",
+            whitener.active_gram_rank()
+        );
+    }
+
+    #[test]
+    fn test_zero_base_collinear_gram_uses_bounded_physical_tap_completion() {
+        // Rank-8 collinear Gram mirroring zero-drive unity passthrough where post-drive banks
+        // `c=8..23` duplicate the 8 pre-drive filter taps `c=0..7` and `c=24..27` are collinear.
+        let mut g_collinear = vec![0.0_f64; uplo_u_packed_len(SONA_V5_FEATURES_PER_STRIP)];
+        for c in 0..SONA_V5_FEATURES_PER_STRIP {
+            let tap_c = c % AFARS_Z_HEAD_DIM;
+            for r in 0..=c {
+                let tap_r = r % AFARS_Z_HEAD_DIM;
+                let corr = if tap_r == tap_c { 1.0 } else { 0.15 };
+                g_collinear[uplo_u_index(r, c)] = corr;
+            }
+        }
+        let whitener = MetricWhitener::build(&g_collinear, None, false).unwrap();
+        assert_eq!(
+            whitener.active_gram_rank(),
+            AFARS_Z_HEAD_DIM,
+            "rank-8 zero-drive collinear Gram must measure exact 8 independent pre-drive columns"
+        );
+        assert!(whitener.active_gram_rank() < MIN_WHITENED_ZERO_BASE_ACTIVE_COLS);
+        let mut strip = SonaV5StripF64::identity();
+        strip.w_ro_lr = [[0.0; 28]; 2];
+        let n_emp = assemble_pissa_dora_heads(&mut strip, &whitener, &[], 4);
+        assert_eq!(n_emp, 0);
+        // Physical completion keeps all 8 heads bounded and orthogonal without 10x nullspace blowup.
+        for k in 0..AFARS_Z_HEAD_DIM {
+            let norm_sq: f64 = strip.w_ro_head[k][0].iter().map(|&v| v * v).sum();
+            assert!(
+                norm_sq > 0.1 && norm_sq <= 1.5,
+                "head {k} physical norm_sq should remain bounded, got {norm_sq:.4}"
+            );
+        }
     }
 }
