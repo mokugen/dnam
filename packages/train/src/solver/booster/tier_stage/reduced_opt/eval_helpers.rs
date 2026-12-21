@@ -13,7 +13,10 @@ use crate::solver::varpro::{
     PreweightedVarProContext, ProjectedVarProEval, VarProConfig, solve_alternating_monic_varpro,
 };
 
-use super::super::super::params::{TierParamMask, pack_tier_grads, unpack_tier_params};
+use super::super::super::params::{
+    KaufmanSketch4, TierParamMask, pack_tier_grads, partition_4band_kaufman_adjoints,
+    unpack_tier_params,
+};
 use super::super::super::wire_snap::{enforce_lower_tier_lock, snap_tier_to_exact_wire};
 use super::super::TierCandidateCtx;
 
@@ -103,6 +106,42 @@ pub(super) fn eval_vp_grad(
         ctx.lower_cache,
     )?;
     Ok(pack_tier_grads(m_tmp, &bptt.grads, mask))
+}
+
+pub(super) fn build_4band_kaufman_vp_sketch(
+    m_tmp: &SonaV5ModelF64,
+    proj: &ProjectedVarProEval,
+    ctx: &TierCandidateCtx<'_>,
+    vp_ctx: &PreweightedVarProContext,
+    mask: TierParamMask,
+    dim: usize,
+) -> Result<KaufmanSketch4, TrainError> {
+    let n = ctx.target_l.len();
+    let mut gl = vec![0.0_f64; n];
+    let mut gr = vec![0.0_f64; n];
+    vp_ctx.compute_vp_output_adjoints(&proj.out_l, &proj.out_r, &mut gl, &mut gr);
+    let bands = partition_4band_kaufman_adjoints(
+        &gl,
+        &gr,
+        proj.vp_loss,
+        ctx.warmup,
+        ctx.eval_cfg.sample_rate_hz,
+        ctx.is_stereo,
+    );
+    let mut rows = Vec::with_capacity(bands.len());
+    for (bl, br) in bands {
+        let bptt = eval_v5_model_chunked_bptt_cached(
+            m_tmp,
+            ctx.dry_l,
+            ctx.dry_r,
+            &bl,
+            &br,
+            &ctx.eval_cfg,
+            ctx.lower_cache,
+        )?;
+        rows.push(pack_tier_grads(m_tmp, &bptt.grads, mask));
+    }
+    Ok(KaufmanSketch4::from_rows(dim, rows))
 }
 
 pub(super) fn eval_uatt_fwd(

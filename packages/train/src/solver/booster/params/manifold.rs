@@ -11,12 +11,13 @@
 //! - Bidirectional dynamic `D_0..D_3` and algebraic waveshaper `S_0..S_3`,
 //! - Continuous-lag `[16..64]` `1x` `T` reflection delays (`delay_samples_48k`) & HF damping poles.
 
+mod poincare;
 mod transforms;
 
 use dnam_kernels::{
-    MAX_DYN_D_B_DYN, MAX_DYN_D_BETA, MAX_DYN_D_W_P, MAX_LTV_OCT_WEIGHT, MAX_LTV_TPT_K_BASE,
-    MAX_LTV_TPT_W_K, MAX_MIX_M_MS_COUPLE, MAX_SHAPE_S_DRIVE, MAX_SHAPE_S_G_EVEN,
-    SONA_V5_CELLS_PER_STRIP, SONA_V5_STAGES_L, SONA_V5_STAGES_M,
+    MAX_DYN_D_B_DYN, MAX_DYN_D_BETA, MAX_DYN_D_W_P, MAX_LTV_OCT_WEIGHT, MAX_LTV_TPT_W_K,
+    MAX_MIX_M_MS_COUPLE, MAX_SHAPE_S_DRIVE, MAX_SHAPE_S_G_EVEN, SONA_V5_CELLS_PER_STRIP,
+    SONA_V5_STAGES_L, SONA_V5_STAGES_M,
 };
 
 use crate::solver::eval::SonaV5EvalGrads;
@@ -28,6 +29,7 @@ use super::cayley_m::{
     KREIN_CAYLEY_M4_DIM, decode_contractive_m4, encode_contractive_m4,
     is_krein_cayley_chol_diag_slot, pullback_contractive_m4,
 };
+pub use poincare::pack_tier_poincare_h0_scales;
 pub(crate) use transforms::lane_uses_tau_rel;
 use transforms::{
     C_KNEE_MAX, C_KNEE_MIN, M_CAYLEY_CHOL_DIAG_MAX, M_CAYLEY_CHOL_DIAG_MIN,
@@ -35,8 +37,9 @@ use transforms::{
     T_REFL_OPT_MAX_DELAY_48K, T_REFL_OPT_MIN_DAMP_LOG2, T_REFL_OPT_MIN_DELAY_48K, TAU_INV_MAX_HZ,
     TAU_INV_SHIFT_HZ, THETA_LIN_MAX, THETA_LIN_SHIFT, decode_pos_log_and_deriv,
     decode_shifted_log_and_deriv, decode_tanh_box_and_deriv, encode_pos_log, encode_shifted_log,
-    encode_tanh_box, model_has_active_pooled_p, model_has_active_vt_for_tier,
+    encode_tanh_box, model_has_active_pooled_p, model_has_active_vt_for_tier, resolve_svf_k_bounds,
 };
+pub use transforms::{POINCARE_H2_MAX_K, POINCARE_H2_MIN_K, SVF_K_MAX, poincare_h0_scale_for_k};
 
 /// Packs active single-tier reduced-manifold parameters (`theta_red`) and outer box bounds
 /// `(lo, hi)` from `model`, excluding `[W_ro, G_di]` and linear `1x` `T` reflection tap gains.
@@ -49,12 +52,7 @@ pub fn pack_tier_params(
     let has_vt = model_has_active_vt_for_tier(model, mask.tier);
     let mut p = ParamPacker::with_capacity(640);
 
-    let max_k = f64::from(MAX_LTV_TPT_K_BASE);
-    let min_k = if mask.min_svf_k.is_finite() {
-        mask.min_svf_k.clamp(0.05, max_k * 0.5)
-    } else {
-        0.05
-    };
+    let (min_k, max_k) = resolve_svf_k_bounds(mask);
     let max_oct = f64::from(MAX_LTV_OCT_WEIGHT);
     let max_wk = f64::from(MAX_LTV_TPT_W_K);
     let max_ms = f64::from(MAX_MIX_M_MS_COUPLE);
@@ -107,7 +105,8 @@ pub fn pack_tier_params(
         for i in 0..l_end {
             for l in 0..4 {
                 p.push_tanh(st.stages_l[i].log2_fc_hz[l], MIN_LOG2_FC_HZ, MAX_LOG2_FC_HZ);
-                p.push_tanh(st.stages_l[i].k[l], min_k, max_k);
+                let (u_k, lo_k, hi_k) = encode_pos_log(st.stages_l[i].k[l], min_k, max_k);
+                p.push_lin(u_k, lo_k, hi_k);
             }
             if i < SONA_V5_STAGES_M {
                 for l in 0..4 {
@@ -227,12 +226,7 @@ pub fn unpack_tier_params(model: &mut SonaV5ModelF64, mask: TierParamMask, x: &[
         v
     };
 
-    let max_k = f64::from(MAX_LTV_TPT_K_BASE);
-    let min_k = if mask.min_svf_k.is_finite() {
-        mask.min_svf_k.clamp(0.05, max_k * 0.5)
-    } else {
-        0.05
-    };
+    let (min_k, max_k) = resolve_svf_k_bounds(mask);
     let max_oct = f64::from(MAX_LTV_OCT_WEIGHT);
     let max_wk = f64::from(MAX_LTV_TPT_W_K);
     let max_ms = f64::from(MAX_MIX_M_MS_COUPLE);
@@ -299,7 +293,7 @@ pub fn unpack_tier_params(model: &mut SonaV5ModelF64, mask: TierParamMask, x: &[
             for l in 0..4 {
                 st.stages_l[i].log2_fc_hz[l] =
                     decode_tanh_box_and_deriv(next(), MIN_LOG2_FC_HZ, MAX_LOG2_FC_HZ).0;
-                st.stages_l[i].k[l] = decode_tanh_box_and_deriv(next(), min_k, max_k).0;
+                st.stages_l[i].k[l] = decode_pos_log_and_deriv(next(), min_k, max_k).0;
             }
             if i < SONA_V5_STAGES_M {
                 for l in 0..4 {
@@ -440,12 +434,7 @@ pub fn pack_tier_grads(
         gv * decode_tanh_box_and_deriv(u, l, h).1
     };
 
-    let max_k = f64::from(MAX_LTV_TPT_K_BASE);
-    let min_k = if mask.min_svf_k.is_finite() {
-        mask.min_svf_k.clamp(0.05, max_k * 0.5)
-    } else {
-        0.05
-    };
+    let (min_k, max_k) = resolve_svf_k_bounds(mask);
     let max_oct = f64::from(MAX_LTV_OCT_WEIGHT);
     let max_beta = f64::from(MAX_DYN_D_BETA);
     let max_bdyn = f64::from(MAX_DYN_D_B_DYN);
@@ -495,18 +484,17 @@ pub fn pack_tier_grads(
         };
         for i in 0..l_end {
             for l in 0..4 {
+                // Keep `log2_fc_hz` gradient strictly Euclidean (`< 1e-6` central FD & symmetric
+                // L-BFGS secants); Poincaré `H^2` scaling `clamp(k, 0.05, 2.0)^2` lives exclusively
+                // inside `EmpiricalFisherLbfgs`'s diagonal `H_0` preconditioner.
                 g.push(pull_tanh(
                     st.stages_l[i].log2_fc_hz[l],
                     sg.stages_l[i].log2_fc_hz[l],
                     MIN_LOG2_FC_HZ,
                     MAX_LOG2_FC_HZ,
                 ));
-                g.push(pull_tanh(
-                    st.stages_l[i].k[l],
-                    sg.stages_l[i].k[l],
-                    min_k,
-                    max_k,
-                ));
+                let (u_k, _, _) = encode_pos_log(st.stages_l[i].k[l], min_k, max_k);
+                g.push(sg.stages_l[i].k[l] * decode_pos_log_and_deriv(u_k, min_k, max_k).1);
             }
             if i < SONA_V5_STAGES_M {
                 for l in 0..4 {

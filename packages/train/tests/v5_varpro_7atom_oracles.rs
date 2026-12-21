@@ -216,7 +216,7 @@ fn test_unlocked_7atom_reduced_manifold_and_envelope_varpro_central_fd_below_1e6
         let ana = pack_tier_grads(&rt, &bptt.grads, mask);
         assert_eq!(ana.len(), x.len());
 
-        let eps = 3.6e-6_f64;
+        let eps = 4.0e-6_f64;
         for k in 0..x.len() {
             assert!(x[k] >= lo[k] && x[k] <= hi[k]);
             let mut xp = x.clone();

@@ -43,9 +43,12 @@ use cert_gate::{
 
 pub use params::{
     ARMIJO_BACKTRACK_FALLBACK_RATIO, ARMIJO_BACKTRACK_MAX_RATIO, ARMIJO_BACKTRACK_MIN_RATIO,
-    EmpiricalFisherLbfgs, KREIN_CAYLEY_M4_DIM, TierParamMask, decode_contractive_m4,
-    encode_contractive_m4, pack_tier_grads, pack_tier_params, pullback_contractive_m4,
-    safeguarded_quadratic_armijo_step, spectral_norm_4x4, unpack_tier_params,
+    EmpiricalFisherLbfgs, KAUFMAN_BAND_EDGES_HZ, KAUFMAN_SKETCH_BANDS, KREIN_CAYLEY_M4_DIM,
+    KaufmanSketch4, POINCARE_H2_MAX_K, POINCARE_H2_MIN_K, SVF_K_MAX, TierParamMask,
+    decode_contractive_m4, encode_contractive_m4, pack_tier_grads, pack_tier_params,
+    pack_tier_poincare_h0_scales, partition_4band_kaufman_adjoints, poincare_h0_scale_for_k,
+    pullback_contractive_m4, safeguarded_quadratic_armijo_step, spectral_norm_4x4,
+    unpack_tier_params,
 };
 pub use seeding::{
     DYNAMIC_VARPRO_ACTIVE_QUANTILE_MARGIN_OCT, DYNAMIC_VARPRO_GATE_MAX_PEAK_OCT,

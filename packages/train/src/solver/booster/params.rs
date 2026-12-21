@@ -5,6 +5,7 @@
 //! `ref[train.pipeline.backbone-trajectory-opt]`, `ref[train.pipeline.joint-qat-monotone-and-stat]`).
 
 mod cayley_m;
+mod kaufman;
 mod manifold;
 
 use dnam_vm::Tier;
@@ -13,7 +14,13 @@ pub use cayley_m::{
     KREIN_CAYLEY_M4_DIM, decode_contractive_m4, encode_contractive_m4, pullback_contractive_m4,
     spectral_norm_4x4,
 };
-pub use manifold::{pack_tier_grads, pack_tier_params, unpack_tier_params};
+pub use kaufman::{
+    KAUFMAN_BAND_EDGES_HZ, KAUFMAN_SKETCH_BANDS, KaufmanSketch4, partition_4band_kaufman_adjoints,
+};
+pub use manifold::{
+    POINCARE_H2_MAX_K, POINCARE_H2_MIN_K, SVF_K_MAX, pack_tier_grads, pack_tier_params,
+    pack_tier_poincare_h0_scales, poincare_h0_scale_for_k, unpack_tier_params,
+};
 
 /// Minimum backtracking step shrink factor in safeguarded quadratic Armijo interpolation (`0.15`).
 pub const ARMIJO_BACKTRACK_MIN_RATIO: f64 = 0.15;
@@ -93,8 +100,9 @@ impl Default for TierParamMask {
     }
 }
 
-/// Block-Diagonal Empirical-Fisher preconditioned `L-BFGS` optimizer (`m = 7` history pairs)
-/// operating on active reduced-manifold parameters per tier with projected box constraints.
+/// Block-Diagonal Empirical-Fisher + Poincaré $\mathbb{H}^2$ preconditioned `L-BFGS` optimizer
+/// (`m = 7` history pairs) with optional 4-band sketched Kaufman `TR-LM` Woodbury damping on
+/// stiff curvature steps (`ADR-0030`, `ref[train.pipeline.backbone-trajectory-opt]`).
 #[derive(Clone, Debug)]
 pub struct EmpiricalFisherLbfgs {
     dim: usize,
@@ -103,6 +111,9 @@ pub struct EmpiricalFisherLbfgs {
     y_hist: Vec<Vec<f64>>,
     rho_hist: Vec<f64>,
     fisher_ema: Vec<f64>,
+    poincare_h0_scales: Vec<f64>,
+    lambda_tr: f64,
+    kaufman: Option<KaufmanSketch4>,
     initialized: bool,
 }
 
@@ -117,11 +128,70 @@ impl EmpiricalFisherLbfgs {
             y_hist: Vec::with_capacity(7),
             rho_hist: Vec::with_capacity(7),
             fisher_ema: vec![0.0_f64; dim],
+            poincare_h0_scales: vec![1.0_f64; dim],
+            lambda_tr: 0.0,
+            kaufman: None,
             initialized: false,
         }
     }
 
-    /// Clears `(s, y)` curvature history while retaining the empirical Fisher scale estimate.
+    /// Updates per-coordinate Poincaré $\mathbb{H}^2$ diagonal `H_0` scales
+    /// (`(clamp(k, 0.05, 1 / sqrt(2)) / (1 / sqrt(2)))^2 in [0.005, 1.0]` on `log2_fc_hz` slots,
+    /// `1.0` elsewhere) without altering raw Euclidean gradients or `(s, y)` secant pairs.
+    pub fn set_poincare_h0_scales(&mut self, scales: &[f64]) {
+        let min_s = poincare_h0_scale_for_k(POINCARE_H2_MIN_K);
+        let max_s = 1.0_f64;
+        for i in 0..self.dim {
+            let v = scales.get(i).copied().unwrap_or(1.0);
+            self.poincare_h0_scales[i] = if v.is_finite() && v > 0.0 {
+                v.clamp(min_s, max_s)
+            } else {
+                1.0
+            };
+        }
+    }
+
+    /// Attaches a `<= 4`-band sketched Kaufman `TR-LM` Woodbury factor for stiff curvature steps.
+    pub fn set_kaufman_sketch(&mut self, sketch: KaufmanSketch4) {
+        if sketch.is_empty() {
+            self.kaufman = None;
+        } else {
+            self.kaufman = Some(sketch);
+        }
+    }
+
+    /// Clears any attached Kaufman `TR-LM` low-rank damping sketch.
+    pub fn clear_kaufman_sketch(&mut self) {
+        self.kaufman = None;
+    }
+
+    /// Updates adaptive Levenberg–Marquardt trust-region damping `lambda_tr` from line-search
+    /// acceptance and backtrack count (`<= 1` backtracks decays `lambda_tr`; stiff backtracks
+    /// `>= 4` or rejection ramp damping up to `64.0`).
+    pub fn record_tr_outcome(&mut self, accepted: bool, backtracks: usize) {
+        if !accepted || backtracks >= 4 {
+            let next = if self.lambda_tr < 0.05 {
+                0.25
+            } else {
+                self.lambda_tr * 2.0
+            };
+            self.lambda_tr = next.min(64.0);
+        } else if backtracks <= 1 {
+            self.lambda_tr *= 0.5;
+            if self.lambda_tr < 1.0e-3 {
+                self.lambda_tr = 0.0;
+            }
+        }
+    }
+
+    /// Returns the current adaptive trust-region damping scalar `lambda_tr >= 0.0`.
+    #[must_use]
+    pub fn lambda_tr(&self) -> f64 {
+        self.lambda_tr
+    }
+
+    /// Clears `(s, y)` curvature history while retaining the empirical Fisher scale estimate
+    /// and Poincaré `H_0` diagonal scales.
     pub fn reset_history(&mut self) {
         self.s_hist.clear();
         self.y_hist.clear();
@@ -134,25 +204,48 @@ impl EmpiricalFisherLbfgs {
         self.s_hist.len()
     }
 
+    #[inline]
+    fn poincare_scale(&self, k: usize) -> f64 {
+        self.poincare_h0_scales.get(k).copied().unwrap_or(1.0)
+    }
+
     /// Computes a preconditioned `L-BFGS` descent direction `-H_k g_k` using two-loop recursion
-    /// anchored by the empirical diagonal Fisher inverse `1 / (sqrt(fisher_ema) + 1e-4)`.
+    /// anchored by the Poincaré $\mathbb{H}^2$ + Empirical-Fisher diagonal `H_0` preconditioner
+    /// and optional 4-band sketched Kaufman `TR-LM` Woodbury damping.
     #[must_use]
     pub fn compute_direction(&mut self, grad: &[f64]) -> Vec<f64> {
         let d = self.dim.min(grad.len());
+        // Track empirical Fisher in metric-preconditioned coordinates `m_k * g_k^2` so analytical
+        // Poincaré `1 / k^2` curvature on high-Q SVF poles is not double-counted by `fisher_ema`.
         if !self.initialized {
             for i in 0..d {
-                self.fisher_ema[i] = grad[i] * grad[i];
+                let mk = self.poincare_scale(i);
+                self.fisher_ema[i] = mk * grad[i] * grad[i];
             }
             self.initialized = true;
         } else {
             for i in 0..d {
-                let g2 = grad[i] * grad[i];
+                let mk = self.poincare_scale(i);
+                let g2 = mk * grad[i] * grad[i];
                 self.fisher_ema[i] = 0.80 * self.fisher_ema[i] + 0.20 * g2;
             }
         }
         let mean_f = (self.fisher_ema[..d].iter().sum::<f64>() / (d.max(1) as f64)).max(1.0e-12);
         let damp = 0.01 * mean_f + 1.0e-8;
         let ref_scale = (mean_f + damp).sqrt();
+        // Gate trust-region `tr_inv` damping strictly on an active Kaufman sketch so unsketched
+        // L-BFGS / STE steps retain exact metric Barzilai–Borwein scaling (`(s^T y)/(y^T M y)`).
+        let tr_inv = if self.kaufman.is_some() {
+            1.0 / (1.0 + self.lambda_tr.max(0.0))
+        } else {
+            1.0
+        };
+
+        let mut d_base = vec![0.0_f64; d];
+        for k in 0..d {
+            let rel_inv = (ref_scale / (self.fisher_ema[k] + damp).sqrt()).clamp(0.15, 6.0);
+            d_base[k] = self.poincare_scale(k) * rel_inv * tr_inv;
+        }
 
         let mut q = grad[..d].to_vec();
         let m = self.s_hist.len();
@@ -165,30 +258,46 @@ impl EmpiricalFisherLbfgs {
                 q[k] -= a * self.y_hist[i][k];
             }
         }
-        let mut r = vec![0.0_f64; d];
-        if let (Some(sl), Some(yl)) = (self.s_hist.last(), self.y_hist.last()) {
+
+        let mut r = if let (Some(sl), Some(yl)) = (self.s_hist.last(), self.y_hist.last()) {
             let sy: f64 = (0..d).map(|k| sl[k] * yl[k]).sum();
-            let yy: f64 = (0..d).map(|k| yl[k] * yl[k]).sum();
-            let gamma = if sy > 1.0e-18 && yy > 1.0e-18 {
-                (sy / yy).clamp(1.0e-5, 200.0)
+            // Metric-invariant Barzilai–Borwein scaling `gamma = (s^T y) / (y^T M y)`:
+            // preserves exact `H_0 = gamma * M` on Poincaré-conditioned high-Q SVF poles
+            // (`M in [0.0025, 1.0]`) while reducing `0-ULP` identically to `s^T y / y^T y` when
+            // `M = I` (`k >= 1.0` or unconditioned callers).
+            let ymy: f64 = (0..d).map(|k| yl[k] * yl[k] * self.poincare_scale(k)).sum();
+            let gamma = if sy > 1.0e-18 && ymy > 1.0e-18 {
+                (sy / ymy).clamp(1.0e-5, 200.0)
             } else {
                 1.0
             };
-            for k in 0..d {
-                let rel_inv = (ref_scale / (self.fisher_ema[k] + damp).sqrt()).clamp(0.15, 6.0);
-                r[k] = q[k] * gamma * rel_inv;
+            let d_eff: Vec<f64> = d_base.iter().map(|&dk| dk * gamma).collect();
+            if let Some(ref kauf) = self.kaufman {
+                kauf.apply_woodbury_inverse(&d_eff, &q)
+            } else {
+                (0..d).map(|k| q[k] * d_eff[k]).collect()
             }
+        } else if let Some(ref kauf) = self.kaufman {
+            let j_mean = kauf
+                .metric_mean_diag(&self.poincare_h0_scales[..d])
+                .max(1.0e-12);
+            let lm_scale = 1.0 / (j_mean * self.lambda_tr.max(0.05));
+            let d_eff: Vec<f64> = d_base.iter().map(|&dk| dk * lm_scale).collect();
+            kauf.apply_woodbury_inverse(&d_eff, &q)
         } else {
-            for k in 0..d {
-                let rel_inv = (ref_scale / (self.fisher_ema[k] + damp).sqrt()).clamp(0.15, 6.0);
-                r[k] = q[k] * rel_inv;
-            }
-            let r_inf = r.iter().fold(0.0_f64, |mx, &v| mx.max(v.abs()));
-            let scale = if r_inf > 1.0e-12 { 0.25 / r_inf } else { 0.0 };
-            for v in &mut r {
+            let mut r0: Vec<f64> = (0..d).map(|k| q[k] * d_base[k]).collect();
+            let r_inf = r0.iter().fold(0.0_f64, |mx, &v| mx.max(v.abs()));
+            let scale = if r_inf > 1.0e-12 {
+                (0.25 * tr_inv) / r_inf
+            } else {
+                0.0
+            };
+            for v in &mut r0 {
                 *v *= scale;
             }
-        }
+            r0
+        };
+
         for i in 0..m {
             let dot: f64 = (0..d).map(|k| self.y_hist[i][k] * r[k]).sum();
             let beta = self.rho_hist[i] * dot;
@@ -201,10 +310,12 @@ impl EmpiricalFisherLbfgs {
         let gd: f64 = (0..d).map(|k| grad[k] * dir[k]).sum();
         if !gd.is_finite() || gd >= 0.0 {
             self.reset_history();
-            let g_inf = grad[..d].iter().fold(0.0_f64, |mx, &v| mx.max(v.abs()));
-            let scale = if g_inf > 1.0e-12 { 0.15 / g_inf } else { 0.0 };
+            let r_inf = (0..d)
+                .map(|k| (grad[k] * self.poincare_scale(k)).abs())
+                .fold(0.0_f64, f64::max);
+            let scale = if r_inf > 1.0e-12 { 0.15 / r_inf } else { 0.0 };
             for k in 0..d {
-                dir[k] = -grad[k] * scale;
+                dir[k] = -grad[k] * self.poincare_scale(k) * scale;
             }
         }
         let max_d = dir.iter().fold(0.0_f64, |mx, &v| mx.max(v.abs()));
@@ -339,5 +450,223 @@ mod tests {
             (safeguarded_quadratic_armijo_step(1.0, f64::NAN, -1.0, 1.0) - 0.40).abs() < 1.0e-12
         );
         assert_eq!(safeguarded_quadratic_armijo_step(1.0, 2.0, -1.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn test_poincare_h2_preconditioning_converges_in_under_one_third_steps_at_q20() {
+        // Mixed-Q (`Q = 20` sharp resonances `k = 0.05` + broad `Q = 0.7` poles `k = 1.4`, plus
+        // tap gains -> `dim = 18 > m = 7` L-BFGS history) using the exact `manifold.rs` transforms
+        // (`tanh` box on `log2_fc_hz` + `LogBox` `eta = ln k` + `tanh` box on gain), comparing
+        // Poincaré `H^2` `H_0` preconditioning (`m_fc = clamp(k, 0.05, 2.0)^2`) against
+        // unpreconditioned `EmpiricalFisherLbfgs`.
+        use core::f64::consts::PI;
+
+        use crate::solver::model::{MAX_LOG2_FC_HZ, MIN_LOG2_FC_HZ};
+
+        let sr = 48_000.0_f64;
+        let n_bins = 128_usize;
+        let freqs: Vec<f64> = (0..n_bins)
+            .map(|b| 80.0 * (12_000.0 / 80.0_f64).powf((b as f64) / ((n_bins - 1) as f64)))
+            .collect();
+        let target_fc = [180.0_f64, 420.0, 900.0, 1_650.0, 3_400.0, 6_200.0];
+        let target_k = [1.40_f64, 0.05, 1.25, 0.05, 0.05, 1.35];
+        let target_g = [0.85_f64, 1.10, -0.75, 1.05, -0.95, 0.80];
+
+        let init_fc = [235.0_f64, 452.0, 710.0, 1_535.0, 3_660.0, 4_950.0];
+        let init_k = [0.85_f64, 0.09, 0.75, 0.085, 0.095, 0.80];
+        let init_g = [0.55_f64, 0.70, -0.45, 0.65, -0.60, 0.50];
+
+        let tanh_lim = 6.5_f64;
+        let encode_tanh = |v: f64, lo: f64, hi: f64| -> f64 {
+            let mid = 0.5 * (lo + hi);
+            let half = 0.5 * (hi - lo);
+            let tl = tanh_lim.tanh();
+            ((v - mid) / half).clamp(-tl, tl).atanh()
+        };
+        let decode_tanh = |u: f64, lo: f64, hi: f64| -> f64 {
+            0.5 * (lo + hi) + 0.5 * (hi - lo) * u.clamp(-tanh_lim, tanh_lim).tanh()
+        };
+
+        let eval_svf_bp = |u_fc: f64, eta: f64, u_g: f64, w_b: f64| -> (f64, f64) {
+            let fc = decode_tanh(u_fc, MIN_LOG2_FC_HZ, MAX_LOG2_FC_HZ).exp2();
+            let k = eta.exp().clamp(0.05, 4.0);
+            let gain = decode_tanh(u_g, -4.0, 4.0);
+            let g = (PI * fc / sr).tan();
+            let num_im = gain * k * g * w_b;
+            let den_re = g * g - w_b * w_b;
+            let den_im = k * g * w_b;
+            let d2 = (den_re * den_re + den_im * den_im).max(1.0e-24);
+            (num_im * den_im / d2, num_im * den_re / d2)
+        };
+
+        let n_poles = 6_usize;
+        let dim = 3 * n_poles;
+        let mut x_tgt = vec![0.0_f64; dim];
+        let mut x0 = vec![0.0_f64; dim];
+        let mut lo = vec![0.0_f64; dim];
+        let mut hi = vec![0.0_f64; dim];
+        for p in 0..n_poles {
+            x_tgt[3 * p] = encode_tanh(target_fc[p].log2(), MIN_LOG2_FC_HZ, MAX_LOG2_FC_HZ);
+            x_tgt[3 * p + 1] = target_k[p].ln();
+            x_tgt[3 * p + 2] = encode_tanh(target_g[p], -4.0, 4.0);
+
+            x0[3 * p] = encode_tanh(init_fc[p].log2(), MIN_LOG2_FC_HZ, MAX_LOG2_FC_HZ);
+            x0[3 * p + 1] = init_k[p].ln();
+            x0[3 * p + 2] = encode_tanh(init_g[p], -4.0, 4.0);
+
+            lo[3 * p] = -tanh_lim;
+            hi[3 * p] = tanh_lim;
+            lo[3 * p + 1] = 0.05_f64.ln();
+            hi[3 * p + 1] = 4.0_f64.ln();
+            lo[3 * p + 2] = -tanh_lim;
+            hi[3 * p + 2] = tanh_lim;
+        }
+
+        let w_bins: Vec<f64> = freqs.iter().map(|&f| (PI * f / sr).tan()).collect();
+        let mut tgt_re = vec![0.0_f64; n_bins];
+        let mut tgt_im = vec![0.0_f64; n_bins];
+        for (bi, &wb) in w_bins.iter().enumerate() {
+            for p in 0..n_poles {
+                let (hr, hi_im) = eval_svf_bp(x_tgt[3 * p], x_tgt[3 * p + 1], x_tgt[3 * p + 2], wb);
+                tgt_re[bi] += hr;
+                tgt_im[bi] += hi_im;
+            }
+        }
+
+        let eval_loss = |x: &[f64]| -> f64 {
+            let mut loss = 0.0_f64;
+            for (bi, &wb) in w_bins.iter().enumerate() {
+                let mut re = 0.0_f64;
+                let mut im = 0.0_f64;
+                for p in 0..n_poles {
+                    let (hr, hi_im) = eval_svf_bp(x[3 * p], x[3 * p + 1], x[3 * p + 2], wb);
+                    re += hr;
+                    im += hi_im;
+                }
+                let dr = re - tgt_re[bi];
+                let di = im - tgt_im[bi];
+                loss += 0.5 * (dr * dr + di * di);
+            }
+            loss
+        };
+        let eval_grad = |x: &[f64]| -> Vec<f64> {
+            let eps = 1.0e-6;
+            let mut g = vec![0.0_f64; x.len()];
+            for i in 0..x.len() {
+                let mut xp = x.to_vec();
+                let mut xm = x.to_vec();
+                xp[i] += eps;
+                xm[i] -= eps;
+                g[i] = (eval_loss(&xp) - eval_loss(&xm)) / (2.0 * eps);
+            }
+            g
+        };
+
+        let f_init = eval_loss(&x0);
+        let run_solver = |use_poincare: bool| -> (usize, f64) {
+            let mut opt = EmpiricalFisherLbfgs::new(dim);
+            let mut x = x0.clone();
+            let mut f = f_init;
+            let mut g = eval_grad(&x);
+            for step in 1..=120 {
+                if use_poincare {
+                    let mut scales = vec![1.0_f64; dim];
+                    for p in 0..n_poles {
+                        scales[3 * p] = poincare_h0_scale_for_k(x[3 * p + 1].exp());
+                    }
+                    opt.set_poincare_h0_scales(&scales);
+                }
+                let dir = opt.compute_direction(&g);
+                let mut alpha = 1.0_f64;
+                let mut x_next = vec![0.0_f64; dim];
+                let mut accepted = false;
+                for _ls in 0..10 {
+                    for i in 0..dim {
+                        x_next[i] = (x[i] + alpha * dir[i]).clamp(lo[i], hi[i]);
+                    }
+                    let f_tr = eval_loss(&x_next);
+                    if f_tr < f {
+                        let g_tr = eval_grad(&x_next);
+                        let s: Vec<f64> = (0..dim).map(|i| x_next[i] - x[i]).collect();
+                        let y: Vec<f64> = (0..dim).map(|i| g_tr[i] - g[i]).collect();
+                        opt.record_curvature(s, y);
+                        x = x_next;
+                        f = f_tr;
+                        g = g_tr;
+                        accepted = true;
+                        break;
+                    }
+                    let g0_eff = if alpha > 0.0 {
+                        (0..dim).map(|i| g[i] * (x_next[i] - x[i])).sum::<f64>() / alpha
+                    } else {
+                        0.0
+                    };
+                    alpha = safeguarded_quadratic_armijo_step(f, f_tr, g0_eff, alpha);
+                }
+                if !accepted {
+                    opt.reset_history();
+                    continue;
+                }
+                if f <= 1.0e-3 * f_init {
+                    return (step, f);
+                }
+            }
+            (120, f)
+        };
+
+        let (steps_plain, loss_plain) = run_solver(false);
+        let (steps_poincare, loss_poincare) = run_solver(true);
+        assert!(
+            steps_poincare * 3 < steps_plain && loss_poincare <= 1.0e-3 * f_init,
+            "Poincare H^2 preconditioning must converge in < 1/3 steps at Q=20: poincare={steps_poincare} (loss={loss_poincare:.3e}) plain={steps_plain} (loss={loss_plain:.3e})"
+        );
+    }
+
+    #[test]
+    fn test_kaufman_tr_lm_damping_handles_stiff_curvature_steps_cleanly() {
+        let dim = 6_usize;
+        let mut opt = EmpiricalFisherLbfgs::new(dim);
+        opt.set_poincare_h0_scales(&[0.0025, 1.0, 0.04, 1.0, f64::NAN, 9.0]);
+        assert_eq!(opt.lambda_tr(), 0.0);
+        opt.record_tr_outcome(false, 4);
+        assert!(opt.lambda_tr() >= 0.25);
+        opt.record_tr_outcome(true, 4);
+        assert!(opt.lambda_tr() >= 0.5);
+
+        let rows = vec![
+            vec![12.0, 0.5, -1.0, 0.2, 0.1, -0.3],
+            vec![-0.4, 8.0, 6.0, -0.5, 0.2, 0.4],
+            vec![0.2, -0.3, 1.5, 9.0, -0.6, 0.2],
+            vec![-0.1, 0.2, -0.4, 0.3, 7.0, 5.0],
+        ];
+        opt.set_kaufman_sketch(KaufmanSketch4::from_rows(dim, rows));
+        let g0 = [4.0, -3.0, 2.5, -1.8, 1.2, -0.9];
+        let d0 = opt.compute_direction(&g0);
+        let gd0: f64 = (0..dim).map(|k| g0[k] * d0[k]).sum();
+        assert!(
+            gd0 < 0.0
+                && d0
+                    .iter()
+                    .all(|v| v.is_finite() && v.abs() <= 0.75 + 1.0e-12)
+        );
+
+        // Record curvature and verify Kaufman Woodbury remains strictly descending at m >= 1.
+        opt.record_curvature(vec![0.05; dim], vec![1.2, 0.8, 0.9, 1.1, 0.7, 0.6]);
+        let d1 = opt.compute_direction(&g0);
+        let gd1: f64 = (0..dim).map(|k| g0[k] * d1[k]).sum();
+        assert!(
+            gd1 < 0.0
+                && d1
+                    .iter()
+                    .all(|v| v.is_finite() && v.abs() <= 0.75 + 1.0e-12)
+        );
+
+        // Clean accepted steps decay lambda_tr back down to 0.0; empty sketch clears kaufman.
+        for _ in 0..16 {
+            opt.record_tr_outcome(true, 0);
+        }
+        assert_eq!(opt.lambda_tr(), 0.0);
+        opt.set_kaufman_sketch(KaufmanSketch4::default());
+        opt.clear_kaufman_sketch();
     }
 }

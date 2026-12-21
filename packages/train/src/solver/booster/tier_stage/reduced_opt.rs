@@ -20,13 +20,15 @@ use crate::solver::model::SonaV5ModelF64;
 use crate::solver::varpro::{PreweightedVarProContext, VarProConfig};
 
 use super::super::params::{
-    EmpiricalFisherLbfgs, TierParamMask, pack_tier_params, safeguarded_quadratic_armijo_step,
-    unpack_tier_params,
+    EmpiricalFisherLbfgs, TierParamMask, pack_tier_params, pack_tier_poincare_h0_scales,
+    safeguarded_quadratic_armijo_step, unpack_tier_params,
 };
 use super::super::wire_snap::enforce_lower_tier_lock;
 use super::TierCandidateCtx;
 pub(super) use eval_helpers::refresh_closed_form_readouts;
-use eval_helpers::{eval_uatt_fwd, eval_uatt_grad, eval_vp_grad, eval_vp_trial};
+use eval_helpers::{
+    build_4band_kaufman_vp_sketch, eval_uatt_fwd, eval_uatt_grad, eval_vp_grad, eval_vp_trial,
+};
 
 /// Periodic closed-form `VarPro` readout refresh cadence during continuous `UATT` `L-BFGS` (`4` steps).
 const VARPRO_REFRESH_CADENCE: usize = 4;
@@ -143,15 +145,27 @@ pub(super) fn run_reduced_manifold_candidate_opt_with_stats(
         let mut cur_vp_loss = proj0.vp_loss;
         let mut best_vp_loss = cur_vp_loss;
         *cand = m0;
-        let mut cur_grad =
-            eval_vp_grad(cand, &proj0, ctx, vp_ctx, vp_mask, &mut gl_buf, &mut gr_buf)?;
+        let mut cur_proj = proj0;
+        let mut cur_grad = eval_vp_grad(
+            cand,
+            &cur_proj,
+            ctx,
+            vp_ctx,
+            vp_mask,
+            &mut gl_buf,
+            &mut gr_buf,
+        )?;
+        let mut clean_streak = 0_usize;
+        let mut kaufman_refreshes = 0_usize;
 
         for _step in 0..switch_step {
+            vp_opt.set_poincare_h0_scales(&pack_tier_poincare_h0_scales(cand, vp_mask));
             let dir = vp_opt.compute_direction(&cur_grad);
             let mut alpha = 1.0_f64;
             let mut accepted = false;
+            let mut ls_backtracks = 0_usize;
             let mut x_next = vec![0.0_f64; vp_dim];
-            for _ls in 0..8 {
+            for ls in 0..8 {
                 for k in 0..vp_dim {
                     x_next[k] = (x_vp[k] + alpha * dir[k]).clamp(lo_vp[k], hi_vp[k]);
                 }
@@ -180,16 +194,38 @@ pub(super) fn run_reduced_manifold_candidate_opt_with_stats(
                     x_vp = x_next;
                     cur_vp_loss = proj_tr.vp_loss;
                     cur_grad = new_grad;
+                    cur_proj = proj_tr;
+                    *cand = m_tr;
                     if cur_vp_loss < best_vp_loss {
                         best_vp_loss = cur_vp_loss;
                         best_x_vp = x_vp.clone();
-                        *cand = m_tr;
                     }
+                    ls_backtracks = ls;
                     accepted = true;
                     break;
                 }
                 alpha =
                     safeguarded_quadratic_armijo_step(cur_vp_loss, proj_tr.vp_loss, g0_eff, alpha);
+            }
+            vp_opt.record_tr_outcome(accepted, ls_backtracks);
+            if accepted && ls_backtracks == 0 {
+                clean_streak += 1;
+                if clean_streak >= 2 {
+                    vp_opt.clear_kaufman_sketch();
+                }
+            } else {
+                clean_streak = 0;
+                if (!accepted || ls_backtracks >= 4) && kaufman_refreshes < 2 {
+                    let sketch = build_4band_kaufman_vp_sketch(
+                        cand, &cur_proj, ctx, vp_ctx, vp_mask, vp_dim,
+                    )?;
+                    vp_opt.set_kaufman_sketch(sketch);
+                    kaufman_refreshes += 1;
+                    if !accepted {
+                        vp_opt.reset_history();
+                        continue;
+                    }
+                }
             }
             if !accepted {
                 break;
@@ -335,8 +371,9 @@ pub(super) fn run_reduced_manifold_candidate_opt_with_stats(
         let dir = opt.compute_direction(&cur_grad);
         let mut alpha = if ste { 0.35 } else { 1.0 };
         let mut accepted = false;
+        let mut ls_backtracks = 0_usize;
         let mut x_next = vec![0.0_f64; dim];
-        for _ls in 0..8 {
+        for ls in 0..8 {
             for k in 0..dim {
                 x_next[k] = (x[k] + alpha * dir[k]).clamp(lo[k], hi[k]);
             }
@@ -379,11 +416,13 @@ pub(super) fn run_reduced_manifold_candidate_opt_with_stats(
                     best_template = ro_template.clone();
                     best_raw = new_raw;
                 }
+                ls_backtracks = ls;
                 accepted = true;
                 break;
             }
             alpha = safeguarded_quadratic_armijo_step(cur_loss, trial, g0_eff, alpha);
         }
+        opt.record_tr_outcome(accepted, ls_backtracks);
         if full_weights != weights_at_step_start {
             stats.mid_segment_weight_mutations += 1;
         }

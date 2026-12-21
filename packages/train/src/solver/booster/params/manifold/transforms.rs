@@ -1,13 +1,63 @@
 //! Smooth bijective scalar parameter transforms (`tanh` box, shifted-log, positive-log) and
 //! helper probes for reduced-manifold single-tier packing (`ADR-0030`).
 
+use dnam_kernels::MAX_LTV_TPT_K_BASE;
 use dnam_vm::Tier;
 
 use crate::solver::eval::PooledPParamsF64;
 use crate::solver::model::{SonaV5ModelF64, StripDStageF64};
 use crate::solver::pooled::op_t_quad::is_op_t_quad_active;
 
+use super::super::TierParamMask;
+
 pub(super) const TANH_U_LIMIT: f64 = 6.5;
+/// Canonical upper bound on reduced-manifold `TPT-SVF` damping `k = 1 / Q` (`LogBox` `eta = ln k`).
+pub const SVF_K_MAX: f64 = 4.0;
+/// Lower clamp on SVF damping `k` for Poincaré upper-half-plane `H_0` preconditioning (`Q = 20`).
+pub const POINCARE_H2_MIN_K: f64 = 0.05;
+/// Upper reference clamp on SVF damping `k` for Poincaré upper-half-plane `H_0` preconditioning
+/// (`k_ref = 1 / sqrt(2)`, matching `AtomicStripParamsHot::identity_silent()` Butterworth default
+/// damping: resonant high-`Q` poles `k < k_ref` receive up to `200:1` hyperbolic stiffness
+/// neutralization while default Butterworth and broad/overdamped SVFs `k >= k_ref` keep `1.0`).
+pub const POINCARE_H2_MAX_K: f64 = core::f64::consts::FRAC_1_SQRT_2;
+
+const _: () = assert!(
+    SVF_K_MAX == 4.0
+        && SVF_K_MAX <= MAX_LTV_TPT_K_BASE as f64
+        && POINCARE_H2_MIN_K == 0.05
+        && POINCARE_H2_MAX_K > 0.707
+        && POINCARE_H2_MAX_K < 0.708
+        && POINCARE_H2_MIN_K < POINCARE_H2_MAX_K
+        && POINCARE_H2_MAX_K <= SVF_K_MAX
+);
+
+/// Resolves `(min_k, max_k)` bounds for reduced-manifold `LogBox` (`eta = ln k`) SVF damping.
+#[inline]
+pub(super) fn resolve_svf_k_bounds(mask: TierParamMask) -> (f64, f64) {
+    let max_k = f64::from(MAX_LTV_TPT_K_BASE).min(SVF_K_MAX);
+    let min_k = if mask.min_svf_k.is_finite() {
+        mask.min_svf_k.clamp(POINCARE_H2_MIN_K, max_k * 0.5)
+    } else {
+        POINCARE_H2_MIN_K
+    };
+    (min_k, max_k)
+}
+
+/// Computes the Amari Poincaré upper-half-plane (`H^2`) diagonal `H_0` preconditioner scale
+/// `(clamp(k, 0.05, 1 / sqrt(2)) / (1 / sqrt(2)))^2 in [0.005, 1.0]` normalized at Butterworth
+/// default damping `k_ref = FRAC_1_SQRT_2` for a `TPT-SVF` `log2_fc_hz` coordinate (`ADR-0030`,
+/// `ref[train.pipeline.backbone-trajectory-opt]`).
+#[inline]
+#[must_use]
+pub fn poincare_h0_scale_for_k(k: f64) -> f64 {
+    let kc = if k.is_finite() {
+        k.clamp(POINCARE_H2_MIN_K, POINCARE_H2_MAX_K)
+    } else {
+        POINCARE_H2_MAX_K
+    };
+    let ratio = kc / POINCARE_H2_MAX_K;
+    (ratio * ratio).clamp(0.0, 1.0)
+}
 pub(super) const M_CAYLEY_CHOL_DIAG_MIN: f64 = 5.0e-2;
 pub(super) const M_CAYLEY_CHOL_DIAG_MAX: f64 = 8.0;
 pub(super) const M_CAYLEY_CHOL_OFFDIAG_MAX: f64 = 2.5;
