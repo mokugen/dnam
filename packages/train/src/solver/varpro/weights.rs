@@ -152,12 +152,21 @@ impl DryGuideZoneWeights {
             }
         }
 
-        // Pair 1.5 ms fast and 25 ms slow causal squared envelopes via a 0-libm rational flux
-        // contrast gated above -48 dB (`e_floor = 1.6e-5 * peak_sq`) so 5..25 ms attack/release
-        // knees receive up to 2.5x temporal attention over flat sustain plateaus while stationary
-        // multisines remain ~1.0x and digital silence receives zero boost.
+        // Pair 1.5 ms fast and 25 ms slow causal squared envelopes (pre-warmed from the leading
+        // `<= 25 ms` window power) via a 0-libm rational flux contrast gated above -48 dB
+        // (`e_floor = 1.6e-5 * peak_sq`) whenever the clip spans at least `3 * tau_slow`
+        // (75 ms, 95% settling time of the 25 ms slow tracker). Normalize `(1.0 + 1.5 * delta_flux)`
+        // to unit mean within each active dynamic zone so 5..25 ms attack/release knees receive up
+        // to 2.5x temporal attention over flat sustain plateaus while preserving exact calibrated
+        // cross-zone `zone_w[0..4]` shares, `~1.0x` stationary multisines, `-48 dB` silence
+        // immunity, and pure calibrated zone balance on sub-75 ms clips.
         let e_floor = (VARPRO_FLUX_SILENCE_FLOOR_RATIO * peak_sq).max(1.0e-18);
         let slow_samples = ((VARPRO_FLUX_SLOW_TAU_SEC * sr).round() as usize).max(1);
+        let flux_gain = if n >= 3 * slow_samples {
+            VARPRO_FLUX_BOOST_GAIN
+        } else {
+            0.0
+        };
         let lead_len = n.min(slow_samples);
         let lead_sum: f64 = dry_guide[..lead_len].iter().map(|&dg| dg * dg).sum();
         let init_env_sq = if lead_len > 0 && lead_sum > 0.0 {
@@ -174,14 +183,28 @@ impl DryGuideZoneWeights {
         }
 
         let mut frame_weights = vec![0.0_f64; n];
-        let mut w_sum = 0.0_f64;
+        let mut zone_flux_sum = [0.0_f64; N_ZONES];
         for i in w_start..n {
             let x2 = dry_guide[i] * dry_guide[i];
             e_fast = alpha * e_fast + one_m_a * x2;
             e_slow = alpha_slow * e_slow + one_m_slow * x2;
             let delta_flux = (e_fast - e_slow).abs() / (e_fast + e_slow + e_floor);
-            let w =
-                zone_w[usize::from(zone_index[i])] * (1.0 + VARPRO_FLUX_BOOST_GAIN * delta_flux);
+            let f = 1.0 + flux_gain * delta_flux;
+            frame_weights[i] = f;
+            zone_flux_sum[usize::from(zone_index[i])] += f;
+        }
+        let mut zone_scale = [1.0_f64; N_ZONES];
+        for z in 0..N_ZONES {
+            if zone_counts[z] > 0 && zone_flux_sum[z] > 1.0e-18 {
+                let mean_f = zone_flux_sum[z] / (zone_counts[z] as f64);
+                zone_scale[z] = zone_w[z] / mean_f;
+            } else {
+                zone_scale[z] = zone_w[z];
+            }
+        }
+        let mut w_sum = 0.0_f64;
+        for i in w_start..n {
+            let w = frame_weights[i] * zone_scale[usize::from(zone_index[i])];
             frame_weights[i] = w;
             w_sum += w;
         }
@@ -509,12 +532,13 @@ mod tests {
             sil_post_peak / sil_pre.max(1.0e-12)
         );
 
-        // 3. Short warmup (`warmup = 64 << 25 ms = 1200 frames`) stationary tone has zero startup ramp.
+        // 3. Short warmup (`warmup = 64 << 25 ms = 1200 frames`) stationary tone over >= 50 ms
+        //    (`4_096` frames with flux active) avoids any 25 ms startup ramp via leading pre-warm.
         let zw_short = DryGuideZoneWeights::build(
-            &stat[..2_048],
-            &stat[..2_048],
-            &stat[..2_048],
-            &stat[..2_048],
+            &stat[..4_096],
+            &stat[..4_096],
+            &stat[..4_096],
+            &stat[..4_096],
             64,
             sr,
         );
