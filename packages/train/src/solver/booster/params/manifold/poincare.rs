@@ -20,7 +20,8 @@ use super::super::super::wire_snap::{tier_new_strip_range, tier_new_t_refl_range
 use super::super::TierParamMask;
 use super::super::cayley_m::KREIN_CAYLEY_M4_DIM;
 use super::transforms::{
-    model_has_active_pooled_p, model_has_active_vt_for_tier, poincare_h0_scale_for_k,
+    lane_is_asymmetric_pair, model_has_active_pooled_p, model_has_active_vt_for_tier,
+    poincare_h0_scale_for_k,
 };
 
 /// Packs per-coordinate Poincaré $\mathbb{H}^2$ diagonal `H_0` preconditioner scales aligned
@@ -77,12 +78,15 @@ pub fn pack_tier_poincare_h0_scales(model: &SonaV5ModelF64, mask: TierParamMask)
         let m_per_stage = KREIN_CAYLEY_M4_DIM + usize::from(mask.is_stereo);
         scales.extend(core::iter::repeat_n(1.0_f64, m_end * m_per_stage));
 
-        for _c in 0..SONA_V5_CELLS_PER_STRIP {
+        for c in 0..SONA_V5_CELLS_PER_STRIP {
             if mask.opt_dynamics {
-                // tau, beta_rect, beta_signed, [stereo_link], theta_lin, c_knee,
-                // l_scale, slope, b_makeup, b_dyn, [w_p]
+                // tau_atk (+ tau_rel when asymmetric pair), beta_rect, beta_signed, [stereo_link],
+                // theta_lin, c_knee, l_scale, slope, b_makeup, b_dyn, [w_p]
+                let extra_asym = (0..4)
+                    .filter(|&l| lane_is_asymmetric_pair(&st.stages_d[c], l))
+                    .count();
                 let d_per_lane = 9 + usize::from(mask.is_stereo) + usize::from(has_p);
-                scales.extend(core::iter::repeat_n(1.0_f64, 4 * d_per_lane));
+                scales.extend(core::iter::repeat_n(1.0_f64, 4 * d_per_lane + extra_asym));
             }
             // S stage: drive, g_even, wf_mix, lin_mix for 4 lanes.
             scales.extend(core::iter::repeat_n(1.0_f64, 16));

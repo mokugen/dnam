@@ -83,13 +83,24 @@ const _: () = {
     assert!(SEEDED_M_INTERIOR_DIAG > 0.90 && SEEDED_M_INTERIOR_DIAG < 1.0);
 };
 
-/// Initializes a single `D_c` stage with staggered asymmetric `[1.5/40, 5/150, 12/400, 30/1500] ms`
-/// attack/release ballistic envelope trackers and exact unity step-0 audio transfer
-/// (`vca_slope = 0`, `vca_b_makeup = 0`, `b_dyn = 0`, `w_p = 0`).
+/// Initializes a single `D_c` stage with staggered `[1.5, 12, 60, 250] ms` single-pole ballistic
+/// envelope trackers (`lanes 0..2` on `tau_atk_inv_hz`, `lanes 2..4` on `tau_rel_inv_hz`) and
+/// exact unity step-0 audio transfer (`vca_slope = 0`, `vca_b_makeup = 0`, `b_dyn = 0`, `w_p = 0`).
+/// Asymmetric `[1.5/40, 5/150, 12/400, 30/1500] ms` pairs are armed by `Dynamic-VarPro`.
 pub fn seed_staggered_dynamic_stage(d: &mut StripDStageF64) {
     *d = StripDStageF64 {
-        tau_atk_inv_hz: STAGGERED_D_TAU_ATK_INV_HZ,
-        tau_rel_inv_hz: STAGGERED_D_TAU_REL_INV_HZ,
+        tau_atk_inv_hz: [
+            STAGGERED_D_TAU_INV_HZ[0],
+            STAGGERED_D_TAU_INV_HZ[1],
+            0.0,
+            0.0,
+        ],
+        tau_rel_inv_hz: [
+            0.0,
+            0.0,
+            STAGGERED_D_TAU_INV_HZ[2],
+            STAGGERED_D_TAU_INV_HZ[3],
+        ],
         beta_signed: [0.0; 4],
         beta_rect: [1.0; 4],
         stereo_link: [0.0; 4],

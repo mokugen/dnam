@@ -15,9 +15,8 @@ mod poincare;
 mod transforms;
 
 use dnam_kernels::{
-    MAX_DYN_D_B_DYN, MAX_DYN_D_BETA, MAX_DYN_D_W_P, MAX_LTV_OCT_WEIGHT, MAX_LTV_TPT_W_K,
-    MAX_MIX_M_MS_COUPLE, MAX_SHAPE_S_DRIVE, MAX_SHAPE_S_G_EVEN, SONA_V5_CELLS_PER_STRIP,
-    SONA_V5_STAGES_L, SONA_V5_STAGES_M,
+    MAX_LTV_OCT_WEIGHT, MAX_LTV_TPT_W_K, MAX_MIX_M_MS_COUPLE, MAX_SHAPE_S_DRIVE,
+    MAX_SHAPE_S_G_EVEN, SONA_V5_CELLS_PER_STRIP, SONA_V5_STAGES_L, SONA_V5_STAGES_M,
 };
 
 use crate::solver::eval::SonaV5EvalGrads;
@@ -30,14 +29,12 @@ use super::cayley_m::{
     is_krein_cayley_chol_diag_slot, pullback_contractive_m4,
 };
 pub use poincare::pack_tier_poincare_h0_scales;
-pub(crate) use transforms::lane_uses_tau_rel;
 use transforms::{
-    C_KNEE_MAX, C_KNEE_MIN, M_CAYLEY_CHOL_DIAG_MAX, M_CAYLEY_CHOL_DIAG_MIN,
-    M_CAYLEY_CHOL_OFFDIAG_MAX, M_CAYLEY_SKEW_MAX, ParamPacker, T_REFL_OPT_MAX_DAMP_LOG2,
-    T_REFL_OPT_MAX_DELAY_48K, T_REFL_OPT_MIN_DAMP_LOG2, T_REFL_OPT_MIN_DELAY_48K, TAU_INV_MAX_HZ,
-    TAU_INV_SHIFT_HZ, THETA_LIN_MAX, THETA_LIN_SHIFT, decode_pos_log_and_deriv,
-    decode_shifted_log_and_deriv, decode_tanh_box_and_deriv, encode_pos_log, encode_shifted_log,
-    encode_tanh_box, model_has_active_pooled_p, model_has_active_vt_for_tier, resolve_svf_k_bounds,
+    M_CAYLEY_CHOL_DIAG_MAX, M_CAYLEY_CHOL_DIAG_MIN, M_CAYLEY_CHOL_OFFDIAG_MAX, M_CAYLEY_SKEW_MAX,
+    ParamPacker, T_REFL_OPT_MAX_DAMP_LOG2, T_REFL_OPT_MAX_DELAY_48K, T_REFL_OPT_MIN_DAMP_LOG2,
+    T_REFL_OPT_MIN_DELAY_48K, decode_pos_log_and_deriv, decode_tanh_box_and_deriv, encode_pos_log,
+    encode_tanh_box, model_has_active_pooled_p, model_has_active_vt_for_tier, pack_strip_d_stage,
+    pullback_strip_d_stage, resolve_svf_k_bounds, unpack_strip_d_stage,
 };
 pub use transforms::{POINCARE_H2_MAX_K, POINCARE_H2_MIN_K, SVF_K_MAX, poincare_h0_scale_for_k};
 
@@ -56,9 +53,6 @@ pub fn pack_tier_params(
     let max_oct = f64::from(MAX_LTV_OCT_WEIGHT);
     let max_wk = f64::from(MAX_LTV_TPT_W_K);
     let max_ms = f64::from(MAX_MIX_M_MS_COUPLE);
-    let max_beta = f64::from(MAX_DYN_D_BETA);
-    let max_bdyn = f64::from(MAX_DYN_D_B_DYN);
-    let max_wp = f64::from(MAX_DYN_D_W_P);
     let max_drv = f64::from(MAX_SHAPE_S_DRIVE).min(12.0);
     let max_even = f64::from(MAX_SHAPE_S_G_EVEN);
 
@@ -150,35 +144,7 @@ pub fn pack_tier_params(
         }
         for c in 0..SONA_V5_CELLS_PER_STRIP {
             if mask.opt_dynamics {
-                let ds = &st.stages_d[c];
-                for l in 0..4 {
-                    let rate = if lane_uses_tau_rel(ds, l) {
-                        ds.tau_rel_inv_hz[l]
-                    } else {
-                        ds.tau_atk_inv_hz[l]
-                    };
-                    let (u_tau, lo_tau, hi_tau) =
-                        encode_shifted_log(rate, TAU_INV_SHIFT_HZ, TAU_INV_MAX_HZ);
-                    p.push_lin(u_tau, lo_tau, hi_tau);
-                    p.push_lin(ds.beta_rect[l], 0.0, max_beta);
-                    p.push_tanh(ds.beta_signed[l], -max_beta, max_beta);
-                    if mask.is_stereo {
-                        p.push_lin(ds.stereo_link[l], 0.0, 1.0);
-                    }
-                    let (u_th, lo_th, hi_th) =
-                        encode_shifted_log(ds.vca_theta_lin[l], THETA_LIN_SHIFT, THETA_LIN_MAX);
-                    p.push_lin(u_th, lo_th, hi_th);
-                    let (u_kn, lo_kn, hi_kn) =
-                        encode_pos_log(ds.vca_c_knee[l], C_KNEE_MIN, C_KNEE_MAX);
-                    p.push_lin(u_kn, lo_kn, hi_kn);
-                    p.push_tanh(ds.vca_l_scale[l], -12.0, 8.0);
-                    p.push_tanh(ds.vca_slope[l], -4.0, 4.0);
-                    p.push_tanh(ds.vca_b_makeup[l], -5.0, 4.0);
-                    p.push_tanh(ds.b_dyn[l], -max_bdyn, max_bdyn);
-                    if has_p {
-                        p.push_tanh(ds.w_p[l], -max_wp, max_wp);
-                    }
-                }
+                pack_strip_d_stage(&mut p, &st.stages_d[c], mask.is_stereo, has_p);
             }
 
             let ss = &st.stages_s[c];
@@ -230,9 +196,6 @@ pub fn unpack_tier_params(model: &mut SonaV5ModelF64, mask: TierParamMask, x: &[
     let max_oct = f64::from(MAX_LTV_OCT_WEIGHT);
     let max_wk = f64::from(MAX_LTV_TPT_W_K);
     let max_ms = f64::from(MAX_MIX_M_MS_COUPLE);
-    let max_beta = f64::from(MAX_DYN_D_BETA);
-    let max_bdyn = f64::from(MAX_DYN_D_B_DYN);
-    let max_wp = f64::from(MAX_DYN_D_W_P);
     let max_drv = f64::from(MAX_SHAPE_S_DRIVE).min(12.0);
     let max_even = f64::from(MAX_SHAPE_S_G_EVEN);
 
@@ -353,38 +316,7 @@ pub fn unpack_tier_params(model: &mut SonaV5ModelF64, mask: TierParamMask, x: &[
         }
         for c in 0..SONA_V5_CELLS_PER_STRIP {
             if mask.opt_dynamics {
-                let ds = &mut st.stages_d[c];
-                for l in 0..4 {
-                    let use_rel = lane_uses_tau_rel(ds, l);
-                    let rate =
-                        decode_shifted_log_and_deriv(next(), TAU_INV_SHIFT_HZ, TAU_INV_MAX_HZ).0;
-                    if use_rel {
-                        ds.tau_rel_inv_hz[l] = rate;
-                        ds.tau_atk_inv_hz[l] = 0.0;
-                    } else {
-                        ds.tau_atk_inv_hz[l] = rate;
-                        ds.tau_rel_inv_hz[l] = 0.0;
-                    }
-                    ds.beta_rect[l] = next().clamp(0.0, max_beta);
-                    ds.beta_signed[l] = decode_tanh_box_and_deriv(next(), -max_beta, max_beta).0;
-                    ds.stereo_link[l] = if mask.is_stereo {
-                        next().clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    ds.vca_theta_lin[l] =
-                        decode_shifted_log_and_deriv(next(), THETA_LIN_SHIFT, THETA_LIN_MAX).0;
-                    ds.vca_c_knee[l] = decode_pos_log_and_deriv(next(), C_KNEE_MIN, C_KNEE_MAX).0;
-                    ds.vca_l_scale[l] = decode_tanh_box_and_deriv(next(), -12.0, 8.0).0;
-                    ds.vca_slope[l] = decode_tanh_box_and_deriv(next(), -4.0, 4.0).0;
-                    ds.vca_b_makeup[l] = decode_tanh_box_and_deriv(next(), -5.0, 4.0).0;
-                    ds.b_dyn[l] = decode_tanh_box_and_deriv(next(), -max_bdyn, max_bdyn).0;
-                    ds.w_p[l] = if has_p {
-                        decode_tanh_box_and_deriv(next(), -max_wp, max_wp).0
-                    } else {
-                        0.0
-                    };
-                }
+                unpack_strip_d_stage(&mut st.stages_d[c], mask.is_stereo, has_p, &mut next);
             } else {
                 st.stages_d[c] = StripDStageF64::identity();
             }
@@ -436,9 +368,6 @@ pub fn pack_tier_grads(
 
     let (min_k, max_k) = resolve_svf_k_bounds(mask);
     let max_oct = f64::from(MAX_LTV_OCT_WEIGHT);
-    let max_beta = f64::from(MAX_DYN_D_BETA);
-    let max_bdyn = f64::from(MAX_DYN_D_B_DYN);
-    let max_wp = f64::from(MAX_DYN_D_W_P);
     let max_even = f64::from(MAX_SHAPE_S_G_EVEN);
 
     for s in tier_new_strip_range(mask.tier) {
@@ -573,49 +502,13 @@ pub fn pack_tier_grads(
         }
         for c in 0..SONA_V5_CELLS_PER_STRIP {
             if mask.opt_dynamics {
-                let ds = &st.stages_d[c];
-                let dg = &sg.stages_d[c];
-                for l in 0..4 {
-                    let use_rel = lane_uses_tau_rel(ds, l);
-                    let (rate, grate) = if use_rel {
-                        (ds.tau_rel_inv_hz[l], dg.tau_rel_inv_hz[l])
-                    } else {
-                        (ds.tau_atk_inv_hz[l], dg.tau_atk_inv_hz[l])
-                    };
-                    let (u_tau, _, _) = encode_shifted_log(rate, TAU_INV_SHIFT_HZ, TAU_INV_MAX_HZ);
-                    g.push(
-                        grate
-                            * decode_shifted_log_and_deriv(u_tau, TAU_INV_SHIFT_HZ, TAU_INV_MAX_HZ)
-                                .1,
-                    );
-                    g.push(dg.beta_rect[l]);
-                    g.push(pull_tanh(
-                        ds.beta_signed[l],
-                        dg.beta_signed[l],
-                        -max_beta,
-                        max_beta,
-                    ));
-                    if mask.is_stereo {
-                        g.push(dg.stereo_link[l]);
-                    }
-                    let (u_th, _, _) =
-                        encode_shifted_log(ds.vca_theta_lin[l], THETA_LIN_SHIFT, THETA_LIN_MAX);
-                    g.push(
-                        dg.vca_theta_lin[l]
-                            * decode_shifted_log_and_deriv(u_th, THETA_LIN_SHIFT, THETA_LIN_MAX).1,
-                    );
-                    let (u_kn, _, _) = encode_pos_log(ds.vca_c_knee[l], C_KNEE_MIN, C_KNEE_MAX);
-                    g.push(
-                        dg.vca_c_knee[l] * decode_pos_log_and_deriv(u_kn, C_KNEE_MIN, C_KNEE_MAX).1,
-                    );
-                    g.push(pull_tanh(ds.vca_l_scale[l], dg.vca_l_scale[l], -12.0, 8.0));
-                    g.push(pull_tanh(ds.vca_slope[l], dg.vca_slope[l], -4.0, 4.0));
-                    g.push(pull_tanh(ds.vca_b_makeup[l], dg.vca_b_makeup[l], -5.0, 4.0));
-                    g.push(pull_tanh(ds.b_dyn[l], dg.b_dyn[l], -max_bdyn, max_bdyn));
-                    if has_p {
-                        g.push(pull_tanh(ds.w_p[l], dg.w_p[l], -max_wp, max_wp));
-                    }
-                }
+                pullback_strip_d_stage(
+                    &mut g,
+                    &st.stages_d[c],
+                    &sg.stages_d[c],
+                    mask.is_stereo,
+                    has_p,
+                );
             }
 
             let ss = &st.stages_s[c];

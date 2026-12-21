@@ -38,6 +38,43 @@ pub(crate) fn encode_fp16(v: f64) -> U16 {
     U16::new(f32_to_fp16(if v.is_finite() { v as f32 } else { 0.0 }))
 }
 
+/// Maximum `fp16`-representable `Play-ADAA1` hysteretic blend `<= MAX_SHAPE_S_HYST_ETA` (`0.85`):
+/// IEEE-754 RNE rounds `0.85_f32` up to `1741 / 2048 = 0.85009765625 > 0.85`, so clamping to
+/// `435 / 512 = 0.849609375` (`0x3acc`) guarantees fail-closed `dnam-vm` arena validation passes.
+pub const MAX_SHAPE_S_HYST_ETA_FP16_SAFE: f64 = 435.0 / 512.0;
+
+const _: () = {
+    assert!(MAX_SHAPE_S_HYST_ETA_FP16_SAFE <= MAX_SHAPE_S_HYST_ETA as f64);
+    assert!(MAX_SHAPE_S_HYST_ETA_FP16_SAFE + (1.0 / 2048.0) > MAX_SHAPE_S_HYST_ETA as f64);
+};
+
+#[inline]
+fn encode_hyst_eta_fp16(v: f64) -> U16 {
+    let clamped = clamp_finite(v, 0.0, MAX_SHAPE_S_HYST_ETA_FP16_SAFE, 0.0);
+    let mut bits = f32_to_fp16(clamped as f32);
+    while bits > 0 && fp16_to_f32(bits) > MAX_SHAPE_S_HYST_ETA {
+        bits -= 1;
+    }
+    U16::new(bits)
+}
+
+#[inline]
+fn encode_hyst_rho_fp16(v: f64) -> U16 {
+    let min_rho = f64::from(MIN_SHAPE_S_ACTIVE_HYST_RHO);
+    let max_rho = f64::from(MAX_SHAPE_S_HYST_RHO);
+    if !v.is_finite() || v < min_rho {
+        return U16::new(0);
+    }
+    let mut bits = f32_to_fp16(v.min(max_rho) as f32);
+    while fp16_to_f32(bits) < MIN_SHAPE_S_ACTIVE_HYST_RHO {
+        bits += 1;
+    }
+    while bits > 0 && fp16_to_f32(bits) > MAX_SHAPE_S_HYST_RHO {
+        bits -= 1;
+    }
+    U16::new(bits)
+}
+
 #[inline]
 pub(crate) fn decode_fp16(w: U16) -> f64 {
     f64::from(fp16_to_f32(w.get()))
@@ -375,7 +412,7 @@ impl StripSStageF64 {
         let max_even = f64::from(MAX_SHAPE_S_G_EVEN);
         let min_rho = f64::from(MIN_SHAPE_S_ACTIVE_HYST_RHO);
         let max_rho = f64::from(MAX_SHAPE_S_HYST_RHO);
-        let max_eta = f64::from(MAX_SHAPE_S_HYST_ETA);
+        let max_eta = MAX_SHAPE_S_HYST_ETA_FP16_SAFE;
         for l in 0..4 {
             self.drive[l] = clamp_finite(self.drive[l], 0.0, max_drv, 0.0);
             self.g_even[l] = clamp_finite(self.g_even[l], -max_even, max_even, 0.0);
@@ -575,8 +612,10 @@ impl SonaV5StripF64 {
         wire.w_ro_lr_f32 = c.w_ro_lr.map(|row| row.map(|v| F32::new(v as f32)));
         // Legacy z_stage slots remain zero-filled reserved bytes under AFARS (`ADR-0030`).
         wire.w_ro_head_fp16 = c.w_ro_head.map(|mode| mode.map(|ch| ch.map(encode_fp16)));
-        wire.hyst_rho_fp16 = core::array::from_fn(|i| c.stages_s[i].hyst_rho.map(encode_fp16));
-        wire.hyst_eta_fp16 = core::array::from_fn(|i| c.stages_s[i].hyst_eta.map(encode_fp16));
+        wire.hyst_rho_fp16 =
+            core::array::from_fn(|i| c.stages_s[i].hyst_rho.map(encode_hyst_rho_fp16));
+        wire.hyst_eta_fp16 =
+            core::array::from_fn(|i| c.stages_s[i].hyst_eta.map(encode_hyst_eta_fp16));
         wire
     }
 
@@ -643,5 +682,17 @@ mod tests {
         let w = s.to_wire();
         let decoded = SonaV5StripF64::from_wire(&w);
         assert_eq!(decoded, s);
+        // Confirm boundary `hyst_eta = 0.85` and `hyst_rho = 0.02 / 4.0` pass fail-closed VM arena validation.
+        let mut model = crate::solver::model::SonaV5ModelF64::new(48_000.0);
+        model.strips[0] = s;
+        model.strips[0].stages_s[0].hyst_rho = [0.02, 0.0199, 4.0, 9.0];
+        model.strips[0].stages_s[0].hyst_eta = [0.85, 0.8501, 0.0, 2.0];
+        let bin = crate::solver::model::encode_v5_model_to_dnam_bin(&model, dnam_vm::Tier::Lite)
+            .expect("boundary hyst_rho/hyst_eta must pass fail-closed dnam-vm arena validation");
+        let rt = crate::solver::model::decode_dnam_bin_to_v5_model(&bin).unwrap();
+        assert!(rt.strips[0].stages_s[0].hyst_eta[0] <= f64::from(MAX_SHAPE_S_HYST_ETA));
+        assert!(rt.strips[0].stages_s[0].hyst_eta[0] >= 0.849);
+        assert_eq!(rt.strips[0].stages_s[0].hyst_rho[1], 0.0);
+        assert!(rt.strips[0].stages_s[0].hyst_rho[0] >= f64::from(MIN_SHAPE_S_ACTIVE_HYST_RHO));
     }
 }

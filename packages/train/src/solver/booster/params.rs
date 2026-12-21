@@ -669,4 +669,110 @@ mod tests {
         opt.set_kaufman_sketch(KaufmanSketch4::default());
         opt.clear_kaufman_sketch();
     }
+
+    #[test]
+    fn test_asymmetric_tau_atk_rel_pair_preserves_roundtrip_poincare_and_central_fd() {
+        use crate::solver::eval::{
+            SonaV5EvalConfig, eval_v5_model_chunked_bptt, eval_v5_model_forward,
+        };
+        use core::f64::consts::TAU;
+
+        let sr = 48_000.0;
+        let n = 192;
+        let in_l: Vec<f64> = (0..n)
+            .map(|i| {
+                let env = if i < 96 { 0.75 } else { 0.12 };
+                env * (TAU * 280.0 * (i as f64) / sr).sin()
+            })
+            .collect();
+        let adj_l: Vec<f64> = (0..n).map(|i| 0.5 * ((i as f64) * 0.17).sin()).collect();
+
+        let mut model = SonaV5ModelF64::new(sr);
+        model.oversample_factor = 1;
+        model.strips[0].w_in_mid = [0.8, 0.7, 0.6, 0.5];
+        model.strips[0].w_ro_lr[0][16..20].copy_from_slice(&[0.45, -0.35, 0.40, -0.30]);
+        model.strips[0].w_ro_lr[1][16..20].copy_from_slice(&[0.45, -0.35, 0.40, -0.30]);
+        model.strips[0].stages_d[0].tau_atk_inv_hz = [600.0, 220.0, 90.0, 40.0];
+        model.strips[0].stages_d[0].tau_rel_inv_hz = [30.0, 12.0, 5.0, 1.5];
+        model.strips[0].stages_d[0].beta_rect = [0.9; 4];
+        model.strips[0].stages_d[0].vca_theta_lin = [1.0e-4; 4];
+        model.strips[0].stages_d[0].vca_c_knee = [0.08; 4];
+        model.strips[0].stages_d[0].vca_l_scale = [-4.0; 4];
+        model.strips[0].stages_d[0].vca_slope = [0.6; 4];
+
+        let mask = TierParamMask {
+            tier: Tier::Lite,
+            is_stereo: false,
+            opt_acoustic: false,
+            opt_dynamics: true,
+            min_svf_k: 0.05,
+            lock_post_clip_tail: false,
+        };
+        let (x, lo, hi) = pack_tier_params(&model, mask);
+        let h0 = pack_tier_poincare_h0_scales(&model, mask);
+        assert_eq!(x.len(), h0.len());
+        let mut rt = model.clone();
+        unpack_tier_params(&mut rt, mask, &x);
+        for l in 0..4 {
+            assert!(
+                (rt.strips[0].stages_d[0].tau_atk_inv_hz[l]
+                    - model.strips[0].stages_d[0].tau_atk_inv_hz[l])
+                    .abs()
+                    < 1.0e-10
+            );
+            assert!(
+                (rt.strips[0].stages_d[0].tau_rel_inv_hz[l]
+                    - model.strips[0].stages_d[0].tau_rel_inv_hz[l])
+                    .abs()
+                    < 1.0e-10
+            );
+        }
+        // Lower-bound corner keeps both rates strictly positive (no asymmetric->symmetric flip).
+        let mut m_lo = model.clone();
+        unpack_tier_params(&mut m_lo, mask, &lo);
+        let (x_lo_rt, _, _) = pack_tier_params(&m_lo, mask);
+        assert_eq!(x_lo_rt.len(), x.len());
+        for l in 0..4 {
+            assert!(m_lo.strips[0].stages_d[0].tau_atk_inv_hz[l] > 0.0);
+            assert!(m_lo.strips[0].stages_d[0].tau_rel_inv_hz[l] > 0.0);
+        }
+
+        let cfg = SonaV5EvalConfig {
+            tier: Tier::Lite,
+            sample_rate_hz: sr,
+            oversample_factor: 1,
+            ..SonaV5EvalConfig::default()
+        };
+        let bptt = eval_v5_model_chunked_bptt(&rt, &in_l, &in_l, &adj_l, &adj_l, &cfg).unwrap();
+        let ana = pack_tier_grads(&rt, &bptt.grads, mask);
+        assert_eq!(ana.len(), x.len());
+        // Strip 0 mono without has_p: w_in(4) + L_0(20) + L_1..L_4(112) + L_5(16) + M_0..M_4(80) = 232.
+        let d0_off = 232_usize;
+        let eps = 5.0e-6;
+        for slot in [0_usize, 1, 10, 11] {
+            let k = d0_off + slot;
+            assert!(x[k] > lo[k] && x[k] < hi[k]);
+            let mut xp = x.clone();
+            let mut xm = x.clone();
+            xp[k] += eps;
+            xm[k] -= eps;
+            let mut mp = rt.clone();
+            let mut mm = rt.clone();
+            unpack_tier_params(&mut mp, mask, &xp);
+            unpack_tier_params(&mut mm, mask, &xm);
+            let fp = eval_v5_model_forward(&mp, &in_l, &in_l, &cfg).unwrap();
+            let fm = eval_v5_model_forward(&mm, &in_l, &in_l, &cfg).unwrap();
+            let fd: f64 = (0..n)
+                .map(|i| (fp.out_l[i] - fm.out_l[i]) * 2.0 * adj_l[i])
+                .sum::<f64>()
+                / (2.0 * eps);
+            let rel = (ana[k] - fd).abs() / ana[k].abs().max(fd.abs()).max(1.0e-3);
+            assert!(
+                rel < 1.0e-6,
+                "asym D_0 slot {slot} FD mismatch: ana={:.10e} fd={:.10e} rel={rel:.3e}",
+                ana[k],
+                fd
+            );
+        }
+    }
 }
