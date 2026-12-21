@@ -172,7 +172,7 @@ pub(super) fn apply_dirty_strip_taus_and_gains<B: GraphBackend>(
                         apply_strip_d_tau_cached::<B>(
                             &mut *hots[s],
                             &mut cold.decoded_strip_params[s],
-                            &cold.strip_meta[s],
+                            &mut cold.strip_meta[s],
                             c,
                             l,
                             atk[c][l],

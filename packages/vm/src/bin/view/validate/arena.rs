@@ -4,6 +4,8 @@
 
 #![forbid(unsafe_code)]
 
+use dnam_kernels::{MAX_SHAPE_S_HYST_ETA, MAX_SHAPE_S_HYST_RHO, MIN_SHAPE_S_ACTIVE_HYST_RHO};
+
 use crate::bin::arena_wire::{
     Arena0LiteWire, Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire,
     PIPE_CANONICAL_V5_SONA, SONA_META_RESERVED_MASK, SONA_V5_CELL_VERSION_MAJOR,
@@ -133,8 +135,7 @@ fn validate_strip(strip: &SonaV5AtomicStripWire) -> Result<(), VmError> {
         }
     }
     for st in &strip.stages_s {
-        if st.reserved.get() != 0
-            || (st.rect_sign_mask.get() & !STRIP_RECT_SIGN_MASK_VALID) != 0
+        if (st.rect_sign_mask.get() & !STRIP_RECT_SIGN_MASK_VALID) != 0
             || !all_fp16_finite(&st.drive_fp16)
             || !all_fp16_finite(&st.g_even_fp16)
             || !all_fp16_finite(&st.wf_mix_fp16)
@@ -165,6 +166,25 @@ fn validate_strip(strip: &SonaV5AtomicStripWire) -> Result<(), VmError> {
     for mode in &strip.w_ro_head_fp16 {
         if !all_fp16_finite(&mode[0]) || !all_fp16_finite(&mode[1]) {
             return Err(VmError::InvalidArenaHeader);
+        }
+    }
+    for cell_rho in &strip.hyst_rho_fp16 {
+        for v in cell_rho {
+            let rho = fp16_to_f32(v.get());
+            if !rho.is_finite()
+                || (rho != 0.0
+                    && !(MIN_SHAPE_S_ACTIVE_HYST_RHO..=MAX_SHAPE_S_HYST_RHO).contains(&rho))
+            {
+                return Err(VmError::InvalidArenaHeader);
+            }
+        }
+    }
+    for cell_eta in &strip.hyst_eta_fp16 {
+        for v in cell_eta {
+            let eta = fp16_to_f32(v.get());
+            if !eta.is_finite() || !(0.0..=MAX_SHAPE_S_HYST_ETA).contains(&eta) {
+                return Err(VmError::InvalidArenaHeader);
+            }
         }
     }
     Ok(())
@@ -326,6 +346,49 @@ mod tests {
                 meta: &meta,
             }),
             Err(VmError::InvalidArenaHeader)
+        );
+
+        let mut bad_rho_low = a0;
+        bad_rho_low.strip_0.hyst_rho_fp16[0][0] = U16::new(crate::math::f32_to_fp16(0.01));
+        assert_eq!(
+            validate_arenas_v5(ArenaValidationInput {
+                arena0: &bad_rho_low,
+                arena1: None,
+                arena2: None,
+                arena3: None,
+                max_present_tier: 0,
+                meta: &meta,
+            }),
+            Err(VmError::InvalidArenaHeader)
+        );
+
+        let mut bad_eta_hi = a0;
+        bad_eta_hi.strip_0.hyst_eta_fp16[0][0] = U16::new(crate::math::f32_to_fp16(0.9));
+        assert_eq!(
+            validate_arenas_v5(ArenaValidationInput {
+                arena0: &bad_eta_hi,
+                arena1: None,
+                arena2: None,
+                arena3: None,
+                max_present_tier: 0,
+                meta: &meta,
+            }),
+            Err(VmError::InvalidArenaHeader)
+        );
+
+        let mut good_hyst = a0;
+        good_hyst.strip_0.hyst_rho_fp16[0][0] = U16::new(crate::math::f32_to_fp16(0.25));
+        good_hyst.strip_0.hyst_eta_fp16[0][0] = U16::new(crate::math::f32_to_fp16(0.5));
+        assert!(
+            validate_arenas_v5(ArenaValidationInput {
+                arena0: &good_hyst,
+                arena1: None,
+                arena2: None,
+                arena3: None,
+                max_present_tier: 0,
+                meta: &meta,
+            })
+            .is_ok()
         );
     }
 }

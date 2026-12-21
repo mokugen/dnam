@@ -6,33 +6,24 @@
 
 #![forbid(unsafe_code)]
 
+mod ballistics_and_head;
+
+pub use ballistics_and_head::{
+    apply_strip_ctrl_latch, apply_strip_d_tau_cached, apply_strip_gain_and_highway_cached,
+    apply_strip_z_head_cached,
+};
+
 use dnam_kernels::{
     KernelVec4, MAX_DYN_D_B_DYN, MAX_DYN_D_BETA, MAX_DYN_D_W_P, MAX_LTV_OCT_WEIGHT,
-    MAX_LTV_TPT_K_BASE, MAX_LTV_TPT_W_K, MAX_PARALRU_R_F32, MAX_SHAPE_S_DRIVE, MAX_SHAPE_S_G_EVEN,
-    SONA_V5_CELLS_PER_STRIP, SONA_V5_FEATURES_PER_STRIP, SONA_V5_L4_READOUT_OFFSET,
-    SONA_V5_L5_READOUT_OFFSET, SONA_V5_STAGES_L, StripParamsV5, UnifiedLogKneeVcaParamsVec4,
+    MAX_LTV_TPT_K_BASE, MAX_LTV_TPT_W_K, MAX_SHAPE_S_DRIVE, MAX_SHAPE_S_G_EVEN,
+    SONA_V5_CELLS_PER_STRIP, SONA_V5_STAGES_L, StripParamsV5, UnifiedLogKneeVcaParamsVec4,
 };
 
-use crate::bin::{AFARS_Z_HEAD_DIM, AfarsTargetKind, StripDParam, StripLParam, StripSParam};
-use crate::control::bus::laws::{eval_highway_intertier_gain_mod, eval_highway_vt_return_mod};
-use crate::math::{
-    MathBackend, SimdVec4, clamp_finite_f32, exp2_clamped24_f32, exp2_signed_oct_f32, f32_to_fp16,
-    fp16_to_f32, rcp_nr6_f64,
-};
+use crate::bin::{StripDParam, StripLParam, StripSParam};
+use crate::math::{MathBackend, clamp_finite_f32, exp2_signed_oct_f32, f32_to_fp16, fp16_to_f32};
 
 use super::super::AtomicStripParamsHot;
-use super::{
-    StripColdMeta, apply_post_s3_b_modal_to_w_ro, is_w_ro_stereo_identical,
-    prewarp_fc_at_core_rate, reset_strip_hot_to_bases,
-};
-
-const W_RO_VEC4_CHUNKS: usize = SONA_V5_FEATURES_PER_STRIP / 4;
-const L4_CHUNK_START: usize = SONA_V5_L4_READOUT_OFFSET / 4;
-const L5_CHUNK_START: usize = SONA_V5_L5_READOUT_OFFSET / 4;
-const _: () = assert!(SONA_V5_FEATURES_PER_STRIP == W_RO_VEC4_CHUNKS * 4);
-const _: () = assert!(SONA_V5_L4_READOUT_OFFSET == L4_CHUNK_START * 4);
-const _: () = assert!(SONA_V5_L5_READOUT_OFFSET == L5_CHUNK_START * 4);
-const _: () = assert!(L4_CHUNK_START < L5_CHUNK_START && L5_CHUNK_START < W_RO_VEC4_CHUNKS);
+use super::{StripColdMeta, prewarp_fc_at_core_rate};
 
 /// Applies one unaliased `StripL` target delta onto `hot`, `decoded`, and `cold.eff_l_log2_fc_hz`
 /// (`0 FDIV`, `0 FSQRT`, `0 libm`).
@@ -293,318 +284,14 @@ pub fn apply_strip_d_target_cached<B: MathBackend>(
     }
 }
 
-/// Retimes one `(cell, lane)` `D_0..D_3` ZOH ballistic pole at `3 kHz` with `0 FDIV` and `0 libm`
-/// via `exp2_clamped24_f32((-LOG2_E * base_tau_inv_hz * inv_fs_core * exp2(-tau_oct)).clamp(-24, 0))`.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-pub fn apply_strip_d_tau_cached<B: MathBackend>(
-    hot: &mut AtomicStripParamsHot,
-    decoded: &mut StripParamsV5<B::Vec4>,
-    cold: &StripColdMeta,
-    cell: usize,
-    lane: usize,
-    atk_oct: f32,
-    rel_oct: f32,
-    inv_f_s_core_f32: f32,
-) {
-    if cell >= SONA_V5_CELLS_PER_STRIP || lane >= 4 {
-        return;
-    }
-    let tau_oct = if cold.base_d_tau_rel_inv_hz[cell][lane] > 0.0 {
-        if rel_oct != 0.0 { rel_oct } else { atk_oct }
-    } else {
-        atk_oct
-    };
-    let clamped_oct = clamp_finite_f32(tau_oct, -6.0, 6.0, 0.0);
-    let alpha = if clamped_oct == 0.0 {
-        cold.base_d_alpha[cell][lane]
-    } else {
-        let base_rate = cold.base_d_tau_inv_hz[cell][lane];
-        if base_rate <= 0.0 {
-            0.0
-        } else {
-            let arg = (-core::f32::consts::LOG2_E
-                * base_rate
-                * inv_f_s_core_f32
-                * exp2_clamped24_f32(-clamped_oct))
-            .clamp(-24.0, 0.0);
-            exp2_clamped24_f32(arg).clamp(0.0, MAX_PARALRU_R_F32)
-        }
-    };
-    hot.d_alpha[cell][lane] = alpha;
-    decoded.cells[cell].d.alpha = <B::Vec4 as KernelVec4>::load(&hot.d_alpha[cell]);
-}
-
-/// Applies exponential `log2_g_strip` (`2^{clamp(delta, -6, +4)}`) and Strip-Highway ingress scales.
-#[inline]
-pub fn apply_strip_gain_and_highway_cached<B: MathBackend>(
-    hot: &mut AtomicStripParamsHot,
-    decoded: &mut StripParamsV5<B::Vec4>,
-    log2_g_strip: f32,
-    hwy_oct: f32,
-    vt_oct: f32,
-) {
-    let g_oct = clamp_finite_f32(log2_g_strip, -6.0, 4.0, 0.0);
-    let gs = if g_oct == 0.0 {
-        1.0
-    } else {
-        exp2_clamped24_f32(g_oct).clamp(0.0, 16.0)
-    };
-    hot.g_strip = gs;
-    decoded.g_strip = gs;
-
-    hot.g_hwy_scale = eval_highway_intertier_gain_mod(hwy_oct);
-    hot.g_vt_scale = eval_highway_vt_return_mod(vt_oct);
-    let hwy_s = <B::Vec4 as KernelVec4>::splat(hot.g_hwy_scale);
-    let vt_s = <B::Vec4 as KernelVec4>::splat(hot.g_vt_scale);
-    decoded.w_hwy_mid = KernelVec4::mul(B::fp16x4_to_vec4(&hot.w_hwy_mid_fp16), hwy_s);
-    decoded.w_hwy_side = KernelVec4::mul(B::fp16x4_to_vec4(&hot.w_hwy_side_fp16), hwy_s);
-    decoded.w_vt_mid = KernelVec4::mul(B::fp16x4_to_vec4(&hot.w_vt_mid_fp16), vt_s);
-    decoded.w_vt_side = KernelVec4::mul(B::fp16x4_to_vec4(&hot.w_vt_side_fp16), vt_s);
-}
-
-/// Applies dense `SO(8)`-closed `z_head[0..8]` readout modulation onto `hot.w_ro_eff` and
-/// `decoded.w_ro` via `7 x 4` contiguous hardware SIMD `fp16x4` FMA tiles (`0 FDIV`, `0 libm`).
-#[inline]
-pub fn apply_strip_z_head_cached<B: MathBackend>(
-    hot: &mut AtomicStripParamsHot,
-    decoded: &mut StripParamsV5<B::Vec4>,
-    cold: &StripColdMeta,
-    z_head: &[f32; AFARS_Z_HEAD_DIM],
-) {
-    let mut z_san = [0.0_f32; AFARS_Z_HEAD_DIM];
-    let mut z_active_mask = 0_u8;
-    for k in 0..AFARS_Z_HEAD_DIM {
-        let zk = clamp_finite_f32(z_head[k], -64.0, 64.0, 0.0);
-        z_san[k] = zk;
-        if zk != 0.0 {
-            z_active_mask |= 1_u8 << k;
-        }
-    }
-    if z_active_mask == 0 {
-        hot.w_ro_eff = cold.base_w_ro_lr;
-        apply_post_s3_b_modal_to_w_ro(&mut hot.w_ro_eff, &cold.post_s3_b_modal);
-    } else {
-        let neg64 = <B::Vec4 as SimdVec4>::splat(-64.0);
-        let pos64 = <B::Vec4 as SimdVec4>::splat(64.0);
-        let b_modal_active = cold
-            .post_s3_b_modal
-            .iter()
-            .any(|&b| b.to_bits() != 1.0_f32.to_bits());
-        let bm_l4 = <B::Vec4 as SimdVec4>::load(&[
-            cold.post_s3_b_modal[0],
-            cold.post_s3_b_modal[1],
-            cold.post_s3_b_modal[2],
-            cold.post_s3_b_modal[3],
-        ]);
-        let bm_l5 = <B::Vec4 as SimdVec4>::load(&[
-            cold.post_s3_b_modal[4],
-            cold.post_s3_b_modal[5],
-            cold.post_s3_b_modal[6],
-            cold.post_s3_b_modal[7],
-        ]);
-
-        for ch in 0..2 {
-            let base = &cold.base_w_ro_lr[ch];
-            let mut acc = [
-                <B::Vec4 as SimdVec4>::load(&[base[0], base[1], base[2], base[3]]),
-                <B::Vec4 as SimdVec4>::load(&[base[4], base[5], base[6], base[7]]),
-                <B::Vec4 as SimdVec4>::load(&[base[8], base[9], base[10], base[11]]),
-                <B::Vec4 as SimdVec4>::load(&[base[12], base[13], base[14], base[15]]),
-                <B::Vec4 as SimdVec4>::load(&[base[16], base[17], base[18], base[19]]),
-                <B::Vec4 as SimdVec4>::load(&[base[20], base[21], base[22], base[23]]),
-                <B::Vec4 as SimdVec4>::load(&[base[24], base[25], base[26], base[27]]),
-            ];
-            let mut rem = z_active_mask;
-            while rem != 0 {
-                let k = rem.trailing_zeros() as usize;
-                rem &= rem - 1;
-                let zkv = <B::Vec4 as SimdVec4>::splat(z_san[k]);
-                let row = &cold.w_ro_head_fp16[k][ch];
-                for c in 0..W_RO_VEC4_CHUNKS {
-                    let o = c * 4;
-                    let w = B::fp16x4_to_vec4(&[row[o], row[o + 1], row[o + 2], row[o + 3]]);
-                    acc[c] = <B::Vec4 as SimdVec4>::fma(acc[c], w, zkv);
-                }
-            }
-            for v in &mut acc {
-                *v = <B::Vec4 as SimdVec4>::clamp(
-                    <B::Vec4 as SimdVec4>::scrub_recursive_state(*v),
-                    neg64,
-                    pos64,
-                );
-            }
-            if b_modal_active {
-                for v in &mut acc[L4_CHUNK_START..L5_CHUNK_START] {
-                    *v = <B::Vec4 as SimdVec4>::clamp(
-                        <B::Vec4 as SimdVec4>::scrub_recursive_state(<B::Vec4 as SimdVec4>::mul(
-                            *v, bm_l4,
-                        )),
-                        neg64,
-                        pos64,
-                    );
-                }
-                for v in &mut acc[L5_CHUNK_START..W_RO_VEC4_CHUNKS] {
-                    *v = <B::Vec4 as SimdVec4>::clamp(
-                        <B::Vec4 as SimdVec4>::scrub_recursive_state(<B::Vec4 as SimdVec4>::mul(
-                            *v, bm_l5,
-                        )),
-                        neg64,
-                        pos64,
-                    );
-                }
-            }
-            let dst = &mut hot.w_ro_eff[ch];
-            for c in 0..W_RO_VEC4_CHUNKS {
-                let a = <B::Vec4 as SimdVec4>::to_array(acc[c]);
-                let o = c * 4;
-                dst[o] = a[0];
-                dst[o + 1] = a[1];
-                dst[o + 2] = a[2];
-                dst[o + 3] = a[3];
-            }
-        }
-    }
-    hot.mono_eligible = u8::from(cold.m_mono_eligible && is_w_ro_stereo_identical(&hot.w_ro_eff));
-    decoded.w_ro = hot.w_ro_eff;
-}
-
-/// Convenience helper applying a slice of decoded `AFARS` target deltas and `z_head[0..8]` to a
-/// single strip (`0 FDIV`, exact `DefaultOrigin` identity when deltas and `z_head` are `+0.0`).
-#[inline]
-pub fn apply_strip_ctrl_latch<B: MathBackend>(
-    hot: &mut AtomicStripParamsHot,
-    decoded: &mut StripParamsV5<B::Vec4>,
-    cold: &mut StripColdMeta,
-    strip_idx: usize,
-    ctrl_frame: (&[Option<AfarsTargetKind>], &[f32], &[f32; AFARS_Z_HEAD_DIM]),
-    f_s_core_hz: f64,
-) {
-    let (target_kinds, target_deltas, z_head) = ctrl_frame;
-    let fs = if f_s_core_hz.is_finite() && f_s_core_hz >= 44_100.0 {
-        f_s_core_hz
-    } else {
-        96_000.0
-    };
-    let inv_fs = rcp_nr6_f64(fs);
-    let inv_fs_f32 = inv_fs as f32;
-    reset_strip_hot_to_bases(hot, cold, fs, inv_fs);
-    *decoded = hot.decode_to_kernel_params::<B>(cold);
-
-    let mut log2_g = 0.0_f32;
-    let mut hwy_oct = 0.0_f32;
-    let mut vt_oct = 0.0_f32;
-    let mut atk_oct = [[0.0_f32; 4]; SONA_V5_CELLS_PER_STRIP];
-    let mut rel_oct = [[0.0_f32; 4]; SONA_V5_CELLS_PER_STRIP];
-    let mut tau_dirty = [[false; 4]; SONA_V5_CELLS_PER_STRIP];
-
-    let n = target_kinds.len().min(target_deltas.len());
-    for slot in 0..n {
-        let Some(kind) = target_kinds[slot] else {
-            continue;
-        };
-        let d = target_deltas[slot];
-        match kind {
-            AfarsTargetKind::StripL {
-                strip,
-                stage,
-                lane,
-                param,
-            } if usize::from(strip) == strip_idx => {
-                let _ = apply_strip_l_target_cached::<B>(
-                    hot,
-                    decoded,
-                    cold,
-                    usize::from(stage),
-                    usize::from(lane),
-                    param,
-                    d,
-                    fs,
-                    inv_fs,
-                );
-            }
-            AfarsTargetKind::StripS {
-                strip,
-                cell,
-                lane,
-                param,
-            } if usize::from(strip) == strip_idx => {
-                apply_strip_s_target_cached::<B>(
-                    hot,
-                    decoded,
-                    cold,
-                    usize::from(cell),
-                    usize::from(lane),
-                    param,
-                    d,
-                );
-            }
-            AfarsTargetKind::StripD {
-                strip,
-                cell,
-                lane,
-                param,
-            } if usize::from(strip) == strip_idx => {
-                let c = usize::from(cell);
-                let l = usize::from(lane);
-                match param {
-                    StripDParam::Log2TauAtk if c < SONA_V5_CELLS_PER_STRIP && l < 4 => {
-                        atk_oct[c][l] = d;
-                        tau_dirty[c][l] = true;
-                    }
-                    StripDParam::Log2TauRel if c < SONA_V5_CELLS_PER_STRIP && l < 4 => {
-                        rel_oct[c][l] = d;
-                        tau_dirty[c][l] = true;
-                    }
-                    _ => apply_strip_d_target_cached::<B>(hot, decoded, cold, c, l, param, d),
-                }
-            }
-            AfarsTargetKind::StripLog2Gain { strip } if usize::from(strip) == strip_idx => {
-                log2_g = d;
-            }
-            AfarsTargetKind::StripHighwayIntertier { strip } if usize::from(strip) == strip_idx => {
-                hwy_oct += d;
-            }
-            AfarsTargetKind::GlobalHighwayIntertier => {
-                hwy_oct += d;
-            }
-            AfarsTargetKind::StripHighwayVtReturn { strip } if usize::from(strip) == strip_idx => {
-                vt_oct += d;
-            }
-            AfarsTargetKind::GlobalHighwayVtReturn => {
-                vt_oct += d;
-            }
-            _ => {}
-        }
-    }
-    for c in 0..SONA_V5_CELLS_PER_STRIP {
-        for l in 0..4 {
-            if tau_dirty[c][l] {
-                apply_strip_d_tau_cached::<B>(
-                    hot,
-                    decoded,
-                    cold,
-                    c,
-                    l,
-                    atk_oct[c][l],
-                    rel_oct[c][l],
-                    inv_fs_f32,
-                );
-            }
-        }
-    }
-    apply_strip_gain_and_highway_cached::<B>(hot, decoded, log2_g, hwy_oct, vt_oct);
-    apply_strip_z_head_cached::<B>(hot, decoded, cold, z_head);
-}
-
 #[cfg(test)]
 mod tests {
     use zerocopy::byteorder::little_endian::{F32, U16};
 
     use super::*;
-    use crate::bin::SonaV5AtomicStripWire;
+    use crate::bin::{AFARS_Z_HEAD_DIM, AfarsTargetKind, SonaV5AtomicStripWire};
     use crate::graph::slab::strip_hot::hydrate_strip_from_wire;
-    use crate::math::{ScalarBackend, ScalarVec4};
+    use crate::math::{ScalarBackend, ScalarVec4, rcp_nr6_f64};
 
     struct StripLatchRig {
         hot: AtomicStripParamsHot,
@@ -653,7 +340,7 @@ mod tests {
             apply_strip_d_tau_cached::<ScalarBackend>(
                 &mut self.hot,
                 &mut self.decoded,
-                &self.cold,
+                &mut self.cold,
                 cell,
                 0,
                 atk,
@@ -769,6 +456,8 @@ mod tests {
 
         // Exercise tau ZOH branches + full ±6.0 oct retiming (`target_id/decode.rs` `(-6.0, 6.0)`).
         rig.cold.base_d_tau_inv_hz[2][0] = 0.0;
+        rig.cold.base_d_tau_atk_inv_hz[2][0] = 0.0;
+        rig.cold.base_d_tau_rel_inv_hz[2][0] = 0.0;
         for &(cell, atk, rel) in &[(0, 0.5, 0.0), (1, 0.5, 0.0), (0, 0.0, 0.0), (2, 0.5, 0.5)] {
             rig.tau(cell, atk, rel);
         }

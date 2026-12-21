@@ -18,7 +18,8 @@ pub use targets::{
 use dnam_kernels::{
     MAX_DYN_D_B_DYN, MAX_DYN_D_BETA, MAX_DYN_D_W_P, MAX_LTV_OCT_WEIGHT, MAX_LTV_TPT_G,
     MAX_LTV_TPT_K_BASE, MAX_LTV_TPT_W_K, MAX_MIX_M_MS_COUPLE, MAX_PARALRU_R_F32, MAX_SHAPE_S_DRIVE,
-    MAX_SHAPE_S_G_EVEN, MIN_TPT_G, MixMParams, SONA_V5_CELLS_PER_STRIP, SONA_V5_FEATURES_PER_STRIP,
+    MAX_SHAPE_S_G_EVEN, MAX_SHAPE_S_HYST_ETA, MAX_SHAPE_S_HYST_RHO, MIN_SHAPE_S_ACTIVE_HYST_RHO,
+    MIN_TPT_G, MixMParams, SONA_V5_CELLS_PER_STRIP, SONA_V5_FEATURES_PER_STRIP,
     SONA_V5_L4_READOUT_OFFSET, SONA_V5_L5_READOUT_OFFSET, SONA_V5_STAGES_L, SONA_V5_STAGES_M,
     prewarp_tan_pi_f_over_fs_f32,
 };
@@ -55,8 +56,14 @@ pub struct StripColdMeta {
     pub base_d_tau_rel_inv_hz: [[f32; 4]; SONA_V5_CELLS_PER_STRIP],
     /// Immutable base `D_0..D_3` effective decay rates `tau_eff_inv_hz` (`rel` else `atk`).
     pub base_d_tau_inv_hz: [[f32; 4]; SONA_V5_CELLS_PER_STRIP],
-    /// Cached unmodulated ZOH poles at current `f_s_core` (`0-ULP` `DefaultOrigin` identity).
+    /// Cached unmodulated release ZOH poles at current `f_s_core` (`0-ULP` `DefaultOrigin` identity).
     pub base_d_alpha: [[f32; 4]; SONA_V5_CELLS_PER_STRIP],
+    /// Cached unmodulated attack ZOH poles at current `f_s_core` (`0-ULP` `DefaultOrigin` identity).
+    pub base_d_alpha_atk: [[f32; 4]; SONA_V5_CELLS_PER_STRIP],
+    /// Cached unmodulated asymmetric delta `max(alpha_rel - alpha_atk, 0.0)`.
+    pub base_d_delta_alpha: [[f32; 4]; SONA_V5_CELLS_PER_STRIP],
+    /// Effective `3 kHz`-modulated asymmetric delta `max(alpha_rel - alpha_atk, 0.0)`.
+    pub eff_d_delta_alpha: [[f32; 4]; SONA_V5_CELLS_PER_STRIP],
     /// Immutable base `D_0..D_3` signed detector gain `beta_signed`.
     pub base_d_beta_signed: [[f32; 4]; SONA_V5_CELLS_PER_STRIP],
     /// Immutable base `D_0..D_3` rectified detector gain `beta_rect`.
@@ -77,6 +84,12 @@ pub struct StripColdMeta {
     pub base_s_wf_mix: [[f32; 4]; SONA_V5_CELLS_PER_STRIP],
     /// Immutable base `S_0..S_3` linear bypass mix `lin_mix` (`[4][4]`).
     pub base_s_lin_mix: [[f32; 4]; SONA_V5_CELLS_PER_STRIP],
+    /// Immutable base `S_0..S_3` demagnetized `Play-ADAA1` coercive half-width `rho` (`[4][4]`).
+    pub base_s_hyst_rho: [[f32; 4]; SONA_V5_CELLS_PER_STRIP],
+    /// Immutable base `S_0..S_3` demagnetized `Play-ADAA1` hysteresis blend `eta` (`[4][4]`).
+    pub base_s_hyst_eta: [[f32; 4]; SONA_V5_CELLS_PER_STRIP],
+    /// Continuous-time `25 ms` demagnetization pole `exp(-1 / (0.025 * f_s_core))` at current core rate.
+    pub s_alpha_demag: f32,
     /// Reciprocal post-`S_3` `[L_4(0..4), L_5(0..4)]` modal excitation gauge factors (`[1.0; 8]`).
     pub post_s3_b_modal: [f32; STRIP_POST_S3_MODAL_BIQUADS],
     /// Immutable base `binary32` linear readout `W_ro_lr[2][28]`.
@@ -114,6 +127,9 @@ impl StripColdMeta {
             base_d_tau_rel_inv_hz: [[0.0; 4]; SONA_V5_CELLS_PER_STRIP],
             base_d_tau_inv_hz: [[0.0; 4]; SONA_V5_CELLS_PER_STRIP],
             base_d_alpha: [[0.0; 4]; SONA_V5_CELLS_PER_STRIP],
+            base_d_alpha_atk: [[0.0; 4]; SONA_V5_CELLS_PER_STRIP],
+            base_d_delta_alpha: [[0.0; 4]; SONA_V5_CELLS_PER_STRIP],
+            eff_d_delta_alpha: [[0.0; 4]; SONA_V5_CELLS_PER_STRIP],
             base_d_beta_signed: [[0.0; 4]; SONA_V5_CELLS_PER_STRIP],
             base_d_beta_rect: [[0.0; 4]; SONA_V5_CELLS_PER_STRIP],
             base_d_stereo_link: [[0.0; 4]; SONA_V5_CELLS_PER_STRIP],
@@ -124,6 +140,9 @@ impl StripColdMeta {
             base_s_g_even: [[0.0; 4]; SONA_V5_CELLS_PER_STRIP],
             base_s_wf_mix: [[0.0; 4]; SONA_V5_CELLS_PER_STRIP],
             base_s_lin_mix: [[1.0; 4]; SONA_V5_CELLS_PER_STRIP],
+            base_s_hyst_rho: [[0.0; 4]; SONA_V5_CELLS_PER_STRIP],
+            base_s_hyst_eta: [[0.0; 4]; SONA_V5_CELLS_PER_STRIP],
+            s_alpha_demag: 0.0,
             post_s3_b_modal: [1.0; STRIP_POST_S3_MODAL_BIQUADS],
             base_w_ro_lr: [[0.0; SONA_V5_FEATURES_PER_STRIP]; 2],
             w_ro_head_fp16: [[[0; SONA_V5_FEATURES_PER_STRIP]; 2]; AFARS_Z_HEAD_DIM],
@@ -148,6 +167,28 @@ fn hydrate_d_pole_zoh_cold(tau_inv_hz: f32, inv_f_s_core: f64) -> f32 {
         return 0.0;
     }
     let p = exp_f64(-f64::from(rate) * inv_f_s_core) as f32;
+    clamp_finite_f32(p, 0.0, MAX_PARALRU_R_F32, 0.0)
+}
+
+#[inline]
+fn hydrate_d_asym_poles_zoh_cold(tau_atk: f32, tau_rel: f32, inv_f_s_core: f64) -> (f32, f32, f32) {
+    if tau_rel > 0.0 && tau_atk > 0.0 {
+        let a_rel = hydrate_d_pole_zoh_cold(tau_rel, inv_f_s_core);
+        let a_atk = hydrate_d_pole_zoh_cold(tau_atk, inv_f_s_core);
+        (a_rel, a_atk, (a_rel - a_atk).max(0.0))
+    } else {
+        let tau_eff = if tau_rel > 0.0 { tau_rel } else { tau_atk };
+        let a = hydrate_d_pole_zoh_cold(tau_eff, inv_f_s_core);
+        (a, a, 0.0)
+    }
+}
+
+/// Exact `25 ms` continuous-time demagnetization pole `exp(-40.0 / f_s_core)` (`0 FDIV`).
+const DEMAG_RATE_HZ_F64: f64 = 1.0 / 0.025;
+
+#[inline]
+fn hydrate_s_alpha_demag_cold(inv_f_s_core: f64) -> f32 {
+    let p = exp_f64(-DEMAG_RATE_HZ_F64 * inv_f_s_core) as f32;
     clamp_finite_f32(p, 0.0, MAX_PARALRU_R_F32, 0.0)
 }
 
@@ -332,12 +373,16 @@ pub fn hydrate_strip_from_wire(
             let tau_rel = clamp_finite_f32(dw.tau_rel_inv_hz[l].get(), 0.0, 1.0e6, 0.0);
             let tau_atk = clamp_finite_f32(dw.tau_atk_inv_hz[l].get(), 0.0, 1.0e6, 0.0);
             let tau_eff = if tau_rel > 0.0 { tau_rel } else { tau_atk };
-            let alpha = hydrate_d_pole_zoh_cold(tau_eff, inv_fs);
+            let (alpha_rel, alpha_atk, delta_alpha) =
+                hydrate_d_asym_poles_zoh_cold(tau_atk, tau_rel, inv_fs);
             cold.base_d_tau_atk_inv_hz[c][l] = tau_atk;
             cold.base_d_tau_rel_inv_hz[c][l] = tau_rel;
             cold.base_d_tau_inv_hz[c][l] = tau_eff;
-            cold.base_d_alpha[c][l] = alpha;
-            hot.d_alpha[c][l] = alpha;
+            cold.base_d_alpha[c][l] = alpha_rel;
+            cold.base_d_alpha_atk[c][l] = alpha_atk;
+            cold.base_d_delta_alpha[c][l] = delta_alpha;
+            cold.eff_d_delta_alpha[c][l] = delta_alpha;
+            hot.d_alpha[c][l] = alpha_rel;
 
             let beta_s = clamp_finite_f32(
                 fp16_to_f32(dw.beta_signed_fp16[l].get()),
@@ -412,10 +457,24 @@ pub fn hydrate_strip_from_wire(
             );
             let wf = clamp_finite_f32(fp16_to_f32(sw.wf_mix_fp16[l].get()), 0.0, 1.0, 0.0);
             let lm = clamp_finite_f32(fp16_to_f32(sw.lin_mix_fp16[l].get()), 0.0, 1.0, 1.0);
+            let raw_rho = fp16_to_f32(wire.hyst_rho_fp16[c][l].get());
+            let hyst_rho = if !raw_rho.is_finite() || raw_rho < MIN_SHAPE_S_ACTIVE_HYST_RHO {
+                0.0
+            } else {
+                raw_rho.min(MAX_SHAPE_S_HYST_RHO)
+            };
+            let hyst_eta = clamp_finite_f32(
+                fp16_to_f32(wire.hyst_eta_fp16[c][l].get()),
+                0.0,
+                MAX_SHAPE_S_HYST_ETA,
+                0.0,
+            );
             cold.base_s_drive[c][l] = drv;
             cold.base_s_g_even[c][l] = ge;
             cold.base_s_wf_mix[c][l] = wf;
             cold.base_s_lin_mix[c][l] = lm;
+            cold.base_s_hyst_rho[c][l] = hyst_rho;
+            cold.base_s_hyst_eta[c][l] = hyst_eta;
             hot.s_drive_fp16[c][l] = f32_to_fp16(drv);
             hot.s_g_even_fp16[c][l] = f32_to_fp16(ge);
             hot.s_wf_mix_fp16[c][l] = f32_to_fp16(wf);
@@ -429,6 +488,7 @@ pub fn hydrate_strip_from_wire(
         }
         rect_masks |= (sw.rect_sign_mask.get() & 0x000F) << (c * 4);
     }
+    cold.s_alpha_demag = hydrate_s_alpha_demag_cold(inv_fs);
 
     for m in 0..STRIP_POST_S3_MODAL_BIQUADS {
         let b_raw = wire.post_s3_b_modal_f32[m].get();
@@ -486,11 +546,19 @@ pub fn retime_strip_core_rate(
     }
     for c in 0..SONA_V5_CELLS_PER_STRIP {
         for l in 0..4 {
-            let alpha = hydrate_d_pole_zoh_cold(cold.base_d_tau_inv_hz[c][l], inv_fs);
-            cold.base_d_alpha[c][l] = alpha;
-            hot.d_alpha[c][l] = alpha;
+            let (alpha_rel, alpha_atk, delta_alpha) = hydrate_d_asym_poles_zoh_cold(
+                cold.base_d_tau_atk_inv_hz[c][l],
+                cold.base_d_tau_rel_inv_hz[c][l],
+                inv_fs,
+            );
+            cold.base_d_alpha[c][l] = alpha_rel;
+            cold.base_d_alpha_atk[c][l] = alpha_atk;
+            cold.base_d_delta_alpha[c][l] = delta_alpha;
+            cold.eff_d_delta_alpha[c][l] = delta_alpha;
+            hot.d_alpha[c][l] = alpha_rel;
         }
     }
+    cold.s_alpha_demag = hydrate_s_alpha_demag_cold(inv_fs);
 }
 
 /// Restores every modulatable strip parameter on `hot` and `cold` to its immutable wire base at
@@ -529,6 +597,7 @@ pub fn reset_strip_hot_to_bases(
         let mut all_lin = true;
         for l in 0..4 {
             hot.d_alpha[c][l] = cold.base_d_alpha[c][l];
+            cold.eff_d_delta_alpha[c][l] = cold.base_d_delta_alpha[c][l];
             hot.d_beta_signed_fp16[c][l] = f32_to_fp16(cold.base_d_beta_signed[c][l]);
             hot.d_beta_rect_fp16[c][l] = f32_to_fp16(cold.base_d_beta_rect[c][l]);
             hot.d_stereo_link_fp16[c][l] = f32_to_fp16(cold.base_d_stereo_link[c][l]);

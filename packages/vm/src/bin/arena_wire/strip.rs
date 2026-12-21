@@ -95,7 +95,7 @@ pub struct StripDStageWire {
     pub b_dyn_fp16: [U16; 4],
 }
 
-/// `36 B` `S` (clamped `AlgADAA1(4096, NR3)` + `g_even` + `C^2` wavefolder + `lin_mix` + explicit
+/// `34 B` `S` (clamped `AlgADAA1(4096, NR3)` + `g_even` + `C^2` wavefolder + `lin_mix` + explicit
 /// `u16` `rect_sign_mask`) wire block (`S_0..S_3`).
 #[repr(C)]
 #[derive(
@@ -112,8 +112,6 @@ pub struct StripSStageWire {
     pub lin_mix_fp16: [U16; 4],
     /// Explicit per-lane rectifier sign bitmask (`bits 0..=3`: `1 => -1.0`, `0 => +1.0`; upper bits `0`).
     pub rect_sign_mask: U16,
-    /// Reserved alignment field (strictly `0`).
-    pub reserved: U16,
 }
 
 /// `2,624 B` (`41 x 64 B`) homogeneous `SONA v5.0` `[L -> M -> D -> S] x 4 + [L_4 -> M_4 -> L_5]`
@@ -144,7 +142,7 @@ pub struct SonaV5AtomicStripWire {
     pub stages_m: [StripMStageWire; SONA_V5_STAGES_M],
     /// Four `D` bidirectional dynamics/VCA stages (`D_0..D_3`, `4 x 112 = 448 B`).
     pub stages_d: [StripDStageWire; SONA_V5_CELLS_PER_STRIP],
-    /// Four `S` static waveshaper stages (`S_0..S_3`, `4 x 36 = 144 B`).
+    /// Four `S` static waveshaper stages (`S_0..S_3`, `4 x 34 = 136 B`).
     pub stages_s: [StripSStageWire; SONA_V5_CELLS_PER_STRIP],
     /// Reciprocal post-`S_3` `[L_4(0..4), L_5(0..4)]` modal excitation gauge factors
     /// (`32 B` `f32`, default `1.0`, `0.0` interpreted as `1.0`; `ref[sec.watermark.reciprocal-gauge]`).
@@ -161,15 +159,19 @@ pub struct SonaV5AtomicStripWire {
     pub z_stage_d_bias_fp16: [[U16; 4]; SONA_V5_CELLS_PER_STRIP],
     /// Single unified cold `fp16` head readout basis `[mode 0..8][ch 0..2][feat 0..28]` (`896 B`).
     pub w_ro_head_fp16: [[[U16; SONA_V5_FEATURES_PER_STRIP]; 2]; AFARS_Z_HEAD_DIM],
+    /// Rate-independent demagnetized `Play-ADAA1` coercive half-width `rho` (`{0} U [0.02, 4.0]`, `32 B` `fp16`).
+    pub hyst_rho_fp16: [[U16; 4]; SONA_V5_CELLS_PER_STRIP],
+    /// Rate-independent demagnetized `Play-ADAA1` hysteresis blend `eta` (`[0.0, 0.85]`, `32 B` `fp16`).
+    pub hyst_eta_fp16: [[U16; 4]; SONA_V5_CELLS_PER_STRIP],
     /// Explicit zero padding aligning `SonaV5AtomicStripWire` to `2,624 B` (`41 x 64 B`).
-    pub _pad_64: [u8; 60],
+    pub _pad_64: [u8; 4],
 }
 
 pub const STRIP_HIGHWAY_INGRESS_BYTES: usize = 48;
 pub const STRIP_L_STAGE_BYTES: usize = 72;
 pub const STRIP_M_STAGE_BYTES: usize = 36;
 pub const STRIP_D_STAGE_BYTES: usize = 112;
-pub const STRIP_S_STAGE_BYTES: usize = 36;
+pub const STRIP_S_STAGE_BYTES: usize = 34;
 pub const STRIP_POST_S3_B_MODAL_BYTES: usize = STRIP_POST_S3_MODAL_BIQUADS * 4;
 pub const SONA_V5_STRIP_WIRE_BYTES: usize = 2_624;
 
@@ -192,11 +194,13 @@ const _: () = assert!(
             + SONA_V5_STAGES_M * STRIP_M_STAGE_BYTES
             + SONA_V5_CELLS_PER_STRIP * (STRIP_D_STAGE_BYTES + STRIP_S_STAGE_BYTES)
 );
-const _: () = assert!(offset_of!(SonaV5AtomicStripWire, post_s3_b_modal_f32) == 1_252);
-const _: () = assert!(offset_of!(SonaV5AtomicStripWire, w_ro_lr_f32) == 1_284);
-const _: () = assert!(offset_of!(SonaV5AtomicStripWire, z_stage_l_g_fp16) == 1_508);
-const _: () = assert!(offset_of!(SonaV5AtomicStripWire, w_ro_head_fp16) == 1_668);
-const _: () = assert!(offset_of!(SonaV5AtomicStripWire, _pad_64) == 2_564);
+const _: () = assert!(offset_of!(SonaV5AtomicStripWire, post_s3_b_modal_f32) == 1_244);
+const _: () = assert!(offset_of!(SonaV5AtomicStripWire, w_ro_lr_f32) == 1_276);
+const _: () = assert!(offset_of!(SonaV5AtomicStripWire, z_stage_l_g_fp16) == 1_500);
+const _: () = assert!(offset_of!(SonaV5AtomicStripWire, w_ro_head_fp16) == 1_660);
+const _: () = assert!(offset_of!(SonaV5AtomicStripWire, hyst_rho_fp16) == 2_556);
+const _: () = assert!(offset_of!(SonaV5AtomicStripWire, hyst_eta_fp16) == 2_588);
+const _: () = assert!(offset_of!(SonaV5AtomicStripWire, _pad_64) == 2_620);
 
 impl StripLStageWire {
     /// Returns a clean pass-through identity `L` stage (`fc = 1 kHz`, `k = 1/sqrt(2)`, `c_u = 1.0`).
@@ -272,7 +276,9 @@ mod tests {
         assert_eq!(bytes.len() % 64, 0);
         let decoded = SonaV5AtomicStripWire::ref_from_bytes(bytes).unwrap();
         assert_eq!(decoded, &strip);
-        assert_eq!(decoded._pad_64, [0; 60]);
+        assert_eq!(decoded._pad_64, [0; 4]);
+        assert_eq!(decoded.hyst_rho_fp16, [[U16::new(0); 4]; 4]);
+        assert_eq!(decoded.hyst_eta_fp16, [[U16::new(0); 4]; 4]);
         assert_eq!(decoded.stages_l.len(), 6);
         assert_eq!(decoded.stages_m.len(), 5);
         assert_eq!(decoded.w_ro_lr_f32[0].len(), 28);
@@ -283,7 +289,6 @@ mod tests {
             assert_eq!(m.cols_fp16[0][1].get(), 0);
         }
         for s in &decoded.stages_s {
-            assert_eq!(s.reserved.get(), 0);
             assert_eq!(s.rect_sign_mask.get() & !STRIP_RECT_SIGN_MASK_VALID, 0);
             assert_eq!(s.lin_mix_fp16[0].get(), f32_to_fp16(1.0));
         }

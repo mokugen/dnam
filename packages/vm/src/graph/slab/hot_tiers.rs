@@ -1,5 +1,5 @@
-//! `SONA v5.0` cache-locked `4`-tier L1D hot prefix/delta layouts (`4,032 / 6,528 / 11,520 /
-//! 20,480 B`, `align(64)`) and highest-`Q` active strip `L_0..L_5` `DNPR` `modal_poles_q8[16]`
+//! `SONA v5.0` cache-locked `4`-tier L1D hot prefix/delta layouts (`4,160 / 6,784 / 12,032 /
+//! 21,504 B`, `align(64)`) and highest-`Q` active strip `L_0..L_5` `DNPR` `modal_poles_q8[16]`
 //! exporter (`ADR-0030`, `ref[arch.tiers.state-ram]`, `ref[dsp.op-m.kautz.tier-allocation]`).
 //!
 //! Strictly `#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`, zero `FDIV`/`FSQRT`/`IDIV`/`libm`.
@@ -33,13 +33,13 @@ pub const MAX_T_REFL_BANKS: usize = 4;
 pub const MAX_STRIP_MODAL_BIQUADS: usize =
     SONA_V5_MAX_STRIPS * SONA_V5_STAGES_L * SONA_V5_LANES_PER_CHANNEL;
 
-/// Exact `Tier::Lite` hot L1D prefix footprint (`4,032 B == 63 CL <= 4,608 B`).
+/// Exact `Tier::Lite` hot L1D prefix footprint (`4,160 B == 65 CL <= 4,608 B`).
 pub const SONA_V5_LITE_HOT_BYTES: usize = SONA_V5_HOT_L1D_BYTES[0];
-/// Exact `Tier::Full` hot L1D delta footprint (`2,496 B == 39 CL`; cumulative `6,528 B <= 8,192 B`).
+/// Exact `Tier::Full` hot L1D delta footprint (`2,624 B == 41 CL`; cumulative `6,784 B <= 8,192 B`).
 pub const SONA_V5_FULL_HOT_DELTA_BYTES: usize = SONA_V5_HOT_L1D_BYTES[1] - SONA_V5_HOT_L1D_BYTES[0];
-/// Exact `Tier::Pro` hot L1D delta footprint (`4,992 B == 78 CL`; cumulative `11,520 B <= 16,384 B`).
+/// Exact `Tier::Pro` hot L1D delta footprint (`5,248 B == 82 CL`; cumulative `12,032 B <= 16,384 B`).
 pub const SONA_V5_PRO_HOT_DELTA_BYTES: usize = SONA_V5_HOT_L1D_BYTES[2] - SONA_V5_HOT_L1D_BYTES[1];
-/// Exact `Tier::Ultra` hot L1D delta footprint (`8,960 B == 140 CL`; cumulative `20,480 B <= 32,768 B`).
+/// Exact `Tier::Ultra` hot L1D delta footprint (`9,472 B == 148 CL`; cumulative `21,504 B <= 32,768 B`).
 pub const SONA_V5_ULTRA_HOT_DELTA_BYTES: usize =
     SONA_V5_HOT_L1D_BYTES[3] - SONA_V5_HOT_L1D_BYTES[2];
 
@@ -47,10 +47,10 @@ const LOG2_20_HZ_F32: f32 = 1.0 + core::f32::consts::LOG2_10;
 const LOG2_20000_HZ_F32: f32 = 1.0 + 4.0 * core::f32::consts::LOG2_10;
 const INV_LOG2_1000_F32: f32 = 1.0 / (LOG2_20000_HZ_F32 - LOG2_20_HZ_F32);
 
-const _: () = assert!(SONA_V5_LITE_HOT_BYTES == 4_032);
-const _: () = assert!(SONA_V5_FULL_HOT_DELTA_BYTES == 2_496);
-const _: () = assert!(SONA_V5_PRO_HOT_DELTA_BYTES == 4_992);
-const _: () = assert!(SONA_V5_ULTRA_HOT_DELTA_BYTES == 8_960);
+const _: () = assert!(SONA_V5_LITE_HOT_BYTES == 4_160);
+const _: () = assert!(SONA_V5_FULL_HOT_DELTA_BYTES == 2_624);
+const _: () = assert!(SONA_V5_PRO_HOT_DELTA_BYTES == 5_248);
+const _: () = assert!(SONA_V5_ULTRA_HOT_DELTA_BYTES == 9_472);
 const _: () = assert!(SONA_V5_LITE_HOT_BYTES <= SONA_V5_HOT_L1D_CEILINGS[0]);
 const _: () =
     assert!(SONA_V5_LITE_HOT_BYTES + SONA_V5_FULL_HOT_DELTA_BYTES <= SONA_V5_HOT_L1D_CEILINGS[1]);
@@ -66,14 +66,14 @@ const _: () = assert!(
         <= SONA_V5_HOT_L1D_CEILINGS[3]
 );
 
-/// Contiguous `4,032 B` (`63 CL <= 4,608 B`, `align(64)`) L1D hot prefix holding every
+/// Contiguous `4,160 B` (`65 CL <= 4,608 B`, `align(64)`) L1D hot prefix holding every
 /// `Tier::Lite` audio state and parameter (`ref[arch.tiers.state-ram]`).
 #[repr(C, align(64))]
 #[derive(Clone, Debug, PartialEq)]
 pub struct SonaLiteHotPrefixV5 {
-    /// Strip 0 recursive state (`784 B`, off `0..784`).
+    /// Strip 0 recursive state (`912 B`, off `0..912`).
     pub strip0_state: AtomicStripStateHot,
-    /// Strip 0 compact hot parameters (`1,264 B`, off `784..2,048`).
+    /// Strip 0 compact hot parameters (`1,264 B`, off `912..2,176`).
     pub strip0_params: AtomicStripParamsHot,
     /// `Lite` `16`-tap continuous-lag damped `1x` `T` reflection bank (`160 B`, off `2,048..2,208`).
     pub t_refl_lite: TransportReflBank16Hot,
@@ -420,26 +420,26 @@ mod tests {
     /// verify[dsp.head.tier-equivalence]
     #[test]
     fn test_v5_hot_slab_tier_footprints_and_strip_modal_poles_q8() {
-        assert_eq!(size_of::<SonaLiteHotPrefixV5>(), 4_032);
-        assert_eq!(size_of::<SonaFullHotDeltaV5>(), 2_496);
-        assert_eq!(size_of::<SonaProHotDeltaV5>(), 4_992);
-        assert_eq!(size_of::<SonaUltraHotDeltaV5>(), 8_960);
+        assert_eq!(size_of::<SonaLiteHotPrefixV5>(), 4_160);
+        assert_eq!(size_of::<SonaFullHotDeltaV5>(), 2_624);
+        assert_eq!(size_of::<SonaProHotDeltaV5>(), 5_248);
+        assert_eq!(size_of::<SonaUltraHotDeltaV5>(), 9_472);
         assert_eq!(
             size_of::<SonaLiteHotPrefixV5>() + size_of::<SonaFullHotDeltaV5>(),
-            6_528
+            6_784
         );
         assert_eq!(
             size_of::<SonaLiteHotPrefixV5>()
                 + size_of::<SonaFullHotDeltaV5>()
                 + size_of::<SonaProHotDeltaV5>(),
-            11_520
+            12_032
         );
         assert_eq!(
             size_of::<SonaLiteHotPrefixV5>()
                 + size_of::<SonaFullHotDeltaV5>()
                 + size_of::<SonaProHotDeltaV5>()
                 + size_of::<SonaUltraHotDeltaV5>(),
-            20_480
+            21_504
         );
 
         let mut sw = SonaV5AtomicStripWire::identity();

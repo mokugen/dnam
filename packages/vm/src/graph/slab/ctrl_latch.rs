@@ -298,6 +298,9 @@ pub(crate) fn hoist_core_quads_and_readouts_inline<B: GraphBackend>(slab: &mut S
     if quad_dirty != 0 {
         apply_dirty_transport_quads(slab, n_active, quad_dirty);
     }
+    if force_all || z_head_dirty || gain_hwy_dirty_strips != 0 {
+        slab.recompute_active_strip_exec_mask();
+    }
 
     slab.cold_mut().hoisted_initialized = true;
 }

@@ -13,7 +13,33 @@ use dnam_kernels::{
 };
 
 use crate::graph::GraphBackend;
-use crate::graph::slab::layout::SonaHotSlab;
+use crate::graph::slab::layout::{SonaHotSlab, TIER_UPSHIFT_RAMP_FRAMES};
+
+/// Exact IEEE-754 power-of-two reciprocal `1 / 64 = 0.015625` (`0 FDIV`, `REQ-5.4`).
+const INV_64: f32 = 1.0 / (TIER_UPSHIFT_RAMP_FRAMES as f32);
+
+const _: () = assert!(TIER_UPSHIFT_RAMP_FRAMES == 64 && INV_64 == 0.015_625);
+
+#[inline(always)]
+fn scale_stereo_m<const M: usize>(mut out: [[f32; 2]; M], g: f32) -> [[f32; 2]; M] {
+    let mut m = 0_usize;
+    while m < M {
+        out[m][0] *= g;
+        out[m][1] *= g;
+        m += 1;
+    }
+    out
+}
+
+#[inline(always)]
+fn scale_mono_m<const M: usize>(mut out: [f32; M], g: f32) -> [f32; M] {
+    let mut m = 0_usize;
+    while m < M {
+        out[m] *= g;
+        m += 1;
+    }
+    out
+}
 
 #[inline(always)]
 fn load_box2_stereo8<B: GraphBackend>(
@@ -165,7 +191,20 @@ pub(super) fn run_strips_stereo_m<B: GraphBackend, const M: usize>(
     mode: StripCoreMode,
     causal_prefix_mask: u8,
 ) -> ([[f32; 2]; M], [[[f32; 2]; M]; 3]) {
-    let active_strips = slab.cold().active_strips;
+    let (active_strips, exec_mask, ramp_rem, ramp_from) = {
+        let cold = slab.cold();
+        (
+            cold.active_strips,
+            cold.active_strip_exec_mask,
+            cold.tier_ramp_rem,
+            cold.tier_ramp_from_strips as usize,
+        )
+    };
+    let g_ramp = if ramp_rem > 0 {
+        f32::from(TIER_UPSHIFT_RAMP_FRAMES - ramp_rem) * INV_64
+    } else {
+        1.0
+    };
     let is_master4x = matches!(mode, StripCoreMode::Master4x);
     let zero_m = [[0.0_f32; 2]; M];
     let mut causal_prefixes = [[[0.0_f32; 2]; M]; 3];
@@ -216,15 +255,22 @@ pub(super) fn run_strips_stereo_m<B: GraphBackend, const M: usize>(
     // Tier 1 (`Strip 1`): reads frozen `s_core_<1 == s_core_<=0`.
     if active_strips >= 2 {
         let frozen_lt1 = cum_core;
-        let hwy1 = StripHighwayChunkStereo {
-            u_in: u_core,
-            s_core_lt: &frozen_lt1,
-            v_t: &v_t_core[1],
-        };
-        let out1 = run_one_strip_stereo::<B, M>(slab, 1, hwy1, p_car, mode, is_master4x);
-        for m in 0..M {
-            cum_core[m][0] = frozen_lt1[m][0] + out1[m][0];
-            cum_core[m][1] = frozen_lt1[m][1] + out1[m][1];
+        if (exec_mask & (1_u8 << 1)) != 0 {
+            let hwy1 = StripHighwayChunkStereo {
+                u_in: u_core,
+                s_core_lt: &frozen_lt1,
+                v_t: &v_t_core[1],
+            };
+            let raw1 = run_one_strip_stereo::<B, M>(slab, 1, hwy1, p_car, mode, is_master4x);
+            let out1 = if ramp_rem > 0 && 1 >= ramp_from {
+                scale_stereo_m(raw1, g_ramp)
+            } else {
+                raw1
+            };
+            for m in 0..M {
+                cum_core[m][0] = frozen_lt1[m][0] + out1[m][0];
+                cum_core[m][1] = frozen_lt1[m][1] + out1[m][1];
+            }
         }
         if (causal_prefix_mask & 0b010) != 0 {
             causal_prefixes[1] = cum_core;
@@ -234,16 +280,36 @@ pub(super) fn run_strips_stereo_m<B: GraphBackend, const M: usize>(
     // Tier 2 (`Strips 2..3`): both read frozen `s_core_<2 == s_core_<=1`; balanced `(s2 + s3)` sum!
     if active_strips >= 4 {
         let frozen_lt2 = cum_core;
-        let hwy2 = StripHighwayChunkStereo {
-            u_in: u_core,
-            s_core_lt: &frozen_lt2,
-            v_t: &v_t_core[2],
-        };
-        let out2 = run_one_strip_stereo::<B, M>(slab, 2, hwy2, p_car, mode, is_master4x);
-        let out3 = run_one_strip_stereo::<B, M>(slab, 3, hwy2, p_car, mode, is_master4x);
-        for m in 0..M {
-            cum_core[m][0] = frozen_lt2[m][0] + (out2[m][0] + out3[m][0]);
-            cum_core[m][1] = frozen_lt2[m][1] + (out2[m][1] + out3[m][1]);
+        if (exec_mask & 0b0000_1100) != 0 {
+            let hwy2 = StripHighwayChunkStereo {
+                u_in: u_core,
+                s_core_lt: &frozen_lt2,
+                v_t: &v_t_core[2],
+            };
+            let out2 = if (exec_mask & (1_u8 << 2)) != 0 {
+                let r = run_one_strip_stereo::<B, M>(slab, 2, hwy2, p_car, mode, is_master4x);
+                if ramp_rem > 0 && 2 >= ramp_from {
+                    scale_stereo_m(r, g_ramp)
+                } else {
+                    r
+                }
+            } else {
+                zero_m
+            };
+            let out3 = if (exec_mask & (1_u8 << 3)) != 0 {
+                let r = run_one_strip_stereo::<B, M>(slab, 3, hwy2, p_car, mode, is_master4x);
+                if ramp_rem > 0 && 3 >= ramp_from {
+                    scale_stereo_m(r, g_ramp)
+                } else {
+                    r
+                }
+            } else {
+                zero_m
+            };
+            for m in 0..M {
+                cum_core[m][0] = frozen_lt2[m][0] + (out2[m][0] + out3[m][0]);
+                cum_core[m][1] = frozen_lt2[m][1] + (out2[m][1] + out3[m][1]);
+            }
         }
         if (causal_prefix_mask & 0b100) != 0 {
             causal_prefixes[2] = cum_core;
@@ -251,17 +317,30 @@ pub(super) fn run_strips_stereo_m<B: GraphBackend, const M: usize>(
     }
 
     // Tier 3 (`Strips 4..7`): all 4 read frozen `s_core_<3 == s_core_<=2`; balanced `((s4+s5)+(s6+s7))`!
-    if active_strips >= 8 {
+    if active_strips >= 8 && (exec_mask & 0b1111_0000) != 0 {
         let frozen_lt3 = cum_core;
         let hwy3 = StripHighwayChunkStereo {
             u_in: u_core,
             s_core_lt: &frozen_lt3,
             v_t: &v_t_core[3],
         };
-        let out4 = run_one_strip_stereo::<B, M>(slab, 4, hwy3, p_car, mode, is_master4x);
-        let out5 = run_one_strip_stereo::<B, M>(slab, 5, hwy3, p_car, mode, is_master4x);
-        let out6 = run_one_strip_stereo::<B, M>(slab, 6, hwy3, p_car, mode, is_master4x);
-        let out7 = run_one_strip_stereo::<B, M>(slab, 7, hwy3, p_car, mode, is_master4x);
+        let ramp_t3 = ramp_rem > 0 && 4 >= ramp_from;
+        let mut run_s = |s: usize| -> [[f32; 2]; M] {
+            if (exec_mask & (1_u8 << s)) != 0 {
+                let r = run_one_strip_stereo::<B, M>(slab, s, hwy3, p_car, mode, is_master4x);
+                if ramp_t3 {
+                    scale_stereo_m(r, g_ramp)
+                } else {
+                    r
+                }
+            } else {
+                zero_m
+            }
+        };
+        let out4 = run_s(4);
+        let out5 = run_s(5);
+        let out6 = run_s(6);
+        let out7 = run_s(7);
         for m in 0..M {
             let pair45_l = out4[m][0] + out5[m][0];
             let pair67_l = out6[m][0] + out7[m][0];
@@ -285,7 +364,20 @@ pub(super) fn run_strips_mono_m<B: GraphBackend, const M: usize>(
     mode: StripCoreMode,
     causal_prefix_mask: u8,
 ) -> ([f32; M], [[f32; M]; 3]) {
-    let active_strips = slab.cold().active_strips;
+    let (active_strips, exec_mask, ramp_rem, ramp_from) = {
+        let cold = slab.cold();
+        (
+            cold.active_strips,
+            cold.active_strip_exec_mask,
+            cold.tier_ramp_rem,
+            cold.tier_ramp_from_strips as usize,
+        )
+    };
+    let g_ramp = if ramp_rem > 0 {
+        f32::from(TIER_UPSHIFT_RAMP_FRAMES - ramp_rem) * INV_64
+    } else {
+        1.0
+    };
     let is_master4x = matches!(mode, StripCoreMode::Master4x);
     let zero_m = [0.0_f32; M];
     let mut causal_prefixes = [[0.0_f32; M]; 3];
@@ -334,14 +426,21 @@ pub(super) fn run_strips_mono_m<B: GraphBackend, const M: usize>(
 
     if active_strips >= 2 {
         let frozen_lt1 = cum_core;
-        let hwy1 = StripHighwayChunkMono {
-            u_in: u_core,
-            s_core_lt: &frozen_lt1,
-            v_t: &zero_m,
-        };
-        let out1 = run_one_strip_mono::<B, M>(slab, 1, hwy1, p_car, mode, is_master4x);
-        for m in 0..M {
-            cum_core[m] = frozen_lt1[m] + out1[m];
+        if (exec_mask & (1_u8 << 1)) != 0 {
+            let hwy1 = StripHighwayChunkMono {
+                u_in: u_core,
+                s_core_lt: &frozen_lt1,
+                v_t: &zero_m,
+            };
+            let raw1 = run_one_strip_mono::<B, M>(slab, 1, hwy1, p_car, mode, is_master4x);
+            let out1 = if ramp_rem > 0 && 1 >= ramp_from {
+                scale_mono_m(raw1, g_ramp)
+            } else {
+                raw1
+            };
+            for m in 0..M {
+                cum_core[m] = frozen_lt1[m] + out1[m];
+            }
         }
         if (causal_prefix_mask & 0b010) != 0 {
             causal_prefixes[1] = cum_core;
@@ -350,32 +449,61 @@ pub(super) fn run_strips_mono_m<B: GraphBackend, const M: usize>(
 
     if active_strips >= 4 {
         let frozen_lt2 = cum_core;
-        let hwy2 = StripHighwayChunkMono {
-            u_in: u_core,
-            s_core_lt: &frozen_lt2,
-            v_t: &zero_m,
-        };
-        let out2 = run_one_strip_mono::<B, M>(slab, 2, hwy2, p_car, mode, is_master4x);
-        let out3 = run_one_strip_mono::<B, M>(slab, 3, hwy2, p_car, mode, is_master4x);
-        for m in 0..M {
-            cum_core[m] = frozen_lt2[m] + (out2[m] + out3[m]);
+        if (exec_mask & 0b0000_1100) != 0 {
+            let hwy2 = StripHighwayChunkMono {
+                u_in: u_core,
+                s_core_lt: &frozen_lt2,
+                v_t: &zero_m,
+            };
+            let out2 = if (exec_mask & (1_u8 << 2)) != 0 {
+                let r = run_one_strip_mono::<B, M>(slab, 2, hwy2, p_car, mode, is_master4x);
+                if ramp_rem > 0 && 2 >= ramp_from {
+                    scale_mono_m(r, g_ramp)
+                } else {
+                    r
+                }
+            } else {
+                zero_m
+            };
+            let out3 = if (exec_mask & (1_u8 << 3)) != 0 {
+                let r = run_one_strip_mono::<B, M>(slab, 3, hwy2, p_car, mode, is_master4x);
+                if ramp_rem > 0 && 3 >= ramp_from {
+                    scale_mono_m(r, g_ramp)
+                } else {
+                    r
+                }
+            } else {
+                zero_m
+            };
+            for m in 0..M {
+                cum_core[m] = frozen_lt2[m] + (out2[m] + out3[m]);
+            }
         }
         if (causal_prefix_mask & 0b100) != 0 {
             causal_prefixes[2] = cum_core;
         }
     }
 
-    if active_strips >= 8 {
+    if active_strips >= 8 && (exec_mask & 0b1111_0000) != 0 {
         let frozen_lt3 = cum_core;
         let hwy3 = StripHighwayChunkMono {
             u_in: u_core,
             s_core_lt: &frozen_lt3,
             v_t: &zero_m,
         };
-        let out4 = run_one_strip_mono::<B, M>(slab, 4, hwy3, p_car, mode, is_master4x);
-        let out5 = run_one_strip_mono::<B, M>(slab, 5, hwy3, p_car, mode, is_master4x);
-        let out6 = run_one_strip_mono::<B, M>(slab, 6, hwy3, p_car, mode, is_master4x);
-        let out7 = run_one_strip_mono::<B, M>(slab, 7, hwy3, p_car, mode, is_master4x);
+        let ramp_t3 = ramp_rem > 0 && 4 >= ramp_from;
+        let mut run_s = |s: usize| -> [f32; M] {
+            if (exec_mask & (1_u8 << s)) != 0 {
+                let r = run_one_strip_mono::<B, M>(slab, s, hwy3, p_car, mode, is_master4x);
+                if ramp_t3 { scale_mono_m(r, g_ramp) } else { r }
+            } else {
+                zero_m
+            }
+        };
+        let out4 = run_s(4);
+        let out5 = run_s(5);
+        let out6 = run_s(6);
+        let out7 = run_s(7);
         for m in 0..M {
             cum_core[m] = frozen_lt3[m] + ((out4[m] + out5[m]) + (out6[m] + out7[m]));
         }

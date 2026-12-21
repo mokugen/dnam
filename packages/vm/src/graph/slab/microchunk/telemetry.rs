@@ -89,7 +89,8 @@ pub(super) fn finalize_frame_output_with_telem(
     let eff_trim = tel.eff_trim;
     out_l *= eff_trim;
     out_r *= eff_trim;
-    if tel.xfade_rem > 0 {
+    let was_xfading = tel.xfade_rem > 0;
+    if was_xfading {
         let alpha = (f32::from(tel.xfade_rem) * INV_XFADE_LEN_F32).clamp(0.0, 1.0);
         let one_m = 1.0 - alpha;
         out_l = alpha * tel.xfade_prev_out[0] + one_m * out_l;
@@ -101,7 +102,10 @@ pub(super) fn finalize_frame_output_with_telem(
     }
     let clean_l = sanitize_output_sample(out_l, &mut tel.sat_flags);
     let clean_r = sanitize_output_sample(out_r, &mut tel.sat_flags);
-    tel.xfade_prev_out = [clean_l, clean_r];
+    // Freeze pre-switch output across active downward crossfades (zero 1-pole IIR feedback).
+    if !was_xfading || tel.xfade_rem == 0 {
+        tel.xfade_prev_out = [clean_l, clean_r];
+    }
     tel.dirty = true;
     (clean_l, clean_r)
 }

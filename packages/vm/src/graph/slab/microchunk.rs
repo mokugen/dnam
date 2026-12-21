@@ -22,7 +22,8 @@ use super::layout::SonaHotSlab;
 use core_runner::{capture_tsyn_relock, run_core_chunk4, run_core_single_frame};
 use telemetry::{BlockTelemetry, finalize_frame_output_with_telem};
 use temporal_bus::{
-    eval_tier_causal_vt_1x, eval_tier_causal_vt_1x_chunk4, step_unified_1x_t_and_sum,
+    eval_tier_causal_vt_1x, eval_tier_causal_vt_1x_chunk4, step_reflections_chunk4,
+    step_unified_1x_t_and_sum,
 };
 
 #[cfg(target_arch = "x86_64")]
@@ -238,9 +239,13 @@ fn step_frame_with_telem<B: GraphBackend, const INLINE_HOT: bool>(
         [clean_l, clean_r],
         u_front,
         mono_fast,
+        None,
         tel,
     )?;
     let out = finalize_frame_output_with_telem(raw_l, raw_r, tel);
+    if slab.cold().tier_ramp_rem > 0 {
+        slab.cold_mut().tier_ramp_rem -= 1;
+    }
     slab.lite.sample_tick = slab.lite.sample_tick.wrapping_add(1);
     Ok(out)
 }
@@ -288,6 +293,7 @@ fn process_microchunk_4_inner<B: GraphBackend, const INLINE_HOT: bool>(
     }
 
     let core_4 = run_core_chunk4(slab, &u_front_4, &vt_1x_4, mono_fast, &tsyn_relock_4);
+    let pre_refl_4 = step_reflections_chunk4(slab, &core_4, mono_fast);
 
     for f in 0..4 {
         let (raw_l, raw_r) = step_unified_1x_t_and_sum(
@@ -297,6 +303,7 @@ fn process_microchunk_4_inner<B: GraphBackend, const INLINE_HOT: bool>(
             clean_4[f],
             u_front_4[f],
             mono_fast,
+            pre_refl_4.map(|arr| arr[f]),
             tel,
         )?;
         let (ol, or) = finalize_frame_output_with_telem(raw_l, raw_r, tel);
@@ -326,12 +333,13 @@ pub(super) fn process_block_impl<B: GraphBackend, const INLINE_HOT: bool>(
     let mut i = 0_usize;
     while i < n {
         let rem = n - i;
-        let can_chunk4 = rem >= 4 && (slab.lite.sample_tick & 3) == 0 && {
-            match slab.cold().ctrl_bus.as_ref() {
-                None => true,
-                Some(bus) => !bus.should_tick() || (bus.ctrl_sub_counter & 3) == 0,
-            }
-        };
+        let can_chunk4 =
+            rem >= 4 && (slab.lite.sample_tick & 3) == 0 && slab.cold().tier_ramp_rem == 0 && {
+                match slab.cold().ctrl_bus.as_ref() {
+                    None => true,
+                    Some(bus) => !bus.should_tick() || (bus.ctrl_sub_counter & 3) == 0,
+                }
+            };
         if can_chunk4 {
             if INLINE_HOT {
                 process_microchunk_4_inner::<B, true>(

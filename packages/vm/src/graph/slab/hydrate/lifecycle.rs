@@ -31,6 +31,7 @@ use super::super::ctrl_latch::{hoist_core_quads_and_readouts, latch_immediate_at
 use super::super::hot_tiers::MAX_T_REFL_BANKS;
 use super::super::layout::{
     FLAG_OS2X, FLAG_REFL_EXT_RING, FLAG_XFADE_ACTIVE, SonaHotSlab, TIER_SWITCH_XFADE_SAMPLES,
+    TIER_UPSHIFT_RAMP_FRAMES,
 };
 use super::super::strip_hot::{AtomicStripStateHot, retime_strip_core_rate};
 use super::{
@@ -92,6 +93,15 @@ fn zero_newly_activated_tier_states<B: GraphBackend>(
         for b in from_b..to_b {
             slab.cold_mut().refl_damp[b].reset();
             reset_tier_highway_oversamplers(slab, b);
+            let mut hot = *slab.transport_quad_hot(b);
+            {
+                let cold = slab.cold_mut();
+                let ext_opt = Some(&mut cold.transport_ext[b]);
+                let sch_opt = Some(&mut cold.transport_schroeder[b]);
+                hot.reset(ext_opt, None, sch_opt);
+                cold.transport_quad_runtime[b].reset_preserving_inc(&hot);
+            }
+            *slab.transport_quad_hot_mut(b) = hot;
         }
     }
 }
@@ -136,8 +146,21 @@ pub fn switch_tier<B: GraphBackend>(
 
     setup_phasor_increments(slab, &zoh);
     sync_transport_crossbar_latency_masks(slab, to_tier, &zoh);
-    slab.cold_mut().xfade_rem = TIER_SWITCH_XFADE_SAMPLES;
-    slab.set_flag(FLAG_XFADE_ACTIVE, true);
+    if to_tier.index() > from_tier.index() {
+        let cold = slab.cold_mut();
+        cold.xfade_rem = 0;
+        cold.tier_ramp_rem = TIER_UPSHIFT_RAMP_FRAMES;
+        cold.tier_ramp_from_strips = strips_for_tier(from_tier) as u8;
+        cold.tier_ramp_from_banks = banks_for_tier(from_tier) as u8;
+        slab.set_flag(FLAG_XFADE_ACTIVE, false);
+    } else {
+        let cold = slab.cold_mut();
+        cold.tier_ramp_rem = 0;
+        cold.tier_ramp_from_strips = 0;
+        cold.tier_ramp_from_banks = 0;
+        cold.xfade_rem = TIER_SWITCH_XFADE_SAMPLES;
+        slab.set_flag(FLAG_XFADE_ACTIVE, true);
+    }
     latch_immediate_at_init_or_reset(slab);
     slab.refresh_modal_poles_q8();
     Ok(())
@@ -536,6 +559,9 @@ pub fn reset_to_dc_equilibrium<B: GraphBackend>(slab: &mut SonaHotSlab<'_, B>) {
     cold.rem_hist = dnam_kernels::HilbertH1RemapHistory::default();
     cold.xfade_rem = 0;
     cold.xfade_prev_out = [0.0; 2];
+    cold.tier_ramp_rem = 0;
+    cold.tier_ramp_from_strips = 0;
+    cold.tier_ramp_from_banks = 0;
     cold.saturation_flags = 0;
     cold.hoisted_initialized = false;
     if let Some(bus) = cold.ctrl_bus.as_mut() {
@@ -581,4 +607,247 @@ pub fn set_quad_write_enable<B: GraphBackend>(slab: &mut SonaHotSlab<'_, B>, loc
 #[inline]
 pub fn set_op_t_write_enable<B: GraphBackend>(slab: &mut SonaHotSlab<'_, B>, locked: bool) {
     set_quad_write_enable(slab, locked);
+}
+
+#[cfg(all(test, feature = "alloc"))]
+mod tests {
+    use zerocopy::byteorder::little_endian::{F32, U16};
+
+    use super::*;
+    use crate::bin::arena_wire::{
+        Arena0LiteWire, Arena1FullDeltaWire, Arena2ProDeltaWire, Arena3UltraDeltaWire,
+        SonaV5AtomicStripWire,
+    };
+    use crate::bin::{DNBN_FLAG_STEREO_OUT, DnamBinBuildInput, DnamBinView, encode_dnam_bin};
+    use crate::graph::slab::hydrate::hydrate_slab_owned;
+    use crate::graph::slab::microchunk::{process_block_sona, step_frame_sona};
+    use crate::math::{DefaultMathBackend, f32_to_fp16};
+
+    fn make_active_strip(gain: f32) -> SonaV5AtomicStripWire {
+        let mut s = SonaV5AtomicStripWire::identity();
+        s.w_in_mid_fp16 = [U16::new(f32_to_fp16(0.5)); 4];
+        s.stages_l[5].k_fp16 = [U16::new(f32_to_fp16(1.0)); 4];
+        s.stages_d[0].tau_atk_inv_hz = [F32::new(100.0); 4];
+        s.stages_d[0].tau_rel_inv_hz = [F32::new(2.0); 4];
+        s.stages_d[0].beta_rect_fp16 = [U16::new(f32_to_fp16(0.8)); 4];
+        s.stages_s[0].drive_fp16 = [U16::new(f32_to_fp16(1.4)); 4];
+        s.stages_s[0].lin_mix_fp16 = [U16::new(f32_to_fp16(0.25)); 4];
+        s.hyst_rho_fp16[0] = [U16::new(f32_to_fp16(0.15)); 4];
+        s.hyst_eta_fp16[0] = [U16::new(f32_to_fp16(0.4)); 4];
+        s.w_ro_lr_f32[0][16] = F32::new(gain);
+        s.w_ro_lr_f32[1][16] = F32::new(gain);
+        s
+    }
+
+    fn build_ultra_test_bin(
+        s1_active: bool,
+        s2_active: bool,
+        s4_active: bool,
+    ) -> alloc::vec::Vec<u8> {
+        let mut a0 = Arena0LiteWire::default_v5();
+        a0.meta_and_pooled_pq.cell_desc.tier_flags = U16::new(0x000F);
+        a0.strip_0 = make_active_strip(0.6);
+        let mut a1 = Arena1FullDeltaWire::default_v5();
+        if s1_active {
+            a1.strip_1 = make_active_strip(0.35);
+            a1.reflections_full.delay_samples_48k[0] = F32::new(12.5);
+            a1.reflections_full.gain_l_f32[0] = F32::new(0.25);
+            a1.reflections_full.gain_r_f32[0] = F32::new(0.25);
+        }
+        let mut a2 = Arena2ProDeltaWire::default_v5();
+        if s2_active {
+            a2.strips_pro[0] = make_active_strip(0.25);
+        }
+        let mut a3 = Arena3UltraDeltaWire::default_v5();
+        if s4_active {
+            a3.strips_ultra[0] = make_active_strip(0.2);
+        }
+        encode_dnam_bin(&DnamBinBuildInput {
+            reference_sample_rate_hz: 48_000,
+            header_flags: DNBN_FLAG_STEREO_OUT,
+            ext_ring_pow2_frames: 0,
+            ext_ring_lines: 0,
+            ext_ring_format: 0,
+            declared_max_delay_48k: 128,
+            dc_blocker_pole_5hz: crate::math::TANK_DC_BLOCKER_48K_F32,
+            tail_time_ms: 100.0,
+            switch_xfade_samples: 64,
+            content_hash_prefix: [1; 8],
+            controls: &[],
+            tsyn: &[],
+            arena0: &a0,
+            arena1: Some(&a1),
+            arena2: Some(&a2),
+            arena3: Some(&a3),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn test_dormant_strip_exec_mask_zero_ulp_skip_and_upshift_64_frame_ramp_chunk_parity() {
+        // 1. Dormant upper strips (s1..s7 silent) have exec_mask == 0b0000_0001 and 0-ULP parity
+        //    against Lite AND forced full-mask execution.
+        let dormant_bin = build_ultra_test_bin(false, false, false);
+        let view = DnamBinView::parse(&dormant_bin).unwrap();
+        let mut lite =
+            hydrate_slab_owned::<DefaultMathBackend>(&view, Tier::Lite, 48_000.0, false).unwrap();
+        let mut ultra_skip =
+            hydrate_slab_owned::<DefaultMathBackend>(&view, Tier::Ultra, 48_000.0, false).unwrap();
+        assert_eq!(ultra_skip.cold().active_strip_exec_mask, 0b0000_0001);
+
+        let in_l: [f32; 96] = core::array::from_fn(|i| 0.4 * ((i as f32) * 0.19).sin());
+        let in_r: [f32; 96] = core::array::from_fn(|i| -0.35 * ((i as f32) * 0.13).cos());
+        let (mut ll, mut lr) = ([0.0_f32; 96], [0.0_f32; 96]);
+        let (mut ul, mut ur) = ([0.0_f32; 96], [0.0_f32; 96]);
+        process_block_sona(&mut lite, &in_l, &in_r, &mut ll, &mut lr).unwrap();
+        process_block_sona(&mut ultra_skip, &in_l, &in_r, &mut ul, &mut ur).unwrap();
+        for i in 0..96 {
+            assert_eq!(ul[i].to_bits(), ll[i].to_bits(), "dormant skip L@{i}");
+            assert_eq!(ur[i].to_bits(), lr[i].to_bits(), "dormant skip R@{i}");
+        }
+
+        // 2. Upward switch (Lite -> Ultra) with dormant upper strips leaves lower-tier audio 0-ULP
+        //    un-muffled across every single frame (no 48-frame output IIR crossfade on upshift!).
+        let mut up_dormant =
+            hydrate_slab_owned::<DefaultMathBackend>(&view, Tier::Lite, 48_000.0, false).unwrap();
+        let mut ref_lite =
+            hydrate_slab_owned::<DefaultMathBackend>(&view, Tier::Lite, 48_000.0, false).unwrap();
+        let (mut a_l, mut a_r) = ([0.0_f32; 96], [0.0_f32; 96]);
+        let (mut b_l, mut b_r) = ([0.0_f32; 96], [0.0_f32; 96]);
+        process_block_sona(
+            &mut up_dormant,
+            &in_l[..32],
+            &in_r[..32],
+            &mut a_l[..32],
+            &mut a_r[..32],
+        )
+        .unwrap();
+        process_block_sona(
+            &mut ref_lite,
+            &in_l[..32],
+            &in_r[..32],
+            &mut b_l[..32],
+            &mut b_r[..32],
+        )
+        .unwrap();
+        switch_tier(&mut up_dormant, Tier::Ultra).unwrap();
+        assert_eq!(up_dormant.cold().tier_ramp_rem, TIER_UPSHIFT_RAMP_FRAMES);
+        assert_eq!(up_dormant.cold().xfade_rem, 0);
+        process_block_sona(
+            &mut up_dormant,
+            &in_l[32..],
+            &in_r[32..],
+            &mut a_l[32..],
+            &mut a_r[32..],
+        )
+        .unwrap();
+        process_block_sona(
+            &mut ref_lite,
+            &in_l[32..],
+            &in_r[32..],
+            &mut b_l[32..],
+            &mut b_r[32..],
+        )
+        .unwrap();
+        assert_eq!(up_dormant.cold().tier_ramp_rem, 0);
+        for i in 0..96 {
+            assert_eq!(
+                a_l[i].to_bits(),
+                b_l[i].to_bits(),
+                "upshift lower-tier un-muffled L@{i}"
+            );
+            assert_eq!(
+                a_r[i].to_bits(),
+                b_r[i].to_bits(),
+                "upshift lower-tier un-muffled R@{i}"
+            );
+        }
+
+        // 3. Active upper strips + reflections: upward switch (Lite -> Ultra) and downward switch
+        //    (Ultra -> Lite) preserve 0-ULP process(1) == process(16) chunk-split parity!
+        let active_bin = build_ultra_test_bin(true, true, true);
+        let active_view = DnamBinView::parse(&active_bin).unwrap();
+        let mut blk =
+            hydrate_slab_owned::<DefaultMathBackend>(&active_view, Tier::Lite, 48_000.0, false)
+                .unwrap();
+        let mut stp =
+            hydrate_slab_owned::<DefaultMathBackend>(&active_view, Tier::Lite, 48_000.0, false)
+                .unwrap();
+
+        let (mut bl, mut br) = ([0.0_f32; 96], [0.0_f32; 96]);
+        let (mut sl, mut sr) = ([0.0_f32; 96], [0.0_f32; 96]);
+        process_block_sona(
+            &mut blk,
+            &in_l[..16],
+            &in_r[..16],
+            &mut bl[..16],
+            &mut br[..16],
+        )
+        .unwrap();
+        for i in 0..16 {
+            (sl[i], sr[i]) = step_frame_sona(&mut stp, in_l[i], in_r[i]).unwrap();
+        }
+        switch_tier(&mut blk, Tier::Ultra).unwrap();
+        switch_tier(&mut stp, Tier::Ultra).unwrap();
+        assert_eq!(blk.cold().active_strip_exec_mask, 0b0001_0111);
+        for c in (16..96).step_by(16) {
+            process_block_sona(
+                &mut blk,
+                &in_l[c..c + 16],
+                &in_r[c..c + 16],
+                &mut bl[c..c + 16],
+                &mut br[c..c + 16],
+            )
+            .unwrap();
+        }
+        for i in 16..96 {
+            (sl[i], sr[i]) = step_frame_sona(&mut stp, in_l[i], in_r[i]).unwrap();
+        }
+        for i in 0..96 {
+            assert_eq!(
+                bl[i].to_bits(),
+                sl[i].to_bits(),
+                "upshift chunk parity L@{i}"
+            );
+            assert_eq!(
+                br[i].to_bits(),
+                sr[i].to_bits(),
+                "upshift chunk parity R@{i}"
+            );
+        }
+
+        // Downward switch: frozen-output 48-frame crossfade preserves 0-ULP chunk-split parity.
+        switch_tier(&mut blk, Tier::Lite).unwrap();
+        switch_tier(&mut stp, Tier::Lite).unwrap();
+        assert_eq!(blk.cold().tier_ramp_rem, 0);
+        assert_eq!(blk.cold().xfade_rem, TIER_SWITCH_XFADE_SAMPLES);
+        let frozen_before = blk.cold().xfade_prev_out;
+        let _ = step_frame_sona(&mut blk, in_l[0], in_r[0]).unwrap();
+        let _ = step_frame_sona(&mut stp, in_l[0], in_r[0]).unwrap();
+        assert_eq!(blk.cold().xfade_prev_out, frozen_before);
+        let (mut dl, mut dr) = ([0.0_f32; 64], [0.0_f32; 64]);
+        for c in (0..64).step_by(16) {
+            process_block_sona(
+                &mut blk,
+                &in_l[c..c + 16],
+                &in_r[c..c + 16],
+                &mut dl[c..c + 16],
+                &mut dr[c..c + 16],
+            )
+            .unwrap();
+        }
+        for i in 0..64 {
+            let (fl, fr) = step_frame_sona(&mut stp, in_l[i], in_r[i]).unwrap();
+            assert_eq!(
+                dl[i].to_bits(),
+                fl.to_bits(),
+                "downshift chunk parity L@{i}"
+            );
+            assert_eq!(
+                dr[i].to_bits(),
+                fr.to_bits(),
+                "downshift chunk parity R@{i}"
+            );
+        }
+    }
 }

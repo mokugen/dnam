@@ -770,26 +770,26 @@ fn test_m10b_op_t_sigma_sat_freeze_mix_dry_mix_and_immediate_write_lock() {
 fn test_m10b_tier_switching_monotonicity_and_bounded_rt_invariants() {
     assert_eq!(
         SonaHotSlab::<DefaultMathBackend>::active_hot_bytes(Tier::Lite),
-        4_032
+        4_160
     );
     assert_eq!(
         SonaHotSlab::<DefaultMathBackend>::active_hot_bytes(Tier::Full),
-        6_528
+        6_784
     );
     assert_eq!(
         SonaHotSlab::<DefaultMathBackend>::active_hot_bytes(Tier::Pro),
-        11_520
+        12_032
     );
     assert_eq!(
         SonaHotSlab::<DefaultMathBackend>::active_hot_bytes(Tier::Ultra),
-        20_480
+        21_504
     );
     assert_eq!(
         SONA_LITE_HOT_BYTES
             + SONA_FULL_HOT_DELTA_BYTES
             + SONA_PRO_HOT_DELTA_BYTES
             + SONA_ULTRA_HOT_DELTA_BYTES,
-        20_480
+        21_504
     );
 
     let ultra = build_full_pipeline_ultra_fixture();

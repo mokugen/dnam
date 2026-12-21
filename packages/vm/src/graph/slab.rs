@@ -1,4 +1,4 @@
-//! Prefix-nested `SONA v5.0` L1D hot execution slab (`4,032 / 6,528 / 11,520 / 20,480 B`),
+//! Prefix-nested `SONA v5.0` L1D hot execution slab (`4,160 / 6,784 / 12,032 / 21,504 B`),
 //! `!alloc` continuous-time hydration, `3 kHz` control latching, and `0-ULP` chunk-split
 //! invariant micro-chunking (`#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`, `ADR-0030`).
 
@@ -31,8 +31,8 @@ pub use layout::{
     SONA_PRO_HOT_DELTA_BYTES, SONA_ULTRA_HOT_DELTA_BYTES, SONA_V5_STRIP_HOT_PARAMS_BYTES,
     SONA_V5_STRIP_TOTAL_HOT_BYTES, SonaColdTail, SonaFullHotDelta, SonaHotSlab, SonaLiteHotPrefix,
     SonaProHotDelta, SonaSlabBacking, SonaUltraHotDelta, StripColdMeta, TIER_SWITCH_XFADE_SAMPLES,
-    U1X_PDC_RING_CAP, U1X_PDC_RING_MASK, apply_strip_ctrl_latch, compute_strip_modal_poles_q8,
-    hydrate_strip_from_wire, retime_strip_core_rate,
+    TIER_UPSHIFT_RAMP_FRAMES, U1X_PDC_RING_CAP, U1X_PDC_RING_MASK, apply_strip_ctrl_latch,
+    compute_strip_modal_poles_q8, hydrate_strip_from_wire, retime_strip_core_rate,
 };
 pub use microchunk::{process_block_sona, process_tick16_const, step_frame_sona};
 #[cfg(target_arch = "x86_64")]

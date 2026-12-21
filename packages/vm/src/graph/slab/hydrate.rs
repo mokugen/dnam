@@ -652,6 +652,9 @@ pub fn reload_slab_from_dnam_bin_in_place<B: GraphBackend>(
         cold.render_mode = render_mode;
         cold.saturation_flags = 0;
         cold.xfade_rem = 0;
+        cold.tier_ramp_rem = 0;
+        cold.tier_ramp_from_strips = 0;
+        cold.tier_ramp_from_banks = 0;
         cold.hoisted_initialized = false;
     }
     slab.lite.sample_tick = 0;

@@ -16,8 +16,8 @@ use dnam_vm::bin::{
 use dnam_vm::graph::oversample::RenderMode;
 use dnam_vm::math::TANK_DC_BLOCKER_48K_F32;
 use dnam_vm::{
-    DefaultMathBackend, DynamicSonaVm, SonaVm, TIER_SWITCH_XFADE_SAMPLES, Tier, VmError,
-    VmReloadHeadroom,
+    DefaultMathBackend, DynamicSonaVm, SonaVm, TIER_SWITCH_XFADE_SAMPLES, TIER_UPSHIFT_RAMP_FRAMES,
+    Tier, VmError, VmReloadHeadroom,
 };
 
 use super::helpers::{
@@ -575,6 +575,13 @@ fn test_tier_switch_48_frame_crossfade_continuity_and_mono_folding() {
                 vm.set_offline_bounce(true).unwrap();
             }
 
+            let mut vm_lite_ref =
+                SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin, Tier::Lite, 48_000.0)
+                    .unwrap();
+            if offline {
+                vm_lite_ref.set_offline_bounce(true).unwrap();
+            }
+
             let mut max_out = 0.0_f32;
             let mut last_out = [0.0_f32; 2];
 
@@ -583,17 +590,50 @@ fn test_tier_switch_48_frame_crossfade_continuity_and_mono_folding() {
                 let in_l = 0.40 * (440.0 * ph).sin();
                 let in_r = -0.35 * (330.0 * ph).cos();
                 let (ol, or) = vm.step_frame(in_l, in_r).unwrap();
+                let _ = vm_lite_ref.step_frame(in_l, in_r).unwrap();
                 max_out = max_out.max(ol.abs()).max(or.abs());
                 last_out = [ol, or];
             }
             assert!(max_out > 1.0e-2);
 
+            // Upward switch: 64-frame upper-delta ramp (lower-tier audio 0-ULP un-muffled).
             vm.switch_tier(Tier::Pro).unwrap();
-            assert!(vm.slab().xfade_active());
-            assert_eq!(vm.slab().cold().xfade_rem, TIER_SWITCH_XFADE_SAMPLES);
+            assert!(!vm.slab().xfade_active());
+            assert_eq!(vm.slab().cold().xfade_rem, 0);
+            assert_eq!(vm.slab().cold().tier_ramp_rem, TIER_UPSHIFT_RAMP_FRAMES);
 
             for k in 0..80 {
                 let n = 64 + k;
+                let ph = 2.0 * core::f32::consts::PI * (n as f32) / 48_000.0;
+                let in_l = 0.40 * (440.0 * ph).sin();
+                let in_r = -0.35 * (330.0 * ph).cos();
+                let (ol, or) = vm.step_frame(in_l, in_r).unwrap();
+                let (rl, rr) = vm_lite_ref.step_frame(in_l, in_r).unwrap();
+                if !stereo_out {
+                    assert_eq!(ol.to_bits(), or.to_bits());
+                }
+                if k == 0 {
+                    // Frame 0 of upshift ramp has g_ramp = 0.0 -> lower-tier output is 0-ULP exact.
+                    assert_eq!(ol.to_bits(), rl.to_bits());
+                    assert_eq!(or.to_bits(), rr.to_bits());
+                }
+                if k < (TIER_UPSHIFT_RAMP_FRAMES as usize) - 1 {
+                    assert!(vm.slab().cold().tier_ramp_rem > 0);
+                } else {
+                    assert_eq!(vm.slab().cold().tier_ramp_rem, 0);
+                }
+                assert!((ol - last_out[0]).abs() < 0.25);
+                last_out = [ol, or];
+            }
+
+            // Downward switch: bounded 48-frame frozen-output crossfade without lower-tier IIR feedback.
+            vm.switch_tier(Tier::Lite).unwrap();
+            assert!(vm.slab().xfade_active());
+            assert_eq!(vm.slab().cold().xfade_rem, TIER_SWITCH_XFADE_SAMPLES);
+            assert_eq!(vm.slab().cold().tier_ramp_rem, 0);
+
+            for k in 0..80 {
+                let n = 144 + k;
                 let ph = 2.0 * core::f32::consts::PI * (n as f32) / 48_000.0;
                 let in_l = 0.40 * (440.0 * ph).sin();
                 let in_r = -0.35 * (330.0 * ph).cos();
@@ -605,7 +645,7 @@ fn test_tier_switch_48_frame_crossfade_continuity_and_mono_folding() {
                     assert!((ol - last_out[0]).abs() < 1.0e-5);
                     assert!((or - last_out[1]).abs() < 1.0e-5);
                 }
-                if k < 47 {
+                if k < (TIER_SWITCH_XFADE_SAMPLES as usize) - 1 {
                     assert!(vm.slab().xfade_active());
                 } else {
                     assert!(!vm.slab().xfade_active());
@@ -668,15 +708,20 @@ fn test_4x_bounce_dirac_pdc_and_reload_xfade_reset() {
     vm.reset();
     assert_eq!(vm.step_frame(0.0, 0.0).unwrap(), (0.0, 0.0));
 
-    // Mid-crossfade in-place reload cleanly clears xfade_prev_out and master_os histories.
+    // Mid-ramp/crossfade in-place reload cleanly clears xfade_prev_out, tier_ramp_rem, and master_os histories.
     let _ = vm.step_frame(0.5, -0.4).unwrap();
     vm.switch_tier(Tier::Pro).unwrap();
+    assert_eq!(vm.slab().cold().tier_ramp_rem, TIER_UPSHIFT_RAMP_FRAMES);
+    let _ = vm.step_frame(0.25, -0.25).unwrap();
+    vm.switch_tier(Tier::Lite).unwrap();
+    assert!(vm.slab().xfade_active());
     let _ = vm.step_frame(0.25, -0.25).unwrap();
     let view = dnam_vm::DnamBinView::parse(&bin).unwrap();
     vm.reload_from_view_in_place(&view, Tier::Lite, 48_000.0, true)
         .unwrap();
     assert!(!vm.slab().xfade_active());
     assert_eq!(vm.slab().cold().xfade_rem, 0);
+    assert_eq!(vm.slab().cold().tier_ramp_rem, 0);
     assert_eq!(vm.slab().cold().xfade_prev_out, [0.0; 2]);
     assert_eq!(vm.step_frame(0.0, 0.0).unwrap(), (0.0, 0.0));
 }

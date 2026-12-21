@@ -1,5 +1,5 @@
 //! `SONA v5.0` cold tail storage, `!alloc` [`SonaSlabBacking`], and cumulative [`SonaHotSlab`]
-//! container (`4,032 / 6,528 / 11,520 / 20,480 B` exact hot L1D prefix/delta offsets;
+//! container (`4,160 / 6,784 / 12,032 / 21,504 B` exact hot L1D prefix/delta offsets;
 //! `#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`, `ADR-0030`, `ref[arch.tiers.state-ram]`).
 
 #![forbid(unsafe_code)]
@@ -56,10 +56,10 @@ const CUM_ULTRA_OFFSET: usize = CUM_PRO_OFFSET + SONA_PRO_HOT_DELTA_BYTES;
 const CUM_COLD_OFFSET: usize = CUM_ULTRA_OFFSET + SONA_ULTRA_HOT_DELTA_BYTES;
 
 const _: () = assert!(U1X_PDC_RING_CAP.is_power_of_two() && U1X_PDC_RING_CAP > 38);
-const _: () = assert!(CUM_FULL_OFFSET == 4_032);
-const _: () = assert!(CUM_PRO_OFFSET == 6_528);
-const _: () = assert!(CUM_ULTRA_OFFSET == 11_520);
-const _: () = assert!(CUM_COLD_OFFSET == 20_480);
+const _: () = assert!(CUM_FULL_OFFSET == 4_160);
+const _: () = assert!(CUM_PRO_OFFSET == 6_784);
+const _: () = assert!(CUM_ULTRA_OFFSET == 12_032);
+const _: () = assert!(CUM_COLD_OFFSET == 21_504);
 
 /// Out-of-L1D `SONA v5.0` cold tail holding unified Arena 0 `ControlBus`, per-strip continuous-time
 /// bases & `W_ro_head[8][2][28]`, `modal_poles_q8[16]`, `Master` oversampler, `1Ch` mono `Live`
@@ -141,6 +141,14 @@ pub struct SonaColdTail<'a, B: GraphBackend> {
     pub modal_poles_dirty: bool,
     pub xfade_rem: u16,
     pub xfade_prev_out: [f32; 2],
+    /// Remaining frames of the `64`-frame upper-delta live `switch_tier` upshift ramp (`REQ-5.4`).
+    pub tier_ramp_rem: u16,
+    /// Lower-tier strip boundary preserved `0-ULP` un-muffled during an upward tier switch.
+    pub tier_ramp_from_strips: u8,
+    /// Lower-tier `T` bank/quad boundary preserved `0-ULP` un-muffled during an upward tier switch.
+    pub tier_ramp_from_banks: u8,
+    /// Cold runtime bitmask (`bit s == 1` => strip `s` executes; dormant silent upper strips skip at `0` cycles, `0-ULP`).
+    pub active_strip_exec_mask: u8,
     pub saturation_flags: u32,
     pub render_mode: RenderMode,
     pub declared_max_delay_48k: u32,
@@ -231,6 +239,10 @@ impl<B: GraphBackend> SonaColdTail<'_, B> {
             modal_poles_dirty: true,
             xfade_rem: 0,
             xfade_prev_out: [0.0; 2],
+            tier_ramp_rem: 0,
+            tier_ramp_from_strips: 0,
+            tier_ramp_from_banks: 0,
+            active_strip_exec_mask: 1,
             saturation_flags: 0,
             render_mode: RenderMode::Live,
             declared_max_delay_48k: 0,
@@ -263,7 +275,7 @@ impl<B: GraphBackend> fmt::Debug for SonaSlabBacking<'_, B> {
     }
 }
 
-/// Complete `SONA v5.0` cache-locked execution slab (`4,032 / 6,528 / 11,520 / 20,480 B` exact
+/// Complete `SONA v5.0` cache-locked execution slab (`4,160 / 6,784 / 12,032 / 21,504 B` exact
 /// hot L1D tiers strictly preceding the out-of-L1D [`SonaColdTail`] pointer).
 #[repr(C, align(64))]
 #[derive(Debug)]
@@ -292,7 +304,7 @@ const _: () =
     assert!(offset_of!(SonaHotSlab<'static, DefaultMathBackend>, cold) == CUM_COLD_OFFSET);
 
 impl<'a, B: GraphBackend> SonaHotSlab<'a, B> {
-    /// Returns the exact cumulative `Live 2x` hot L1D footprint for `tier` (`4,032 / 6,528 / 11,520 / 20,480 B`).
+    /// Returns the exact cumulative `Live 2x` hot L1D footprint for `tier` (`4,160 / 6,784 / 12,032 / 21,504 B`).
     #[inline(always)]
     #[must_use]
     pub const fn active_hot_bytes(tier: Tier) -> usize {
@@ -431,6 +443,52 @@ impl<'a, B: GraphBackend> SonaHotSlab<'a, B> {
         for b in 0..MAX_T_REFL_BANKS {
             cold.refl_decoded[b] = TransportReflDecodedCold::from_hot::<B>(hots_refl[b]);
         }
+        self.recompute_active_strip_exec_mask();
+    }
+
+    /// Recomputes cold `active_strip_exec_mask: u8` (`bit 0` always `1` for `Strip 0` `D_0` CIC
+    /// accumulation; upper strip `s >= 1` is `1` iff it has active ingress AND non-zero static or
+    /// head-modulated readout, enabling `0-ULP` skipping of silent dormant upper strips).
+    pub fn recompute_active_strip_exec_mask(&mut self) {
+        let hots_strip = [
+            &self.lite.strip0_params,
+            &self.full_delta.strip1_params,
+            &self.pro_delta.strips_pro_params[0],
+            &self.pro_delta.strips_pro_params[1],
+            &self.ultra_delta.strips_ultra_params[0],
+            &self.ultra_delta.strips_ultra_params[1],
+            &self.ultra_delta.strips_ultra_params[2],
+            &self.ultra_delta.strips_ultra_params[3],
+        ];
+        let cold = &mut self.cold.as_mut_slice()[0];
+        let active_strips = cold.active_strips.min(SONA_V5_MAX_STRIPS);
+        let mut mask = 1_u8;
+        for s in 1..active_strips {
+            let hot = hots_strip[s];
+            let has_ingress = hot.w_in_mid_fp16.iter().any(|&w| (w & 0x7FFF) != 0)
+                || hot.w_in_side_fp16.iter().any(|&w| (w & 0x7FFF) != 0)
+                || hot.hwy_active != 0
+                || hot.vt_active != 0;
+            if !has_ingress {
+                continue;
+            }
+            let has_eff_ro = hot.g_strip != 0.0
+                && (hot.w_ro_eff[0]
+                    .iter()
+                    .any(|&w| (w.to_bits() & 0x7FFF_FFFF) != 0)
+                    || hot.w_ro_eff[1]
+                        .iter()
+                        .any(|&w| (w.to_bits() & 0x7FFF_FFFF) != 0));
+            let has_head_ro = !has_eff_ro
+                && cold.strip_meta[s].w_ro_head_fp16.iter().any(|m| {
+                    m[0].iter().any(|&w| (w & 0x7FFF) != 0)
+                        || m[1].iter().any(|&w| (w & 0x7FFF) != 0)
+                });
+            if has_eff_ro || has_head_ro {
+                mask |= 1_u8 << s;
+            }
+        }
+        cold.active_strip_exec_mask = mask;
     }
 
     /// Returns an immutable reference to hot strip state `s in 0..8`.

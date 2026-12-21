@@ -43,13 +43,13 @@ pub use slab::{
     SONA_PRO_HOT_DELTA_BYTES, SONA_ULTRA_HOT_DELTA_BYTES, SONA_V5_STRIP_HOT_PARAMS_BYTES,
     SONA_V5_STRIP_TOTAL_HOT_BYTES, SonaColdTail, SonaFullHotDelta, SonaHotSlab, SonaLiteHotPrefix,
     SonaProHotDelta, SonaSlabBacking, SonaUltraHotDelta, StripColdMeta, TIER_SWITCH_XFADE_SAMPLES,
-    U1X_PDC_RING_CAP, U1X_PDC_RING_MASK, VmReloadHeadroom, apply_strip_ctrl_latch,
-    check_reload_slab_capacity, compute_pooled_q_hoisted, compute_strip_modal_poles_q8,
-    hoist_core_quads_and_readouts, hydrate_slab_from_dnam_bin, hydrate_strip_from_wire,
-    latch_immediate_at_init_or_reset, process_block_sona, process_tick16_const,
-    reload_slab_from_dnam_bin_in_place, reset_to_dc_equilibrium, retime_sample_rate,
-    retime_strip_core_rate, set_offline_bounce, set_op_t_write_enable, set_quad_write_enable,
-    set_render_mode, step_control_tick_3khz, step_frame_sona, switch_tier,
+    TIER_UPSHIFT_RAMP_FRAMES, U1X_PDC_RING_CAP, U1X_PDC_RING_MASK, VmReloadHeadroom,
+    apply_strip_ctrl_latch, check_reload_slab_capacity, compute_pooled_q_hoisted,
+    compute_strip_modal_poles_q8, hoist_core_quads_and_readouts, hydrate_slab_from_dnam_bin,
+    hydrate_strip_from_wire, latch_immediate_at_init_or_reset, process_block_sona,
+    process_tick16_const, reload_slab_from_dnam_bin_in_place, reset_to_dc_equilibrium,
+    retime_sample_rate, retime_strip_core_rate, set_offline_bounce, set_op_t_write_enable,
+    set_quad_write_enable, set_render_mode, step_control_tick_3khz, step_frame_sona, switch_tier,
 };
 #[cfg(feature = "alloc")]
 pub use slab::{SonaSlabOwnedBacking, hydrate_slab_owned, hydrate_slab_owned_with_headroom};
