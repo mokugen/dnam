@@ -28,8 +28,9 @@ use dnam_vm::Tier;
 use dnam_vm::bin::AFARS_Z_HEAD_DIM;
 
 use self::board_prep::{
-    build_sweep_window_slices, normalize_phys_controls_to_sw_and_u,
+    build_sweep_window_slices, extract_coreset_regime_offsets, normalize_phys_controls_to_sw_and_u,
     prepare_board_preserving_reference_pivot, serialize_gras_capsules_by_chunk_id,
+    stage_c_stationary_stem_cap,
 };
 use self::bus_helpers::apply_extracted_lfo_physics_to_control_bus;
 pub(crate) use self::bus_helpers::{clear_dnam_bin_control_bus_state, parse_stem_control_values};
@@ -164,12 +165,14 @@ pub(crate) fn solve_stage_c_knobs_with_options(
     } else {
         options.active_frames_hint.min(avail)
     };
-    let stationary_fit_len = if options.fast_mode {
-        active_len.min(1_536)
+    let fast_fit_len = active_len.min(1_536);
+    let tier_boost_fit_len = active_len.min(4_096);
+    let min_fit_len = if options.fast_mode {
+        fast_fit_len
     } else {
-        active_len.min(4_096)
+        active_len
     };
-    if stationary_fit_len < 128 {
+    if min_fit_len < 128 {
         *dnam_bin = encode_v5_model_to_dnam_bin(&model, Tier::Ultra).map_err(map_stage_err)?;
         return Ok(StageCKnobsOutput {
             elapsed_ms: elapsed_ms_since(timer),
@@ -229,12 +232,14 @@ pub(crate) fn solve_stage_c_knobs_with_options(
         } else {
             active_len
         };
-        let stem_cap =
-            if is_sweep || (stem.is_reference_pivot && (any_sweep_enabled || !options.fast_mode)) {
-                stem_active_len
-            } else {
-                stationary_fit_len.min(stem_active_len)
-            };
+        let stem_cap = stage_c_stationary_stem_cap(
+            is_sweep,
+            stem.is_reference_pivot,
+            any_sweep_enabled,
+            options.fast_mode,
+            stem_active_len,
+            fast_fit_len,
+        );
         let n_s = full_wet_len.min(stem_cap);
         if n_s < 128 {
             continue;
@@ -344,7 +349,7 @@ pub(crate) fn solve_stage_c_knobs_with_options(
         // Solve `AFARS` on Arena 0 (`Tier::Lite`) so all four tiers (`Lite ⊂ Full ⊂ Pro ⊂ Ultra`)
         // share the exact same `0-ULP` control law (`REQ-5.5`, `REQ-5.6`).
         let solve_tier = Tier::Lite;
-        let warmup_fit = 256_usize.min(stationary_fit_len / 4);
+        let warmup_fit = 256_usize.min(min_fit_len / 4);
 
         let mut board_res = build_simo_circuit_union_board(
             Some(&model),
@@ -391,6 +396,7 @@ pub(crate) fn solve_stage_c_knobs_with_options(
             !mono_out,
         );
 
+        let coreset_regime_offsets = extract_coreset_regime_offsets(manifest);
         let homotopy_cfg = AfarsHomotopyConfig {
             tier: solve_tier,
             sample_rate_hz: sr_hz,
@@ -398,7 +404,11 @@ pub(crate) fn solve_stage_c_knobs_with_options(
             warmup_frames: warmup_fit,
             is_stereo: !mono_out,
             max_iters_per_setting: if options.fast_mode { 4 } else { 32 },
-            max_eval_frames: stationary_fit_len,
+            max_eval_frames: if options.fast_mode { fast_fit_len } else { 0 },
+            num_controls_hint: meta.num_controls,
+            coreset_regime_offsets,
+            enable_multiple_shooting: !options.fast_mode,
+            enable_macro_polish: !options.fast_mode,
             ..AfarsHomotopyConfig::default()
         };
         let mut homotopy_res = solve_stems_two_wave_homotopy(
@@ -449,7 +459,7 @@ pub(crate) fn solve_stage_c_knobs_with_options(
                     oversample_factor: 2,
                     warmup_frames: warmup_fit,
                     is_stereo: !mono_out,
-                    max_eval_frames: stationary_fit_len,
+                    max_eval_frames: tier_boost_fit_len,
                     star_max_eval_frames: 0,
                     ..AfarsTierBoostConfig::default()
                 },

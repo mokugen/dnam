@@ -17,6 +17,65 @@ use zerocopy::IntoBytes;
 
 use super::sweep_windows::{build_mode_a_sweep_schedule, eval_sweep_schedule_at_frame};
 use crate::proj::directory::StmcTrajectoryWindow;
+use crate::proj::schema::DnamProjManifest;
+
+/// Extracts validated monotonic `[0, r2_start, r3_start, r4_start, total]` coreset regime offsets
+/// from `manifest.stems_registry` (preferring the enabled `ReferencePivot`, falling back to any
+/// enabled stem with populated `extracted_physics.coreset_regime_offsets`).
+#[must_use]
+pub(super) fn extract_coreset_regime_offsets(manifest: &DnamProjManifest) -> Option<[u32; 5]> {
+    let valid_offsets = |ep: &crate::proj::schema::ExtractedPhysics| -> Option<[u32; 5]> {
+        let o = ep.coreset_regime_offsets;
+        if o[0] == 0
+            && o[1] > 0
+            && o[1] < o[2]
+            && o[2] < o[3]
+            && o[3] < o[4]
+            && (o[4] as usize) >= dnam_train::solver::afars::MULTIPLE_SHOOTING_TOTAL_FRAMES
+        {
+            Some(o)
+        } else {
+            None
+        }
+    };
+    if let Some(star) = manifest
+        .stems_registry
+        .iter()
+        .find(|s| s.enabled && s.is_reference_pivot)
+        && let Some(ep) = star.extracted_physics.as_ref()
+        && let Some(o) = valid_offsets(ep)
+    {
+        return Some(o);
+    }
+    manifest
+        .stems_registry
+        .iter()
+        .filter(|s| s.enabled)
+        .filter_map(|s| s.extracted_physics.as_ref().and_then(valid_offsets))
+        .next()
+}
+
+/// Computes the per-stem decoded frame limit for Stage C: full `stem_active_len` on all non-fast
+/// captures (enabling 4-regime warm-carry multiple-shooting across off-pivot stationary stems) and
+/// `fast_fit_len` (`<= 1,536` frames) for stationary stems in fast test mode.
+#[inline]
+#[must_use]
+pub(super) const fn stage_c_stationary_stem_cap(
+    is_sweep: bool,
+    is_reference_pivot: bool,
+    any_sweep_enabled: bool,
+    fast_mode: bool,
+    stem_active_len: usize,
+    fast_fit_len: usize,
+) -> usize {
+    if !fast_mode || is_sweep || (is_reference_pivot && any_sweep_enabled) {
+        stem_active_len
+    } else if fast_fit_len < stem_active_len {
+        fast_fit_len
+    } else {
+        stem_active_len
+    }
+}
 
 pub(super) fn normalize_phys_controls_to_sw_and_u(
     descs: &[ControlClampDescriptor],
@@ -473,5 +532,87 @@ mod tests {
         let (sw, u) = normalize_phys_controls_to_sw_and_u(&[], &meta, &[]);
         assert_eq!(sw, [0; 16]);
         assert_eq!(u, [0.0; 16]);
+    }
+
+    #[test]
+    fn test_extract_coreset_offsets_and_full_coreset_stage_c_stem_cap() {
+        use crate::proj::schema::{ExtractedPhysics, StemProvenance, StemRegistryEntry};
+
+        let mut manifest = DnamProjManifest::default_reference();
+        assert_eq!(extract_coreset_regime_offsets(&manifest), None);
+
+        let mk_stem = |id: &str, is_pivot: bool, offsets: [u32; 5]| StemRegistryEntry {
+            stem_id: id.to_string(),
+            chunk_id: if is_pivot { 1 } else { 2 },
+            enabled: true,
+            is_reference_pivot: is_pivot,
+            controls_meta: BTreeMap::new(),
+            provenance: StemProvenance {
+                input_pcm_sha256: "0".repeat(64),
+                target_pcm_sha256: "1".repeat(64),
+                num_frames: 120_000,
+            },
+            extracted_physics: Some(ExtractedPhysics {
+                coreset_regime_offsets: offsets,
+                ..ExtractedPhysics::default()
+            }),
+            user_metadata: BTreeMap::new(),
+        };
+
+        manifest.stems_registry = vec![
+            mk_stem("star", true, [0, 32_768, 73_568, 99_968, 120_000]),
+            mk_stem("off", false, [0, 16_384, 52_384, 76_384, 96_000]),
+        ];
+        assert_eq!(
+            extract_coreset_regime_offsets(&manifest),
+            Some([0, 32_768, 73_568, 99_968, 120_000])
+        );
+
+        // Fallback to non-pivot enabled stem when pivot lacks populated offsets.
+        manifest.stems_registry[0]
+            .extracted_physics
+            .as_mut()
+            .unwrap()
+            .coreset_regime_offsets = [0; 5];
+        assert_eq!(
+            extract_coreset_regime_offsets(&manifest),
+            Some([0, 16_384, 52_384, 76_384, 96_000])
+        );
+
+        // Non-monotonic or too-short offsets fall back to None.
+        manifest.stems_registry[1]
+            .extracted_physics
+            .as_mut()
+            .unwrap()
+            .coreset_regime_offsets = [0, 2_000, 4_000, 6_000, 8_000];
+        assert_eq!(extract_coreset_regime_offsets(&manifest), None);
+        manifest.stems_registry[1]
+            .extracted_physics
+            .as_mut()
+            .unwrap()
+            .coreset_regime_offsets = [0, 50_000, 40_000, 80_000, 120_000];
+        assert_eq!(extract_coreset_regime_offsets(&manifest), None);
+
+        // Full Stage C preserves full 120k coreset on off-pivot stationary stems; fast mode keeps 1,536.
+        assert_eq!(
+            stage_c_stationary_stem_cap(false, false, false, false, 120_000, 1_536),
+            120_000
+        );
+        assert_eq!(
+            stage_c_stationary_stem_cap(false, false, false, true, 120_000, 1_536),
+            1_536
+        );
+        assert_eq!(
+            stage_c_stationary_stem_cap(false, false, false, true, 512, 1_536),
+            512
+        );
+        assert_eq!(
+            stage_c_stationary_stem_cap(true, false, true, true, 96_000, 1_536),
+            96_000
+        );
+        assert_eq!(
+            stage_c_stationary_stem_cap(false, true, true, true, 96_000, 1_536),
+            96_000
+        );
     }
 }
