@@ -19,6 +19,7 @@ use crate::solver::seeders::{
     SsmLfoSeed, detect_gcc_phat_cepstrum_peaks, scaled_gcc_max_lag, seed_ssm_lfo_and_shimmer,
 };
 
+pub use deconv::eval_post_modal_and_refl_at_bins;
 use deconv::{
     PostModalFit, deconvolve_er_per_channel, eval_post_modal_only,
     expand_factored_er_pool_with_cross_terms, extract_er_via_homomorphic_cepstrum,
@@ -41,11 +42,16 @@ pub(crate) use kautz_map::{
     DualModeMasterTarget, SparseErErbCtx, solve_coupled_modal_and_g0_dual_erb,
     solve_sparse_er_gains_erb,
 };
-pub use sk_solver::{RelocatedModalPole, real_matrix_eigenvalues, relocate_poles_vector_fitting};
+pub use sk_solver::{
+    RVF_MIN_D_TILDE_ABS, RelocatedModalPole, real_matrix_eigenvalues,
+    relocate_poles_vector_fitting, relocate_poles_vector_fitting_stereo,
+    seed_prominence_peak_poles,
+};
 pub use wh_split::{
-    WienerHammersteinSplitInput, WienerHammersteinSplitResult,
+    CubicImAllpassTomography, PreAllpassBiquadSection, WienerHammersteinSplitInput,
+    WienerHammersteinSplitResult, eval_allpass_cascade_at_freqs,
     factorize_wiener_hammerstein_spectra, seed_strip_l0_from_pre_spectrum,
-    seed_strip_two_stage_pre_cascade,
+    seed_strip_l0_l1_allpass_sections, seed_strip_two_stage_pre_cascade,
 };
 
 /// Configuration for `< 5 ms` `2,048`-bin ERB post-strip modal + `1x` `T` reflection Vector Fitting.
@@ -113,39 +119,6 @@ pub struct ErbVectorFitResult {
     pub ltas_max_err_db: f64,
     /// Max absolute single-bin ERB magnitude mismatch in dB across active bins.
     pub max_mag_err_db: f64,
-}
-
-/// Evaluates the Strip-Highway post-`S_3` modal + `1x` `T` reflection cascade
-/// $H_{\text{ac},c}(e^{j\omega}) = (g_{0,c} + H_{\text{modal},c}(e^{j\omega_{\text{core}}}))(1 + T_{\text{refl},c}(e^{j\omega}))$
-/// across `freqs_hz`.
-#[must_use]
-pub fn eval_post_modal_and_refl_at_bins(
-    g0_lr: [f64; 2],
-    modal_biquads: &[CoupledModalBiquadF64],
-    t_reflections: &[SparseErTapF64],
-    freqs_hz: &[f64],
-    sample_rate_hz: f64,
-    core_sr_hz: f64,
-) -> (Vec<[f64; 2]>, Vec<[f64; 2]>) {
-    let n = freqs_hz.len();
-    let (lm_l, lm_r) = eval_coupled_modal_at_freqs(modal_biquads, freqs_hz, core_sr_hz);
-    let (er_l, er_r) = eval_sparse_er_at_freqs(t_reflections, freqs_hz, sample_rate_hz);
-    let mut out_l = vec![[0.0_f64; 2]; n];
-    let mut out_r = vec![[0.0_f64; 2]; n];
-    for i in 0..n {
-        let cab_lr = g0_lr[0] + lm_l[i][0];
-        let cab_li = lm_l[i][1];
-        let p_lr = 1.0 + er_l[i][0];
-        let p_li = er_l[i][1];
-        out_l[i] = [cab_lr * p_lr - cab_li * p_li, cab_lr * p_li + cab_li * p_lr];
-
-        let cab_rr = g0_lr[1] + lm_r[i][0];
-        let cab_ri = lm_r[i][1];
-        let p_rr = 1.0 + er_r[i][0];
-        let p_ri = er_r[i][1];
-        out_r[i] = [cab_rr * p_rr - cab_ri * p_ri, cab_rr * p_ri + cab_ri * p_rr];
-    }
-    (out_l, out_r)
 }
 
 /// Runs `< 5 ms` `2,048`-bin ERB frequency-domain Sanathanan–Koerner / Vector Fitting to identify

@@ -51,6 +51,39 @@ pub(super) fn eval_post_modal_only(
     (out_l, out_r)
 }
 
+/// Evaluates the Strip-Highway post-`S_3` modal + `1x` `T` reflection cascade
+/// $H_{\text{ac},c}(e^{j\omega}) = (g_{0,c} + H_{\text{modal},c}(e^{j\omega_{\text{core}}}))(1 + T_{\text{refl},c}(e^{j\omega}))$
+/// across `freqs_hz`.
+#[must_use]
+pub fn eval_post_modal_and_refl_at_bins(
+    g0_lr: [f64; 2],
+    modal_biquads: &[CoupledModalBiquadF64],
+    t_reflections: &[SparseErTapF64],
+    freqs_hz: &[f64],
+    sample_rate_hz: f64,
+    core_sr_hz: f64,
+) -> (Vec<[f64; 2]>, Vec<[f64; 2]>) {
+    let n = freqs_hz.len();
+    let (lm_l, lm_r) = eval_coupled_modal_at_freqs(modal_biquads, freqs_hz, core_sr_hz);
+    let (er_l, er_r) = eval_sparse_er_at_freqs(t_reflections, freqs_hz, sample_rate_hz);
+    let mut out_l = vec![[0.0_f64; 2]; n];
+    let mut out_r = vec![[0.0_f64; 2]; n];
+    for i in 0..n {
+        let cab_lr = g0_lr[0] + lm_l[i][0];
+        let cab_li = lm_l[i][1];
+        let p_lr = 1.0 + er_l[i][0];
+        let p_li = er_l[i][1];
+        out_l[i] = [cab_lr * p_lr - cab_li * p_li, cab_lr * p_li + cab_li * p_lr];
+
+        let cab_rr = g0_lr[1] + lm_r[i][0];
+        let cab_ri = lm_r[i][1];
+        let p_rr = 1.0 + er_r[i][0];
+        let p_ri = er_r[i][1];
+        out_r[i] = [cab_rr * p_rr - cab_ri * p_ri, cab_rr * p_ri + cab_ri * p_rr];
+    }
+    (out_l, out_r)
+}
+
 /// Independent per-channel reflection-deconvolved spectra and cascade weights `w_c = w * |1 + T_refl,c|^2`.
 pub(super) struct StereoDeconvSpectrum {
     pub h_l: Vec<[f64; 2]>,

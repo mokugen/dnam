@@ -20,8 +20,14 @@ const FLAT_MAX_MAG_SPAN_DB: f64 = 1.5;
 /// Butterworth/all-pass phase dispersion).
 const FLAT_MAX_PHASE_DEV_RAD: f64 = 0.25;
 
+/// Minimum relative spectral weight (`0.15 * max_w`) required for a bin inside `80 Hz..14 kHz`
+/// to count as excited during flat-zero-phase classification, ignoring unexcited noise-floor bins
+/// on sparse multisine stimuli (`ADR-0030`, `REQ-1.6`).
+const FLAT_EXCITED_MIN_WEIGHT_RATIO: f64 = 0.15;
+
 const _: () = assert!(FLAT_MAX_MAG_SPAN_DB > 0.5 && FLAT_MAX_MAG_SPAN_DB < 3.0);
 const _: () = assert!(FLAT_MAX_PHASE_DEV_RAD > 0.05 && FLAT_MAX_PHASE_DEV_RAD < 0.50);
+const _: () = assert!(FLAT_EXCITED_MIN_WEIGHT_RATIO > 0.01 && FLAT_EXCITED_MIN_WEIGHT_RATIO < 0.50);
 
 /// Applies a valid Pass-1 [`ErbVectorFitResult`] onto `model`: configures `Strip 0` pre-clip
 /// `L_0..S_3` as unity pass-through, projects `(g0_lr, modal_biquads)` algebraically onto `Strip 0`
@@ -56,6 +62,21 @@ pub(in crate::solver::booster) fn apply_post_modal_fit_to_model(
 /// reflections remain preserved by Pass-1 vector fitting.
 pub(in crate::solver::booster) fn spec_is_flat_zero_phase(spec: &ErbSpectrum2048) -> bool {
     let n = spec.freqs_hz.len().min(spec.h_l.len()).min(spec.h_r.len());
+    let has_weights = spec.weights.len() >= n;
+    let max_w = if has_weights {
+        (0..n)
+            .filter(|&i| (80.0..=14_000.0).contains(&spec.freqs_hz[i]))
+            .map(|i| spec.weights[i])
+            .filter(|w| w.is_finite() && *w > 0.0)
+            .fold(0.0_f64, f64::max)
+    } else {
+        0.0
+    };
+    let w_thresh = if max_w > 0.0 {
+        FLAT_EXCITED_MIN_WEIGHT_RATIO * max_w
+    } else {
+        0.0
+    };
     let mut min_db = f64::INFINITY;
     let mut max_db = f64::NEG_INFINITY;
     let mut count = 0_usize;
@@ -65,6 +86,9 @@ pub(in crate::solver::booster) fn spec_is_flat_zero_phase(spec: &ErbSpectrum2048
     for i in 0..n {
         let f = spec.freqs_hz[i];
         if !(80.0..=14_000.0).contains(&f) {
+            continue;
+        }
+        if max_w > 0.0 && (!spec.weights[i].is_finite() || spec.weights[i] < w_thresh) {
             continue;
         }
         let ml2 = spec.h_l[i][0] * spec.h_l[i][0] + spec.h_l[i][1] * spec.h_l[i][1];
@@ -103,6 +127,9 @@ pub(in crate::solver::booster) fn spec_is_flat_zero_phase(spec: &ErbSpectrum2048
     for i in 0..n {
         let f = spec.freqs_hz[i];
         if !(80.0..=14_000.0).contains(&f) {
+            continue;
+        }
+        if max_w > 0.0 && (!spec.weights[i].is_finite() || spec.weights[i] < w_thresh) {
             continue;
         }
         if active_l {
@@ -289,5 +316,51 @@ mod tests {
             (h, h)
         });
         assert!(!spec_is_flat_zero_phase(&lp_6k));
+
+        // Sparse-weight multisine: excited bins are flat zero-phase while unexcited low-weight
+        // bins carry noisy IMD magnitude/phase -> must still classify as flat zero-phase.
+        let mut sparse_flat = make_spec_from_fn(sr, |_| ([0.65, 0.0], [0.65, 0.0]));
+        for i in 0..sparse_flat.freqs_hz.len() {
+            if i % 6 == 0 {
+                sparse_flat.weights[i] = 1.0;
+            } else {
+                sparse_flat.weights[i] = 1.0e-3;
+                sparse_flat.h_l[i] = [-0.08, 0.42];
+                sparse_flat.h_r[i] = [-0.08, 0.42];
+            }
+        }
+        assert!(spec_is_flat_zero_phase(&sparse_flat));
+
+        // Edge guards: unweighted flat spectrum, silent spectrum, right-channel phase dispersion,
+        // narrowband resonance peak, and invalid Pass-1 modal no-op.
+        let mut no_w = pos_flat.clone();
+        no_w.weights.clear();
+        assert!(spec_is_flat_zero_phase(&no_w));
+        let silent = make_spec_from_fn(sr, |_| ([0.0, 0.0], [0.0, 0.0]));
+        assert!(!spec_is_flat_zero_phase(&silent));
+        let r_disp = make_spec_from_fn(sr, |f| {
+            let phi = -2.0 * TAU * f / sr;
+            ([0.65, 0.0], [0.65 * phi.cos(), 0.65 * phi.sin()])
+        });
+        assert!(!spec_is_flat_zero_phase(&r_disp));
+
+        let resonant = make_spec_from_fn(sr, |f| {
+            let peak = if (f - 1_200.0).abs() < 120.0 {
+                4.0
+            } else {
+                1.0
+            };
+            ([peak, 0.0], [peak, 0.0])
+        });
+        assert!(spec_has_narrowband_resonance(&resonant));
+        assert!(!spec_has_narrowband_resonance(&ErbSpectrum2048 {
+            sample_rate_hz: sr,
+            freqs_hz: vec![100.0; 4],
+            h_l: vec![[1.0, 0.0]; 4],
+            h_r: vec![[1.0, 0.0]; 4],
+            weights: vec![1.0; 4],
+            ir_l: Vec::new(),
+            ir_r: Vec::new(),
+        }));
     }
 }

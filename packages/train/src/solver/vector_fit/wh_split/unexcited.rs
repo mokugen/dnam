@@ -2,10 +2,20 @@
 //! estimator for Wiener–Hammerstein pre- vs. post-clip separation (`ADR-0030`, `REQ-1.6`,
 //! `REQ-1.9`, `ref[train.pipeline.physics-probe]`).
 
+mod allpass_tomo;
+
+pub use allpass_tomo::{
+    ALLPASS_TOMO_ETA_RIDGE, ALLPASS_TOMO_GN_STEPS, ALLPASS_TOMO_MAX_ABS_A,
+    ALLPASS_TOMO_MIN_ODD_SNR_DB, CubicImAllpassTomography, MAX_ALLPASS_TOMO_POLES,
+    PreAllpassBiquadSection, eval_allpass_cascade_at_freqs, seed_strip_l0_l1_allpass_sections,
+};
+
 use crate::error::TrainError;
 use crate::losses::fft::Radix2FftPlan;
 use crate::solver::model::StereoTrainingPairs;
 use crate::solver::vector_fit::erb_grid::{BlaStimulusFraming, hz_to_erb};
+
+use allpass_tomo::estimate_cubic_im_allpass_tomography;
 
 use super::{
     MAX_LN_PRE_GAIN, MIN_LN_PRE_GAIN, UNEXC_DIST_FULL_POWER_RATIO, UNEXC_DIST_MIN_POWER_RATIO,
@@ -27,6 +37,7 @@ pub(super) struct UnexcitedChannelDft {
     pub(super) alpha_conf: f64,
     pub(super) odd_weight: f64,
     pub(super) even_weight: f64,
+    pub(super) unexcited_odd_snr_db: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -39,6 +50,8 @@ pub(super) struct UnexcitedSplitEstimate {
     /// Excited-bin complex `H_BLA` after subtracting coherent realized single-period odd distortion
     /// $\tilde{H}_{\text{post,coh}}(f_k)\, Z_{\text{odd},\perp}(k_{\text{exc}})$.
     pub(super) clean_bla: Vec<[f64; 2]>,
+    /// `O(N log N)` Cubic-IM Allpass Phase Tomography result (`active == false` on minimum-phase / low-SNR).
+    pub(super) allpass: CubicImAllpassTomography,
 }
 
 pub(super) fn extract_stereo_unexcited_dfts(
@@ -136,8 +149,12 @@ pub(super) fn extract_stereo_unexcited_dfts(
         syy_l[k] *= inv_p;
         syy_r[k] *= inv_p;
     }
-    let ch_l = classify_channel_unexcited_bins(n_fft, u_mean_l, y_mean_l, suu_l, syy_l, raw_exc);
-    let ch_r = classify_channel_unexcited_bins(n_fft, u_mean_r, y_mean_r, suu_r, syy_r, raw_exc);
+    let ch_l = classify_channel_unexcited_bins(
+        n_fft, n_periods, u_mean_l, y_mean_l, suu_l, syy_l, raw_exc,
+    );
+    let ch_r = classify_channel_unexcited_bins(
+        n_fft, n_periods, u_mean_r, y_mean_r, suu_r, syy_r, raw_exc,
+    );
     Ok((ch_l, ch_r))
 }
 
@@ -295,10 +312,25 @@ pub(super) fn estimate_unexcited_wh_channel(
         }
     }
 
+    let h_pre_mp_final = reconstruct_min_phase_transfer(freqs_hz, &ln_pre, sr)?;
+    let allpass =
+        estimate_cubic_im_allpass_tomography(u, freqs_hz, &h_pre_mp_final, raw_h_erb, sr)?;
+    if allpass.active && !allpass.a_poles.is_empty() {
+        // Re-align unexcited distortion post-clip estimate with recovered pre-clip allpass phase.
+        let ap_erb = eval_allpass_cascade_at_freqs(&allpass.a_poles, freqs_hz, sr);
+        for i in 0..m {
+            let hp = h_post_cal[i];
+            let ap = ap_erb[i];
+            h_post_cal[i] = [hp[0] * ap[0] + hp[1] * ap[1], hp[1] * ap[0] - hp[0] * ap[1]];
+        }
+        clean_bla = raw_h_erb.to_vec();
+    }
+
     Ok(UnexcitedSplitEstimate {
         ln_pre,
         h_post_cal,
         clean_bla,
+        allpass,
     })
 }
 
@@ -466,6 +498,7 @@ fn compute_distortion_subtracted_bla(
 
 fn classify_channel_unexcited_bins(
     n_fft: usize,
+    n_periods: usize,
     u_mean: Vec<[f64; 2]>,
     y_mean: Vec<[f64; 2]>,
     suu: Vec<f64>,
@@ -570,6 +603,19 @@ fn classify_channel_unexcited_bins(
         (0.0, 0.0)
     };
 
+    let unexcited_odd_snr_db = compute_unexcited_odd_snr_db(
+        n_periods,
+        &y_mean,
+        &suu,
+        &syy,
+        &odd_unexc_bins,
+        k_max,
+        half,
+        quiet_ceil,
+        p_exc,
+        p_odd,
+    );
+
     Some(UnexcitedChannelDft {
         n_fft,
         u_mean,
@@ -582,7 +628,55 @@ fn classify_channel_unexcited_bins(
         alpha_conf,
         odd_weight,
         even_weight,
+        unexcited_odd_snr_db,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_unexcited_odd_snr_db(
+    n_periods: usize,
+    y_mean: &[[f64; 2]],
+    suu: &[f64],
+    syy: &[f64],
+    odd_unexc_bins: &[usize],
+    k_max: usize,
+    half: usize,
+    quiet_ceil: f64,
+    p_exc: f64,
+    p_odd: f64,
+) -> f64 {
+    if odd_unexc_bins.len() < 16 || p_odd <= 1.0e-30 {
+        return -120.0;
+    }
+    let mut p_noise = p_exc * UNEXC_DIST_MIN_POWER_RATIO;
+    if n_periods >= 2 {
+        let mut coh_sum = 0.0_f64;
+        let mut var_sum = 0.0_f64;
+        for &k in odd_unexc_bins {
+            let coh = y_mean[k][0] * y_mean[k][0] + y_mean[k][1] * y_mean[k][1];
+            coh_sum += coh;
+            var_sum += (syy[k] - coh).max(0.0);
+        }
+        let inv_n = 1.0 / (odd_unexc_bins.len() as f64);
+        let p_incoh = var_sum * inv_n;
+        let p_coh = coh_sum * inv_n;
+        let denom = p_incoh.max(p_noise).max(1.0e-30);
+        return 10.0 * (p_coh.max(1.0e-30) / denom).log10();
+    }
+    // Single-period capture: combine relative distortion floor with quiet out-of-band noise floor.
+    let mut oob_bins = Vec::new();
+    for k in (k_max + 8)..half.saturating_sub(2) {
+        if suu[k] <= quiet_ceil {
+            oob_bins.push(k);
+        }
+    }
+    if oob_bins.len() >= 16 {
+        let mut vals: Vec<f64> = oob_bins.iter().map(|&k| syy[k]).collect();
+        vals.sort_by(f64::total_cmp);
+        let p_oob_med = vals[vals.len() / 2];
+        p_noise = p_noise.max(p_oob_med);
+    }
+    10.0 * (p_odd.max(1.0e-30) / p_noise.max(1.0e-30)).log10()
 }
 
 fn solve_price_arcsin_hardness(u: &UnexcitedChannelDft, df: f64) -> f64 {
@@ -671,5 +765,66 @@ mod tests {
         };
         let (l, r) = extract_stereo_unexcited_dfts(pairs, &framing).unwrap();
         assert!(l.is_none() && r.is_none());
+
+        // Exercise missing excited_bins, multi-period SNR estimator (`n_periods >= 2`), and edge helpers.
+        let no_exc = BlaStimulusFraming {
+            period_fft_len: Some(256),
+            sample_range: Some((0, 64)),
+            excited_bins: None,
+        };
+        let sig512 = vec![0.0_f64; 512];
+        let p512 = StereoTrainingPairs {
+            in_l: &sig512,
+            in_r: &sig512,
+            target_l: &sig512,
+            target_r: &sig512,
+        };
+        assert!(
+            extract_stereo_unexcited_dfts(p512, &no_exc)
+                .unwrap()
+                .0
+                .is_none()
+        );
+
+        let n_per = 512_usize;
+        let plan = Radix2FftPlan::new(n_per).unwrap();
+        let exc: Vec<usize> = (3..200).step_by(2).filter(|k| (k / 2) % 4 != 2).collect();
+        let (mut re, mut im) = (vec![0.0_f64; n_per], vec![0.0_f64; n_per]);
+        for (i, &k) in exc.iter().enumerate() {
+            let ph = (i as f64) * 1.37;
+            re[k] = 20.0 * ph.cos();
+            im[k] = 20.0 * ph.sin();
+            re[n_per - k] = re[k];
+            im[n_per - k] = -im[k];
+        }
+        plan.ifft_in_place(&mut re, &mut im);
+        let mut two = Vec::with_capacity(2 * n_per);
+        two.extend_from_slice(&re);
+        two.extend_from_slice(&re);
+        let wet: Vec<f64> = two.iter().map(|&x| (2.4 * x).tanh()).collect();
+        let framing2 = BlaStimulusFraming {
+            period_fft_len: Some(n_per),
+            sample_range: None,
+            excited_bins: Some(exc),
+        };
+        let (ml, _) = extract_stereo_unexcited_dfts(
+            StereoTrainingPairs {
+                in_l: &two,
+                in_r: &two,
+                target_l: &wet,
+                target_r: &wet,
+            },
+            &framing2,
+        )
+        .unwrap();
+        let u2 = ml.unwrap();
+        assert!(u2.unexcited_odd_snr_db > 10.0);
+        assert_eq!(trimmed_mean_at_bins(&[1.0], &[]), 0.0);
+        assert_eq!(
+            regress_unexcited_transfer(&[], &[], &[], &[100.0], &[3.0], 10.0)
+                .0
+                .len(),
+            1
+        );
     }
 }

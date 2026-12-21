@@ -13,6 +13,11 @@ mod unexcited;
 use core::f64::consts::{LN_2, PI};
 
 pub use pre_svf::{seed_strip_l0_from_pre_spectrum, seed_strip_two_stage_pre_cascade};
+pub use unexcited::{
+    ALLPASS_TOMO_ETA_RIDGE, ALLPASS_TOMO_GN_STEPS, ALLPASS_TOMO_MAX_ABS_A,
+    ALLPASS_TOMO_MIN_ODD_SNR_DB, CubicImAllpassTomography, MAX_ALLPASS_TOMO_POLES,
+    PreAllpassBiquadSection, eval_allpass_cascade_at_freqs, seed_strip_l0_l1_allpass_sections,
+};
 
 use crate::error::TrainError;
 use crate::losses::fft::Radix2FftPlan;
@@ -79,8 +84,12 @@ pub struct WienerHammersteinSplitResult {
     pub unexcited_distortion_confidence: f64,
     /// Maximum inter-stem spectral spread in dB across `{ReferencePivot} U K_anchor` (`0.0` when `P == 0`).
     pub cross_stem_spread_db: f64,
-    /// `true` when `pre_spec` carries `>= 0.75 dB` spectral shaping distinct from flat identity.
+    /// `true` when `pre_spec` carries `>= 0.75 dB` spectral shaping or recovered pre-clip allpass dispersion.
     pub split_active: bool,
+    /// Measured unexcited odd-bin SNR in dB across stereo channels (`-120.0` when unframed / LTI).
+    pub unexcited_odd_snr_db: f64,
+    /// Recovered 2nd-order non-minimum-phase pre-clip allpass sections (`<= 2`) for `L_0..L_1`.
+    pub pre_allpass_sections: Vec<PreAllpassBiquadSection>,
 }
 
 /// Separates `star_bla_spec` into causal minimum-phase pre-clip `pre_spec` (`Strip 0` `L_0..L_1`)
@@ -167,7 +176,20 @@ pub fn factorize_wiener_hammerstein_spectra(
         !inp.anchor_bla_spectra.is_empty(),
     );
 
-    if max_span(&ln_pre_l) < MIN_ACTIVE_PRE_EXCURSION_LN
+    let unexcited_odd_snr_db = unexc_l
+        .as_ref()
+        .map_or(-120.0, |u| u.unexcited_odd_snr_db)
+        .max(unexc_r.as_ref().map_or(-120.0, |u| u.unexcited_odd_snr_db));
+    let ap_l = est_l.as_ref().filter(|e| e.allpass.active);
+    let ap_r = est_r.as_ref().filter(|e| e.allpass.active);
+    let pre_allpass_sections = ap_l
+        .map(|e| e.allpass.sections.clone())
+        .or_else(|| ap_r.map(|e| e.allpass.sections.clone()))
+        .unwrap_or_default();
+    let has_allpass_split = !pre_allpass_sections.is_empty();
+
+    if !has_allpass_split
+        && max_span(&ln_pre_l) < MIN_ACTIVE_PRE_EXCURSION_LN
         && max_span(&ln_pre_r) < MIN_ACTIVE_PRE_EXCURSION_LN
     {
         return Ok(WienerHammersteinSplitResult {
@@ -184,14 +206,36 @@ pub fn factorize_wiener_hammerstein_spectra(
             unexcited_distortion_confidence,
             cross_stem_spread_db,
             split_active: false,
+            unexcited_odd_snr_db,
+            pre_allpass_sections: Vec::new(),
         });
     }
 
-    // 4. Reconstruct causal minimum-phase `H_pre,mp(w)` and blend high-SNR excited-bin quotient
-    //    `H_BLA,clean / H_pre,mp` (preserving sharp passband resonances) with direct unexcited
-    //    `H_post_cal` inside pre-filter stopbands (preventing `1 / H_pre` noise amplification).
-    let pre_hl = reconstruct_min_phase_transfer(freqs, &ln_pre_l, spec.sample_rate_hz)?;
-    let pre_hr = reconstruct_min_phase_transfer(freqs, &ln_pre_r, spec.sample_rate_hz)?;
+    // 4. Reconstruct causal minimum-phase `H_pre,mp(w)`, fold in any recovered Cubic-IM allpass
+    //    phase `A(e^{jw})`, and blend high-SNR excited-bin quotient `H_BLA,clean / H_pre` with
+    //    direct unexcited `H_post_cal` inside pre-filter stopbands.
+    let mut pre_hl = reconstruct_min_phase_transfer(freqs, &ln_pre_l, spec.sample_rate_hz)?;
+    let mut pre_hr = reconstruct_min_phase_transfer(freqs, &ln_pre_r, spec.sample_rate_hz)?;
+    if let Some(el) = ap_l {
+        let ap = eval_allpass_cascade_at_freqs(&el.allpass.a_poles, freqs, spec.sample_rate_hz);
+        for i in 0..m {
+            let p = pre_hl[i];
+            pre_hl[i] = [
+                p[0] * ap[i][0] - p[1] * ap[i][1],
+                p[0] * ap[i][1] + p[1] * ap[i][0],
+            ];
+        }
+    }
+    if let Some(er) = ap_r {
+        let ap = eval_allpass_cascade_at_freqs(&er.allpass.a_poles, freqs, spec.sample_rate_hz);
+        for i in 0..m {
+            let p = pre_hr[i];
+            pre_hr[i] = [
+                p[0] * ap[i][0] - p[1] * ap[i][1],
+                p[0] * ap[i][1] + p[1] * ap[i][0],
+            ];
+        }
+    }
     let post_hl =
         build_fused_post_spectrum(&spec.h_l[..m], &pre_hl, &ln_pre_l, est_l.as_ref(), alpha_l);
     let post_hr =
@@ -229,6 +273,8 @@ pub fn factorize_wiener_hammerstein_spectra(
         unexcited_distortion_confidence,
         cross_stem_spread_db,
         split_active: true,
+        unexcited_odd_snr_db,
+        pre_allpass_sections,
     })
 }
 
