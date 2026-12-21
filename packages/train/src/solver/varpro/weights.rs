@@ -157,8 +157,16 @@ impl DryGuideZoneWeights {
         // knees receive up to 2.5x temporal attention over flat sustain plateaus while stationary
         // multisines remain ~1.0x and digital silence receives zero boost.
         let e_floor = (VARPRO_FLUX_SILENCE_FLOOR_RATIO * peak_sq).max(1.0e-18);
-        let mut e_fast = 0.0_f64;
-        let mut e_slow = 0.0_f64;
+        let slow_samples = ((VARPRO_FLUX_SLOW_TAU_SEC * sr).round() as usize).max(1);
+        let lead_len = n.min(slow_samples);
+        let lead_sum: f64 = dry_guide[..lead_len].iter().map(|&dg| dg * dg).sum();
+        let init_env_sq = if lead_len > 0 && lead_sum > 0.0 {
+            (lead_sum / (lead_len as f64)).max(1.0e-12)
+        } else {
+            0.0
+        };
+        let mut e_fast = init_env_sq;
+        let mut e_slow = init_env_sq;
         for &dg in &dry_guide[..w_start] {
             let x2 = dg * dg;
             e_fast = alpha * e_fast + one_m_a * x2;
@@ -501,7 +509,29 @@ mod tests {
             sil_post_peak / sil_pre.max(1.0e-12)
         );
 
-        // 3. All-zero digital silence remains strictly finite with exact unit mean.
+        // 3. Short warmup (`warmup = 64 << 25 ms = 1200 frames`) stationary tone has zero startup ramp.
+        let zw_short = DryGuideZoneWeights::build(
+            &stat[..2_048],
+            &stat[..2_048],
+            &stat[..2_048],
+            &stat[..2_048],
+            64,
+            sr,
+        );
+        let min_short = zw_short.frame_weights[64..]
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
+        let max_short = zw_short.frame_weights[64..]
+            .iter()
+            .copied()
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_short / min_short.max(1.0e-12) < 1.35,
+            "short-warmup stationary tone must avoid 25 ms startup ramp: min={min_short:.3} max={max_short:.3}"
+        );
+
+        // 4. All-zero digital silence remains strictly finite with exact unit mean.
         let zeros = vec![0.0_f64; 512];
         let zw_zero = DryGuideZoneWeights::build(&zeros, &zeros, &zeros, &zeros, 64, sr);
         assert!(zw_zero.frame_weights.iter().all(|w| w.is_finite()));
