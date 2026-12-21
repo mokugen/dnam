@@ -13,6 +13,7 @@
 //! - Certification: `< 1.5 µs` `project_afars_wire_bibo_in_place` (`audit_afars_bibo_with_bases_f32`).
 
 mod cliques;
+pub mod de_boor;
 mod joint_anova;
 pub mod origin_shift;
 pub mod spline_1d;
@@ -39,7 +40,15 @@ use super::gras_capsule::{
 use super::homotopy::PerSettingSolveResult;
 use super::homotopy::sweep_rollout::SweepDynamicSummary;
 use super::stem::{AfarsControlMeta, compute_board_digest};
+pub use cliques::inherit_clique_axis_pade_warps;
 use cliques::{assemble_level1_switch_anova, assemble_level3_coupled_cliques};
+pub use de_boor::{
+    PADE_WARP_GRID_EXTENDED, PADE_WARP_MAX, PADE_WARP_MIN,
+    enforce_warped_fritsch_carlson_slopes_f32, estimate_ray_curvature_density,
+    eval_clamped_cubic_bspline_and_deriv, eval_hermite_segment_warped_f32,
+    fit_de_boor_cubic_bspline_to_hermite, select_de_boor_free_knots,
+};
+pub use joint_anova::{BGS_MAX_PULLBACK_RANK, BGS_SWEEP_COUNT};
 use joint_anova::{
     is_complete_star_ray_design, pack_joint_helmert_into_wire, solve_joint_helmert_anova,
 };
@@ -125,6 +134,7 @@ struct OwnedSettingInput {
     z_head: [f64; AFARS_Z_HEAD_DIM],
     z_prec: [f32; AFARS_Z_HEAD_DIM],
     diag_prec: Vec<f64>,
+    pullback_b_rows: Vec<Vec<f32>>,
 }
 
 fn assemble_from_owned_settings(
@@ -370,6 +380,17 @@ pub fn assemble_afars_from_solved_settings(
             for m in 0..AFARS_Z_HEAD_DIM {
                 z_head[m] = f64::from(s.z_head_hat_per_strip[0][m]);
             }
+            let pullback_b_rows: Vec<Vec<f32>> = s
+                .pullback_b_rows
+                .iter()
+                .take(BGS_MAX_PULLBACK_RANK)
+                .map(|row| {
+                    let mut v = vec![0.0_f32; n_coords];
+                    let take_n = row.len().min(n_coords);
+                    v[..take_n].copy_from_slice(&row[..take_n]);
+                    v
+                })
+                .collect();
             OwnedSettingInput {
                 is_reference_pivot: s.is_reference_pivot,
                 is_sweep: s.is_sweep,
@@ -381,6 +402,7 @@ pub fn assemble_afars_from_solved_settings(
                 z_head,
                 z_prec: s.z_head_prec[0],
                 diag_prec,
+                pullback_b_rows,
             }
         })
         .collect();
@@ -462,6 +484,15 @@ pub fn resolve_afars_from_vault_gras_zero_wav(
             z_head[m] = f64::from(cap.z_head_hat_per_strip[0][m].get());
             z_prec[m] = cap.z_head_prec[0][m].get().max(1.0e-4);
         }
+        let mut pullback_b_rows: Vec<Vec<f32>> =
+            Vec::with_capacity(rank_r.min(BGS_MAX_PULLBACK_RANK));
+        for r in 0..rank_r.min(BGS_MAX_PULLBACK_RANK) {
+            let mut row = vec![0.0_f32; n_coords];
+            for (i, dst) in row.iter_mut().enumerate() {
+                *dst = cap.pullback_b_factors[r][i].get();
+            }
+            pullback_b_rows.push(row);
+        }
         owned.push(OwnedSettingInput {
             is_reference_pivot,
             is_sweep,
@@ -473,6 +504,7 @@ pub fn resolve_afars_from_vault_gras_zero_wav(
             z_head,
             z_prec,
             diag_prec,
+            pullback_b_rows,
         });
     }
 

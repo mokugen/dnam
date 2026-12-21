@@ -1,6 +1,8 @@
 //! Wire packing for Joint Helmert-ANOVA Level-1 switch rows, Level-2 Fritsch–Carlson 1D splines,
 //! and BIC-screened residual switch-conditioned (`cond_sw`) 1D curves (`ADR-0030`, `REQ-5.3`).
 
+mod pade_warp;
+
 use std::collections::BTreeSet;
 
 use dnam_vm::bin::{
@@ -20,6 +22,7 @@ use super::super::ShiftedSettingView;
 use super::super::spline_1d::compute_fritsch_carlson_slopes;
 use super::JointHelmertSolution;
 use super::design::KNOT_EPS;
+use pade_warp::optimize_packed_curve_pade_warps;
 
 const TERM_ACTIVE_ABS_EPS: f32 = 1.0e-5;
 
@@ -200,6 +203,10 @@ pub(in super::super) fn pack_joint_helmert_into_wire(
 
     wire.hdr.num_curves_1d = curve_cursor as u8;
     wire.hdr.num_terms_1d = term_cursor as u8;
+
+    // 2b. Optimize segment Möbius warps `pade_w in [0.125, 8.0]` on interior observations for
+    // unconditional Level-2 curves without cross-knob confounding (isolating each curve residual).
+    optimize_packed_curve_pade_warps(wire, shifted_views, curve_cursor, term_cursor);
 
     // 3. BIC-screened residual `cond_sw` 1D curves on remaining slots (`up to 20 - P_range`).
     if meta.switch_ctrl_mask != 0

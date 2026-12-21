@@ -7,6 +7,7 @@
 //! adaptive second-difference smoothness regularization, algebraically shifts to `(s_0, u_0)`, and
 //! screens residual switch-conditioned 1D curves (`cond_sw`) by BIC.
 
+mod bgs_polish;
 mod design;
 mod pack_wire;
 
@@ -17,6 +18,10 @@ use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
 
 use super::super::stem::AfarsControlMeta;
 use super::OwnedSettingInput;
+pub use bgs_polish::{BGS_MAX_PULLBACK_RANK, BGS_SWEEP_COUNT};
+use bgs_polish::{
+    CachedHelmertChannel, factorize_and_solve_helmert_channel, polish_helmert_coupled_rank4_bgs,
+};
 pub(super) use design::is_complete_star_ray_design;
 use design::{HelmertDesign, build_helmert_design};
 pub(super) use pack_wire::pack_joint_helmert_into_wire;
@@ -388,10 +393,17 @@ pub(super) fn solve_joint_helmert_anova(
         .collect();
 
     let mut beta_theta: Vec<Vec<f64>> = Vec::with_capacity(n_coords);
+    let mut cached_chans: Vec<CachedHelmertChannel> = Vec::with_capacity(n_coords);
     let mut vals_buf = vec![0.0_f64; w_cnt];
     let mut raw_prec = vec![0.0_f64; w_cnt];
+    let mut clamped_prec = vec![0.0_f64; w_cnt];
     let mut wts_buf = vec![0.0_f64; w_cnt];
     let mut coord_mean_prec = vec![1.0_f64; n_coords];
+    let alpha_w: Vec<f64> = settings
+        .iter()
+        .enumerate()
+        .map(|(idx, s)| s.stem_weight * setting_scales[idx])
+        .collect();
 
     for i in 0..n_coords {
         for (idx, s) in settings.iter().enumerate() {
@@ -409,18 +421,32 @@ pub(super) fn solve_joint_helmert_anova(
             } else {
                 1.0e-4
             };
-            wts_buf[idx] = s.stem_weight * setting_scales[idx] * pr;
+            clamped_prec[idx] = pr;
             p_sum += s.stem_weight * raw_prec[idx];
         }
         coord_mean_prec[i] = (p_sum / (w_cnt.max(1) as f64)).max(1.0e-4);
-        beta_theta.push(solve_helmert_scalar_channel(
+        let (beta_i, chan_i) = factorize_and_solve_helmert_channel(
             &design,
             &vals_buf,
-            &wts_buf,
+            &alpha_w,
+            &clamped_prec,
+            &raw_prec,
             &active_cols,
             anchor_default_zero,
-        ));
+        );
+        beta_theta.push(beta_i);
+        cached_chans.push(chan_i);
     }
+
+    // 2-sweep cached-Cholesky coupled rank-4 `B_w` Block-Gauss-Seidel polish (`< 0.1 ms`).
+    let _ = polish_helmert_coupled_rank4_bgs(
+        &design,
+        settings,
+        &setting_scales,
+        &cached_chans,
+        &mut beta_theta,
+        BGS_SWEEP_COUNT,
+    );
 
     let mut beta_z: Vec<Vec<f64>> = Vec::with_capacity(AFARS_Z_HEAD_DIM);
     for z_idx in 0..AFARS_Z_HEAD_DIM {
@@ -652,6 +678,7 @@ mod tests {
                     z_head: [v, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
                     z_prec: [5.0; AFARS_Z_HEAD_DIM],
                     diag_prec: vec![5.0, 5.0],
+                    pullback_b_rows: Vec::new(),
                 }
             })
             .collect();
@@ -701,6 +728,7 @@ mod tests {
                     z_head: z,
                     z_prec: o.z_prec,
                     diag_prec: o.diag_prec.clone(),
+                    pullback_b_rows: o.pullback_b_rows.clone(),
                 }
             })
             .collect();

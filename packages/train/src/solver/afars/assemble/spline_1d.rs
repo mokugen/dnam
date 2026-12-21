@@ -12,20 +12,21 @@ use dnam_vm::bin::{
     AFARS_CURVE1D_Z_HEAD_COUNT, AFARS_MAX_CURVES_1D, AFARS_MAX_KNOTS, AFARS_MAX_SEGS,
     AFARS_MAX_TERMS_1D, AFARS_Z_HEAD_DIM, AfarsSpline1DTermWire, ControlBusAfarsV5Wire,
 };
-use dnam_vm::control::afars::{
-    afars_hermite_basis_f32, afars_mobius_warp_f32, eval_afars_wire_point_f32,
-};
+use dnam_vm::control::afars::eval_afars_wire_point_f32;
 use dnam_vm::math::{f32_to_fp16, fp16_to_f32};
 use zerocopy::FromZeros;
 use zerocopy::byteorder::little_endian::U16;
 
-use crate::control::afars_bibo::enforce_fritsch_carlson_slopes_f32;
 use crate::error::TrainError;
 
 use super::super::stem::AfarsControlMeta;
 use super::ShiftedSettingView;
+use super::de_boor::{
+    PADE_WARP_GRID_EXTENDED, enforce_warped_fritsch_carlson_slopes_f32,
+    estimate_ray_curvature_density, eval_hermite_segment_warped_f32,
+    fit_de_boor_cubic_bspline_to_hermite, select_de_boor_free_knots,
+};
 
-const PADE_WARP_GRID: [f32; 7] = [0.35, 0.55, 0.75, 1.0, 1.35, 1.85, 2.85];
 const KNOT_MERGE_EPS: f32 = 1.0e-4;
 const TERM_ACTIVE_ABS_EPS: f32 = 1.0e-5;
 
@@ -66,8 +67,7 @@ pub fn compute_fritsch_carlson_slopes(
     y_arr[..k_cnt].copy_from_slice(&y_vals[..k_cnt]);
     let mut k_arr = [0.0_f32; AFARS_MAX_KNOTS];
     k_arr[..k_cnt].copy_from_slice(&knots[..k_cnt]);
-    let _ = pade_w;
-    enforce_fritsch_carlson_slopes_f32(&k_arr, k_cnt, &y_arr, &mut slopes);
+    enforce_warped_fritsch_carlson_slopes_f32(&k_arr, k_cnt, &y_arr, pade_w, &mut slopes);
     slopes
 }
 
@@ -153,39 +153,9 @@ fn merge_ray_samples(
     groups
 }
 
-/// Picks up to `5` representative ascending knot indices, strictly preserving endpoints and `anchor_idx`.
-fn select_up_to_5_knot_indices(groups: &[RaySample], anchor_grp: usize) -> Vec<usize> {
-    let m = groups.len();
-    if m <= AFARS_MAX_KNOTS {
-        return (0..m).collect();
-    }
-    let mut chosen = vec![0_usize, anchor_grp, m - 1];
-    chosen.sort_unstable();
-    chosen.dedup();
-    // Fill remaining slots from the largest gaps between chosen indices.
-    while chosen.len() < AFARS_MAX_KNOTS {
-        let mut best_gap = 0_usize;
-        let mut best_mid = None;
-        for w in chosen.windows(2) {
-            let gap = w[1].saturating_sub(w[0]);
-            if gap > best_gap && gap >= 2 {
-                best_gap = gap;
-                best_mid = Some((w[0] + w[1]) / 2);
-            }
-        }
-        if let Some(mid) = best_mid {
-            chosen.push(mid);
-            chosen.sort_unstable();
-            chosen.dedup();
-        } else {
-            break;
-        }
-    }
-    chosen
-}
-
-/// Evaluates pullback-metric-weighted residual for candidate Möbius warp `w` on one segment
-/// `[k0, k1]` across interior ray samples (if any).
+/// Evaluates pullback-metric-weighted wire residual for candidate Möbius warp `w in [0.125, 8.0]`
+/// on one segment `[k0, k1]` across interior ray samples using exact warped Fritsch–Carlson slope
+/// limiting so every selected warp strictly improves true wire accuracy.
 fn choose_segment_pade_warp(
     k0: f32,
     k1: f32,
@@ -198,30 +168,57 @@ fn choose_segment_pade_warp(
     if interior.is_empty() {
         return 1.0;
     }
-    let h = (k1 - k0).max(1.0e-6);
+    let k_pair = [k0, k1, 0.0, 0.0, 0.0];
     let n_coords = y0.len();
-    let mut best_w = 1.0_f32;
-    let mut best_err = f64::INFINITY;
-    for &w in &PADE_WARP_GRID {
+    let eval_w = |w: f32| -> (f64, f64) {
+        let mut s0_lim = vec![0.0_f32; n_coords];
+        let mut s1_lim = vec![0.0_f32; n_coords];
+        for i in 0..n_coords {
+            let y_pair = [y0[i], y1[i], 0.0, 0.0, 0.0];
+            let mut s_pair = [s0[i], s1[i], 0.0, 0.0, 0.0];
+            enforce_warped_fritsch_carlson_slopes_f32(&k_pair, 2, &y_pair, &[w], &mut s_pair);
+            s0_lim[i] = fp16_to_f32(f32_to_fp16(s_pair[0]));
+            s1_lim[i] = fp16_to_f32(f32_to_fp16(s_pair[1]));
+        }
         let mut err = 0.0_f64;
+        let mut sw = 0.0_f64;
         for smp in interior {
-            let t = ((smp.u - k0) / h).clamp(0.0, 1.0);
-            let uw = afars_mobius_warp_f32(t, w);
-            let [h00, h10, h01, h11] = afars_hermite_basis_f32(uw);
-            let h10_s = h10 * (h / w);
-            let h11_s = h11 * (h * w);
             for i in 0..n_coords {
-                let pred = f64::from(h00 * y0[i] + h10_s * s0[i] + h01 * y1[i] + h11_s * s1[i]);
+                let pred = f64::from(eval_hermite_segment_warped_f32(
+                    [k0, k1],
+                    [y0[i], y1[i]],
+                    [s0_lim[i], s1_lim[i]],
+                    w,
+                    smp.u,
+                ));
                 let diff = pred - smp.theta[i];
                 err += smp.prec[i] * diff * diff;
+                sw += smp.prec[i];
             }
         }
+        (err, sw.max(1.0e-12))
+    };
+    let (err_unit, sum_w) = eval_w(1.0);
+    if err_unit <= 2.5e-5 * sum_w {
+        return 1.0;
+    }
+    let mut best_w = 1.0_f32;
+    let mut best_err = err_unit;
+    for &w in &PADE_WARP_GRID_EXTENDED {
+        if (w - 1.0).abs() < 1.0e-6 {
+            continue;
+        }
+        let (err, _) = eval_w(w);
         if err < best_err {
             best_err = err;
             best_w = w;
         }
     }
-    best_w
+    if best_err < 0.90 * err_unit {
+        best_w
+    } else {
+        1.0
+    }
 }
 
 /// Fitted 1D curve ready to be packed into `ControlBusAfarsV5Wire`.
@@ -250,46 +247,144 @@ fn fit_single_1d_curve(
     if groups.len() < 2 {
         return None;
     }
-    let anchor_grp = groups
-        .iter()
-        .position(|g| (g.u - anchor_u).abs() <= KNOT_MERGE_EPS)?;
-    let chosen_idxs = select_up_to_5_knot_indices(&groups, anchor_grp);
-    if chosen_idxs.len() < 2 {
-        return None;
-    }
-    let anchor_idx = chosen_idxs.iter().position(|&idx| idx == anchor_grp)? as u8;
-    let knots: Vec<f32> = chosen_idxs.iter().map(|&idx| groups[idx].u).collect();
-    let k_cnt = knots.len();
-
-    // Extract exact fp16-roundtripped knot values (0-ULP pinned at `anchor_idx`).
-    let mut y_per_coord: Vec<Vec<f32>> = vec![vec![0.0_f32; k_cnt]; n_coords];
+    let mut y_per_coord: Vec<Vec<f32>> = vec![vec![0.0_f32; AFARS_MAX_KNOTS]; n_coords];
+    let mut s_pass1: Vec<[f32; AFARS_MAX_KNOTS]> = vec![[0.0_f32; AFARS_MAX_KNOTS]; n_coords];
     let mut importance: Vec<f64> = vec![0.0_f64; n_coords];
-    for (k, &g_idx) in chosen_idxs.iter().enumerate() {
-        let g = &groups[g_idx];
+    let mut z_y = [[0.0_f32; AFARS_Z_HEAD_DIM]; AFARS_MAX_KNOTS];
+    let mut z_s_init = [[0.0_f32; AFARS_Z_HEAD_DIM]; AFARS_MAX_KNOTS];
+
+    let (knots, anchor_idx, use_de_boor) = if groups.len() <= AFARS_MAX_KNOTS {
+        let anc_g = groups
+            .iter()
+            .position(|g| (g.u - anchor_u).abs() <= KNOT_MERGE_EPS)?;
+        let ks: Vec<f32> = groups.iter().map(|g| g.u).collect();
+        (ks, anc_g as u8, false)
+    } else {
+        let u_vals: Vec<f32> = groups.iter().map(|g| g.u).collect();
+        let th_refs: Vec<&[f64]> = groups.iter().map(|g| g.theta.as_slice()).collect();
+        let pr_refs: Vec<&[f64]> = groups.iter().map(|g| g.prec.as_slice()).collect();
+        let curv = estimate_ray_curvature_density(&u_vals, &th_refs, &pr_refs);
+        let ks = select_de_boor_free_knots(&u_vals, &curv, anchor_u);
+        if ks.len() < 2 {
+            return None;
+        }
+        let anc_pos = ks
+            .iter()
+            .position(|&k| (k - anchor_u).abs() <= 1.0e-3)
+            .unwrap_or(0) as u8;
+        (ks, anc_pos, true)
+    };
+    let k_cnt = knots.len();
+    let mut k_arr = [0.0_f32; AFARS_MAX_KNOTS];
+    k_arr[..k_cnt].copy_from_slice(&knots);
+    let unit_w = vec![1.0_f32; k_cnt - 1];
+
+    if !use_de_boor {
+        // Exact `0-ULP` fp16 knot interpolation when `<= 5` observed ray knots exist.
+        for (k, g) in groups.iter().enumerate() {
+            for i in 0..n_coords {
+                let val = if k == usize::from(anchor_idx) {
+                    0.0_f32
+                } else {
+                    fp16_to_f32(f32_to_fp16(g.theta[i] as f32))
+                };
+                y_per_coord[i][k] = val;
+                importance[i] += f64::from(val) * f64::from(val) * g.prec[i].max(1.0e-4);
+            }
+            for m in 0..AFARS_Z_HEAD_DIM {
+                z_y[k][m] = if k == usize::from(anchor_idx) {
+                    0.0_f32
+                } else {
+                    fp16_to_f32(f32_to_fp16(g.z_head[m] as f32))
+                };
+            }
+        }
         for i in 0..n_coords {
-            let val = if k == usize::from(anchor_idx) {
-                0.0_f32
-            } else {
-                fp16_to_f32(f32_to_fp16(g.theta[i] as f32))
-            };
-            y_per_coord[i][k] = val;
-            importance[i] += f64::from(val) * f64::from(val) * g.prec[i].max(1.0e-4);
+            s_pass1[i] = compute_fritsch_carlson_slopes(&knots, &y_per_coord[i][..k_cnt], &unit_w);
+        }
+        for m in 0..AFARS_Z_HEAD_DIM {
+            let mut ym = [0.0_f32; AFARS_MAX_KNOTS];
+            for k in 0..k_cnt {
+                ym[k] = z_y[k][m];
+            }
+            let sm = compute_fritsch_carlson_slopes(&knots, &ym[..k_cnt], &unit_w);
+            for k in 0..k_cnt {
+                z_s_init[k][m] = sm[k];
+            }
+        }
+    } else {
+        // Dense ray (`> 5` samples): fit analytic clamped cubic B-spline on De Boor free knots and
+        // convert analytically to wire Hermite `(y_knots, s_knots)` with `y[anchor_idx] === 0.0`.
+        let u_obs: Vec<f32> = groups.iter().map(|g| g.u).collect();
+        let mut y_obs = vec![0.0_f64; groups.len()];
+        let mut w_obs = vec![0.0_f64; groups.len()];
+        for i in 0..n_coords {
+            let mut p_mean = 0.0_f64;
+            for (g_idx, g) in groups.iter().enumerate() {
+                y_obs[g_idx] = g.theta[i];
+                w_obs[g_idx] = g.prec[i].max(1.0e-4);
+                p_mean += w_obs[g_idx];
+            }
+            p_mean /= groups.len().max(1) as f64;
+            let (yk, mut sk) = fit_de_boor_cubic_bspline_to_hermite(
+                &u_obs,
+                &y_obs,
+                &w_obs,
+                &knots,
+                usize::from(anchor_idx),
+            );
+            let mut yq = [0.0_f32; AFARS_MAX_KNOTS];
+            for k in 0..k_cnt {
+                let val = if k == usize::from(anchor_idx) {
+                    0.0_f32
+                } else {
+                    fp16_to_f32(f32_to_fp16(yk[k]))
+                };
+                yq[k] = val;
+                y_per_coord[i][k] = val;
+                importance[i] += f64::from(val) * f64::from(val) * p_mean;
+            }
+            enforce_warped_fritsch_carlson_slopes_f32(&k_arr, k_cnt, &yq, &unit_w, &mut sk);
+            s_pass1[i] = sk;
+        }
+        for m in 0..AFARS_Z_HEAD_DIM {
+            for (g_idx, g) in groups.iter().enumerate() {
+                y_obs[g_idx] = g.z_head[m];
+                w_obs[g_idx] = g.z_prec[m].max(1.0e-4);
+            }
+            let (yk, mut sk) = fit_de_boor_cubic_bspline_to_hermite(
+                &u_obs,
+                &y_obs,
+                &w_obs,
+                &knots,
+                usize::from(anchor_idx),
+            );
+            let mut yq = [0.0_f32; AFARS_MAX_KNOTS];
+            for k in 0..k_cnt {
+                let val = if k == usize::from(anchor_idx) {
+                    0.0_f32
+                } else {
+                    fp16_to_f32(f32_to_fp16(yk[k]))
+                };
+                yq[k] = val;
+                z_y[k][m] = val;
+            }
+            enforce_warped_fritsch_carlson_slopes_f32(&k_arr, k_cnt, &yq, &unit_w, &mut sk);
+            for k in 0..k_cnt {
+                z_s_init[k][m] = sk[k];
+            }
         }
     }
 
-    // First-pass Fritsch–Carlson slopes at `w = 1.0`, then optimize segment Möbius warp `w_j`
-    // against any interior samples, then re-enforce exact Fritsch–Carlson monotonicity under `w_j`.
-    let unit_w = vec![1.0_f32; k_cnt - 1];
-    let mut s_pass1: Vec<[f32; AFARS_MAX_KNOTS]> = Vec::with_capacity(n_coords);
-    for yc in &y_per_coord {
-        s_pass1.push(compute_fritsch_carlson_slopes(&knots, yc, &unit_w));
-    }
+    // Optimize per-segment Möbius warp `pade_w[j] in [0.125, 8.0]` on interior samples, then
+    // re-limit analytic slopes with warped Fritsch–Carlson monotonicity under `pade_w`.
     let mut pade_w = vec![1.0_f32; k_cnt - 1];
     for j in 0..(k_cnt - 1) {
-        let g_lo = chosen_idxs[j];
-        let g_hi = chosen_idxs[j + 1];
-        if g_hi > g_lo + 1 {
-            let interior: Vec<&RaySample> = groups[(g_lo + 1)..g_hi].iter().collect();
+        let interior: Vec<&RaySample> = groups
+            .iter()
+            .filter(|g| g.u > knots[j] + KNOT_MERGE_EPS && g.u < knots[j + 1] - KNOT_MERGE_EPS)
+            .collect();
+        if !interior.is_empty() {
             let y0: Vec<f32> = y_per_coord.iter().map(|v| v[j]).collect();
             let y1: Vec<f32> = y_per_coord.iter().map(|v| v[j + 1]).collect();
             let s0: Vec<f32> = s_pass1.iter().map(|v| v[j]).collect();
@@ -301,33 +396,29 @@ fn fit_single_1d_curve(
 
     let mut terms = Vec::new();
     for i in 0..n_coords {
-        let max_abs = y_per_coord[i]
+        let max_abs = y_per_coord[i][..k_cnt]
             .iter()
             .fold(0.0_f32, |acc, &v| acc.max(v.abs()));
         if max_abs < TERM_ACTIVE_ABS_EPS {
             continue;
         }
-        let slopes = compute_fritsch_carlson_slopes(&knots, &y_per_coord[i], &pade_w);
         let mut y_arr = [0.0_f32; AFARS_MAX_KNOTS];
-        y_arr[..k_cnt].copy_from_slice(&y_per_coord[i]);
+        y_arr[..k_cnt].copy_from_slice(&y_per_coord[i][..k_cnt]);
+        let mut slopes = s_pass1[i];
+        enforce_warped_fritsch_carlson_slopes_f32(&k_arr, k_cnt, &y_arr, &pade_w, &mut slopes);
         terms.push((i as u8, importance[i], y_arr, slopes));
     }
 
-    // Fit dense `SO(8)` `z_head[0..8]` curve knots and Fritsch–Carlson slopes.
-    let mut z_y = [[0.0_f32; AFARS_Z_HEAD_DIM]; AFARS_MAX_KNOTS];
     let mut z_s = [[0.0_f32; AFARS_Z_HEAD_DIM]; AFARS_MAX_KNOTS];
     for m in 0..AFARS_Z_HEAD_DIM {
-        let mut ym = vec![0.0_f32; k_cnt];
-        for (k, &g_idx) in chosen_idxs.iter().enumerate() {
-            ym[k] = if k == usize::from(anchor_idx) {
-                0.0_f32
-            } else {
-                fp16_to_f32(f32_to_fp16(groups[g_idx].z_head[m] as f32))
-            };
-        }
-        let sm = compute_fritsch_carlson_slopes(&knots, &ym, &pade_w);
+        let mut ym = [0.0_f32; AFARS_MAX_KNOTS];
+        let mut sm = [0.0_f32; AFARS_MAX_KNOTS];
         for k in 0..k_cnt {
-            z_y[k][m] = ym[k];
+            ym[k] = z_y[k][m];
+            sm[k] = z_s_init[k][m];
+        }
+        enforce_warped_fritsch_carlson_slopes_f32(&k_arr, k_cnt, &ym, &pade_w, &mut sm);
+        for k in 0..k_cnt {
             z_s[k][m] = sm[k];
         }
     }

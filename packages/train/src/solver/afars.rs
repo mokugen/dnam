@@ -21,8 +21,12 @@ pub use assemble::origin_shift::{
 };
 pub use assemble::spline_1d::compute_fritsch_carlson_slopes;
 pub use assemble::{
-    AfarsAssemblyConfig, AfarsAssemblyResult, assemble_afars_from_solved_settings,
-    resolve_afars_from_vault_gras_zero_wav,
+    AfarsAssemblyConfig, AfarsAssemblyResult, BGS_MAX_PULLBACK_RANK, BGS_SWEEP_COUNT,
+    PADE_WARP_GRID_EXTENDED, PADE_WARP_MAX, PADE_WARP_MIN, assemble_afars_from_solved_settings,
+    enforce_warped_fritsch_carlson_slopes_f32, estimate_ray_curvature_density,
+    eval_clamped_cubic_bspline_and_deriv, eval_hermite_segment_warped_f32,
+    fit_de_boor_cubic_bspline_to_hermite, inherit_clique_axis_pade_warps,
+    resolve_afars_from_vault_gras_zero_wav, select_de_boor_free_knots,
 };
 pub use attention::{
     BLA_ATTENTION_TAU, BlaStemInput, DELAY_WAKE_CLUSTER_TOL_OCT, DELAY_WAKE_MIN_STRENGTH,

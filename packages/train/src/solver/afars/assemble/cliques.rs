@@ -18,6 +18,7 @@ use crate::error::TrainError;
 
 use super::super::stem::AfarsControlMeta;
 use super::ShiftedSettingView;
+use super::de_boor::{PADE_WARP_MAX, PADE_WARP_MIN};
 
 const CLIQUE_RESIDUAL_NOISE_FLOOR: f64 = 1.0e-5;
 const CLIQUE_TERM_ABS_EPS: f32 = 1.0e-4;
@@ -211,9 +212,101 @@ fn collect_candidate_clique_tuples(
     keys.into_iter().collect()
 }
 
+/// Inherits per-axis hardware-warped `pade_w_{neg,pos}` (`[0.125, 8.0]`) for a `2D`/`3D` clique
+/// directly from its Level-2 unconditional 1D `wire.curves_1d` Möbius warps and free-knot layout.
+///
+/// Positive half-axes (`u > anchor`) match `curves_1d` orientation directly; negative half-axes
+/// (`u < anchor`, where `eval_clique_octant` measures `t_neg = (anc - u) / span_neg` right-to-left)
+/// apply the exact Möbius reversal identity `1 - warp(1 - t; w) == warp(t; 1/w)`.
+#[must_use]
+pub fn inherit_clique_axis_pade_warps(
+    wire: &ControlBusAfarsV5Wire,
+    ctrl_indices: &[u8],
+    anchors: &[f32],
+) -> (Vec<f32>, Vec<f32>) {
+    let arity = ctrl_indices.len();
+    let mut w_neg = vec![1.0_f32; arity];
+    let mut w_pos = vec![1.0_f32; arity];
+    let n_curves = usize::from(wire.hdr.num_curves_1d).min(wire.curves_1d.len());
+
+    for a in 0..arity {
+        let ctrl = ctrl_indices[a];
+        let Some(ch) = wire.curves_1d[..n_curves]
+            .iter()
+            .find(|c| c.ctrl_idx == ctrl && c.cond_sw_opt_mask.get() == 0 && c.num_knots >= 2)
+        else {
+            continue;
+        };
+        let n_k = usize::from(ch.num_knots).clamp(2, 5);
+        let anc_idx = usize::from(ch.anchor_idx).min(n_k - 1);
+        let anc_u = anchors
+            .get(a)
+            .copied()
+            .unwrap_or_else(|| ch.knots_norm[anc_idx].get());
+
+        // Positive half-axis `[anc_idx .. n_k - 1]` (left-to-right matches `curves_1d` segments).
+        if anc_idx + 1 < n_k {
+            let n_segs = n_k - 1 - anc_idx;
+            let mut log_sum = 0.0_f64;
+            for j in anc_idx..(n_k - 1) {
+                let w = f64::from(fp16_to_f32(ch.pade_w_fp16[j].get()))
+                    .clamp(f64::from(PADE_WARP_MIN), f64::from(PADE_WARP_MAX));
+                log_sum += w.ln();
+            }
+            let w_geom = (log_sum / (n_segs as f64)).exp();
+            let w_knot = if n_segs >= 2 {
+                let k_hi = f64::from(ch.knots_norm[n_k - 1].get());
+                let span = (k_hi - f64::from(anc_u)).max(1.0e-5);
+                let mut t_sum = 0.0_f64;
+                for j in (anc_idx + 1)..(n_k - 1) {
+                    t_sum += ((f64::from(ch.knots_norm[j].get()) - f64::from(anc_u)) / span)
+                        .clamp(0.05, 0.95);
+                }
+                let mean_t = (t_sum / ((n_segs - 1) as f64)).clamp(0.05, 0.95);
+                (1.0 - mean_t) / mean_t
+            } else {
+                1.0
+            };
+            w_pos[a] =
+                (w_geom * w_knot).clamp(f64::from(PADE_WARP_MIN), f64::from(PADE_WARP_MAX)) as f32;
+        }
+
+        // Negative half-axis `[0 .. anc_idx]` (right-to-left reverses segment warp `w -> 1 / w`).
+        if anc_idx > 0 {
+            let n_segs = anc_idx;
+            let mut log_sum = 0.0_f64;
+            for j in 0..anc_idx {
+                let w = f64::from(fp16_to_f32(ch.pade_w_fp16[j].get()))
+                    .clamp(f64::from(PADE_WARP_MIN), f64::from(PADE_WARP_MAX));
+                log_sum -= w.ln();
+            }
+            let w_geom_neg = (log_sum / (n_segs as f64)).exp();
+            let w_knot_neg = if n_segs >= 2 {
+                let k_lo = f64::from(ch.knots_norm[0].get());
+                let span = (f64::from(anc_u) - k_lo).max(1.0e-5);
+                let mut t_sum = 0.0_f64;
+                for j in 1..anc_idx {
+                    t_sum += ((f64::from(anc_u) - f64::from(ch.knots_norm[j].get())) / span)
+                        .clamp(0.05, 0.95);
+                }
+                let mean_t = (t_sum / ((n_segs - 1) as f64)).clamp(0.05, 0.95);
+                (1.0 - mean_t) / mean_t
+            } else {
+                1.0
+            };
+            w_neg[a] = (w_geom_neg * w_knot_neg)
+                .clamp(f64::from(PADE_WARP_MIN), f64::from(PADE_WARP_MAX))
+                as f32;
+        }
+    }
+    (w_neg, w_pos)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fit_and_score_candidate_clique(
     ctrl_indices: &[u8],
+    pade_w_neg: &[f32],
+    pade_w_pos: &[f32],
     multi_settings: &[&ShiftedSettingView<'_>],
     res_theta_all: &[Vec<f64>],
     res_z_all: &[[f64; AFARS_Z_HEAD_DIM]],
@@ -227,14 +320,11 @@ fn fit_and_score_candidate_clique(
         .iter()
         .map(|&c| meta.default_u_norm[usize::from(c)])
         .collect();
-    // `build_clique_header` computes exact `span_neg = anc + 1`, `span_pos = 1 - anc` internally;
-    // args 3 & 4 are Möbius Padé weights (`1.0` = unwarped linear octant coordinates).
-    let ones = vec![1.0_f32; arity];
     let temp_hdr: AfarsCliqueHeaderWire = ControlBusAfarsV5Wire::build_clique_header(
         ctrl_indices,
         &anchors,
-        &ones,
-        &ones,
+        pade_w_neg,
+        pade_w_pos,
         None,
         0,
         0,
@@ -444,8 +534,16 @@ pub(super) fn assemble_level3_coupled_cliques(
             if used_tuples.contains(cand_key) {
                 continue;
             }
+            let cand_anchors: Vec<f32> = cand_key
+                .iter()
+                .map(|&c| meta.default_u_norm[usize::from(c)])
+                .collect();
+            let (cand_w_neg, cand_w_pos) =
+                inherit_clique_axis_pade_warps(wire, cand_key, &cand_anchors);
             if let Some(cand) = fit_and_score_candidate_clique(
                 cand_key,
+                &cand_w_neg,
+                &cand_w_pos,
                 &multi_settings,
                 &res_theta_all,
                 &res_z_all,
@@ -492,7 +590,7 @@ pub(super) fn assemble_level3_coupled_cliques(
             .iter()
             .map(|&c| meta.default_u_norm[usize::from(c)])
             .collect();
-        let ones = vec![1.0_f32; arity];
+        let (w_neg, w_pos) = inherit_clique_axis_pade_warps(wire, &chosen.ctrl_indices, &anchors);
         let term_start = term_cursor as u8;
         let term_count = chosen
             .slot_coeffs
@@ -501,8 +599,8 @@ pub(super) fn assemble_level3_coupled_cliques(
         let hdr = ControlBusAfarsV5Wire::build_clique_header(
             &chosen.ctrl_indices,
             &anchors,
-            &ones,
-            &ones,
+            &w_neg,
+            &w_pos,
             None,
             term_start,
             term_count,
@@ -621,5 +719,32 @@ mod tests {
             "no 4x overshoot: pz[0]={}",
             pz[0]
         );
+
+        // Verify hardware-warped clique axis inheritance (positive preserves w, negative inverts w).
+        let mut w_wire = ControlBusAfarsV5Wire::active_empty();
+        w_wire.hdr.num_curves_1d = 1;
+        w_wire.curves_1d[0] = ControlBusAfarsV5Wire::build_curve_1d_header(
+            0,
+            &[-1.0, 0.0, 1.0],
+            1,
+            &[2.0, 4.0],
+            None,
+            0,
+            0,
+        )
+        .unwrap();
+        let (wn, wp) = inherit_clique_axis_pade_warps(&w_wire, &[0, 1], &[0.0, 0.0]);
+        assert!(
+            (wn[0] - 0.5).abs() < 1.0e-3,
+            "neg reversal expected 0.5, got {}",
+            wn[0]
+        );
+        assert!(
+            (wp[0] - 4.0).abs() < 1.0e-3,
+            "pos inheritance expected 4.0, got {}",
+            wp[0]
+        );
+        assert_eq!(wn[1], 1.0);
+        assert_eq!(wp[1], 1.0);
     }
 }

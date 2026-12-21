@@ -7,6 +7,7 @@ use dnam_vm::bin::{AFARS_MAX_KNOTS, AFARS_MAX_SW_ROWS};
 
 use super::super::super::stem::AfarsControlMeta;
 use super::super::OwnedSettingInput;
+use super::super::de_boor::{estimate_ray_curvature_density, select_de_boor_free_knots};
 
 pub(super) const KNOT_EPS: f32 = 1.0e-3;
 const MIN_SPAN_F32: f32 = 1.0e-3;
@@ -48,7 +49,9 @@ fn hat_weights(knots: &[f32], u: f32) -> (usize, usize, f64) {
     (lo, hi, alpha)
 }
 
-/// Builds `2..=5` ascending knots for continuous control `c` containing `anchor_u`.
+/// Builds `2..=5` ascending knots for continuous control `c` containing `anchor_u`, using
+/// De Boor curvature-equidistributed free-knot placement whenever pure 1D axis observations along
+/// `c` (holding companion controls constant) contain `> 5` distinct values.
 fn build_control_knots(settings: &[&OwnedSettingInput], c: usize, anchor_u: f32) -> Vec<f32> {
     let mut vals = vec![anchor_u.clamp(-1.0, 1.0)];
     for s in settings {
@@ -70,7 +73,58 @@ fn build_control_knots(settings: &[&OwnedSettingInput], c: usize, anchor_u: f32)
         }
         return uniq;
     }
-    // Canonical 5-knot grid spanning `[u_lo, u_hi]` and containing `anchor_u`.
+
+    // Group pure 1D axis samples where control `c` varies while all companion controls stay fixed
+    // (avoiding cross-control confounding from Halton companion offsets on other controls' sweeps).
+    let n_coords = settings.first().map_or(0, |s| s.theta.len());
+    let mut axis_samples: Vec<(f32, &OwnedSettingInput)> = Vec::new();
+    for (idx, s) in settings.iter().enumerate() {
+        let is_axis_partner = settings.iter().enumerate().any(|(j, other)| {
+            j != idx
+                && other.switch_opts == s.switch_opts
+                && (other.u_norm[c] - s.u_norm[c]).abs() > 0.05
+                && (0..16).all(|q| q == c || (other.u_norm[q] - s.u_norm[q]).abs() <= 1.0e-3)
+        });
+        if is_axis_partner {
+            axis_samples.push((s.u_norm[c].clamp(-1.0, 1.0), s));
+        }
+    }
+    axis_samples.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut grouped: Vec<(f32, Vec<f64>, Vec<f64>)> = Vec::new();
+    for (v, s) in axis_samples {
+        if let Some(last) = grouped.last_mut()
+            && (v - last.0).abs() <= KNOT_EPS
+        {
+            for i in 0..n_coords.min(s.theta.len()) {
+                let p = s.stem_weight * s.diag_prec.get(i).copied().unwrap_or(1.0).max(1.0e-4);
+                let p_new = last.2[i] + p;
+                if p_new > 0.0 {
+                    last.1[i] = (last.2[i] * last.1[i] + p * s.theta[i]) / p_new;
+                    last.2[i] = p_new;
+                }
+            }
+            continue;
+        }
+        let mut th = vec![0.0_f64; n_coords];
+        let mut pr = vec![0.0_f64; n_coords];
+        for i in 0..n_coords.min(s.theta.len()) {
+            th[i] = s.theta[i];
+            pr[i] = s.stem_weight * s.diag_prec.get(i).copied().unwrap_or(1.0).max(1.0e-4);
+        }
+        grouped.push((v, th, pr));
+    }
+
+    if grouped.len() > AFARS_MAX_KNOTS {
+        let axis_u: Vec<f32> = grouped.iter().map(|g| g.0).collect();
+        let th_refs: Vec<&[f64]> = grouped.iter().map(|g| g.1.as_slice()).collect();
+        let pr_refs: Vec<&[f64]> = grouped.iter().map(|g| g.2.as_slice()).collect();
+        let curv = estimate_ray_curvature_density(&axis_u, &th_refs, &pr_refs);
+        return select_de_boor_free_knots(&axis_u, &curv, anchor_u);
+    }
+
+    // Canonical 5-knot grid spanning `[u_lo, u_hi]` and containing `anchor_u` when extra unique
+    // coordinates arise strictly from Halton companion offsets on other controls' sweeps.
     let u_lo = f64::from(uniq[0]);
     let u_hi = f64::from(*uniq.last().unwrap());
     let anc = f64::from(anchor_u.clamp(uniq[0], *uniq.last().unwrap()));
@@ -412,6 +466,7 @@ mod tests {
             z_head: [0.0; AFARS_Z_HEAD_DIM],
             z_prec: [1.0; AFARS_Z_HEAD_DIM],
             diag_prec: vec![1.0; 2],
+            pullback_b_rows: Vec::new(),
         }
     }
 
