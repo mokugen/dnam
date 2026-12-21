@@ -1,5 +1,5 @@
 //! SONA v5.0 unified Arena 0 `ControlBusAfarsV5Wire` dynamic excursion bounds, corner dynamic
-//! stability auditing (`NW-PANAMA` exclusion checks), and `256`-frame extreme-corner zero-DC
+//! stability auditing (`PAFA` exclusion checks), and `256`-frame extreme-corner zero-DC
 //! verification (`ADR-0030`, `ref[train.audit.phase3.clamp-dynamic]`,
 //! `ref[train.audit.phase2.clamp-rail]`).
 
@@ -66,13 +66,6 @@ pub enum DynamicCornerViolation {
 }
 
 impl DynamicCornerViolation {
-    /// Returns `true` when this violation triggers `NW-PANAMA` candidate exclusion.
-    #[inline]
-    #[must_use]
-    pub const fn is_panama_exclusion(&self) -> bool {
-        self.is_pafa_exclusion()
-    }
-
     /// Returns `true` when this violation triggers `PAFA` candidate exclusion `(c)`.
     #[inline]
     #[must_use]

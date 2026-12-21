@@ -1,11 +1,10 @@
-//! Control-space safety auditing (`Phase 1..3`), deterministic `54-D` `NW-PANAMA` active corner
-//! recommender, and SONA v5.0 `Arena 0..3` stability/rail-lockup verification
+//! Control-space safety auditing (`Phase 1..3`), deterministic `< 1.5 ms` `PAFA` (`uatt_jnd`)
+//! probe acquisition, and SONA v5.0 `Arena 0..3` stability/rail-lockup verification
 //! (`ADR-0030`, `docs/specs/training/control_space_audit.md`).
 
 pub mod afars_bibo;
 pub mod clamp;
 pub mod pafa;
-pub mod panama;
 pub mod stability;
 
 pub use afars_bibo::{
@@ -32,14 +31,6 @@ pub use pafa::{
     PAFA_RAIL_MATCH_DIST, PAFA_RAIL_MUTE_RATIO, PAFA_SIGMA_OBS_FLOOR_SQ, PAFA_SMOOTH_MU,
     PAFA_TAU_FLOOR_SQ, PAFA_TOP_TRIPLES_COUNT, PafaConfig, PafaControlDesc, PafaControlKind,
     PafaInput, PafaObservationPose, PafaOutput, PafaProbeScore, recommend_pafa_probes,
-};
-pub use panama::{
-    DELAY_VARIANCE_GATE_SAMPLES2, PANAMA_COND_BOUND_TOL, PANAMA_DELTA_TOL, PANAMA_ENSEMBLE_SIZE,
-    PANAMA_EXCLUSION_DINF, PANAMA_FULL_GRID_MAX_PVAR, PANAMA_GAMMA_LEV, PANAMA_LAMBDA_CP1,
-    PANAMA_LAMBDA_MULTS, PANAMA_MAX_PROTOTYPE_SEEDS, PANAMA_MAX_RECOMMENDATIONS, PANAMA_MIN_SIGMA2,
-    PANAMA_TARGET_DIM, PANAMA_TOP_TRIPLES_COUNT, PanamaControlDesc, PanamaControlKind,
-    PanamaCornerScore, PanamaInput, PanamaOutput, PanamaPrototypeSeed, PanamaSampleRow,
-    compute_stems_key_sha256, recommend_panama_corners,
 };
 pub use stability::{
     AfarsLatchedTargets, CORNER_BARRIER_FLOOR, MIN_DELAY_CROSSBAR_SAMP, MIN_DELAY_STANDALONE_SAMP,
