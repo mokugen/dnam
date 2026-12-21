@@ -1,6 +1,7 @@
 //! Dual-mode (`Live 2x` + `Master 4x`, `0.25 / 0.75`) closed-form `8 x 8` `VarPro` projection of
 //! `Strip 0` `SO(8)` `z_head[0..8]` readout coordinates (`ADR-0030`, `REQ-5.5`, `REQ-5.6`).
 
+mod dora_radial;
 mod master4x_polish;
 
 use dnam_kernels::{SONA_V5_FEATURES_PER_STRIP, SONA_V5_MASTER_4X_PDC};
@@ -22,6 +23,11 @@ use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
 
 use super::super::ctrl_latch::{AppliedAfarsModelF64, apply_afars_targets_to_model_f64};
 
+pub use dora_radial::{RADIAL_GATE_LOCK_DB, RADIAL_GATE_UNLOCK_DB};
+use dora_radial::{
+    absorb_radial_z0_into_strip0_gain, find_strip0_log2_gain_index, has_scalar_gain_target,
+    head0_base_alignment_ratio, relative_target_db, stereo_slice_rms,
+};
 pub(super) use master4x_polish::{
     eval_applied_master4x_uatt_total, polish_strip_l_log2_fc_for_master4x,
 };
@@ -29,65 +35,8 @@ pub(super) use master4x_polish::{
 const MAX_Z_HEAD_ABS_F64: f64 = 15.5;
 const DUAL_LIVE_WEIGHT: f64 = 0.15;
 const DUAL_MASTER_WEIGHT: f64 = 0.85;
-/// Relative target RMS threshold (`-12 dB` vs `ReferencePivot`) above which `PiSSA-DoRA` Head `0`
-/// is hard-locked to `z_head_pred[0]` when `Slot31` or `StripLog2Gain` is routed.
-pub const RADIAL_GATE_LOCK_DB: f64 = -12.0;
-/// Relative target RMS threshold (`-18 dB` vs `ReferencePivot`) at or below which Head `0` is
-/// fully unlocked so `z_head[0] = -1.0` linear-mute cancellation remains exact.
-pub const RADIAL_GATE_UNLOCK_DB: f64 = -18.0;
 
 const _: () = assert!((DUAL_LIVE_WEIGHT + DUAL_MASTER_WEIGHT) == 1.0);
-const _: () = assert!(RADIAL_GATE_UNLOCK_DB < RADIAL_GATE_LOCK_DB && RADIAL_GATE_LOCK_DB < 0.0);
-
-fn has_scalar_gain_target(target_kinds: &[AfarsTargetKind]) -> bool {
-    target_kinds.iter().any(|k| {
-        matches!(
-            k,
-            AfarsTargetKind::Slot31 { .. } | AfarsTargetKind::StripLog2Gain { strip: 0 }
-        )
-    })
-}
-
-fn is_head0_aligned_with_base(model: &SonaV5ModelF64) -> bool {
-    let strip0 = &model.strips[0];
-    let mut dot = 0.0_f64;
-    let mut nb = 0.0_f64;
-    let mut nh = 0.0_f64;
-    for ch in 0..2 {
-        for f in 0..SONA_V5_FEATURES_PER_STRIP {
-            let b = strip0.w_ro_lr[ch][f];
-            let h = strip0.w_ro_head[0][ch][f];
-            dot += b * h;
-            nb += b * b;
-            nh += h * h;
-        }
-    }
-    if nb <= 1.0e-12 || nh <= 1.0e-12 {
-        return false;
-    }
-    let cos = dot / (nb * nh).sqrt();
-    cos >= 0.99
-}
-
-fn stereo_slice_rms(l: &[f64], r: &[f64], is_stereo: bool) -> f64 {
-    let n = l.len().min(r.len());
-    if n == 0 {
-        return 0.0;
-    }
-    let mut e = 0.0_f64;
-    for i in 0..n {
-        e += l[i] * l[i];
-        if is_stereo {
-            e += r[i] * r[i];
-        }
-    }
-    let denom = if is_stereo {
-        2.0 * (n as f64)
-    } else {
-        n as f64
-    };
-    (e / denom).sqrt()
-}
 
 #[inline]
 fn has_active_post_nl_for_m4_stack(model: &SonaV5ModelF64, cfg: &SonaV5EvalConfig) -> bool {
@@ -414,11 +363,7 @@ pub fn project_z_head_varpro_with_radial_gate(
         && pivot_rms > 1.0e-9
     {
         let tgt_rms = stereo_slice_rms(&target_l[w_start..n], &target_r[w_start..n], is_stereo_out);
-        Some(if tgt_rms > 1.0e-12 {
-            20.0 * (tgt_rms / pivot_rms).log10()
-        } else {
-            -120.0
-        })
+        Some(relative_target_db(tgt_rms, pivot_rms))
     } else {
         None
     };
@@ -470,6 +415,7 @@ pub fn project_z_head_varpro_with_radial_gate(
 }
 
 pub(super) struct DampedZHeadResult {
+    pub(super) theta: Vec<f64>,
     pub(super) z_head: [f64; AFARS_Z_HEAD_DIM],
     pub(super) applied: AppliedAfarsModelF64,
     pub(super) fwd: SonaV5ForwardOutput,
@@ -478,9 +424,12 @@ pub(super) struct DampedZHeadResult {
 }
 
 /// Evaluates closed-form `z_head` `VarPro` projection with damped backtracking
-/// (`alpha in [1.0, 0.5, 0.25, 0.125]`) toward `z_vp` under `UATT`, ranking under
+/// (`alpha in [1.0, 0.5, 0.25, 0.125]`) toward `(theta_vp, z_vp)` under `UATT`, ranking under
 /// `0.15 * Live 2x + 0.85 * Master 4x` when `allow_dual_mode_slack` locks terminal
-/// `Live 2x <-> Master 4x` parity (`REQ-5.5`).
+/// `Live 2x <-> Master 4x` parity (`REQ-5.5`). When `StripLog2Gain { strip: 0 }` is routed and
+/// target RMS is within `-12 dB` of `ReferencePivot`, transfers Head `0`'s positive radial
+/// component into `StripLog2Gain` (`DoRA` magnitude-direction decoupling) so `z_head[0]` stays
+/// zero without distorting spectral switches.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_damped_z_head_varpro_update(
     board_model: &SonaV5ModelF64,
@@ -506,12 +455,16 @@ pub(super) fn try_damped_z_head_varpro_update(
         theta,
         &[0.0; AFARS_Z_HEAD_DIM],
     );
-    let enable_gate =
-        has_scalar_gain_target(target_kinds) && is_head0_aligned_with_base(board_model);
+    let head0_ratio_opt = head0_base_alignment_ratio(board_model);
+    let enable_gate = has_scalar_gain_target(target_kinds) && head0_ratio_opt.is_some();
+    let is_stereo_out = (board_model.header_flags & dnam_vm::bin::DNBN_FLAG_STEREO_OUT) != 0;
+    let n_eval = dry_l
+        .len()
+        .min(dry_r.len())
+        .min(tgt_l.len())
+        .min(tgt_r.len());
+    let w_eval = warmup.min(n_eval.saturating_sub(64));
     let pivot_rms_opt = if enable_gate {
-        let is_stereo_out = (board_model.header_flags & dnam_vm::bin::DNBN_FLAG_STEREO_OUT) != 0;
-        let n_eval = dry_l.len().min(dry_r.len());
-        let w_eval = warmup.min(n_eval.saturating_sub(64));
         eval_v5_model_forward_carrying_state(
             board_model,
             &dry_l[..n_eval],
@@ -530,17 +483,41 @@ pub(super) fn try_damped_z_head_varpro_update(
     } else {
         None
     };
-    let (z_vp, prec_vp) = project_z_head_varpro_with_radial_gate(
-        &app_z0,
-        dry_l,
-        dry_r,
-        tgt_l,
-        tgt_r,
-        warmup,
-        cur_z_head,
-        pivot_rms_opt,
-        enable_gate,
-    );
+    let db_rel_opt = pivot_rms_opt
+        .filter(|&p| p.is_finite() && p > 1.0e-9)
+        .map(|pivot_rms| {
+            let tgt_rms = stereo_slice_rms(
+                &tgt_l[w_eval..n_eval],
+                &tgt_r[w_eval..n_eval],
+                is_stereo_out,
+            );
+            relative_target_db(tgt_rms, pivot_rms)
+        });
+    let (theta_vp, z_vp, prec_vp) = if let (Some(ratio), Some(g0_idx), Some(db_rel)) = (
+        head0_ratio_opt,
+        find_strip0_log2_gain_index(target_kinds),
+        db_rel_opt,
+    ) && db_rel >= RADIAL_GATE_LOCK_DB
+    {
+        let (z_free, prec_vp) = project_z_head_varpro_with_radial_gate(
+            &app_z0, dry_l, dry_r, tgt_l, tgt_r, warmup, cur_z_head, None, false,
+        );
+        let (th_dora, z_dora) = absorb_radial_z0_into_strip0_gain(theta, g0_idx, ratio, &z_free);
+        (th_dora, z_dora, prec_vp)
+    } else {
+        let (z_vp, prec_vp) = project_z_head_varpro_with_radial_gate(
+            &app_z0,
+            dry_l,
+            dry_r,
+            tgt_l,
+            tgt_r,
+            warmup,
+            cur_z_head,
+            pivot_rms_opt,
+            enable_gate,
+        );
+        (theta.to_vec(), z_vp, prec_vp)
+    };
     let base_dual_m4 = if allow_dual_mode_slack && carry_in.is_none() {
         let cur_app = apply_afars_targets_to_model_f64(
             board_model,
@@ -557,6 +534,11 @@ pub(super) fn try_damped_z_head_varpro_update(
     let mut best_loss = base_dual_m4.map_or(baseline_uatt, |m4| dual_obj(baseline_uatt, m4));
     let mut best: Option<DampedZHeadResult> = None;
     for alpha in [1.0_f64, 0.5, 0.25, 0.125] {
+        let theta_cand: Vec<f64> = theta
+            .iter()
+            .zip(&theta_vp)
+            .map(|(&cur, &tgt)| (1.0 - alpha) * cur + alpha * tgt)
+            .collect();
         let mut z_cand = [0.0_f64; AFARS_Z_HEAD_DIM];
         for k in 0..AFARS_Z_HEAD_DIM {
             z_cand[k] = ((1.0 - alpha) * cur_z_head[k] + alpha * z_vp[k])
@@ -566,7 +548,7 @@ pub(super) fn try_damped_z_head_varpro_update(
             board_model,
             base_eval_cfg,
             target_kinds,
-            theta,
+            &theta_cand,
             &z_cand,
         );
         let Ok((cand_fwd, cand_carry)) = eval_v5_model_forward_carrying_state(
@@ -604,6 +586,7 @@ pub(super) fn try_damped_z_head_varpro_update(
         if cand_obj < best_loss {
             best_loss = cand_obj;
             best = Some(DampedZHeadResult {
+                theta: theta_cand,
                 z_head: z_cand,
                 applied: cand_applied,
                 fwd: cand_fwd,

@@ -405,6 +405,7 @@ pub fn solve_single_setting_with_carry(
         );
         z_head_prec = prec0;
         if let Some(upd) = damped0 {
+            theta = upd.theta;
             z_head = upd.z_head;
         }
     }
@@ -693,6 +694,7 @@ pub fn solve_single_setting_with_carry(
                     )
                     .is_ok()
                 {
+                    theta = upd.theta;
                     z_head = upd.z_head;
                     applied = upd.applied;
                     fwd = upd.fwd;
@@ -764,6 +766,7 @@ pub fn solve_single_setting_with_carry(
             dual_mode_slack,
         );
         if let Some(upd) = damped_end {
+            theta = upd.theta;
             z_head = upd.z_head;
             z_head_prec = prec_vp;
             applied = upd.applied;

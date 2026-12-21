@@ -210,23 +210,36 @@ pub(super) fn assemble_pissa_dora_heads(
     }
 
     // Build whitened, u0-orthogonal subspace-novelty candidates from off-pivot displacements.
+    // Scale each candidate's directional explained variance by its orthogonal energy fraction
+    // `eta_perp = ||w_t_perp||^2 / ||w_t||^2` so pure scalar-gain stems (`dw || w_base`,
+    // `eta_perp < 0.05`) never amplify numerical projection residuals into directional heads.
+    const MIN_DIRECTIONAL_ENERGY_FRAC: f64 = 0.05;
     let mut novelty_cands: Vec<SubspaceNoveltyCandidate> = Vec::with_capacity(observations.len());
     for &(dw_l, dw_r, r2, audibility) in observations {
         let mut w_t = whitener.whiten_pair(&dw_l, &dw_r);
+        let raw_sq: f64 = w_t.iter().map(|&v| v * v).sum();
+        if raw_sq <= 1.0e-18 {
+            continue;
+        }
         if let Some(ref u0) = u0_whitened {
             let dot: f64 = w_t.iter().zip(u0).map(|(&a, &b)| a * b).sum();
             for (v, &u0i) in w_t.iter_mut().zip(u0) {
                 *v -= dot * u0i;
             }
         }
-        let nrm = w_t.iter().map(|&v| v * v).sum::<f64>().sqrt();
+        let perp_sq: f64 = w_t.iter().map(|&v| v * v).sum();
+        let eta_perp = (perp_sq / raw_sq).clamp(0.0, 1.0);
+        if u0_whitened.is_some() && eta_perp < MIN_DIRECTIONAL_ENERGY_FRAC {
+            continue;
+        }
+        let nrm = perp_sq.sqrt();
         if nrm > 1.0e-9 {
             for v in &mut w_t {
                 *v /= nrm;
             }
             novelty_cands.push(SubspaceNoveltyCandidate {
                 unit_dir: w_t,
-                explained_r2: r2,
+                explained_r2: r2 * eta_perp,
                 audibility,
             });
         }
