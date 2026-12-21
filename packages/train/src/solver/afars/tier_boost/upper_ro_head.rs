@@ -693,4 +693,182 @@ mod tests {
             stripped_view.control_descriptors
         );
     }
+
+    #[test]
+    fn test_modulated_upper_strip_stereo_master4x_pro_and_early_guards() {
+        let sr = 48_000.0;
+        let n = 4_096;
+        let dry_l: Vec<f64> = (0..n)
+            .map(|i| 0.25 * (TAU * 240.0 * (i as f64) / sr).sin())
+            .collect();
+        let dry_r: Vec<f64> = (0..n)
+            .map(|i| 0.25 * (TAU * 520.0 * (i as f64) / sr).cos())
+            .collect();
+
+        let mut sw_desc = ControlClampDescriptorWire::new_zeroed();
+        sw_desc.ctrl_kind = 1;
+        sw_desc.active_options_mask = U16::new(0b11);
+        let mut wire = ControlBusAfarsV5Wire::active_empty();
+        wire.hdr.magic = CONTROL_BUS_AFARS_MAGIC;
+        wire.hdr.flags = AFARS_FLAG_ACTIVE;
+        wire.hdr.switch_ctrl_mask = U16::new(1);
+        wire.hdr.num_targets = 2;
+        wire.hdr.tier_target_end = [2, 2, 2, 2];
+        wire.target_ids[0] = U16::new(
+            AfarsTargetId::encode(AfarsTargetKind::Slot31 { ch: 0 })
+                .unwrap()
+                .0,
+        );
+        wire.target_ids[1] = U16::new(
+            AfarsTargetId::encode(AfarsTargetKind::Slot31 { ch: 1 })
+                .unwrap()
+                .0,
+        );
+        wire.hdr.num_sw_rows = 1;
+        wire.sw_rows[0].match_mask = U16::new(1);
+        wire.sw_rows[0].match_opts[0] = 1;
+        wire.sw_rows[0].deltas_fp16[0] = U16::new(f32_to_fp16(0.25));
+        wire.sw_rows[0].deltas_fp16[1] = U16::new(f32_to_fp16(-0.25));
+        wire.sw_z_head_fp16[0][0] = U16::new(f32_to_fp16(1.0));
+
+        let mut base = SonaV5ModelF64::new(sr);
+        base.oversample_factor = 2;
+        base.controls = vec![sw_desc];
+        *base.control_bus = wire;
+        for s in 0..4 {
+            set_strip_unity_passthrough(&mut base.strips[s]);
+            seed_strip_staggered_m_and_d(&mut base.strips[s]);
+            base.strips[s].w_in_mid = [0.4, 0.3, 0.2, 0.1];
+        }
+        base.strips[0].w_ro_lr[0][16] = 0.5;
+        base.strips[0].w_ro_lr[1][16] = 0.5;
+        let meta = AfarsControlMeta::from_descriptors(&base.controls);
+
+        let mut truth = base.clone();
+        truth.strips[2].w_ro_lr[0][16] = 0.2;
+        truth.strips[2].w_ro_lr[1][16] = 0.15;
+        truth.strips[2].w_ro_head[0][0][16] = 0.2;
+        truth.strips[2].w_ro_head[0][1][16] = 0.2;
+        let truth_bin = encode_v5_model_to_dnam_bin(&truth, Tier::Pro).unwrap();
+        let truth_view = DnamBinView::parse(&truth_bin).unwrap();
+        let mut sw1 = [0_u8; 16];
+        sw1[0] = 1;
+        let (tl0, tr0, _) = eval_vm_at_setting(
+            &truth_view,
+            &VmSettingSpec {
+                tier: Tier::Pro,
+                sample_rate_hz: sr,
+                master_mode: true,
+                meta: &meta,
+                switch_opts: &[0; 16],
+                u_norm: &[0.0; 16],
+            },
+            &dry_l,
+            &dry_r,
+        )
+        .unwrap();
+        let (tl1, tr1, _) = eval_vm_at_setting(
+            &truth_view,
+            &VmSettingSpec {
+                tier: Tier::Pro,
+                sample_rate_hz: sr,
+                master_mode: true,
+                meta: &meta,
+                switch_opts: &sw1,
+                u_norm: &[0.0; 16],
+            },
+            &dry_l,
+            &dry_r,
+        )
+        .unwrap();
+        let stems = [
+            AfarsControlStem {
+                stem_index: 0,
+                is_star_center: true,
+                is_sweep: false,
+                enabled: true,
+                stem_weight: 1.0,
+                switch_opts: [0; 16],
+                u_norm: [0.0; 16],
+                dry_l: &dry_l,
+                dry_r: &dry_r,
+                target_l: &tl0,
+                target_r: &tr0,
+                sweep_windows: &[],
+                freeze_hold_window: None,
+            },
+            AfarsControlStem {
+                stem_index: 1,
+                is_star_center: false,
+                is_sweep: false,
+                enabled: true,
+                stem_weight: 1.0,
+                switch_opts: sw1,
+                u_norm: [0.0; 16],
+                dry_l: &dry_l,
+                dry_r: &dry_r,
+                target_l: &tl1,
+                target_r: &tr1,
+                sweep_windows: &[],
+                freeze_hold_window: None,
+            },
+        ];
+        let cfg = AfarsTierBoostConfig {
+            is_stereo: true,
+            warmup_frames: 64,
+            ..AfarsTierBoostConfig::default()
+        };
+        let mut cand = base.clone();
+        // Early guards: empty stems or too-short stems return false cleanly.
+        assert!(!solve_modulated_upper_strip_candidate(
+            &mut cand,
+            &ModulatedUpperStripContext {
+                locked_snapshot: &base,
+                saved_cb: &wire,
+                tier: Tier::Pro,
+                prev_tier: Tier::Full,
+                stems: &[],
+                meta: &meta,
+                cfg: &cfg,
+                use_master4x: true,
+            },
+        ));
+        let tiny = [0.0_f64; 32];
+        let short_stem = [AfarsControlStem {
+            dry_l: &tiny,
+            dry_r: &tiny,
+            target_l: &tiny,
+            target_r: &tiny,
+            ..stems[0]
+        }];
+        assert!(!solve_modulated_upper_strip_candidate(
+            &mut cand,
+            &ModulatedUpperStripContext {
+                locked_snapshot: &base,
+                saved_cb: &wire,
+                tier: Tier::Pro,
+                prev_tier: Tier::Full,
+                stems: &short_stem,
+                meta: &meta,
+                cfg: &cfg,
+                use_master4x: true,
+            },
+        ));
+        // Non-muted stereo Pro Master 4x fit succeeds and populates both base & w_ro_head[0].
+        assert!(solve_modulated_upper_strip_candidate(
+            &mut cand,
+            &ModulatedUpperStripContext {
+                locked_snapshot: &base,
+                saved_cb: &wire,
+                tier: Tier::Pro,
+                prev_tier: Tier::Full,
+                stems: &stems,
+                meta: &meta,
+                cfg: &cfg,
+                use_master4x: true,
+            },
+        ));
+        assert!(cand.strips[2].w_ro_lr[0].iter().any(|&v| v.abs() > 1.0e-3));
+        assert!(cand.strips[2].w_ro_lr[1].iter().any(|&v| v.abs() > 1.0e-3));
+    }
 }

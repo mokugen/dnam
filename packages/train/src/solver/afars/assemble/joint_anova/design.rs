@@ -369,3 +369,144 @@ pub(in super::super) fn is_complete_star_ray_design(
     }
     true
 }
+
+#[cfg(test)]
+mod tests {
+    use dnam_vm::bin::{AFARS_Z_HEAD_DIM, ControlClampDescriptorWire};
+    use zerocopy::FromZeros;
+    use zerocopy::byteorder::little_endian::{F32, U16};
+
+    use super::*;
+
+    fn mk_meta_two_switches_three_cont() -> AfarsControlMeta {
+        let mut sw0 = ControlClampDescriptorWire::new_zeroed();
+        sw0.ctrl_kind = 1;
+        sw0.active_options_mask = U16::new(0b11);
+        let mut sw1 = ControlClampDescriptorWire::new_zeroed();
+        sw1.ctrl_kind = 1;
+        sw1.active_options_mask = U16::new(0b11);
+        let mut c2 = ControlClampDescriptorWire::new_zeroed();
+        c2.scale_norm = F32::new(2.0);
+        c2.offset_norm = F32::new(-1.0);
+        c2.default_val = F32::new(1.0); // left-only span
+        let mut c3 = ControlClampDescriptorWire::new_zeroed();
+        c3.scale_norm = F32::new(2.0);
+        c3.offset_norm = F32::new(-1.0);
+        c3.default_val = F32::new(0.0); // right-only span
+        let mut c4 = ControlClampDescriptorWire::new_zeroed();
+        c4.scale_norm = F32::new(2.0);
+        c4.offset_norm = F32::new(-1.0);
+        c4.default_val = F32::new(0.5); // interior span
+        AfarsControlMeta::from_descriptors(&[sw0, sw1, c2, c3, c4])
+    }
+
+    fn mk_setting(sw: [u8; 16], u: [f32; 16]) -> OwnedSettingInput {
+        OwnedSettingInput {
+            is_star_center: false,
+            is_sweep: false,
+            enabled: true,
+            stem_weight: 1.0,
+            switch_opts: sw,
+            u_norm: u,
+            theta: vec![0.0; 2],
+            z_head: [0.0; AFARS_Z_HEAD_DIM],
+            z_prec: [1.0; AFARS_Z_HEAD_DIM],
+            diag_prec: vec![1.0; 2],
+        }
+    }
+
+    #[test]
+    fn test_helmert_orthonormality_and_control_knot_grid_branches() {
+        assert!(build_orthonormal_helmert(1).is_empty());
+        let h4 = build_orthonormal_helmert(4);
+        assert_eq!(h4.len(), 4);
+        for c in 0..3 {
+            let sum: f64 = h4.iter().map(|r| r[c]).sum();
+            assert!(sum.abs() < 1.0e-12, "sum-to-zero violated: {sum}");
+            for c2 in 0..3 {
+                let dot: f64 = h4.iter().map(|r| r[c] * r[c2]).sum();
+                let expected = if c == c2 { 1.0 } else { 0.0 };
+                assert!((dot - expected).abs() < 1.0e-12);
+            }
+        }
+        assert_eq!(hat_weights(&[0.0], 0.5), (0, 0, 0.0));
+        let (lo, hi, alpha) = hat_weights(&[-1.0, 0.0, 1.0], 0.25);
+        assert_eq!((lo, hi), (1, 2));
+        assert!((alpha - 0.25).abs() < 1.0e-9);
+
+        // Build >5 distinct values for left-only (+1), right-only (-1), interior (0), and constant.
+        let mut owned = Vec::new();
+        for &v in &[-1.0_f32, -0.7, -0.4, -0.1, 0.2, 0.6, 1.0] {
+            let mut u = [0.0_f32; 16];
+            u[2] = v;
+            u[3] = v;
+            u[4] = v;
+            owned.push(mk_setting([0; 16], u));
+        }
+        let refs: Vec<&OwnedSettingInput> = owned.iter().collect();
+        assert!(build_control_knots(&refs, 5, 0.0).is_empty());
+        let k_left = build_control_knots(&refs, 2, 1.0);
+        assert_eq!(k_left.len(), AFARS_MAX_KNOTS);
+        assert!(
+            (k_left[0] - (-1.0)).abs() < 1.0e-6 && (*k_left.last().unwrap() - 1.0).abs() < 1.0e-6
+        );
+        let k_right = build_control_knots(&refs, 3, -1.0);
+        assert_eq!(k_right.len(), AFARS_MAX_KNOTS);
+        assert!(
+            (k_right[0] - (-1.0)).abs() < 1.0e-6 && (*k_right.last().unwrap() - 1.0).abs() < 1.0e-6
+        );
+        let k_mid = build_control_knots(&refs, 4, 0.0);
+        assert_eq!(k_mid.len(), AFARS_MAX_KNOTS);
+        assert!(k_mid.iter().any(|&x| x.abs() < 1.0e-6));
+    }
+
+    #[test]
+    fn test_helmert_design_switch_pairs_and_star_ray_classifier() {
+        let meta = mk_meta_two_switches_three_cont();
+        let def_u = meta.default_u_norm;
+        let mut settings = Vec::new();
+        // Default pose + 2 single-switch stems + 1 two-switch stem + 1D rays on c2, c3, c4.
+        settings.push(mk_setting([0; 16], def_u));
+        let mut sw_a = [0_u8; 16];
+        sw_a[0] = 1;
+        settings.push(mk_setting(sw_a, def_u));
+        let mut sw_b = [0_u8; 16];
+        sw_b[1] = 1;
+        settings.push(mk_setting(sw_b, def_u));
+        let mut sw_ab = [0_u8; 16];
+        sw_ab[0] = 1;
+        sw_ab[1] = 1;
+        settings.push(mk_setting(sw_ab, def_u));
+        for &(c, vals) in &[
+            (2_usize, [-1.0_f32, -0.5, 0.0, 0.5, 0.8]),
+            (3_usize, [-0.5, 0.0, 0.25, 0.5, 1.0]),
+            (4_usize, [-1.0, -0.5, 0.5, 1.0, 0.2]),
+        ] {
+            for v in vals {
+                let mut u = def_u;
+                u[c] = v;
+                settings.push(mk_setting([0; 16], u));
+            }
+        }
+        let refs: Vec<&OwnedSettingInput> = settings.iter().collect();
+        let design = build_helmert_design(&refs, &meta);
+        assert_eq!(design.sw_blocks.len(), 2);
+        assert_eq!(design.sw_pairs.len(), 1);
+        assert_eq!(design.cont_blocks.len(), 3);
+        let pair_col = design.sw_pairs[0].col_idx;
+        assert_eq!(design.rows[0][pair_col], 0.0);
+        assert_eq!(design.rows[3][pair_col], 1.0);
+        assert!(is_complete_star_ray_design(&[], &meta));
+        assert!(is_complete_star_ray_design(&refs, &meta));
+
+        // Removing the default pose or pure single-axis rays flips classifier to false.
+        assert!(!is_complete_star_ray_design(&refs[1..], &meta));
+        let mut non_star = vec![mk_setting([0; 16], def_u)];
+        let mut u_both = def_u;
+        u_both[2] = -0.5;
+        u_both[3] = 0.5;
+        non_star.push(mk_setting([0; 16], u_both));
+        let non_star_refs: Vec<&OwnedSettingInput> = non_star.iter().collect();
+        assert!(!is_complete_star_ray_design(&non_star_refs, &meta));
+    }
+}

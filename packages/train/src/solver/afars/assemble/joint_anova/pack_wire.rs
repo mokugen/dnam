@@ -443,3 +443,157 @@ fn pack_bic_cond_sw_curves(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use dnam_vm::bin::{AfarsTargetId, AfarsTargetKind, StripSParam};
+
+    use super::super::{JointCurve1DSolved, JointHelmertSolution, JointSwitchRowSolved};
+    use super::*;
+
+    #[test]
+    fn test_pack_joint_helmert_term_pruning_and_bic_cond_sw_curves() {
+        let mut meta = AfarsControlMeta {
+            num_controls: 5,
+            switch_ctrl_mask: 1 << 4,
+            ..AfarsControlMeta::default()
+        };
+        meta.default_switch_opts[4] = 0;
+
+        // Build 44 targets (including Slot31/GDi priority targets) across 4 continuous curves
+        // (4 * 44 = 176 > AFARS_MAX_TERMS_1D = 128) to exercise global importance pruning.
+        let mut kinds = vec![
+            AfarsTargetKind::Slot31 { ch: 0 },
+            AfarsTargetKind::Slot31 { ch: 1 },
+            AfarsTargetKind::GDi { ch: 0 },
+            AfarsTargetKind::StripLog2Gain { strip: 0 },
+        ];
+        for c in 0..4_u8 {
+            for l in 0..4_u8 {
+                kinds.push(AfarsTargetKind::StripS {
+                    strip: 0,
+                    cell: c,
+                    lane: l,
+                    param: StripSParam::Log2Drive,
+                });
+                kinds.push(AfarsTargetKind::StripS {
+                    strip: 0,
+                    cell: c,
+                    lane: l,
+                    param: StripSParam::LinMix,
+                });
+            }
+        }
+        let mut ids: Vec<AfarsTargetId> = kinds
+            .iter()
+            .filter_map(|&k| AfarsTargetId::encode(k))
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let n_coords = ids.len();
+        assert!(n_coords >= 34);
+
+        let mut wire = Box::new(ControlBusAfarsV5Wire::active_empty());
+        wire.hdr.num_targets = n_coords as u8;
+        wire.hdr.switch_ctrl_mask = U16::new(meta.switch_ctrl_mask);
+        for (slot, &tid) in ids.iter().enumerate() {
+            wire.target_ids[slot] = U16::new(tid.0);
+        }
+        wire.recompute_tier_target_ends().expect("tier sorted");
+
+        let knots = vec![-1.0_f32, 0.0, 1.0];
+        let mut curves_1d = Vec::new();
+        for ctrl in 0..4_u8 {
+            let mut y_theta = vec![vec![0.0_f64; 3]; n_coords];
+            let mut importance = vec![0.0_f64; n_coords];
+            for i in 0..n_coords {
+                let amp = 0.05 + 0.002 * (i as f64);
+                y_theta[i] = vec![-amp, 0.0, amp];
+                importance[i] = amp * amp;
+            }
+            curves_1d.push(JointCurve1DSolved {
+                ctrl_idx: ctrl,
+                knots: knots.clone(),
+                anchor_idx: 1,
+                y_theta,
+                y_z: [[0.0; AFARS_MAX_KNOTS]; AFARS_Z_HEAD_DIM],
+                importance,
+            });
+        }
+        let mut sw_opts = [0_u8; 16];
+        sw_opts[4] = 1;
+        let sol = JointHelmertSolution {
+            default_theta: vec![0.0; n_coords],
+            default_z_head: [0.0; AFARS_Z_HEAD_DIM],
+            sw_rows: vec![JointSwitchRowSolved {
+                match_mask: 1 << 4,
+                match_opts: sw_opts,
+                deltas: vec![0.02; n_coords],
+                z_head: [0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            }],
+            curves_1d,
+        };
+
+        let (n_sw, n_c) = pack_joint_helmert_into_wire(&mut wire, &sol, &[], &meta, n_coords)
+            .expect("pack prune");
+        assert_eq!(n_sw, 1);
+        assert_eq!(n_c, 4);
+        assert_eq!(usize::from(wire.hdr.num_terms_1d), AFARS_MAX_TERMS_1D);
+
+        // Second check: low term count + strong switch-conditioned slope triggers BIC `cond_sw`.
+        let mut wire2 = Box::new(ControlBusAfarsV5Wire::active_empty());
+        wire2.hdr.num_targets = 4;
+        wire2.hdr.switch_ctrl_mask = U16::new(meta.switch_ctrl_mask);
+        for slot in 0..4 {
+            wire2.target_ids[slot] = U16::new(ids[slot].0);
+        }
+        wire2.recompute_tier_target_ends().expect("tier sorted");
+        let sol2 = JointHelmertSolution {
+            default_theta: vec![0.0; 4],
+            default_z_head: [0.0; AFARS_Z_HEAD_DIM],
+            sw_rows: vec![JointSwitchRowSolved {
+                match_mask: 1 << 4,
+                match_opts: sw_opts,
+                deltas: vec![0.1, 0.0, 0.0, 0.0],
+                z_head: [0.0; AFARS_Z_HEAD_DIM],
+            }],
+            curves_1d: vec![JointCurve1DSolved {
+                ctrl_idx: 0,
+                knots: knots.clone(),
+                anchor_idx: 1,
+                y_theta: vec![
+                    vec![-0.2, 0.0, 0.2],
+                    vec![0.0; 3],
+                    vec![0.0; 3],
+                    vec![0.0; 3],
+                ],
+                y_z: [[0.0; AFARS_MAX_KNOTS]; AFARS_Z_HEAD_DIM],
+                importance: vec![1.0, 0.0, 0.0, 0.0],
+            }],
+        };
+        let shifted: Vec<ShiftedSettingView<'_>> = [-1.0_f32, -0.5, 0.5, 1.0]
+            .into_iter()
+            .map(|u0| {
+                let mut u_norm = [0.0_f32; 16];
+                u_norm[0] = u0;
+                ShiftedSettingView {
+                    is_sweep: false,
+                    switch_opts: sw_opts,
+                    u_norm,
+                    effective_weight: 1.0,
+                    theta: vec![0.1 + 0.8 * f64::from(u0), 0.0, 0.0, 0.0],
+                    z_head: [0.4 * f64::from(u0), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    z_prec: [1.0; AFARS_Z_HEAD_DIM],
+                    diag_prec: vec![2.0; 4],
+                    _marker: core::marker::PhantomData,
+                }
+            })
+            .collect();
+        let (_, n_c2) =
+            pack_joint_helmert_into_wire(&mut wire2, &sol2, &shifted, &meta, 4).expect("cond_sw");
+        assert!(
+            n_c2 >= 2,
+            "BIC cond_sw screening must emit switch-conditioned curve (got {n_c2})"
+        );
+    }
+}
