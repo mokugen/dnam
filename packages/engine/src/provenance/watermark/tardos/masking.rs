@@ -67,7 +67,7 @@ fn dyn_ch0_is_active(cb: &ControlBusAfarsV5Wire) -> bool {
 
 /// Returns `true` iff Role B coordinate `idx` inside `[TARDOS_AFARS_SW_Z_HEAD_START..T0_END)`
 /// must be masked (`c_i = 0.0`, `A_{ji} = 0.0`) so Tardos never perturbs `k == anchor_knot_idx`,
-/// inactive curves/switches/cliques/dyn rows, or `0`-MAC idle execution at `StarCenter`.
+/// inactive curves/switches/cliques/dyn rows, or `0`-MAC idle execution at `DefaultOrigin`.
 #[inline]
 pub(crate) fn should_mask_afars_z_head_coord(cb: &ControlBusAfarsV5Wire, idx: usize) -> bool {
     if !(TARDOS_AFARS_SW_Z_HEAD_START..TARDOS_AFARS_DYN_Z_HEAD_END).contains(&idx) {
@@ -106,7 +106,7 @@ pub(crate) fn should_mask_afars_z_head_coord(cb: &ControlBusAfarsV5Wire, idx: us
 /// Masks `AFARS` dense `z_head` Role B coordinates belonging to `k == anchor_knot_idx`, inactive
 /// curves/knots, inactive switches, inactive cliques, or inactive `dyn_z_head[0]` post codebook
 /// generation (`chips`, `accusation_weights`, and optional `envelopes`), ensuring `0`-MAC idle
-/// execution at `StarCenter` and `ControlBusAfarsV5Wire::validate()` are never perturbed
+/// execution at `DefaultOrigin` (`default_pose` `(s_0, u_0)`) and `ControlBusAfarsV5Wire::validate()` are never perturbed
 /// (`ref[sec.watermark.tardos-code]`).
 pub fn mask_tardos_afars_z_head_inactive_coords(
     master_arena: &[u8],

@@ -425,7 +425,7 @@ fn write_fp16_tardos_sample(arena: &mut [u8], byte_off: usize, chip: f32, eps: f
 /// Precomputes a `496`-bit stack mask (`8 x u64`) marking every `AFARS` dense `z_head` coordinate
 /// in `[TARDOS_AFARS_SW_Z_HEAD_START..TARDOS_AFARS_DYN_Z_HEAD_END)` that must remain untouched
 /// (`k == anchor_knot_idx` or inactive switches/curves/cliques/dyn0) so Tardos embedding can never
-/// violate `ControlBusAfarsV5Wire::validate()` or `0`-MAC idle execution at `StarCenter`.
+/// violate `ControlBusAfarsV5Wire::validate()` or `0`-MAC idle execution at `DefaultOrigin`.
 fn afars_protected_mask_bits(arena: &[u8]) -> [u64; 8] {
     let mut bits = [0_u64; 8];
     let Ok((a0, _)) = Arena0LiteWire::ref_from_prefix(arena) else {

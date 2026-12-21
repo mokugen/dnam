@@ -475,7 +475,7 @@ pub fn build_sona_wires(
             for m in 0..8 {
                 let sgn = ((m as f32) - 3.5) * 0.25;
                 cb.curve1d_z_head_fp16[0][0][m] = U16::new(f32_to_fp16(-0.024 * sgn));
-                cb.curve1d_z_head_fp16[0][1][m] = U16::new(0); // StarCenter anchor === 0.0
+                cb.curve1d_z_head_fp16[0][1][m] = U16::new(0); // DefaultOrigin anchor === 0.0
                 cb.curve1d_z_head_fp16[0][2][m] = U16::new(f32_to_fp16(0.028 * sgn));
                 cb.curve1d_z_head_fp16[0][5][m] = U16::new(f32_to_fp16(0.014 * sgn));
                 cb.curve1d_z_head_fp16[0][6][m] = U16::new(f32_to_fp16(0.018 * sgn));

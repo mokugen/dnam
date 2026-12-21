@@ -34,7 +34,7 @@ pub fn validate_arena0_control_bus_v5_profile(arena0_bytes: &[u8]) -> Result<(),
 }
 
 /// Validates a standalone [`ControlBusAfarsV5Wire`] header, reserved bytes, tier-sorted
-/// `target_ids`, `StarCenter` zero-anchor knots, positive Möbius warp weights, and finite
+/// `target_ids`, `DefaultOrigin` zero-anchor knots, positive Möbius warp weights, and finite
 /// `fp16` / `f32` weights (`ref[container.dnam.afars-profile]`).
 pub fn validate_control_bus_afars_v5_wire(bus: &ControlBusAfarsV5Wire) -> Result<(), DnamError> {
     bus.validate()
