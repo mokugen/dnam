@@ -1,12 +1,16 @@
 //! Prefix-safe multi-stem modulated upper-strip (`s = 1..8`) readout solver (`base_w_ro_lr[s]`
-//! and `w_ro_head[s][0..8]`) projected onto frozen Arena 0 `z_head[0..8](s, u)` (`ADR-0030`,
-//! `REQ-5.3`, `REQ-5.5`, `REQ-5.6`).
+//! and `w_ro_head[s][0..8]`) projected onto frozen Arena 0 `z_head[0..8](s, u)` via submodular
+//! Key-Query `9x9` Sherman–Morrison `z_head`-leverage × residual cross-attention (`ADR-0030`,
+//! `REQ-5.3`, `REQ-5.5`, `REQ-5.6`, `ref[train.pipeline.offline-attention]`).
 //!
 //! Solves mode-matched (`Live 2x` for `Full`, `Master 4x` with `delta_pdc` alignment for `Pro`
-//! and `Ultra`) upper-strip `28`-feature residual readouts per stationary stem against exact
-//! `prev_tier` VM outputs, then fits `[base_w_ro_lr[s], w_ro_head[s][0..8]]` via `9 x 9`
-//! `uplo='U'` Cholesky ridge regression (pinning `base_w_ro_lr[s] = 0` when declared default
-//! `(s_0, u_0)` is observed muted) while leaving Arena 0 and all lower tiers `0-ULP` untouched.
+//! and `Ultra`) upper-strip `28`-feature residual readouts across stationary stems (including
+//! shorter stationary clips) and causal-trajectory-settled V-fold sweep windows (`<= 16`
+//! observations), then fits `[base_w_ro_lr[s], w_ro_head[s][0..8]]` via `9 x 9` (or `8 x 8`
+//! when default is observed muted) `uplo='U'` Cholesky ridge regression while leaving Arena 0 and
+//! all lower tiers `0-ULP` untouched.
+
+mod obs_pool;
 
 use dnam_kernels::{SONA_V5_FEATURES_PER_STRIP, SONA_V5_MASTER_4X_PDC, SONA_V5_MAX_STRIPS};
 use dnam_vm::Tier;
@@ -28,16 +32,19 @@ use crate::solver::varpro::{
 use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
 
 use super::super::stem::{AfarsControlMeta, AfarsControlStem};
-use super::{AfarsTierBoostConfig, VmSettingSpec, eval_vm_at_setting};
+use super::AfarsTierBoostConfig;
+use obs_pool::{
+    build_upper_strip_slice_gram, collect_and_select_modulated_readout_samples,
+    select_canonical_reference_stem,
+};
 
-const MUTED_STEM_RMS_LIN: f64 = 3.162_277_660_168_379_5e-4; // -70 dBFS
+pub(super) const MUTED_STEM_RMS_LIN: f64 = 3.162_277_660_168_379_5e-4; // -70 dBFS
 const MAX_MODULATED_SOLVE_FRAMES: usize = 16_384;
-const MAX_MODULATED_STEMS: usize = 8;
 const W_RO_CLAMP: f64 = 16.0;
 
 /// Evaluates `z_head[0..8]` and `Slot31` linear output gains `[g_l, g_r]` from frozen Arena 0
 /// `ControlBusAfarsV5Wire` at `(switch_opts, u_norm)`.
-fn eval_frozen_z_and_slot31(
+pub(super) fn eval_frozen_z_and_slot31(
     wire: &ControlBusAfarsV5Wire,
     switch_opts: &[u8; 16],
     u_norm: &[f32; 16],
@@ -64,7 +71,7 @@ fn eval_frozen_z_and_slot31(
     (z_out, g_lr)
 }
 
-fn stem_rms(l: &[f64], r: &[f64], is_stereo: bool) -> f64 {
+pub(super) fn stem_rms(l: &[f64], r: &[f64], is_stereo: bool) -> f64 {
     let n = l.len().min(r.len());
     if n == 0 {
         return 0.0;
@@ -84,11 +91,6 @@ fn stem_rms(l: &[f64], r: &[f64], is_stereo: bool) -> f64 {
     (e / denom).sqrt()
 }
 
-fn is_default_pose(stem: &AfarsControlStem<'_>, meta: &AfarsControlMeta) -> bool {
-    meta.moved_controls_from_default(&stem.switch_opts, &stem.u_norm)
-        .is_empty()
-}
-
 /// Context for [`solve_modulated_upper_strip_candidate`].
 pub(super) struct ModulatedUpperStripContext<'a> {
     pub locked_snapshot: &'a SonaV5ModelF64,
@@ -99,11 +101,13 @@ pub(super) struct ModulatedUpperStripContext<'a> {
     pub meta: &'a AfarsControlMeta,
     pub cfg: &'a AfarsTierBoostConfig,
     pub use_master4x: bool,
+    pub stem_salience: &'a [(u16, f64)],
 }
 
 /// Solves prefix-safe modulated upper-strip readouts (`base_w_ro_lr[s]` and `w_ro_head[s][0..8]`
-/// for `s in tier_new_strip_range(tier)`) across enabled stationary stems in target mode
-/// (`Live 2x` for `Full`, `Master 4x` for `Pro`/`Ultra` when `use_master4x`).
+/// for `s in tier_new_strip_range(tier)`) across enabled stationary stems and causal-settled
+/// V-fold sweep windows (`<= 16` observations) selected via permutation-invariant Key-Query
+/// `z_head`-leverage × residual cross-attention.
 ///
 /// Guarantees `0-ULP` preservation of `Arena 0` (`saved_cb`, `Strip 0`) and all lower tiers.
 pub(super) fn solve_modulated_upper_strip_candidate(
@@ -116,9 +120,9 @@ pub(super) fn solve_modulated_upper_strip_candidate(
         tier,
         prev_tier,
         stems,
-        meta,
         cfg,
         use_master4x,
+        ..
     } = *ctx;
     let new_strips: Vec<usize> = tier_new_strip_range(tier)
         .filter(|&s| s < SONA_V5_MAX_STRIPS)
@@ -127,27 +131,9 @@ pub(super) fn solve_modulated_upper_strip_candidate(
         return false;
     }
 
-    // Collect enabled stationary stems (Reference Pivot first, up to `MAX_MODULATED_STEMS`).
-    let mut selected: Vec<&AfarsControlStem<'_>> = Vec::with_capacity(MAX_MODULATED_STEMS);
-    if let Some(star) = stems
-        .iter()
-        .find(|s| s.enabled && !s.is_sweep && s.is_reference_pivot)
-    {
-        selected.push(star);
-    }
-    for s in stems.iter().filter(|s| s.enabled && !s.is_sweep) {
-        if selected.len() >= MAX_MODULATED_STEMS {
-            break;
-        }
-        if !selected.iter().any(|prev| prev.stem_index == s.stem_index) {
-            selected.push(s);
-        }
-    }
-    if selected.is_empty() {
+    let Some(ref_stem) = select_canonical_reference_stem(stems) else {
         return false;
-    }
-
-    let ref_stem = selected[0];
+    };
     let n_ref = {
         let cap = if cfg.max_eval_frames > 0 {
             cfg.max_eval_frames.min(MAX_MODULATED_SOLVE_FRAMES)
@@ -196,7 +182,6 @@ pub(super) fn solve_modulated_upper_strip_candidate(
         }
     };
 
-    let d_new = new_strips.len() * SONA_V5_FEATURES_PER_STRIP;
     let col_indices: Vec<usize> = new_strips
         .iter()
         .flat_map(|&s| {
@@ -214,48 +199,17 @@ pub(super) fn solve_modulated_upper_strip_candidate(
         return false;
     }
 
-    // Build shared upper-strip Gram matrices `G_l = Phi_l^T Phi_l` (and `G_r` when stereo).
-    let build_gram = |use_r: bool| -> Option<Vec<f64>> {
-        let mut g = vec![0.0_f64; uplo_u_packed_len(d_new)];
-        for c in 0..d_new {
-            let col_c = if use_r {
-                &phi.col_r(col_indices[c])[t_start..t_end]
-            } else {
-                &phi.col_l(col_indices[c])[t_start..t_end]
-            };
-            for r in 0..=c {
-                let col_r = if use_r {
-                    &phi.col_r(col_indices[r])[t_start..t_end]
-                } else {
-                    &phi.col_l(col_indices[r])[t_start..t_end]
-                };
-                let dot: f64 = col_r.iter().zip(col_c).map(|(&a, &b)| a * b).sum();
-                g[uplo_u_index(r, c)] = dot;
-            }
-        }
-        let mut max_diag = 0.0_f64;
-        for j in 0..d_new {
-            max_diag = max_diag.max(g[uplo_u_index(j, j)]);
-        }
-        if max_diag <= 1.0e-12 {
-            return None;
-        }
-        let ridge_phi = (max_diag * cfg.ridge_rel.max(1.0e-5)).max(1.0e-8);
-        for j in 0..d_new {
-            g[uplo_u_index(j, j)] += ridge_phi;
-        }
-        Some(g)
-    };
-    let Some(gram_l) = build_gram(false) else {
+    let Some(gram_l) =
+        build_upper_strip_slice_gram(&phi, &col_indices, t_start, t_end, cfg.ridge_rel, false)
+    else {
         return false;
     };
     let gram_r = if cfg.is_stereo && !phi.mono_4lane {
-        build_gram(true)
+        build_upper_strip_slice_gram(&phi, &col_indices, t_start, t_end, cfg.ridge_rel, true)
     } else {
         None
     };
 
-    // Encode frozen `prev_tier` model ONCE to compute exact per-stem residuals.
     let Ok(prev_bin) = encode_v5_model_to_dnam_bin(locked_snapshot, prev_tier) else {
         return false;
     };
@@ -263,114 +217,24 @@ pub(super) fn solve_modulated_upper_strip_candidate(
         return false;
     };
 
-    struct StemReadoutSample {
-        z_head: [f64; AFARS_Z_HEAD_DIM],
-        weight: f64,
-        w_hat_l: Vec<f64>,
-        w_hat_r: Vec<f64>,
-    }
-
-    let mut samples: Vec<StemReadoutSample> = Vec::with_capacity(selected.len());
-    let mut default_is_muted = false;
-
-    for stem in &selected {
-        let n_s = stem.aligned_len().min(n_ref);
-        if n_s < t_end {
-            continue;
-        }
-        // Only stems sharing the reference dry waveform can share `Phi_new` directly.
-        let same_dry =
-            stem.dry_l[t_start] == dl_ref[t_start] && stem.dry_l[t_end - 1] == dl_ref[t_end - 1];
-        if !same_dry {
-            continue;
-        }
-        let tl = &stem.target_l[..n_ref];
-        let tr = if cfg.is_stereo {
-            &stem.target_r[..n_ref]
-        } else {
-            tl
-        };
-        let (z_head, g_lr) = eval_frozen_z_and_slot31(saved_cb, &stem.switch_opts, &stem.u_norm);
-        let rms = stem_rms(&tl[w..n_ref], &tr[w..n_ref], cfg.is_stereo);
-        let is_muted = rms < MUTED_STEM_RMS_LIN;
-        let is_def = is_default_pose(stem, meta);
-        if is_def && is_muted {
-            default_is_muted = true;
-        }
-        let weight = if is_def && is_muted {
-            4.0
-        } else if stem.is_reference_pivot {
-            2.0
-        } else {
-            stem.stem_weight.clamp(0.25, 2.0)
-        };
-
-        if is_muted {
-            samples.push(StemReadoutSample {
-                z_head,
-                weight,
-                w_hat_l: vec![0.0_f64; d_new],
-                w_hat_r: vec![0.0_f64; d_new],
-            });
-            continue;
-        }
-
-        let spec = VmSettingSpec {
-            tier: prev_tier,
-            sample_rate_hz: cfg.sample_rate_hz,
-            master_mode,
-            meta,
-            switch_opts: &stem.switch_opts,
-            u_norm: &stem.u_norm,
-        };
-        let Some((yp_l, yp_r, _)) = eval_vm_at_setting(&prev_view, &spec, dl_ref, dr_ref) else {
-            continue;
-        };
-
-        // Residual aligned with `Phi_new` (`delta_pdc` shift for Master 4x basis columns).
-        let inv_gl = 1.0 / g_lr[0].max(0.0625);
-        let inv_gr = 1.0 / g_lr[1].max(0.0625);
-        let mut rhs_l = vec![0.0_f64; d_new];
-        let mut rhs_r = vec![0.0_f64; d_new];
-        for (j, &col_idx) in col_indices.iter().enumerate() {
-            let col_l = phi.col_l(col_idx);
-            let col_r = phi.col_r(col_idx);
-            let mut sum_l = 0.0_f64;
-            let mut sum_r = 0.0_f64;
-            for t in t_start..t_end {
-                let src = t - delta_pdc;
-                sum_l += col_l[t] * (tl[src] - yp_l[src]) * inv_gl;
-                if cfg.is_stereo {
-                    sum_r += col_r[t] * (tr[src] - yp_r[src]) * inv_gr;
-                }
-            }
-            rhs_l[j] = sum_l;
-            rhs_r[j] = if cfg.is_stereo { sum_r } else { sum_l };
-        }
-
-        let Ok(w_hat_l) = solve_uplo_u_cholesky(&gram_l, &rhs_l, 0.0) else {
-            continue;
-        };
-        let w_hat_r = if cfg.is_stereo {
-            let g_r = gram_r.as_deref().unwrap_or(&gram_l);
-            match solve_uplo_u_cholesky(g_r, &rhs_r, 0.0) {
-                Ok(v) => v,
-                Err(_) => continue,
-            }
-        } else {
-            w_hat_l.clone()
-        };
-        samples.push(StemReadoutSample {
-            z_head,
-            weight,
-            w_hat_l,
-            w_hat_r,
-        });
-    }
-
-    if samples.is_empty() {
+    let Some((samples, default_is_muted)) = collect_and_select_modulated_readout_samples(
+        &phi,
+        &col_indices,
+        dl_ref,
+        dr_ref,
+        n_ref,
+        w,
+        t_start,
+        t_end,
+        delta_pdc,
+        master_mode,
+        &prev_view,
+        ctx,
+        &gram_l,
+        gram_r.as_deref(),
+    ) else {
         return false;
-    }
+    };
 
     // Project per-stem readouts onto `[1, z_head[0..8]]` (or `[z_head[0..8]]` with `base === 0.0`
     // when declared default `(s_0, u_0)` is observed muted).
@@ -480,6 +344,7 @@ mod tests {
     use zerocopy::FromZeros;
     use zerocopy::byteorder::little_endian::{F32, U16};
 
+    use super::super::{VmSettingSpec, eval_vm_at_setting};
     use super::*;
     use crate::solver::booster::{seed_strip_staggered_m_and_d, set_strip_unity_passthrough};
 
@@ -619,6 +484,7 @@ mod tests {
                 meta: &meta,
                 cfg: &cfg,
                 use_master4x: true,
+                stem_salience: &[],
             },
         );
         assert!(ok);
@@ -831,6 +697,7 @@ mod tests {
                 meta: &meta,
                 cfg: &cfg,
                 use_master4x: true,
+                stem_salience: &[],
             },
         ));
         let tiny = [0.0_f64; 32];
@@ -852,6 +719,7 @@ mod tests {
                 meta: &meta,
                 cfg: &cfg,
                 use_master4x: true,
+                stem_salience: &[],
             },
         ));
         // Non-muted stereo Pro Master 4x fit succeeds and populates both base & w_ro_head[0].
@@ -866,6 +734,7 @@ mod tests {
                 meta: &meta,
                 cfg: &cfg,
                 use_master4x: true,
+                stem_salience: &[],
             },
         ));
         assert!(cand.strips[2].w_ro_lr[0].iter().any(|&v| v.abs() > 1.0e-3));

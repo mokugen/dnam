@@ -7,7 +7,10 @@
 //! tier is already converged or adding new strips/reflections regresses any observed stem.
 
 mod accept;
+mod seeding;
 mod upper_ro_head;
+
+pub use seeding::seed_upper_tier_strips_from_attended_residuals;
 
 use dnam_kernels::{SONA_V5_MASTER_4X_PDC, SONA_V5_MAX_STRIPS};
 use dnam_vm::bin::{ControlBusAfarsV5Wire, DnamBinView};
@@ -18,11 +21,9 @@ use crate::error::TrainError;
 use crate::perceptual::loss::build_dry_guide_signal;
 use crate::perceptual::uatt::{UattEvaluator, UattTierSummary};
 use crate::solver::booster::{
-    enforce_lower_tier_lock, find_top_erb_residual_peaks, seed_strip_staggered_m_and_d,
-    set_strip_unity_passthrough, snap_tier_to_exact_wire, tier_new_strip_range,
-    zero_init_additive_tier,
+    enforce_lower_tier_lock, snap_tier_to_exact_wire, tier_new_strip_range, zero_init_additive_tier,
 };
-use crate::solver::eval::{CORE_PDC_LIVE_2X, SonaV5EvalConfig, eval_v5_model_forward};
+use crate::solver::eval::{CORE_PDC_LIVE_2X, SonaV5EvalConfig};
 use crate::solver::model::{SonaV5ModelF64, encode_v5_model_to_dnam_bin};
 use crate::solver::varpro::{
     VarProConfig, extract_v5_basis_matrix_1x, extract_v5_basis_matrix_master4x,
@@ -34,6 +35,7 @@ use accept::{
     StemModeScores, all_stems_monotone_and_non_regressing, cross_mode_pro_margin_ok,
     star_tier_boost_improves,
 };
+use seeding::build_attended_upper_tier_seed;
 use upper_ro_head::{ModulatedUpperStripContext, solve_modulated_upper_strip_candidate};
 
 /// Configuration for mode-matched `AFARS` progressive upper-tier boosting (`Full`, `Pro`, `Ultra`).
@@ -168,11 +170,14 @@ fn eval_vm_at_setting(
 }
 
 struct StemEvalPack {
+    stem_index: u16,
     is_star: bool,
     switch_opts: [u8; 16],
     u_norm: [f32; 16],
     dry_l: Vec<f64>,
     dry_r: Vec<f64>,
+    target_l: Vec<f64>,
+    target_r: Vec<f64>,
     warmup: usize,
     live_eval: UattEvaluator,
     eval_master: bool,
@@ -337,11 +342,14 @@ pub fn boost_afars_upper_tiers_monotone(
                 ) {
                     let eval_master = use_master4x && n > SONA_V5_MASTER_4X_PDC + w + 256;
                     packs.push(StemEvalPack {
+                        stem_index: s.stem_index,
                         is_star: false,
                         switch_opts: win.switch_opts,
                         u_norm: win.u_norm,
                         dry_l: dl,
                         dry_r: dr,
+                        target_l: tl.to_vec(),
+                        target_r: tr.to_vec(),
                         warmup: w,
                         live_eval,
                         eval_master,
@@ -387,11 +395,14 @@ pub fn boost_afars_upper_tiers_monotone(
         )?;
         let eval_master = use_master4x && n > SONA_V5_MASTER_4X_PDC + w + 256;
         packs.push(StemEvalPack {
+            stem_index: s.stem_index,
             is_star: s.is_reference_pivot,
             switch_opts: s.switch_opts,
             u_norm: s.u_norm,
             dry_l: dl,
             dry_r: dr,
+            target_l: tl.to_vec(),
+            target_r: tr.to_vec(),
             warmup: w,
             live_eval,
             eval_master,
@@ -522,75 +533,21 @@ pub fn boost_afars_upper_tiers_monotone(
         };
         let w = cfg.warmup_frames.min(n_star / 4);
 
-        // Compute exact previous-tier residual on Reference Pivot `w*` via VM evaluation (handles
-        // both default-centered `ReferencePivot` and active interior hub-free pivots `w* != (s_0, u_0)`).
-        let (prev_l, prev_r) = if let Ok(pbin) =
-            encode_v5_model_to_dnam_bin(&locked_snapshot, prev_tier)
-            && let Ok(pview) = DnamBinView::parse(&pbin)
-            && let Some((yl, yr, _)) = eval_vm_at_setting(
-                &pview,
-                &VmSettingSpec {
-                    tier: prev_tier,
-                    sample_rate_hz: cfg.sample_rate_hz,
-                    master_mode: false,
-                    meta,
-                    switch_opts: &star.switch_opts,
-                    u_norm: &star.u_norm,
-                },
-                dl,
-                dr,
-            ) {
-            (yl, yr)
-        } else {
-            let prev_fwd = eval_v5_model_forward(
-                &locked_snapshot,
-                dl,
-                dr,
-                &SonaV5EvalConfig {
-                    tier: prev_tier,
-                    sample_rate_hz: cfg.sample_rate_hz,
-                    oversample_factor: cfg.oversample_factor,
-                    ..SonaV5EvalConfig::default()
-                },
-            )?;
-            (prev_fwd.out_l, prev_fwd.out_r)
-        };
-        let res_l: Vec<f64> = tl.iter().zip(&prev_l).map(|(&t, &y)| t - y).collect();
-        let res_r: Vec<f64> = tr.iter().zip(&prev_r).map(|(&t, &y)| t - y).collect();
-        let peaks = find_top_erb_residual_peaks(&res_l[w..], &res_r[w..], cfg.sample_rate_hz, 4);
-
-        // Seed newly unlocked strips on Reference Pivot ERB residual peaks and snap to exact wire
-        // precision BEFORE basis extraction (`REQ-5.6`).
-        let mut seeded_cand = locked_snapshot.clone();
-        zero_init_additive_tier(&mut seeded_cand, tier);
-        let new_strips = tier_new_strip_range(tier);
+        // Seed newly unlocked upper-tier strips from cross-stem `1.5-Entmax` residual-peak
+        // attention (`0.30` ReferencePivot floor + `0.70` excess) with disjoint interleaved peak
+        // quartets and staggered pre-clip cutoffs/drives (`REQ-5.6`).
         let unlock_col = crate::solver::varpro::tier_basis_dim(prev_tier);
-        for s_idx in new_strips.clone() {
-            if s_idx >= SONA_V5_MAX_STRIPS {
-                continue;
-            }
-            set_strip_unity_passthrough(&mut seeded_cand.strips[s_idx]);
-            seed_strip_staggered_m_and_d(&mut seeded_cand.strips[s_idx]);
-            seeded_cand.strips[s_idx].w_in_mid = [0.5, 0.35, 0.25, 0.2];
-            if cfg.is_stereo {
-                seeded_cand.strips[s_idx].w_in_side = [0.25, -0.2, 0.15, -0.1];
-            }
-            for l in 0..4 {
-                let f_hz = peaks
-                    .get(l)
-                    .copied()
-                    .unwrap_or(200.0 * 2.5_f64.powi(l as i32))
-                    .clamp(60.0, 14_000.0);
-                seeded_cand.strips[s_idx].stages_l[4].log2_fc_hz[l] = f_hz.log2();
-                seeded_cand.strips[s_idx].stages_l[5].log2_fc_hz[l] =
-                    (f_hz * 1.15).min(16_000.0).log2();
-            }
-            seeded_cand.strips[s_idx].w_ro_lr = [[0.0; 28]; 2];
-            seeded_cand.strips[s_idx].w_ro_head = [[[0.0; 28]; 2]; 8];
-        }
-        let _ = snap_tier_to_exact_wire(&mut seeded_cand, tier);
-        enforce_lower_tier_lock(&mut seeded_cand, &locked_snapshot, prev_tier);
-        *seeded_cand.control_bus = saved_cb;
+        let (seeded_cand, stem_salience) = build_attended_upper_tier_seed(
+            &locked_snapshot,
+            &saved_cb,
+            tier,
+            prev_tier,
+            &packs,
+            &prev_scores,
+            star,
+            meta,
+            cfg,
+        );
 
         let star_is_default = meta
             .moved_controls_from_default(&star.switch_opts, &star.u_norm)
@@ -709,7 +666,8 @@ pub fn boost_afars_upper_tiers_monotone(
             }
         }
 
-        if packs.len() >= 2 || !star_is_default {
+        let has_sweeps = stems.iter().any(|s| s.enabled && s.is_sweep);
+        if packs.len() >= 2 || !star_is_default || has_sweeps {
             let mut mod_cand = seeded_cand;
             if solve_modulated_upper_strip_candidate(
                 &mut mod_cand,
@@ -722,6 +680,7 @@ pub fn boost_afars_upper_tiers_monotone(
                     meta,
                     cfg,
                     use_master4x,
+                    stem_salience: &stem_salience,
                 },
             ) {
                 try_accept(mod_cand);

@@ -57,8 +57,10 @@ pub use homotopy::sweep_rollout::{
     quantize_tau_sec_to_inertia_q8, solve_mode_a_sweep_stem_warm_state,
 };
 pub use homotopy::{
-    AfarsHomotopyConfig, PerSettingSolveResult, RADIAL_GATE_LOCK_DB, RADIAL_GATE_UNLOCK_DB,
-    TwoWaveHomotopyResult, afars_target_trust_bounds, project_z_head_varpro_closed_form,
+    AfarsHomotopyConfig, HOMOTOPY_ATTENTION_TAU, PerSettingSolveResult, RADIAL_GATE_LOCK_DB,
+    RADIAL_GATE_UNLOCK_DB, TwoWaveHomotopyResult, afars_target_trust_bounds,
+    anisotropic_pose_dist_sq, compute_control_salience_weights,
+    predict_anisotropic_entmax_warm_start, project_z_head_varpro_closed_form,
     project_z_head_varpro_with_radial_gate, solve_single_setting_with_carry,
     solve_stems_two_wave_homotopy,
 };
@@ -75,5 +77,5 @@ pub use sweep_decode::{
 };
 pub use tier_boost::{
     AfarsTierBoostConfig, AfarsTierBoostDecision, AfarsTierBoostReport,
-    boost_afars_upper_tiers_monotone,
+    boost_afars_upper_tiers_monotone, seed_upper_tier_strips_from_attended_residuals,
 };

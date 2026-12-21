@@ -18,6 +18,10 @@ pub mod sweep_rollout;
 mod wave_dispatch;
 mod z_head_varpro;
 
+pub use mst::{
+    HOMOTOPY_ATTENTION_TAU, anisotropic_pose_dist_sq, compute_control_salience_weights,
+    predict_anisotropic_entmax_warm_start,
+};
 pub use single_setting::{afars_target_trust_bounds, solve_single_setting_with_carry};
 pub use z_head_varpro::{
     RADIAL_GATE_LOCK_DB, RADIAL_GATE_UNLOCK_DB, project_z_head_varpro_closed_form,
@@ -40,8 +44,8 @@ use super::gras_capsule::{
 use super::router::AfarsRoutingPlan;
 use super::stem::{AfarsControlMeta, AfarsControlStem};
 use mst::{
-    build_control_space_mst_waves, controls_differing_from_pose, predict_mst_child_warm_start,
-    select_homotopy_root,
+    build_control_space_mst_waves_weighted, controls_differing_from_pose,
+    predict_mst_child_warm_start, select_homotopy_root,
 };
 use pure_gain_gauge::{predict_additive_multi_control_warm_start, run_phase0_pure_gain_sweeps};
 use sweep_rollout::SweepDynamicSummary;
@@ -369,13 +373,15 @@ pub fn solve_stems_two_wave_homotopy(
     };
 
     // Wave 1A: 1-control stationary anchors (1-switch & 1-knob stops) in deterministic parallel.
+    let ctrl_weights = compute_control_salience_weights(routing, meta);
     if let Some(ridx) = root_idx
         && !wave1_stat_idxs.is_empty()
     {
         let mut w1_all = Vec::with_capacity(1 + wave1_stat_idxs.len());
         w1_all.push(ridx);
         w1_all.extend_from_slice(&wave1_stat_idxs);
-        let waves = build_control_space_mst_waves(stems, &w1_all, ridx, meta);
+        let waves =
+            build_control_space_mst_waves_weighted(stems, &w1_all, ridx, meta, &ctrl_weights);
         for wave in waves.iter().skip(1) {
             if wave.is_empty() {
                 continue;
@@ -387,8 +393,15 @@ pub fn solve_stems_two_wave_homotopy(
                     let is_sw = (0..meta.num_controls.min(16)).any(|c| {
                         meta.is_switch(c) && s.switch_opts[c] != meta.default_switch_opts[c]
                     });
-                    let (pred_th, pred_z) =
-                        predict_mst_child_warm_start(node, stems, &solved_by_idx, meta, n_coords);
+                    let (pred_th, pred_z) = predict_mst_child_warm_start(
+                        node,
+                        root_idx,
+                        stems,
+                        &solved_by_idx,
+                        meta,
+                        &ctrl_weights,
+                        n_coords,
+                    );
                     (node.stem_idx, node.depth, is_sw, pred_th, pred_z)
                 })
                 .collect();
@@ -448,7 +461,8 @@ pub fn solve_stems_two_wave_homotopy(
             w2_all.push(ridx);
             w2_all.extend_from_slice(&wave1_stat_idxs);
             w2_all.extend_from_slice(&wave2_stat_idxs);
-            let waves = build_control_space_mst_waves(stems, &w2_all, ridx, meta);
+            let waves =
+                build_control_space_mst_waves_weighted(stems, &w2_all, ridx, meta, &ctrl_weights);
             for wave in waves.iter().skip(1) {
                 let jobs: Vec<_> = wave
                     .iter()
@@ -460,9 +474,11 @@ pub fn solve_stems_two_wave_homotopy(
                         });
                         let (pred_th, pred_z) = predict_mst_child_warm_start(
                             node,
+                            root_idx,
                             stems,
                             &solved_by_idx,
                             meta,
+                            &ctrl_weights,
                             n_coords,
                         );
                         (node.stem_idx, node.depth, is_sw, pred_th, pred_z)

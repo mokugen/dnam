@@ -10,7 +10,9 @@ use crate::solver::model::SonaV5ModelF64;
 use super::super::router::AfarsRoutingPlan;
 use super::super::stem::{AfarsControlMeta, AfarsControlStem};
 use super::companion_sweep::{CompanionSweepSolveOutput, solve_companion_shifted_1d_sweep};
-use super::mst::{controls_differing_from_pose, nearest_solved_stationary_pred};
+use super::mst::{
+    compute_control_salience_weights, controls_differing_from_pose, nearest_solved_stationary_pred,
+};
 use super::pure_gain_gauge::{
     OneDimAxisCurve, PureGainCurve1D, add_slot31_offset_to_result, demodulate_targets_by_slot31,
     detect_sweep_varying_axis, eval_pure_gain_sum, has_nonzero_pure_gain,
@@ -136,6 +138,7 @@ pub(super) fn run_wave1b_sweeps(
     sweep_summaries: &mut Vec<SweepDynamicSummary>,
 ) -> Result<(), TrainError> {
     let n_coords = wctx.routing.target_ids.len().min(AFARS_MAX_TARGETS);
+    let ctrl_weights = compute_control_salience_weights(wctx.routing, wctx.meta);
     let mut deferred_companion_sweeps: Vec<CompanionSweepSolveOutput> = Vec::new();
     for &sidx in sweep_idxs {
         if sweep_solved_early[sidx] {
@@ -196,6 +199,7 @@ pub(super) fn run_wave1b_sweeps(
                 wctx.stems,
                 solved_by_idx,
                 wctx.meta,
+                &ctrl_weights,
                 n_coords,
             )
         } else {
