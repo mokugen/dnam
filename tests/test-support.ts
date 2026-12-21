@@ -60,6 +60,7 @@ const INLINE_CODE_RE = /`+[^`\n]+`+/g;
 
 export const GUARDRAIL_TEST_FILENAMES = new Set([
   "test-support.ts",
+  "docs-registry-support.ts",
   "docs_registry_guardrails.test.ts",
   "docs_formatting_guardrails.test.ts",
   "code_guardrails.test.ts",

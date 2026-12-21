@@ -10,6 +10,12 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  collectSpecLanguageLeaks,
+  collectSpecTextParseViolations,
+  NON_SDK_SPEC_FORBIDDEN_RE,
+  TS_SDK_RUST_FORBIDDEN_RE,
+} from "./docs-registry-support.js";
+import {
   ADR_DIR,
   ADR_TOKEN_RE,
   checkEngineScopeEntry,
@@ -17,10 +23,8 @@ import {
   collectSpecHeadingHierarchyViolations,
   collectSpecRules,
   collectTestVerifyTokens,
-  computeRustCfgTestLineMask,
   DOCS_DIR,
   HEADING_RE,
-  isGuardrailFile,
   MALFORMED_SPEC_MARKER_RE,
   MD_LINK_RE,
   normalizeSpecRelPath,
@@ -37,8 +41,6 @@ import {
   SPECS_DIR,
   stripCode,
   stripFencedCodeBlocks,
-  stripRustCommentsAndStrings,
-  stripRustCommentsOnly,
   TESTS_DIR,
   VALID_RULE_ID_RE,
   walkFilesByExtensions,
@@ -103,7 +105,8 @@ const STANDALONE_SPEC_RULE_LINE_RE = /^\s*`r\[[a-z0-9.-]+\]`\s*$/;
 const SPEC_PLANNING_LEAK_RE =
   /\b(?:Stages?\s+(?:I{1,3}|IV|[A-E])(?:\b|[–-](?:IV|[A-E])\b)|Gate\s+0[a-z]|Refinement\s+\d+|(?:Issue|PR)\s+#\d+)\b/;
 const RETIRED_SPEC_TOKEN_RE =
-  /\b(?:rate_1x_cal|V3_META_[A-Z0-9_]+|V3_TANK_[A-Z0-9_]+|stage2_gru|V3PostStageConditioner|Stage[0-4][A-Za-z0-9_]+|stage[0-4]_[A-Za-z0-9_]*|s(?:0_router|1_pre|2_gru|3_cab|4_tank)[a-z0-9_]*|eval_stage[0-4]_[A-Za-z0-9_]*|STAGE[0-4]_[A-Z0-9_]+|PIPE_FLAG_STAGE[0-4]_[A-Z0-9_]+|HB_STAGE[12]_TAPS|V3Stage[0-9A-Za-z_]*|Op[MNT]Backend|fir_rev_history|specialty\.rs|src\/stages\b|DNAM-GRAM-INPUT-v2|Windowed-BPTT|Live16Tap|IntegerDelayOnly|ModalConvolver(?:Config)?|modal_convolver|CONVOLVER_KAUTZ_BLOCKS_PER_TIER|ErSparse|SensoryQuad|KautzStereoBank4|Arena3ControlBusWire|PrefixOverride|HB15|Perceiver IO|Contrastive FiLM|PCGrad|ExactIntMainAccumulator|SE-Bus|hp_lp_pole|Pred-Corr PHS|Pass 2D|ControlBus v4|Op-T v4|Op-P v4|Op-N\[Pre\] v4|Ed25519|X25519|DAU1|DAI1|L_modal|ApModalBank8(?:Wire)?|T_dense|T_sparse(?:_ER)?|SparseErTapWire|s_cab|PreSpatialCore|last_wdw_partition|Node [012]|node1_bridge|StageTemporalNodeRouteWire|ConvolverFir[A-Za-z0-9_]*|ConvolverHighSrFirExt|b_early_[LR]|onset_delay_samp(?:_u16)?|W_readout|ro_pole_48k|LinearReadoutConfig|linear_readout|sense_svf_g|sense_svf_k|sense_tone_[A-Za-z0-9_]*|sense_svf_g_oct|svf_k_nl|BLOCK_QUAD_SLOTS|BLOCK_IDX_DIRECT_LINEAR|tau_ring_cb|early_fir_taps|er_sparse_taps|kautz_modes|feature_bus_dim|SwiGLU|1\.5-[Ee]ntmax|entmax_prototypes|gra_hidden_dim|head_trust_region_radius|W_rat_direct|ControlBusV5Wire|stage_targets|slot31_r|gra-bus|w_lfo_base|dyn_to_out)\b/;
+  /\b(?:rate_1x_cal|V3_META_[A-Z0-9_]+|V3_TANK_[A-Z0-9_]+|stage2_gru|V3PostStageConditioner|Stage[0-4][A-Za-z0-9_]+|stage[0-4]_[A-Za-z0-9_]*|s(?:0_router|1_pre|2_gru|3_cab|4_tank)[a-z0-9_]*|eval_stage[0-4]_[A-Za-z0-9_]*|STAGE[0-4]_[A-Z0-9_]+|PIPE_FLAG_STAGE[0-4]_[A-Z0-9_]+|HB_STAGE[12]_TAPS|V3Stage[0-9A-Za-z_]*|Op[MNT]Backend|fir_rev_history|specialty\.rs|src\/stages\b|DNAM-GRAM-INPUT-v2|Windowed-BPTT|Live16Tap|IntegerDelayOnly|ModalConvolver(?:Config)?|modal_convolver|CONVOLVER_KAUTZ_BLOCKS_PER_TIER|ErSparse|SensoryQuad|KautzStereoBank4|Arena3ControlBusWire|PrefixOverride|HB15|Perceiver IO|Contrastive FiLM|PCGrad|ExactIntMainAccumulator|SE-Bus|hp_lp_pole|Pred-Corr PHS|Pass 2D|ControlBus v4|Op-T v4|Op-P v4|Op-N\[Pre\] v4|Ed25519|X25519|DAU1|DAI1|L_modal|ApModalBank8(?:Wire)?|T_dense|T_sparse(?:_ER)?|SparseErTapWire|s_cab|PreSpatialCore|last_wdw_partition|Node [012]|node1_bridge|StageTemporalNodeRouteWire|ConvolverFir[A-Za-z0-9_]*|ConvolverHighSrFirExt|b_early_[LR]|onset_delay_samp(?:_u16)?|W_readout|ro_pole_48k|LinearReadoutConfig|linear_readout|sense_svf_g|sense_svf_k|sense_tone_[A-Za-z0-9_]*|sense_svf_g_oct|svf_k_nl|BLOCK_QUAD_SLOTS|BLOCK_IDX_DIRECT_LINEAR|tau_ring_cb|early_fir_taps|er_sparse_taps|kautz_modes|feature_bus_dim|SwiGLU|entmax_prototypes|gra_hidden_dim|head_trust_region_radius|W_rat_direct|ControlBusV5Wire|stage_targets|slot31_r|gra-bus|w_lfo_base|dyn_to_out|StarCenter|star_center|is_star_center|STMC_FLAG_STAR_CENTER|GRAS_FLAG_STAR_CENTER|AFARS_SHARD_FLAG_STAR_CENTER|NW-PANAMA|PANAMA|lambda_cp1)\b/;
+const RETIRED_RUNTIME_ENTMAX_RE = /\b1\.5-[Ee]ntmax\b/;
 const SPEC_MIGRATION_DELTA_RE =
   /\b(?:upgrading\b.{0,40}\bto\b|upgraded?\s+from\b|eliminat(?:es?|ing|ed)\s+(?:standalone|legacy|duplicate|v[1-4])\b|previously\s+(?:used|computed|stored|hosted|modeled)\b|formerly\s+(?:known|used|named|called)\b|migrat(?:ed?|ing)\s+from\b|replac(?:es?|ing|ed)\s+(?:legacy|standalone|the\s+v[1-4]|v[1-4])\b|retir(?:es?|ing|ed)\s+(?:legacy|standalone|the\s+v[1-4]|v[1-4])\b)/i;
 const SPEC_CHAIN_ID_RE = /\bChain-\d+\b/;
@@ -118,7 +121,8 @@ function collectNonSpecDocCleanlinessViolations(filePath: string, violations: st
     if (leakMatch) {
       violations.push(`${rel}:${idx + 1}: planning/legacy label '${leakMatch[0]}'`);
     }
-    const retiredMatch = RETIRED_SPEC_TOKEN_RE.exec(rawLine);
+    const retiredMatch =
+      RETIRED_SPEC_TOKEN_RE.exec(rawLine) ?? RETIRED_RUNTIME_ENTMAX_RE.exec(rawLine);
     if (retiredMatch) {
       violations.push(`${rel}:${idx + 1}: retired token '${retiredMatch[0]}'`);
     }
@@ -163,6 +167,12 @@ function collectSpecCleanlinessViolations(specPath: string, violations: string[]
       if (chainMatch) {
         violations.push(
           `${rel}:${idx + 1}: fixture ID '${chainMatch[0]}' belongs only in ${CHAIN_SPEC_ALLOWED_REL}`,
+        );
+      }
+      const entmaxMatch = RETIRED_RUNTIME_ENTMAX_RE.exec(rawLine);
+      if (entmaxMatch) {
+        violations.push(
+          `${rel}:${idx + 1}: offline token '${entmaxMatch[0]}' belongs only in ${CHAIN_SPEC_ALLOWED_REL}`,
         );
       }
     }
@@ -320,95 +330,6 @@ function collectDocToTestLinks(): string[] {
   return links;
 }
 
-function isStandaloneTestSourcePath(rel: string): boolean {
-  const norm = rel.split(path.sep).join("/");
-  return (
-    /(?:^|\/)tests\//.test(norm) ||
-    /\.(?:test|spec)\.tsx?$/.test(norm) ||
-    /(?:^|\/)(?:test_support|test_utils|testing)\.(?:rs|ts)$/.test(norm)
-  );
-}
-
-function checkRustCfgTestSpecParse(
-  rel: string,
-  src: string,
-  patterns: readonly RegExp[],
-  violations: string[],
-): void {
-  const braceLines = stripRustCommentsAndStrings(src).split("\n");
-  const codeLines = stripRustCommentsOnly(src).split("\n");
-  const cfgMask = computeRustCfgTestLineMask(braceLines);
-  const rawLines = src.split("\n");
-  for (let idx = 0; idx < codeLines.length; idx++) {
-    if (!cfgMask[idx]) continue;
-    const codeLine = codeLines[idx] ?? "";
-    if (patterns.some((pat) => pat.test(codeLine))) {
-      violations.push(`${rel}:${idx + 1}: ${(rawLines[idx] ?? "").trim()}`);
-    }
-  }
-}
-
-function scanStandaloneTsTestFile(
-  rel: string,
-  src: string,
-  patterns: readonly RegExp[],
-  violations: string[],
-): void {
-  const lines = src.split("\n");
-  lines.forEach((line, idx) => {
-    const trimmed = line.trim();
-    if (trimmed.startsWith("//") || trimmed.startsWith("*") || trimmed.startsWith("/*")) {
-      return;
-    }
-    if (patterns.some((pat) => pat.test(line))) {
-      violations.push(`${rel}:${idx + 1}: ${trimmed}`);
-    }
-  });
-}
-
-function scanStandaloneRsTestFile(
-  rel: string,
-  src: string,
-  patterns: readonly RegExp[],
-  violations: string[],
-): void {
-  const rawLines = src.split("\n");
-  const codeLines = stripRustCommentsOnly(src).split("\n");
-  codeLines.forEach((codeLine, idx) => {
-    if (patterns.some((pat) => pat.test(codeLine))) {
-      violations.push(`${rel}:${idx + 1}: ${(rawLines[idx] ?? "").trim()}`);
-    }
-  });
-}
-
-function collectSpecTextParseViolations(): string[] {
-  const patterns = [
-    new RegExp(`${"docs/specs"}/`),
-    new RegExp(`${"docs/adr"}/`),
-    new RegExp(`${"docs/requirements"}/`),
-  ];
-  const violations: string[] = [];
-  for (const root of [TESTS_DIR, PACKAGES_DIR]) {
-    for (const filePath of walkFilesByExtensions(root, new Set([".rs", ".ts", ".tsx"]))) {
-      const rel = relPath(filePath);
-      if (isGuardrailFile(filePath)) continue;
-      const src = fs.readFileSync(filePath, "utf8");
-      if (!isStandaloneTestSourcePath(rel)) {
-        if (filePath.endsWith(".rs")) {
-          checkRustCfgTestSpecParse(rel, src, patterns, violations);
-        }
-        continue;
-      }
-      if (filePath.endsWith(".rs")) {
-        scanStandaloneRsTestFile(rel, src, patterns, violations);
-      } else {
-        scanStandaloneTsTestFile(rel, src, patterns, violations);
-      }
-    }
-  }
-  return violations;
-}
-
 function collectAdrStatusAndSpecMaps(): {
   adrStatuses: Map<string, string>;
   adrEnforcesSpecs: Map<string, string[]>;
@@ -456,69 +377,6 @@ function collectSpecCitationSets(supersededAdrs: ReadonlySet<string>): {
     for (const m of text.matchAll(ADR_TOKEN_RE)) specCitedAdrs.add(m[0]);
   }
   return { specCitedReqs, specCitedAdrs, specFileSet };
-}
-
-const RUST_INTERNAL_SYM_ALT = [
-  "SonaHotSlab|SonaInstance|SonaVm|DnamEngine|DynamicDnamEngine|DnamHostHandle|KernelVec4|SimdVec4",
-  "GpuVec4|StereoVec8|WasmSimd128Backend|WasmSimd128TrainerBackend|DnamJsonHeader",
-  "DnamProjManifest|hoist_groups_and_readouts|process_tick16_const|step_frame_sona",
-  "step_frame_4x_sona|step_frame_4port_sona|step_frame_4x_4port_sona|step_control_tick_3khz",
-  "strip_container_to_tier|rcp_pos_quad_nr2|f32x4_to_fp16x4|fp16x4_to_f32x4|flush_subnormal",
-].join("|");
-const RUST_ATTR_RE_SRC = [
-  "#\\s*!?\\s*\\[(?:forbid|deny|allow|warn|expect|cfg|cfg_attr|repr|derive",
-  "|inline|must_use|unsafe|napi|path|no_std)\\b",
-].join("");
-const NON_SDK_SPEC_FORBIDDEN_RE = new RegExp(
-  [
-    "\\b(?:packages|tools|scripts)/",
-    "(?:\\.\\./)+tests/|\\btests/(?:[A-Za-z0-9_*.-]+\\.(?:rs|ts|tsx|mjs|js))\\b",
-    "\\btests/(?:integration|profile|e2e|setup|\\*)|`tests/",
-    "\\.agents/|(?:\\b[A-Za-z0-9_-]+|\\*)\\.(?:rs|ts|tsx|mjs|cjs|toml)\\b",
-    "\\b(?:package\\.json|tsconfig\\.json|biome\\.json|moon\\.yml|Cargo\\.lock)\\b",
-    RUST_ATTR_RE_SRC,
-    "\\b(?:proptest|macro_rules|include_str|include_bytes)!",
-    "\\b(?:Result<|Vec<|Box<|Arc<|BTreeMap|BTreeSet|HashMap|HashSet|AtomicU64|AtomicUsize)\\b",
-    "\\b(?:Float32Array|Float64Array|Uint8Array|Int32Array|SharedArrayBuffer)\\b",
-    "\\b(?:dnam-kernels|dnam_kernels|dnam-vm|dnam_vm|dnam-train|dnam_train|dnam-engine|dnam_engine|dnam-capture|dnam_capture)\\b",
-    "\\b(?:dnam-fixtures|dnam_fixtures|dnam-js|dnam_js|dnam-studio|dnam_studio|dnam-ui)\\b",
-    "@dnam-project/[a-z-]+\\b|\\b(?:Rust|TypeScript|JavaScript|Biome|Vitest|Playwright|N-API)\\b",
-    "\\b(?:AudioWorklet|Cargo|rustc|rustfmt|clippy|fast-check|zerocopy|serde|serde_json)\\b",
-    "\\b(?:cargo-gpu|rlib|dnam\\.wasm)\\b|\\b[A-Z][A-Za-z0-9_]*Wire\\b",
-    `\\b(?:${RUST_INTERNAL_SYM_ALT}|FtzDazGuard|TelemetryReader|ControlConsumer)\\b`,
-    "\\b(?:FromBytes|IntoBytes|KnownLayout|from_le_bytes|to_le_bytes)\\b|`(?:Immutable|Unaligned)`",
-    "\\b(?:r|ref|verify)\\[sdk\\.|\\b(?:rust_sdk|typescript_sdk)\\.md\\b",
-  ].join("|"),
-);
-const TS_SDK_RUST_FORBIDDEN_RE = new RegExp(
-  [
-    "(?:\\b[A-Za-z0-9_-]+|\\*)\\.rs\\b|\\[profile\\.[a-z]+\\]|\\bCargo\\.(?:toml|lock)\\b",
-    "\\bpackages/(?:engine|kernels|vm|train|capture|fixtures)\\b|\\bpackages/(?:js|studio)/rust\\b",
-    "\\btools/sona-shaders\\b",
-    RUST_ATTR_RE_SRC,
-    "\\b(?:dnam-kernels|dnam_kernels|dnam-vm|dnam_vm|dnam-train|dnam_train|dnam-engine|dnam_engine|dnam-capture|dnam_capture)\\b",
-    "\\b(?:dnam-fixtures|dnam_fixtures|dnam-js|dnam_js|serde|serde_json|zerocopy|rustc)\\b",
-    `\\b(?:cargo-gpu|proptest!|macro_rules!|ControlBus|${RUST_INTERNAL_SYM_ALT})\\b`,
-  ].join("|"),
-);
-const RUST_PATH_COLON_RE = /\b[A-Za-z_][A-Za-z0-9_]*::[A-Za-z_]/;
-
-function collectSpecLanguageLeaks(
-  specPath: string,
-  forbiddenRe: RegExp,
-  isTsSdk: boolean,
-  violations: string[],
-): void {
-  const rel = relPath(specPath);
-  const lines = fs.readFileSync(specPath, "utf8").split("\n");
-  for (let idx = 0; idx < lines.length; idx++) {
-    let cleaned = (lines[idx] ?? "").replace(/(?:https?|mailto):\S+/g, "");
-    cleaned = isTsSdk
-      ? cleaned.replace(/\bref\[sdk\.rust\.[a-z0-9.-]+\]/g, "")
-      : cleaned.replace(/\b(?:r|ref|verify)\[(?!sdk\.)[a-z0-9.-]+\]/g, "");
-    const hit = forbiddenRe.exec(cleaned) ?? RUST_PATH_COLON_RE.exec(cleaned);
-    if (hit) violations.push(`${rel}:${idx + 1}: forbidden token '${hit[0]}'`);
-  }
 }
 
 describe("DNAM Documentation Registry, Rules, ADRs & Traceability Guardrails", () => {
@@ -731,6 +589,10 @@ describe("DNAM Documentation Registry, Rules, ADRs & Traceability Guardrails", (
       "GRAS",
       "AFARS",
       "ControlBusAfarsV5Wire",
+      "DefaultOrigin",
+      "ReferencePivot",
+      "PAFA",
+      "uatt_jnd",
     ]) {
       expect(RETIRED_SPEC_TOKEN_RE.test(ok), `False positive on '${ok}'`).toBe(false);
     }
@@ -745,11 +607,18 @@ describe("DNAM Documentation Registry, Rules, ADRs & Traceability Guardrails", (
       "T_sparse|modal_convolver|CONVOLVER_KAUTZ_BLOCKS_PER_TIER|b_early_L|onset_delay_samp",
       "ro_pole_48k|LinearReadoutConfig|linear_readout|sense_svf_g|sense_svf_k|sense_tone_|sense_svf_g_oct",
       "svf_k_nl|BLOCK_QUAD_SLOTS|BLOCK_IDX_DIRECT_LINEAR|tau_ring_cb|early_fir_taps|er_sparse_taps|kautz_modes|feature_bus_dim",
-      "SwiGLU|1.5-Entmax|1.5-entmax|entmax_prototypes|gra_hidden_dim|head_trust_region_radius|W_rat_direct|ControlBusV5Wire",
+      "SwiGLU|entmax_prototypes|gra_hidden_dim|head_trust_region_radius|W_rat_direct|ControlBusV5Wire",
       "stage_targets|slot31_r|gra-bus|w_lfo_base|dyn_to_out",
+      "StarCenter|star_center|is_star_center|STMC_FLAG_STAR_CENTER|GRAS_FLAG_STAR_CENTER|AFARS_SHARD_FLAG_STAR_CENTER|NW-PANAMA|PANAMA|lambda_cp1",
     ].flatMap((group) => group.split("|"));
     for (const bad of retiredSamples) {
       expect(RETIRED_SPEC_TOKEN_RE.test(bad), `Missed retired token '${bad}'`).toBe(true);
+    }
+    for (const bad of ["1.5-Entmax", "1.5-entmax"]) {
+      expect(
+        RETIRED_RUNTIME_ENTMAX_RE.test(bad),
+        `Missed runtime-retired 1.5-Entmax token '${bad}'`,
+      ).toBe(true);
     }
     for (const ok of [
       "continuous-time wire format",
