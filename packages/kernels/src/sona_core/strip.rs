@@ -38,11 +38,13 @@ pub use runner::{
     step_strip_v5_stereo8,
 };
 pub use shape_s::{
-    MAX_SHAPE_S_DRIVE, MAX_SHAPE_S_G_EVEN, SHAPE_S_SAFETY_RAIL, ShapeSMasterBox2StateMono4,
-    ShapeSMasterBox2StateStereo8, ShapeSParams4, ShapeSScalarParams, ShapeSStateMono4,
-    ShapeSStateStereo8, ShapeSStepAdjoint, eval_c2_wf_odd_val_and_deriv_f32,
-    eval_shape_s_step_adjoint, step_shape_s_master4x_stereo8, step_shape_s_master4x_vec4,
-    step_shape_s_stereo8, step_shape_s_vec4,
+    MAX_SHAPE_S_DRIVE, MAX_SHAPE_S_G_EVEN, MAX_SHAPE_S_HYST_ETA, MAX_SHAPE_S_HYST_RHO,
+    MIN_SHAPE_S_ACTIVE_HYST_RHO, MIN_SHAPE_S_LINEAR_HYST_FRAC, SHAPE_S_DEMAG_TAU_SEC,
+    SHAPE_S_SAFETY_RAIL, ShapeSMasterBox2StateMono4, ShapeSMasterBox2StateStereo8,
+    ShapeSOutAdjoint, ShapeSParams4, ShapeSScalarParams, ShapeSStateMono4, ShapeSStateStereo8,
+    ShapeSStepAdjoint, ShapeSStepIn, eval_c2_wf_odd_val_and_deriv_f32, eval_shape_s_step_adjoint,
+    step_shape_s_master4x_stereo8, step_shape_s_master4x_vec4, step_shape_s_stereo8,
+    step_shape_s_vec4,
 };
 pub use strip_adjoint::{
     StripV5StepGrads, StripV5StepGradsMono, eval_strip_v5_step_adjoint_mono4,

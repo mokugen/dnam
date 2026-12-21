@@ -28,6 +28,7 @@ pub(super) struct StripF64Oracle {
     pub(super) m_cols: [[[f64; 4]; 4]; SONA_V5_STAGES_M],
     pub(super) m_ms: [f64; SONA_V5_STAGES_M],
     pub(super) d_alpha: [[f64; 4]; SONA_V5_CELLS_PER_STRIP],
+    pub(super) d_delta_alpha: [[f64; 4]; SONA_V5_CELLS_PER_STRIP],
     pub(super) d_bs: [[f64; 4]; SONA_V5_CELLS_PER_STRIP],
     pub(super) d_br: [[f64; 4]; SONA_V5_CELLS_PER_STRIP],
     pub(super) d_link: [[f64; 4]; SONA_V5_CELLS_PER_STRIP],
@@ -38,6 +39,9 @@ pub(super) struct StripF64Oracle {
     pub(super) s_geven: [[f64; 4]; SONA_V5_CELLS_PER_STRIP],
     pub(super) s_wf: [[f64; 4]; SONA_V5_CELLS_PER_STRIP],
     pub(super) s_lin: [[f64; 4]; SONA_V5_CELLS_PER_STRIP],
+    pub(super) s_hyst_rho: [[f64; 4]; SONA_V5_CELLS_PER_STRIP],
+    pub(super) s_hyst_eta: [[f64; 4]; SONA_V5_CELLS_PER_STRIP],
+    pub(super) s_alpha_demag: [f64; SONA_V5_CELLS_PER_STRIP],
     pub(super) w_ro: [[f64; SONA_V5_FEATURES_PER_STRIP]; 2],
     pub(super) g_strip: f64,
 }
@@ -63,6 +67,7 @@ impl StripF64Oracle {
             m_cols: [[[0.0; 4]; 4]; SONA_V5_STAGES_M],
             m_ms: [0.0; SONA_V5_STAGES_M],
             d_alpha: [[0.0; 4]; SONA_V5_CELLS_PER_STRIP],
+            d_delta_alpha: [[0.0; 4]; SONA_V5_CELLS_PER_STRIP],
             d_bs: [[0.0; 4]; SONA_V5_CELLS_PER_STRIP],
             d_br: [[0.0; 4]; SONA_V5_CELLS_PER_STRIP],
             d_link: [[0.0; 4]; SONA_V5_CELLS_PER_STRIP],
@@ -73,6 +78,9 @@ impl StripF64Oracle {
             s_geven: [[0.0; 4]; SONA_V5_CELLS_PER_STRIP],
             s_wf: [[0.0; 4]; SONA_V5_CELLS_PER_STRIP],
             s_lin: [[0.0; 4]; SONA_V5_CELLS_PER_STRIP],
+            s_hyst_rho: [[0.0; 4]; SONA_V5_CELLS_PER_STRIP],
+            s_hyst_eta: [[0.0; 4]; SONA_V5_CELLS_PER_STRIP],
+            s_alpha_demag: [0.0; SONA_V5_CELLS_PER_STRIP],
             w_ro: [p.w_ro[0].map(f64::from), p.w_ro[1].map(f64::from)],
             g_strip: f64::from(p.g_strip),
         };
@@ -92,6 +100,7 @@ impl StripF64Oracle {
             }
             o.m_ms[c] = f64::from(p.cells[c].m.ms_couple);
             o.d_alpha[c] = p.cells[c].d.alpha.to_array().map(f64::from);
+            o.d_delta_alpha[c] = p.cells[c].d.delta_alpha.to_array().map(f64::from);
             o.d_bs[c] = p.cells[c].d.beta_signed.to_array().map(f64::from);
             o.d_br[c] = p.cells[c].d.beta_rect.to_array().map(f64::from);
             o.d_link[c] = p.cells[c].d.stereo_link.to_array().map(f64::from);
@@ -110,6 +119,9 @@ impl StripF64Oracle {
             o.s_geven[c] = p.cells[c].s.g_even.to_array().map(f64::from);
             o.s_wf[c] = p.cells[c].s.wf_mix.to_array().map(f64::from);
             o.s_lin[c] = p.cells[c].s.lin_mix.to_array().map(f64::from);
+            o.s_hyst_rho[c] = p.cells[c].s.hyst_rho.to_array().map(f64::from);
+            o.s_hyst_eta[c] = p.cells[c].s.hyst_eta.to_array().map(f64::from);
+            o.s_alpha_demag[c] = f64::from(p.cells[c].s.alpha_demag);
         }
         o.l_g[4] = p.l4.g_base.to_array().map(f64::from);
         o.l_k[4] = p.l4.k_base.to_array().map(f64::from);
@@ -255,11 +267,12 @@ impl StripF64Oracle {
                     rr + self.d_link[c][i] * (rm - rr),
                 ];
                 let a = self.d_alpha[c][i];
+                let da = self.d_delta_alpha[c][i];
                 let ep = [f64::from(ep_l[i]), f64::from(ep_r[i])];
                 let v = self.d_vca[c][i];
                 for ch in 0..2 {
-                    en[ch][i] = a * ep[ch]
-                        + (1.0 - a) * (self.d_bs[c][i] * ym[ch][i] + self.d_br[c][i] * r_l[ch]);
+                    let drv = self.d_bs[c][i] * ym[ch][i] + self.d_br[c][i] * r_l[ch];
+                    en[ch][i] = a * ep[ch] + (1.0 - a) * drv + da * soft_rect(drv - ep[ch]);
                     let ex = (en[ch][i].max(0.0) - v[0]).max(0.0) + v[1];
                     let oct = (fast_log2_64(ex) - v[2]).max(0.0);
                     let g = 2.0_f64.powf((v[4] - v[3] * oct).clamp(-5.0, 4.0));
@@ -280,10 +293,26 @@ impl StripF64Oracle {
                     st.s_d_prev[c].right
                 }
                 .to_array();
+                let pp_a = if ch == 0 {
+                    st.s_play_prev[c].left
+                } else {
+                    st.s_play_prev[c].right
+                }
+                .to_array();
                 for i in 0..4 {
                     let (rp, dp, dc) = (f64::from(rp_a[i]), f64::from(dp_a[i]), yd[ch][i]);
-                    let (ao, ae) = alg_adaa1(rp, dc * self.s_drive[c][i]);
-                    let wo = wf_odd(rp, dc * self.s_drive[c][i]);
+                    let r_raw = dc * self.s_drive[c][i];
+                    let rho = self.s_hyst_rho[c][i];
+                    let eta = self.s_hyst_eta[c][i];
+                    let p_dec = self.s_alpha_demag[c] * f64::from(pp_a[i]);
+                    let p_new = if rho > 0.0 {
+                        r_raw - (r_raw - p_dec).clamp(-rho, rho)
+                    } else {
+                        r_raw
+                    };
+                    let r_eff = r_raw + eta * (p_new - r_raw);
+                    let (ao, ae) = alg_adaa1(rp, r_eff);
+                    let wo = wf_odd(rp, r_eff);
                     let nl = (1.0 - self.s_wf[c][i]) * ao
                         + self.s_wf[c][i] * wo
                         + self.s_geven[c][i] * ae;

@@ -56,12 +56,15 @@ pub struct StripV5StepGrads {
     pub adj_m_cols: [[[f32; 4]; 4]; SONA_V5_STAGES_M],
     pub adj_m_ms_couple: [f32; SONA_V5_STAGES_M],
     pub adj_d_alpha: [[f32; 4]; SONA_V5_CELLS_PER_STRIP],
+    pub adj_d_delta_alpha: [[f32; 4]; SONA_V5_CELLS_PER_STRIP],
     pub adj_d_beta_rect: [[f32; 4]; SONA_V5_CELLS_PER_STRIP],
     pub adj_d_b_dyn: [[f32; 4]; SONA_V5_CELLS_PER_STRIP],
     pub adj_s_drive: [[f32; 4]; SONA_V5_CELLS_PER_STRIP],
     pub adj_s_g_even: [[f32; 4]; SONA_V5_CELLS_PER_STRIP],
     pub adj_s_wf_mix: [[f32; 4]; SONA_V5_CELLS_PER_STRIP],
     pub adj_s_lin_mix: [[f32; 4]; SONA_V5_CELLS_PER_STRIP],
+    pub adj_s_hyst_rho: [[f32; 4]; SONA_V5_CELLS_PER_STRIP],
+    pub adj_s_hyst_eta: [[f32; 4]; SONA_V5_CELLS_PER_STRIP],
 }
 
 /// Evaluates the exact reverse-mode pullback of one `1x`/`2x`
@@ -141,10 +144,12 @@ pub fn eval_strip_v5_step_adjoint_stereo8(
         let mut s_st = ShapeSStateStereo8 {
             adaa_prev: st.s_adaa_prev[c],
             d_prev: st.s_d_prev[c],
+            play_prev: st.s_play_prev[c],
         };
         let y_s = step_shape_s_stereo8(y_d, &mut s_st, &cell_p.s);
         st.s_adaa_prev[c] = s_st.adaa_prev;
         st.s_d_prev[c] = s_st.d_prev;
+        st.s_play_prev[c] = s_st.play_prev;
         x_curr = y_s;
         e_curr = e_next;
         c += 1;
@@ -264,12 +269,15 @@ pub fn eval_strip_v5_step_adjoint_stereo8(
     let mut adj_m_cols = [[[0.0_f32; 4]; 4]; SONA_V5_STAGES_M];
     let mut adj_m_ms_couple = [0.0_f32; SONA_V5_STAGES_M];
     let mut adj_d_alpha = [[0.0_f32; 4]; SONA_V5_CELLS_PER_STRIP];
+    let mut adj_d_delta_alpha = [[0.0_f32; 4]; SONA_V5_CELLS_PER_STRIP];
     let mut adj_d_beta_rect = [[0.0_f32; 4]; SONA_V5_CELLS_PER_STRIP];
     let mut adj_d_b_dyn = [[0.0_f32; 4]; SONA_V5_CELLS_PER_STRIP];
     let mut adj_s_drive = [[0.0_f32; 4]; SONA_V5_CELLS_PER_STRIP];
     let mut adj_s_g_even = [[0.0_f32; 4]; SONA_V5_CELLS_PER_STRIP];
     let mut adj_s_wf_mix = [[0.0_f32; 4]; SONA_V5_CELLS_PER_STRIP];
     let mut adj_s_lin_mix = [[0.0_f32; 4]; SONA_V5_CELLS_PER_STRIP];
+    let mut adj_s_hyst_rho = [[0.0_f32; 4]; SONA_V5_CELLS_PER_STRIP];
+    let mut adj_s_hyst_eta = [[0.0_f32; 4]; SONA_V5_CELLS_PER_STRIP];
 
     // 2. Backprop through coupled post-S_3 [L_5 -> M_4 -> L_4].
     let tail_pb = backprop_coupled_tail_stereo8(
@@ -330,6 +338,7 @@ pub fn eval_strip_v5_step_adjoint_stereo8(
             d_env_prev: state_in.d_env[c_idx],
             s_adaa_prev: state_in.s_adaa_prev[c_idx],
             s_d_prev: state_in.s_d_prev[c_idx],
+            s_play_prev: state_in.s_play_prev[c_idx],
             y_l: y_l_arr[c_idx],
             y_m: y_m_arr[c_idx],
             y_d: y_d_arr[c_idx],
@@ -359,12 +368,15 @@ pub fn eval_strip_v5_step_adjoint_stereo8(
         adj_m_cols[c_idx] = pb.adj_m_cols;
         adj_m_ms_couple[c_idx] = pb.adj_m_ms_couple;
         adj_d_alpha[c_idx] = pb.adj_d_alpha;
+        adj_d_delta_alpha[c_idx] = pb.adj_d_delta_alpha;
         adj_d_beta_rect[c_idx] = pb.adj_d_beta_rect;
         adj_d_b_dyn[c_idx] = pb.adj_d_b_dyn;
         adj_s_drive[c_idx] = pb.adj_s_drive;
         adj_s_g_even[c_idx] = pb.adj_s_g_even;
         adj_s_wf_mix[c_idx] = pb.adj_s_wf_mix;
         adj_s_lin_mix[c_idx] = pb.adj_s_lin_mix;
+        adj_s_hyst_rho[c_idx] = pb.adj_s_hyst_rho;
+        adj_s_hyst_eta[c_idx] = pb.adj_s_hyst_eta;
         rev_c += 1;
     }
 
@@ -392,12 +404,15 @@ pub fn eval_strip_v5_step_adjoint_stereo8(
         adj_m_cols,
         adj_m_ms_couple,
         adj_d_alpha,
+        adj_d_delta_alpha,
         adj_d_beta_rect,
         adj_d_b_dyn,
         adj_s_drive,
         adj_s_g_even,
         adj_s_wf_mix,
         adj_s_lin_mix,
+        adj_s_hyst_rho,
+        adj_s_hyst_eta,
     }
 }
 
@@ -451,6 +466,7 @@ mod tests {
                 ),
                 d: DynDParams4 {
                     alpha: GpuVec4::from_array([0.7, 0.75, 0.8, 0.65]),
+                    delta_alpha: GpuVec4::from_array([0.28, 0.32, 0.25, 0.22]),
                     beta_signed: GpuVec4::from_array([0.2, -0.15, 0.25, -0.1]),
                     beta_rect: GpuVec4::from_array([0.8, 0.6, 0.7, 0.9]),
                     stereo_link: GpuVec4::from_array([0.6, 0.4, 0.8, 0.5]),
@@ -469,6 +485,9 @@ mod tests {
                     g_even: GpuVec4::from_array([0.3, -0.25, 0.2, -0.35]),
                     wf_mix: GpuVec4::from_array([0.3, 0.25, 0.4, 0.2]),
                     lin_mix: GpuVec4::from_array([0.35, 0.4, 0.25, 0.3]),
+                    hyst_rho: GpuVec4::from_array([0.15, 0.18, 0.12, 0.2]),
+                    hyst_eta: GpuVec4::from_array([0.45, 0.5, 0.35, 0.4]),
+                    alpha_demag: 0.995,
                 },
             };
         }
@@ -691,6 +710,18 @@ mod tests {
             check("d_alpha", grads.adj_d_alpha[c][0], &hi, &lo, hwy64, hwy64);
 
             let (mut hi, mut lo) = (oracle.clone(), oracle.clone());
+            hi.d_delta_alpha[c][0] += eps;
+            lo.d_delta_alpha[c][0] -= eps;
+            check(
+                "d_delta_alpha",
+                grads.adj_d_delta_alpha[c][0],
+                &hi,
+                &lo,
+                hwy64,
+                hwy64,
+            );
+
+            let (mut hi, mut lo) = (oracle.clone(), oracle.clone());
             hi.d_br[c][1] += eps;
             lo.d_br[c][1] -= eps;
             check(
@@ -728,6 +759,30 @@ mod tests {
             check(
                 "s_lin_mix",
                 grads.adj_s_lin_mix[c][3],
+                &hi,
+                &lo,
+                hwy64,
+                hwy64,
+            );
+
+            let (mut hi, mut lo) = (oracle.clone(), oracle.clone());
+            hi.s_hyst_rho[c][0] += eps;
+            lo.s_hyst_rho[c][0] -= eps;
+            check(
+                "s_hyst_rho",
+                grads.adj_s_hyst_rho[c][0],
+                &hi,
+                &lo,
+                hwy64,
+                hwy64,
+            );
+
+            let (mut hi, mut lo) = (oracle.clone(), oracle.clone());
+            hi.s_hyst_eta[c][1] += eps;
+            lo.s_hyst_eta[c][1] -= eps;
+            check(
+                "s_hyst_eta",
+                grads.adj_s_hyst_eta[c][1],
                 &hi,
                 &lo,
                 hwy64,

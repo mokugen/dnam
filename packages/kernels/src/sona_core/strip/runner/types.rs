@@ -3,13 +3,13 @@
 //! `ref[arch.tiers.state-ram]`, `ref[arch.topology.io-router]`,
 //! `ref[dsp.op-n.core.interblock-tiles]`, `ref[dsp.op-m.kautz.coupled-form]`).
 //!
-//! Active-hot state layout (`StripHotStateStereo8<InterleavedStereo8<GpuVec4>>` == `784 B` exact):
+//! Active-hot state layout (`StripHotStateStereo8<InterleavedStereo8<GpuVec4>>` == `912 B` exact):
 //! - `6 x (s1, s2)` for `L_0..L_5` (`4` cell stages + coupled `[L_4 -> M_4 -> L_5]`): `384 B`
 //! - `4 x e` for `D_0..D_3`: `128 B`
-//! - `4 x (adaa_prev, d_prev)` for `S_0..S_3`: `256 B`
+//! - `4 x (adaa_prev, d_prev, play_prev)` for `S_0..S_3`: `384 B`
 //! - `l2_ro_delay: [[f32; 2]; 2]` (`z^-1@1x/2x` or `z^-2@4x` pre-contracted `L_2` readout): `16 B`
 //!
-//! Total = `784 B`. Mono `StripHotStateMono4<GpuVec4>` = `392 B`. Base `W_ro[2][28]` = `224 B`.
+//! Total = `912 B`. Mono `StripHotStateMono4<GpuVec4>` = `456 B`. Base `W_ro[2][28]` = `224 B`.
 
 use crate::simd::{
     GpuVec4, InterleavedStereo8, KernelVec4, SONA_V5_BYPASS_1X_PDC, SONA_V5_CELLS_PER_STRIP,
@@ -28,16 +28,16 @@ use crate::sona_core::tpt_svf::{MAX_LTV_TPT_G, MIN_TPT_G, SonaToneFolded3, TptSv
 const STEREO_VEC8_BYTES: usize = SONA_V5_STEREO_LANES_PER_STRIP * 4;
 const MONO_VEC4_BYTES: usize = SONA_V5_LANES_PER_CHANNEL * 4;
 
-/// Active-hot stereo strip state footprint in bytes (`784 B` exact, `ref[arch.tiers.state-ram]`).
+/// Active-hot stereo strip state footprint in bytes (`912 B` exact, `ref[arch.tiers.state-ram]`).
 pub const SONA_V5_STRIP_HOT_STATE_BYTES: usize = 2 * SONA_V5_STAGES_L * STEREO_VEC8_BYTES
     + SONA_V5_STAGES_D * STEREO_VEC8_BYTES
-    + 2 * SONA_V5_STAGES_S * STEREO_VEC8_BYTES
+    + 3 * SONA_V5_STAGES_S * STEREO_VEC8_BYTES
     + 16;
 
-/// Active-hot mono `1 -> 1` strip state footprint in bytes (`392 B` exact).
+/// Active-hot mono `1 -> 1` strip state footprint in bytes (`456 B` exact).
 pub const SONA_V5_STRIP_HOT_STATE_MONO_BYTES: usize = 2 * SONA_V5_STAGES_L * MONO_VEC4_BYTES
     + SONA_V5_STAGES_D * MONO_VEC4_BYTES
-    + 2 * SONA_V5_STAGES_S * MONO_VEC4_BYTES
+    + 3 * SONA_V5_STAGES_S * MONO_VEC4_BYTES
     + 8;
 
 /// Base `f32` strip linear readout `W_ro[2][28]` footprint in bytes (`224 B` exact).
@@ -369,7 +369,7 @@ impl<V: KernelVec4> StripParamsV5<V> {
 }
 
 /// Active-hot recursive state for one stereo `[L -> M -> D -> S] x 4 + [L_4 -> M_4 -> L_5]` strip
-/// (`784 B` exact for `InterleavedStereo8<GpuVec4>`, `ref[arch.tiers.state-ram]`).
+/// (`912 B` exact for `InterleavedStereo8<GpuVec4>`, `ref[arch.tiers.state-ram]`).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct StripHotStateStereo8<S: StereoVec8> {
     pub l_s1: [S; SONA_V5_STAGES_L],
@@ -377,12 +377,13 @@ pub struct StripHotStateStereo8<S: StereoVec8> {
     pub d_env: [S; SONA_V5_STAGES_D],
     pub s_adaa_prev: [S; SONA_V5_STAGES_S],
     pub s_d_prev: [S; SONA_V5_STAGES_S],
+    pub s_play_prev: [S; SONA_V5_STAGES_S],
     /// Pre-contracted `L_2` readout delay (`[0] = m - 1`, `[1] = m - 2`; `16 B` via Theorem 1).
     pub l2_ro_delay: [[f32; 2]; 2],
 }
 
 impl<S: StereoVec8> StripHotStateStereo8<S> {
-    /// Initializes all integrators, envelopes, endpoints, and readout delays at exact `+0.0`.
+    /// Initializes all integrators, envelopes, endpoints, play states, and readout delays at exact `+0.0`.
     #[inline]
     #[must_use]
     pub fn zero() -> Self {
@@ -392,12 +393,13 @@ impl<S: StereoVec8> StripHotStateStereo8<S> {
             d_env: [S::zero(); SONA_V5_STAGES_D],
             s_adaa_prev: [S::zero(); SONA_V5_STAGES_S],
             s_d_prev: [S::zero(); SONA_V5_STAGES_S],
+            s_play_prev: [S::zero(); SONA_V5_STAGES_S],
             l2_ro_delay: [[0.0; 2]; 2],
         }
     }
 }
 
-/// Active-hot recursive state for one 4-lane mono `1 -> 1` strip (`392 B` exact for `GpuVec4`).
+/// Active-hot recursive state for one 4-lane mono `1 -> 1` strip (`456 B` exact for `GpuVec4`).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct StripHotStateMono4<V: KernelVec4> {
     pub l_s1: [V; SONA_V5_STAGES_L],
@@ -405,6 +407,7 @@ pub struct StripHotStateMono4<V: KernelVec4> {
     pub d_env: [V; SONA_V5_STAGES_D],
     pub s_adaa_prev: [V; SONA_V5_STAGES_S],
     pub s_d_prev: [V; SONA_V5_STAGES_S],
+    pub s_play_prev: [V; SONA_V5_STAGES_S],
     /// Pre-contracted `L_2` mono readout delay (`[0] = m - 1`, `[1] = m - 2`; `8 B`).
     pub l2_ro_delay: [f32; 2],
 }
@@ -420,6 +423,7 @@ impl<V: KernelVec4> StripHotStateMono4<V> {
             d_env: [V::zero(); SONA_V5_STAGES_D],
             s_adaa_prev: [V::zero(); SONA_V5_STAGES_S],
             s_d_prev: [V::zero(); SONA_V5_STAGES_S],
+            s_play_prev: [V::zero(); SONA_V5_STAGES_S],
             l2_ro_delay: [0.0; 2],
         }
     }
@@ -485,8 +489,8 @@ pub struct StripStepOutMono4<V: KernelVec4> {
     pub d0_env: V,
 }
 
-const _: () = assert!(SONA_V5_STRIP_HOT_STATE_BYTES == 784);
-const _: () = assert!(SONA_V5_STRIP_HOT_STATE_MONO_BYTES == 392);
+const _: () = assert!(SONA_V5_STRIP_HOT_STATE_BYTES == 912);
+const _: () = assert!(SONA_V5_STRIP_HOT_STATE_MONO_BYTES == 456);
 const _: () = assert!(SONA_V5_STRIP_W_RO_BYTES == 224);
 const _: () = assert!(
     core::mem::size_of::<StripHotStateStereo8<InterleavedStereo8<GpuVec4>>>()
@@ -600,9 +604,9 @@ mod tests {
     fn test_strip_v5_types_sizes_modes_and_highway_ms_projection_0ulp() {
         assert_eq!(
             core::mem::size_of::<StripHotStateStereo8<InterleavedStereo8<GpuVec4>>>(),
-            784
+            912
         );
-        assert_eq!(core::mem::size_of::<StripHotStateMono4<GpuVec4>>(), 392);
+        assert_eq!(core::mem::size_of::<StripHotStateMono4<GpuVec4>>(), 456);
         assert_eq!(SONA_V5_STRIP_W_RO_BYTES, 224);
         assert_eq!(
             core::mem::size_of::<StripMasterBox2StateStereo8<InterleavedStereo8<GpuVec4>>>(),

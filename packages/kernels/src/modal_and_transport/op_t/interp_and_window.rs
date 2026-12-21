@@ -478,6 +478,139 @@ pub fn read_barberpole_m3_f32(
     flush_subnormal_f32_bits((w[0] * y0 + w[1] * y1) + w[2] * y2)
 }
 
+/// Precomputed causal fractional Catmull-Rom reflection tap lag (`d_int >= 1`, `0 FDIV`,
+/// `ref[dsp.cabinet.mirrored-fir-simd]`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct ReflectionLagCoeffs {
+    pub d_int: usize,
+    pub mu: f32,
+    pub one_m_mu: f32,
+    pub half_mu_omm: f32,
+}
+
+impl ReflectionLagCoeffs {
+    /// Precomputes causal integer lag (`>= 1`) and fractional Catmull-Rom interpolation factors
+    /// from continuous host-sample delay `tau_host >= 1.0` (`0 FDIV`).
+    #[inline(always)]
+    #[must_use]
+    pub fn from_delay_samples(tau_host: f32) -> Self {
+        let d_floor = floor_f32(tau_host);
+        let d_int = if d_floor >= 1.0 { d_floor as usize } else { 1 };
+        let mu = (tau_host - d_floor).clamp(0.0, 1.0);
+        let one_m_mu = 1.0 - mu;
+        Self {
+            d_int,
+            mu,
+            one_m_mu,
+            half_mu_omm: (0.5 * mu) * one_m_mu,
+        }
+    }
+}
+
+/// Gathers 1 causal reflection sample from a power-of-two `f32` ring at `lag.d_int >= 1` using
+/// unfused Catmull-Rom arithmetic (`0 FDIV`, `0-ULP` bit-identical to
+/// [`gather_reflection_catmull_rom_chunk4_vec4`]).
+#[inline(always)]
+#[must_use]
+pub fn gather_reflection_catmull_rom_f32(
+    ring: &[f32],
+    mask: usize,
+    write_idx: usize,
+    lag: ReflectionLagCoeffs,
+) -> f32 {
+    if !valid_pow2_ring_len(ring.len(), mask) {
+        return 0.0;
+    }
+    let d_int = lag.d_int.max(1);
+    let s_0 = ring[write_idx.wrapping_sub(d_int) & mask];
+    if lag.mu == 0.0 {
+        return s_0;
+    }
+    let s_m1 = ring[write_idx.wrapping_sub(d_int - 1) & mask];
+    let s_1 = ring[write_idx.wrapping_sub(d_int + 1) & mask];
+    let s_2 = ring[write_idx.wrapping_sub(d_int + 2) & mask];
+    let y_lin = lag.one_m_mu * s_0 + lag.mu * s_1;
+    let two_s0 = s_0 + s_0;
+    let two_s1 = s_1 + s_1;
+    let y_curv = lag.one_m_mu * ((two_s0 - s_m1) - s_1) + lag.mu * ((two_s1 - s_0) - s_2);
+    y_lin + lag.half_mu_omm * y_curv
+}
+
+/// Gathers 4 consecutive causal reflection samples (`write_idx_0 + 0..4`) from a power-of-two
+/// `f32` ring at `lag.d_int >= 1` using 7 ring loads and 4-wide `KernelVec4` Catmull-Rom
+/// interpolation (`0 FDIV`, `0-ULP` bit-identical to 4 sequential
+/// [`gather_reflection_catmull_rom_f32`] calls across contiguous and wraparound ring slices).
+#[inline(always)]
+#[must_use]
+pub fn gather_reflection_catmull_rom_chunk4_vec4<V: KernelVec4>(
+    ring: &[f32],
+    mask: usize,
+    write_idx_0: usize,
+    lag: ReflectionLagCoeffs,
+) -> V {
+    if !valid_pow2_ring_len(ring.len(), mask) {
+        return V::zero();
+    }
+    let d_int = lag.d_int.max(1);
+    let base = write_idx_0.wrapping_sub(d_int);
+    if lag.mu == 0.0 {
+        let start = base & mask;
+        if start + 3 <= mask {
+            return V::from_array([
+                ring[start],
+                ring[start + 1],
+                ring[start + 2],
+                ring[start + 3],
+            ]);
+        }
+        return V::from_array([
+            ring[base & mask],
+            ring[base.wrapping_add(1) & mask],
+            ring[base.wrapping_add(2) & mask],
+            ring[base.wrapping_add(3) & mask],
+        ]);
+    }
+
+    let start = base.wrapping_sub(2) & mask;
+    let r = if start + 6 <= mask {
+        [
+            ring[start],
+            ring[start + 1],
+            ring[start + 2],
+            ring[start + 3],
+            ring[start + 4],
+            ring[start + 5],
+            ring[start + 6],
+        ]
+    } else {
+        [
+            ring[base.wrapping_sub(2) & mask],
+            ring[base.wrapping_sub(1) & mask],
+            ring[base & mask],
+            ring[base.wrapping_add(1) & mask],
+            ring[base.wrapping_add(2) & mask],
+            ring[base.wrapping_add(3) & mask],
+            ring[base.wrapping_add(4) & mask],
+        ]
+    };
+
+    let v_s2 = V::from_array([r[0], r[1], r[2], r[3]]);
+    let v_s1 = V::from_array([r[1], r[2], r[3], r[4]]);
+    let v_s0 = V::from_array([r[2], r[3], r[4], r[5]]);
+    let v_sm1 = V::from_array([r[3], r[4], r[5], r[6]]);
+
+    let v_mu = V::splat(lag.mu);
+    let v_omm = V::splat(lag.one_m_mu);
+    let v_half = V::splat(lag.half_mu_omm);
+
+    let y_lin = v_omm.mul(v_s0).add(v_mu.mul(v_s1));
+    let two_s0 = v_s0.add(v_s0);
+    let two_s1 = v_s1.add(v_s1);
+    let c0 = v_omm.mul(two_s0.sub(v_sm1).sub(v_s1));
+    let c1 = v_mu.mul(two_s1.sub(v_s0).sub(v_s2));
+    y_lin.add(v_half.mul(c0.add(c1)))
+}
+
 /// Clamps a commanded `Op-T` transport delay (in samples) to `[4.0, ring_capacity - margin]`.
 #[inline(always)]
 #[must_use]
@@ -642,6 +775,46 @@ mod tests {
         assert!((cr - bl).abs() < 1.0e-6);
         let lin = blend_catmull_rom_modulated_f32(-0.5, 0.25, 0.75, -0.25, 0.25, 0.0);
         assert!((lin - 0.375).abs() < 1.0e-6);
+
+        // 4-frame SIMD reflection gather matches scalar 0-ULP across contiguous & wraparound positions.
+        let mut ring16 = [0.0_f32; 16];
+        for (i, slot) in ring16.iter_mut().enumerate() {
+            *slot = ((i as f32) * 0.43 - 2.1).sin();
+        }
+        assert_eq!(
+            gather_reflection_catmull_rom_f32(
+                &[],
+                0,
+                0,
+                ReflectionLagCoeffs::from_delay_samples(1.5)
+            ),
+            0.0
+        );
+        assert_eq!(
+            gather_reflection_catmull_rom_chunk4_vec4::<GpuVec4>(
+                &[],
+                0,
+                0,
+                ReflectionLagCoeffs::from_delay_samples(1.5),
+            )
+            .to_array(),
+            [0.0; 4]
+        );
+        for &tau in &[0.25_f32, 1.0, 1.375, 4.0, 7.625, 13.25] {
+            let lag = ReflectionLagCoeffs::from_delay_samples(tau);
+            for w0 in 0..16_usize {
+                let v4 = gather_reflection_catmull_rom_chunk4_vec4::<GpuVec4>(&ring16, 15, w0, lag)
+                    .to_array();
+                for f in 0..4_usize {
+                    let s = gather_reflection_catmull_rom_f32(&ring16, 15, w0.wrapping_add(f), lag);
+                    assert_eq!(
+                        v4[f].to_bits(),
+                        s.to_bits(),
+                        "0-ULP reflection gather mismatch tau={tau} w0={w0} f={f}"
+                    );
+                }
+            }
+        }
     }
 
     proptest! {

@@ -17,7 +17,9 @@ use crate::sona_core::paralru::{
     soft_rect_quartic_f32,
 };
 
-use super::dyn_d::{MAX_DYN_D_B_DYN, MAX_DYN_D_BETA, MAX_DYN_D_CARRIER, MAX_DYN_D_W_P};
+use super::dyn_d::{
+    DYN_D_SAFETY_RAIL, MAX_DYN_D_B_DYN, MAX_DYN_D_BETA, MAX_DYN_D_CARRIER, MAX_DYN_D_W_P,
+};
 
 // Matching degree-4 Chebyshev minimax log2(1 + f) polynomial coefficients from `simd/log_vca.rs`.
 const LOG2_A0: f32 = 0.440_780_8;
@@ -28,6 +30,7 @@ const LOG2_A2: f32 = 0.081_615_74;
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct DynDScalarParams {
     pub alpha: f32,
+    pub delta_alpha: f32,
     pub beta_signed: f32,
     pub beta_rect: f32,
     pub stereo_link: f32,
@@ -46,6 +49,7 @@ pub struct DynDTileGrads<const N: usize> {
     pub adj_e_init_l: f32,
     pub adj_e_init_r: f32,
     pub adj_alpha: f32,
+    pub adj_delta_alpha: f32,
     pub adj_beta_signed: f32,
     pub adj_beta_rect: f32,
     pub adj_stereo_link: f32,
@@ -161,6 +165,7 @@ pub fn run_dyn_d_forward_scan_tile<const N: usize>(
     params: &DynDScalarParams,
 ) -> ([f32; N], [f32; N], [f32; N], [f32; N]) {
     let alpha = params.alpha.clamp(0.0, MAX_PARALRU_R_F32);
+    let delta_alpha = params.delta_alpha.clamp(0.0, MAX_PARALRU_R_F32).min(alpha);
     let beta_s = params.beta_signed.clamp(-MAX_DYN_D_BETA, MAX_DYN_D_BETA);
     let beta_r = params.beta_rect.clamp(0.0, MAX_DYN_D_BETA);
     let link = params.stereo_link.clamp(0.0, 1.0);
@@ -170,42 +175,77 @@ pub fn run_dyn_d_forward_scan_tile<const N: usize>(
     let w_p = params.w_p.clamp(-MAX_DYN_D_W_P, MAX_DYN_D_W_P);
     let b_dyn = params.b_dyn.clamp(-MAX_DYN_D_B_DYN, MAX_DYN_D_B_DYN);
 
-    let mut elems_l = [LinearScanElem::identity(); N];
-    let mut elems_r = [LinearScanElem::identity(); N];
-    let mut i = 0_usize;
-    while i < N {
-        let ul = canonicalize_zero_f32_bits(u_l[i]);
-        let ur = canonicalize_zero_f32_bits(u_r[i]);
-        let (rl, _) = smooth_full_wave_val_and_deriv(ul);
-        let (rr, _) = smooth_full_wave_val_and_deriv(ur);
-        let r_mid = 0.5 * (rl + rr);
-        let r_link_l = one_m_link * rl + link * r_mid;
-        let r_link_r = one_m_link * rr + link * r_mid;
-        elems_l[i] = LinearScanElem {
-            a: alpha,
-            b: one_m_alpha * (beta_s * ul + beta_r * r_link_l),
-        };
-        elems_r[i] = LinearScanElem {
-            a: alpha,
-            b: one_m_alpha * (beta_s * ur + beta_r * r_link_r),
-        };
-        i += 1;
-    }
-    let scan_l = scan_linear_prefix_tile(&elems_l);
-    let scan_r = scan_linear_prefix_tile(&elems_r);
-
     let mut e_l = [0.0_f32; N];
     let mut e_r = [0.0_f32; N];
-    let mut d_l = [0.0_f32; N];
-    let mut d_r = [0.0_f32; N];
     let e0_l = canonicalize_zero_f32_bits(e_init_l);
     let e0_r = canonicalize_zero_f32_bits(e_init_r);
+
+    if delta_alpha <= 0.0 {
+        let mut elems_l = [LinearScanElem::identity(); N];
+        let mut elems_r = [LinearScanElem::identity(); N];
+        let mut i = 0_usize;
+        while i < N {
+            let ul = canonicalize_zero_f32_bits(u_l[i]);
+            let ur = canonicalize_zero_f32_bits(u_r[i]);
+            let (rl, _) = smooth_full_wave_val_and_deriv(ul);
+            let (rr, _) = smooth_full_wave_val_and_deriv(ur);
+            let r_mid = 0.5 * (rl + rr);
+            let r_link_l = one_m_link * rl + link * r_mid;
+            let r_link_r = one_m_link * rr + link * r_mid;
+            elems_l[i] = LinearScanElem {
+                a: alpha,
+                b: one_m_alpha * (beta_s * ul + beta_r * r_link_l),
+            };
+            elems_r[i] = LinearScanElem {
+                a: alpha,
+                b: one_m_alpha * (beta_s * ur + beta_r * r_link_r),
+            };
+            i += 1;
+        }
+        let scan_l = scan_linear_prefix_tile(&elems_l);
+        let scan_r = scan_linear_prefix_tile(&elems_r);
+        let mut t = 0_usize;
+        while t < N {
+            e_l[t] = canonicalize_zero_f32_bits(apply_linear_scan(scan_l[t], e0_l));
+            e_r[t] = canonicalize_zero_f32_bits(apply_linear_scan(scan_r[t], e0_r));
+            t += 1;
+        }
+    } else {
+        let mut cur_l = e0_l;
+        let mut cur_r = e0_r;
+        let mut i = 0_usize;
+        while i < N {
+            let ul = canonicalize_zero_f32_bits(u_l[i]);
+            let ur = canonicalize_zero_f32_bits(u_r[i]);
+            let (rl, _) = smooth_full_wave_val_and_deriv(ul);
+            let (rr, _) = smooth_full_wave_val_and_deriv(ur);
+            let r_mid = 0.5 * (rl + rr);
+            let r_link_l = one_m_link * rl + link * r_mid;
+            let r_link_r = one_m_link * rr + link * r_mid;
+            let dl_drv = beta_s * ul + beta_r * r_link_l;
+            let dr_drv = beta_s * ur + beta_r * r_link_r;
+            let (phi_l, _) = soft_rect_quartic_f32(dl_drv - cur_l);
+            let (phi_r, _) = soft_rect_quartic_f32(dr_drv - cur_r);
+            cur_l = canonicalize_zero_f32_bits(
+                ((alpha * cur_l + one_m_alpha * dl_drv) + delta_alpha * phi_l)
+                    .clamp(-DYN_D_SAFETY_RAIL, DYN_D_SAFETY_RAIL),
+            );
+            cur_r = canonicalize_zero_f32_bits(
+                ((alpha * cur_r + one_m_alpha * dr_drv) + delta_alpha * phi_r)
+                    .clamp(-DYN_D_SAFETY_RAIL, DYN_D_SAFETY_RAIL),
+            );
+            e_l[i] = cur_l;
+            e_r[i] = cur_r;
+            i += 1;
+        }
+    }
+
+    let mut d_l = [0.0_f32; N];
+    let mut d_r = [0.0_f32; N];
     let mut t = 0_usize;
     while t < N {
-        let el = canonicalize_zero_f32_bits(apply_linear_scan(scan_l[t], e0_l));
-        let er = canonicalize_zero_f32_bits(apply_linear_scan(scan_r[t], e0_r));
-        e_l[t] = el;
-        e_r[t] = er;
+        let el = e_l[t];
+        let er = e_r[t];
         let (gl, _, _, _, _, _, _) = eval_vca_val_and_derivs(el, &vca);
         let (gr, _, _, _, _, _, _) = eval_vca_val_and_derivs(er, &vca);
         let pl = canonicalize_zero_f32_bits(p_l[t]).clamp(-MAX_DYN_D_CARRIER, MAX_DYN_D_CARRIER);
@@ -249,6 +289,7 @@ pub fn run_dyn_d_adjoint_scan_tile<const N: usize>(
     let (adj_e_local_l, adj_e_local_r) = (inp.adj_e_local_l, inp.adj_e_local_r);
     let (adj_e_out_l, adj_e_out_r) = (inp.adj_e_out_l, inp.adj_e_out_r);
     let alpha = params.alpha.clamp(0.0, MAX_PARALRU_R_F32);
+    let delta_alpha = params.delta_alpha.clamp(0.0, MAX_PARALRU_R_F32).min(alpha);
     let beta_s = params.beta_signed.clamp(-MAX_DYN_D_BETA, MAX_DYN_D_BETA);
     let beta_r = params.beta_rect.clamp(0.0, MAX_DYN_D_BETA);
     let link = params.stereo_link.clamp(0.0, 1.0);
@@ -310,21 +351,47 @@ pub fn run_dyn_d_adjoint_scan_tile<const N: usize>(
         t += 1;
     }
 
-    // 2. O(log2 N) reverse-time affine suffix scan for e_l and e_r recurrence adjoints:
+    // 2. Compute per-step asymmetric ParaLRU Jacobians J[t] = alpha - delta_alpha * phi'(drive[t] - e_prev[t])
+    // and run an O(log2 N) reverse-time affine suffix scan:
     // lam[N-1] = adj_e_out + adj_e_tot[N-1] (a = 1.0 at k = 0),
-    // lam[t] = alpha * lam[t+1] + adj_e_tot[t] for t < N-1 (a = alpha for k >= 1).
+    // lam[t] = J[t+1] * lam[t+1] + adj_e_tot[t] for t < N-1 (a = J[src + 1] for k >= 1).
+    let mut j_l = [alpha; N];
+    let mut j_r = [alpha; N];
+    let mut phi_l_arr = [0.0_f32; N];
+    let mut phi_r_arr = [0.0_f32; N];
+    let mut dphi_l_arr = [0.0_f32; N];
+    let mut dphi_r_arr = [0.0_f32; N];
+    let mut ti = 0_usize;
+    while ti < N {
+        let ep_l = if ti == 0 { e_init_l } else { e_l[ti - 1] };
+        let ep_r = if ti == 0 { e_init_r } else { e_r[ti - 1] };
+        let (rl, _) = smooth_full_wave_val_and_deriv(u_l[ti]);
+        let (rr, _) = smooth_full_wave_val_and_deriv(u_r[ti]);
+        let r_mid = 0.5 * (rl + rr);
+        let drive_l = beta_s * u_l[ti] + beta_r * (one_m_link * rl + link * r_mid);
+        let drive_r = beta_s * u_r[ti] + beta_r * (one_m_link * rr + link * r_mid);
+        let (pl_q, dpl_q) = soft_rect_quartic_f32(drive_l - ep_l);
+        let (pr_q, dpr_q) = soft_rect_quartic_f32(drive_r - ep_r);
+        phi_l_arr[ti] = pl_q;
+        phi_r_arr[ti] = pr_q;
+        dphi_l_arr[ti] = dpl_q;
+        dphi_r_arr[ti] = dpr_q;
+        j_l[ti] = alpha - delta_alpha * dpl_q;
+        j_r[ti] = alpha - delta_alpha * dpr_q;
+        ti += 1;
+    }
+
     let mut rev_l = [LinearScanElem::identity(); N];
     let mut rev_r = [LinearScanElem::identity(); N];
     let mut k = 0_usize;
     while k < N {
         let src = N - 1 - k;
-        let a_step = if k == 0 { 1.0 } else { alpha };
         rev_l[k] = LinearScanElem {
-            a: a_step,
+            a: if k == 0 { 1.0 } else { j_l[src + 1] },
             b: adj_e_tot_l[src],
         };
         rev_r[k] = LinearScanElem {
-            a: a_step,
+            a: if k == 0 { 1.0 } else { j_r[src + 1] },
             b: adj_e_tot_r[src],
         };
         k += 1;
@@ -333,6 +400,7 @@ pub fn run_dyn_d_adjoint_scan_tile<const N: usize>(
     let suf_r = scan_linear_prefix_tile(&rev_r);
 
     let mut adj_alpha = 0.0_f32;
+    let mut adj_delta_alpha = 0.0_f32;
     let mut adj_beta_signed = 0.0_f32;
     let mut adj_beta_rect = 0.0_f32;
     let mut adj_stereo_link = 0.0_f32;
@@ -354,9 +422,10 @@ pub fn run_dyn_d_adjoint_scan_tile<const N: usize>(
         let drive_r = beta_s * u_r[i] + beta_r * r_link_r;
 
         adj_alpha += lam_l * (e_prev_l - drive_l) + lam_r * (e_prev_r - drive_r);
+        adj_delta_alpha += lam_l * phi_l_arr[i] + lam_r * phi_r_arr[i];
 
-        let adj_drive_l = lam_l * one_m_alpha;
-        let adj_drive_r = lam_r * one_m_alpha;
+        let adj_drive_l = lam_l * (one_m_alpha + delta_alpha * dphi_l_arr[i]);
+        let adj_drive_r = lam_r * (one_m_alpha + delta_alpha * dphi_r_arr[i]);
         adj_beta_signed += adj_drive_l * u_l[i] + adj_drive_r * u_r[i];
         adj_beta_rect += adj_drive_l * r_link_l + adj_drive_r * r_link_r;
 
@@ -378,12 +447,12 @@ pub fn run_dyn_d_adjoint_scan_tile<const N: usize>(
     let adj_e_init_l = if N == 0 {
         adj_e_out_l
     } else {
-        alpha * apply_linear_scan(suf_l[N - 1], adj_e_out_l)
+        j_l[0] * apply_linear_scan(suf_l[N - 1], adj_e_out_l)
     };
     let adj_e_init_r = if N == 0 {
         adj_e_out_r
     } else {
-        alpha * apply_linear_scan(suf_r[N - 1], adj_e_out_r)
+        j_r[0] * apply_linear_scan(suf_r[N - 1], adj_e_out_r)
     };
 
     // Keep compose_linear_scan linked cleanly for GPU workgroup tile boundary chaining.
@@ -399,6 +468,7 @@ pub fn run_dyn_d_adjoint_scan_tile<const N: usize>(
         adj_e_init_l,
         adj_e_init_r,
         adj_alpha,
+        adj_delta_alpha,
         adj_beta_signed,
         adj_beta_rect,
         adj_stereo_link,
@@ -436,7 +506,7 @@ mod tests {
         w_end_r: f64,
     }
 
-    fn dyn_d_tile_loss_f64<const N: usize>(ctx: &DynDTileLossCtxF64<N>, p: [f64; 11]) -> f64 {
+    fn dyn_d_tile_loss_f64<const N: usize>(ctx: &DynDTileLossCtxF64<N>, p: [f64; 12]) -> f64 {
         let eps = f64::from(crate::sona_core::SOFT_RECT_EPS);
         let soft_rect = |z: f64| -> f64 {
             let t = (z / (2.0 * eps)).clamp(0.0, 1.0);
@@ -455,19 +525,21 @@ mod tests {
             let rl = soft_rect(ctx.u_l[t]) + soft_rect(-ctx.u_l[t]);
             let rr = soft_rect(ctx.u_r[t]) + soft_rect(-ctx.u_r[t]);
             let r_mid = 0.5 * (rl + rr);
-            let rll = (1.0 - p[3]) * rl + p[3] * r_mid;
-            let rlr = (1.0 - p[3]) * rr + p[3] * r_mid;
-            el = p[0] * el + (1.0 - p[0]) * (p[1] * ctx.u_l[t] + p[2] * rll);
-            er = p[0] * er + (1.0 - p[0]) * (p[1] * ctx.u_r[t] + p[2] * rlr);
+            let rll = (1.0 - p[4]) * rl + p[4] * r_mid;
+            let rlr = (1.0 - p[4]) * rr + p[4] * r_mid;
+            let dl_drv = p[2] * ctx.u_l[t] + p[3] * rll;
+            let dr_drv = p[2] * ctx.u_r[t] + p[3] * rlr;
+            el = p[0] * el + (1.0 - p[0]) * dl_drv + p[1] * soft_rect(dl_drv - el);
+            er = p[0] * er + (1.0 - p[0]) * dr_drv + p[1] * soft_rect(dr_drv - er);
             let eval_g = |e: f64| -> f64 {
                 let ec = e.clamp(0.0, f64::from(LOG_VCA_MAX_ENV));
-                let ex = (ec - p[4]).max(0.0) + p[5];
-                let oct = (fast_log2_64(ex) - p[6]).max(0.0);
-                let arg = (p[8] - p[7] * oct).clamp(-5.0, 4.0);
+                let ex = (ec - p[5]).max(0.0) + p[6];
+                let oct = (fast_log2_64(ex) - p[7]).max(0.0);
+                let arg = (p[9] - p[8] * oct).clamp(-5.0, 4.0);
                 2.0_f64.powf(arg)
             };
-            let dl = eval_g(el) * (1.0 + p[9] * ctx.p_l[t]) * ctx.u_l[t] + p[10] * el;
-            let dr = eval_g(er) * (1.0 + p[9] * ctx.p_r[t]) * ctx.u_r[t] + p[10] * er;
+            let dl = eval_g(el) * (1.0 + p[10] * ctx.p_l[t]) * ctx.u_l[t] + p[11] * el;
+            let dr = eval_g(er) * (1.0 + p[10] * ctx.p_r[t]) * ctx.u_r[t] + p[11] * er;
             loss += ctx.w_dl[t] * dl + ctx.w_dr[t] * dr + ctx.w_el[t] * el + ctx.w_er[t] * er;
         }
         loss + ctx.w_end_l * el + ctx.w_end_r * er
@@ -491,10 +563,12 @@ mod tests {
         let w_end_l = 0.35_f32;
         let w_end_r = -0.28_f32;
 
-        // Test both compression (slope > 0) and downward expansion/gating (slope < 0).
-        for &slope in &[1.25_f32, -0.85_f32] {
+        // Test both symmetric (delta_alpha == 0) and asymmetric (delta_alpha > 0) across
+        // compression (slope > 0) and downward expansion/gating (slope < 0).
+        for &(slope, delta_alpha) in &[(1.25_f32, 0.0_f32), (1.25, 0.42), (-0.85, 0.36)] {
             let params = DynDScalarParams {
                 alpha: 0.78,
+                delta_alpha,
                 beta_signed: 0.25,
                 beta_rect: 0.9,
                 stereo_link: 0.65,
@@ -515,6 +589,7 @@ mod tests {
             let mut e_seq = InterleavedStereo8::<GpuVec4>::splat_lr(e0_l, e0_r);
             let vp = DynDParams4 {
                 alpha: GpuVec4::splat(params.alpha),
+                delta_alpha: GpuVec4::splat(params.delta_alpha),
                 beta_signed: GpuVec4::splat(params.beta_signed),
                 beta_rect: GpuVec4::splat(params.beta_rect),
                 stereo_link: GpuVec4::splat(params.stereo_link),
@@ -535,7 +610,7 @@ mod tests {
                 assert!((e_st.right.to_array()[0] - er_s[t]).abs() < 1.0e-5);
             }
 
-            // 2. O(log2 N) reverse-adjoint scan matches f64 central FD < 1e-6 on all 17 terms.
+            // 2. O(log2 N) reverse-adjoint scan matches f64 central FD < 1e-6 on all 18 terms.
             let tile_in = DynDAdjointTileInput {
                 u_l: &u_l,
                 u_r: &u_r,
@@ -567,6 +642,7 @@ mod tests {
             };
             let base_p = [
                 f64::from(params.alpha),
+                f64::from(params.delta_alpha),
                 f64::from(params.beta_signed),
                 f64::from(params.beta_rect),
                 f64::from(params.stereo_link),
@@ -581,16 +657,17 @@ mod tests {
             let eps = 1.0e-6_f64;
             let param_checks = [
                 ("alpha", g.adj_alpha, 0),
-                ("beta_signed", g.adj_beta_signed, 1),
-                ("beta_rect", g.adj_beta_rect, 2),
-                ("stereo_link", g.adj_stereo_link, 3),
-                ("theta_lin", g.adj_theta_lin, 4),
-                ("c_knee", g.adj_c_knee, 5),
-                ("l_scale", g.adj_l_scale, 6),
-                ("slope", g.adj_slope, 7),
-                ("b_makeup", g.adj_b_makeup, 8),
-                ("w_p", g.adj_w_p, 9),
-                ("b_dyn", g.adj_b_dyn, 10),
+                ("delta_alpha", g.adj_delta_alpha, 1),
+                ("beta_signed", g.adj_beta_signed, 2),
+                ("beta_rect", g.adj_beta_rect, 3),
+                ("stereo_link", g.adj_stereo_link, 4),
+                ("theta_lin", g.adj_theta_lin, 5),
+                ("c_knee", g.adj_c_knee, 6),
+                ("l_scale", g.adj_l_scale, 7),
+                ("slope", g.adj_slope, 8),
+                ("b_makeup", g.adj_b_makeup, 9),
+                ("w_p", g.adj_w_p, 10),
+                ("b_dyn", g.adj_b_dyn, 11),
             ];
             for (name, val, idx) in param_checks {
                 let mut hi = base_p;
@@ -602,7 +679,7 @@ mod tests {
                 let rel = (f64::from(val) - fd).abs() / fd.abs().max(1.0);
                 assert!(
                     rel < 1.0e-6,
-                    "DynD FD mismatch {name} (slope={slope}): analytic={val}, fd={fd}, rel={rel}"
+                    "DynD FD mismatch {name} (slope={slope}, da={delta_alpha}): analytic={val}, fd={fd}, rel={rel}"
                 );
             }
 

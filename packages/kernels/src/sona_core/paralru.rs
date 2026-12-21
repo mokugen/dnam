@@ -3,8 +3,6 @@
 //! recurrence, and `O(log2 N)` cross-tile linear adjoint scan (`ref[dsp.op-n.core.matryoshka-blocks]`).
 
 pub mod adjoint;
-pub mod duhem_adjoint;
-pub mod duhem_scans;
 pub mod scans;
 pub mod soft_rect;
 
@@ -13,14 +11,6 @@ use crate::simd::{KernelVec4, MAX_PARALRU_R_F32, StereoVec8};
 pub use adjoint::{
     ParaLruTileGrads, compose_paralru_adjoint_scan, paralru_adjoint_step_elem,
     run_paralru_adjoint_scan_partial_tile, run_paralru_adjoint_scan_tile,
-};
-pub use duhem_adjoint::{
-    ParaLruDuhemAdjointTrace, ParaLruDuhemTileGrads, paralru_duhem_adjoint_step_elem,
-    run_paralru_duhem_adjoint_scan_partial_tile, run_paralru_duhem_adjoint_scan_tile,
-};
-pub use duhem_scans::{
-    MAX_PARALRU_TWO_SVF_G_F32, ParaLruDuhemForwardOut, ParaLruDuhemParams,
-    run_paralru_duhem_forward_partial_tile, run_paralru_duhem_forward_tile,
 };
 pub use scans::{
     LinearScanElem, apply_linear_scan, compose_linear_scan, run_paralru_forward_partial_tile,

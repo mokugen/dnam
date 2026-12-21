@@ -7,19 +7,19 @@
 //! verify[train.pipeline.webgpu-scans-and-ozaki]
 
 use dnam_kernels::{
-    FULL_V5_SPEC, GpuVec4, HbFir31Downsampler2Ch, HbFir31UpsamplerStereo, HilbertH1Kernel,
-    InterleavedStereo8, KernelVec4, LITE_V5_SPEC, OpNPreHoisted, OpNPreHotState, OpTFeedbackParams,
-    OpTFeedbackState, PRO_V5_SPEC, ParaLruDuhemAdjointTrace, ParaLruDuhemParams, ParaLruParams,
-    SonaParaLruDuhemCoeffs4, SonaToneFolded3, SonaToneWeights4, StereoVec8, StripCoreMode,
+    DynDAdjointTileInput, DynDScalarParams, FULL_V5_SPEC, GpuVec4, HbFir31Downsampler2Ch,
+    HbFir31UpsamplerStereo, HilbertH1Kernel, InterleavedStereo8, KernelVec4, LITE_V5_SPEC,
+    OpNPreHoisted, OpNPreHotState, OpTFeedbackParams, OpTFeedbackState, PRO_V5_SPEC, ParaLruParams,
+    ReflectionLagCoeffs, SonaToneFolded3, SonaToneWeights4, StereoVec8, StripCoreMode,
     StripHighwayInMono, StripHighwayInStereo, StripHotStateMono4, StripHotStateStereo8,
     StripParamsV5, T1DcBlockerKernel, T1SubHarmonicKernel, TptScanElem, TptSvfCoeffs4,
-    ULTRA_V5_SPEC, accum_ozaki_chunk_i32, apply_tpt_init, clamp_transport_delay_f32,
-    compose_tpt_scan, eval_alg_adaa1_stereo8, eval_alg_adaa1_vec4, pow2_ceil_fp32,
-    prewarp_tan_pi_f_over_fs_f32, reconstruct_ozaki_dot_f64, run_paralru_adjoint_scan_tile,
-    run_paralru_duhem_adjoint_scan_tile, run_paralru_duhem_forward_tile, run_paralru_forward_tile,
-    step_op_t_feedback_vec4, step_paralru_duhem_stereo8, step_paralru_vec4, step_strip_v5_mono4,
-    step_strip_v5_stereo8, step_tpt_svf_folded3_stereo8, step_tpt_svf_folded3_vec4,
-    step_tpt_svf_vec4,
+    ULTRA_V5_SPEC, UnifiedLogKneeVcaParams, accum_ozaki_chunk_i32, apply_tpt_init,
+    clamp_transport_delay_f32, compose_tpt_scan, eval_alg_adaa1_stereo8, eval_alg_adaa1_vec4,
+    gather_reflection_catmull_rom_chunk4_vec4, gather_reflection_catmull_rom_f32, pow2_ceil_fp32,
+    prewarp_tan_pi_f_over_fs_f32, reconstruct_ozaki_dot_f64, run_dyn_d_adjoint_scan_tile,
+    run_dyn_d_forward_scan_tile, run_paralru_adjoint_scan_tile, run_paralru_forward_tile,
+    step_op_t_feedback_vec4, step_paralru_vec4, step_strip_v5_mono4, step_strip_v5_stereo8,
+    step_tpt_svf_folded3_stereo8, step_tpt_svf_folded3_vec4, step_tpt_svf_vec4,
 };
 use proptest::prelude::*;
 
@@ -343,52 +343,59 @@ fn test_cross_kernel_continuity_parity_and_invariants() {
     assert!(y0.0.is_finite() && y0.1.is_finite());
     assert!(y1.0.is_finite() && y1.1.is_finite());
 
-    // 3. Selective-Duhem ParaLRU forward tile matches sequential stereo8 + SONA v5.0 strip step.
-    let duhem = ParaLruDuhemParams::clamped(0.92, 0.25, 0.35, 1.4, 0.6, 0.3, 0.5);
-    let mut x_l = [0.0_f32; 8];
-    let mut x_r = [0.0_f32; 8];
-    let mut bp_l = [0.0_f32; 8];
-    let mut bp_r = [0.0_f32; 8];
-    for t in 0..8 {
-        x_l[t] = (t as f32) * 0.1 - 0.35;
-        x_r[t] = 0.25 - (t as f32) * 0.08;
-        bp_l[t] = x_l[t] * 0.4;
-        bp_r[t] = x_r[t] * 0.4;
-    }
-    let fwd = run_paralru_duhem_forward_tile::<8>([&x_l, &x_r], [&bp_l, &bp_r], [0.0, 0.0], duhem);
-    let mut lru_seq = InterleavedStereo8::<GpuVec4>::zero();
-    let coeffs_d: SonaParaLruDuhemCoeffs4<GpuVec4> = duhem.to_coeffs4();
-    for t in 0..8 {
-        let v_raw = step_paralru_duhem_stereo8(
-            InterleavedStereo8::from_lr(GpuVec4::splat(x_l[t]), GpuVec4::splat(x_r[t])),
-            InterleavedStereo8::from_lr(
-                GpuVec4::splat(bp_l[t] * 0.5),
-                GpuVec4::splat(bp_r[t] * 0.5),
-            ),
-            &mut lru_seq,
-            &coeffs_d,
-        );
-        let (vl, vr) =
-            dnam_kernels::apply_stereo_link_stereo8(v_raw, coeffs_d.stereo_link).into_lr();
-        assert_eq!(vl.to_array()[0].to_bits(), fwd.v_eff_traj_l[t].to_bits());
-        assert_eq!(vr.to_array()[0].to_bits(), fwd.v_eff_traj_r[t].to_bits());
-    }
-    let trace =
-        ParaLruDuhemAdjointTrace::from_forward([&x_l, &x_r], [&bp_l, &bp_r], [0.0, 0.0], &fwd);
-    let adj = run_paralru_duhem_adjoint_scan_tile::<8>(
-        &trace,
-        duhem,
-        [&[1.0; 8], &[-0.5; 8]],
-        [0.0, 0.0],
+    // 3. Asymmetric ParaLRU forward/adjoint scan, Play-ADAA1 strip step, and 4-frame reflection gather.
+    let dyn_p = DynDScalarParams {
+        alpha: 0.92,
+        delta_alpha: 0.42,
+        beta_signed: 0.15,
+        beta_rect: 0.85,
+        stereo_link: 0.5,
+        vca: UnifiedLogKneeVcaParams {
+            theta_lin: 0.02,
+            c_knee: 0.04,
+            l_scale: -4.0,
+            slope: 0.9,
+            b_makeup: 0.2,
+        },
+        w_p: 0.2,
+        b_dyn: -0.1,
+    };
+    let x_l = [-0.35_f32, -0.25, -0.15, -0.05, 0.05, 0.15, 0.25, 0.35];
+    let x_r = [0.25_f32, 0.17, 0.09, 0.01, -0.07, -0.15, -0.23, -0.31];
+    let p_z = [0.0_f32; 8];
+    let (dl, dr, el, er) = run_dyn_d_forward_scan_tile(&x_l, &x_r, &p_z, &p_z, 0.0, 0.0, &dyn_p);
+    assert!(dl.iter().chain(dr.iter()).all(|v| v.is_finite()));
+    assert!(el.iter().chain(er.iter()).all(|v| v.is_finite()));
+    let adj_d = run_dyn_d_adjoint_scan_tile(
+        &DynDAdjointTileInput {
+            u_l: &x_l,
+            u_r: &x_r,
+            p_l: &p_z,
+            p_r: &p_z,
+            e_init_l: 0.0,
+            e_init_r: 0.0,
+            adj_d_l: &[1.0; 8],
+            adj_d_r: &[-0.5; 8],
+            adj_e_local_l: &[0.0; 8],
+            adj_e_local_r: &[0.0; 8],
+            adj_e_out_l: 0.0,
+            adj_e_out_r: 0.0,
+        },
+        &dyn_p,
     );
-    assert!(adj.adj_gamma_duhem.is_finite() && adj.adj_stereo_link.is_finite());
+    assert!(adj_d.adj_delta_alpha.is_finite() && adj_d.adj_stereo_link.is_finite());
 
     let mut strip_params = StripParamsV5::<GpuVec4>::identity_bypass();
     strip_params.w_in_mid = GpuVec4::splat(0.6);
     strip_params.w_in_side = GpuVec4::splat(-0.4);
+    strip_params.cells[0].d.alpha = GpuVec4::splat(0.95);
+    strip_params.cells[0].d.delta_alpha = GpuVec4::splat(0.40);
     strip_params.cells[0].s.drive = GpuVec4::splat(1.5);
     strip_params.cells[0].s.lin_mix = GpuVec4::zero();
     strip_params.cells[0].s.wf_mix = GpuVec4::splat(0.3);
+    strip_params.cells[0].s.hyst_rho = GpuVec4::splat(0.35);
+    strip_params.cells[0].s.hyst_eta = GpuVec4::splat(0.6);
+    strip_params.cells[0].s.alpha_demag = 0.999;
     let mut strip_state = StripHotStateStereo8::<InterleavedStereo8<GpuVec4>>::zero();
     let strip_out = step_strip_v5_stereo8(
         StripHighwayInStereo {
@@ -403,6 +410,15 @@ fn test_cross_kernel_continuity_parity_and_invariants() {
         &strip_params,
     );
     assert!(strip_out.s_core_out[0].is_finite() && strip_out.s_core_out[1].is_finite());
+
+    let lag = ReflectionLagCoeffs::from_delay_samples(3.25);
+    let r_vec = gather_reflection_catmull_rom_chunk4_vec4::<GpuVec4>(&x_l, 7, 4, lag).to_array();
+    for f in 0..4 {
+        assert_eq!(
+            r_vec[f].to_bits(),
+            gather_reflection_catmull_rom_f32(&x_l, 7, 4 + f, lag).to_bits()
+        );
+    }
 
     // 4. Op-T unified sigma_sat limiter + continuous mu_freeze writeback.
     let fb_params = OpTFeedbackParams {

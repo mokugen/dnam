@@ -9,10 +9,11 @@ pub mod quad_ortho;
 pub mod scattering;
 
 pub use interp_and_window::{
-    blend_catmull_rom_modulated_f32, bspline_barberpole_3phase_f32, catmull_rom_hermite_f32,
-    clamp_transport_delay_f32, compute_half_alpha_cubic_f32, compute_op_t_mu_win_f32,
-    compute_op_t_pitch_down_g_loop_eff, cubic_lagrange_weights_f32, eval_op_t_bspline_window_vec4,
-    eval_op_t_diagonal_window_f32, eval_op_t_diagonal_window_vec4,
+    ReflectionLagCoeffs, blend_catmull_rom_modulated_f32, bspline_barberpole_3phase_f32,
+    catmull_rom_hermite_f32, clamp_transport_delay_f32, compute_half_alpha_cubic_f32,
+    compute_op_t_mu_win_f32, compute_op_t_pitch_down_g_loop_eff, cubic_lagrange_weights_f32,
+    eval_op_t_bspline_window_vec4, eval_op_t_diagonal_window_f32, eval_op_t_diagonal_window_vec4,
+    gather_reflection_catmull_rom_chunk4_vec4, gather_reflection_catmull_rom_f32,
     hermite_hann_partition_of_unity_f32, is_three_phase_barberpole_offsets, q32_smooth_sin_f32,
     read_barberpole_m3_f32, read_catmull_rom_f32, read_catmull_rom_fp16_u16,
     read_pitch_grain_m2_f32, wgsl_triangle_fold_q32,

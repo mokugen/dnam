@@ -7,7 +7,9 @@ use crate::sona_core::strip::dyn_d_adjoint::{
 };
 use crate::sona_core::strip::mix_m::eval_mix_m_adjoint_stereo8;
 use crate::sona_core::strip::runner::StripCellParams4;
-use crate::sona_core::strip::shape_s::{ShapeSScalarParams, eval_shape_s_step_adjoint};
+use crate::sona_core::strip::shape_s::{
+    ShapeSOutAdjoint, ShapeSScalarParams, ShapeSStepIn, eval_shape_s_step_adjoint,
+};
 use crate::sona_core::tpt_svf::{
     TptSvfLtvOutAdjoint, TptSvfLtvStepContext, eval_tpt_svf_ltv_step_adjoint,
 };
@@ -24,6 +26,7 @@ pub(super) struct CellTapeStereo8 {
     pub d_env_prev: S8,
     pub s_adaa_prev: S8,
     pub s_d_prev: S8,
+    pub s_play_prev: S8,
     pub y_l: S8,
     pub y_m: S8,
     pub y_d: S8,
@@ -43,12 +46,15 @@ pub(super) struct CellPullbackOut {
     pub adj_m_cols: [[f32; 4]; 4],
     pub adj_m_ms_couple: f32,
     pub adj_d_alpha: [f32; 4],
+    pub adj_d_delta_alpha: [f32; 4],
     pub adj_d_beta_rect: [f32; 4],
     pub adj_d_b_dyn: [f32; 4],
     pub adj_s_drive: [f32; 4],
     pub adj_s_g_even: [f32; 4],
     pub adj_s_wf_mix: [f32; 4],
     pub adj_s_lin_mix: [f32; 4],
+    pub adj_s_hyst_rho: [f32; 4],
+    pub adj_s_hyst_eta: [f32; 4],
 }
 
 /// Evaluates reverse-mode pullback `S_c -> D_c -> M_c -> L_c` for one homogeneous stereo cell.
@@ -73,10 +79,14 @@ pub(super) fn backprop_cell_stereo8(
     let mut adj_s_g_even = [0.0_f32; 4];
     let mut adj_s_wf_mix = [0.0_f32; 4];
     let mut adj_s_lin_mix = [0.0_f32; 4];
+    let mut adj_s_hyst_rho = [0.0_f32; 4];
+    let mut adj_s_hyst_eta = [0.0_f32; 4];
     let dr = cell.s.drive.to_array();
     let ge = cell.s.g_even.to_array();
     let wf = cell.s.wf_mix.to_array();
     let lm = cell.s.lin_mix.to_array();
+    let h_rho = cell.s.hyst_rho.to_array();
+    let h_eta = cell.s.hyst_eta.to_array();
     let mut l = 0_usize;
     while l < 4 {
         let sp = ShapeSScalarParams {
@@ -84,22 +94,37 @@ pub(super) fn backprop_cell_stereo8(
             g_even: ge[l],
             wf_mix: wf[l],
             lin_mix: lm[l],
+            hyst_rho: h_rho[l],
+            hyst_eta: h_eta[l],
+            alpha_demag: cell.s.alpha_demag,
         };
         let gsl = eval_shape_s_step_adjoint(
-            tape.s_adaa_prev.left.to_array()[l],
-            tape.s_d_prev.left.to_array()[l],
-            tape.y_d.left.to_array()[l],
+            &ShapeSStepIn {
+                r_prev: tape.s_adaa_prev.left.to_array()[l],
+                play_prev: tape.s_play_prev.left.to_array()[l],
+                d_prev: tape.s_d_prev.left.to_array()[l],
+                d_curr: tape.y_d.left.to_array()[l],
+            },
             &sp,
-            adj_ys_l[l],
-            0.0,
+            &ShapeSOutAdjoint {
+                adj_y: adj_ys_l[l],
+                adj_r_curr: 0.0,
+                adj_play_curr: 0.0,
+            },
         );
         let gsr = eval_shape_s_step_adjoint(
-            tape.s_adaa_prev.right.to_array()[l],
-            tape.s_d_prev.right.to_array()[l],
-            tape.y_d.right.to_array()[l],
+            &ShapeSStepIn {
+                r_prev: tape.s_adaa_prev.right.to_array()[l],
+                play_prev: tape.s_play_prev.right.to_array()[l],
+                d_prev: tape.s_d_prev.right.to_array()[l],
+                d_curr: tape.y_d.right.to_array()[l],
+            },
             &sp,
-            adj_ys_r[l],
-            0.0,
+            &ShapeSOutAdjoint {
+                adj_y: adj_ys_r[l],
+                adj_r_curr: 0.0,
+                adj_play_curr: 0.0,
+            },
         );
         adj_yd_l[l] = gsl.adj_d_curr;
         adj_yd_r[l] = gsr.adj_d_curr;
@@ -107,6 +132,8 @@ pub(super) fn backprop_cell_stereo8(
         adj_s_g_even[l] = gsl.adj_g_even + gsr.adj_g_even;
         adj_s_wf_mix[l] = gsl.adj_wf_mix + gsr.adj_wf_mix;
         adj_s_lin_mix[l] = gsl.adj_lin_mix + gsr.adj_lin_mix;
+        adj_s_hyst_rho[l] = gsl.adj_hyst_rho + gsr.adj_hyst_rho;
+        adj_s_hyst_eta[l] = gsl.adj_hyst_eta + gsr.adj_hyst_eta;
         l += 1;
     }
 
@@ -114,9 +141,11 @@ pub(super) fn backprop_cell_stereo8(
     let mut adj_ym_l = [0.0_f32; 4];
     let mut adj_ym_r = [0.0_f32; 4];
     let mut adj_d_alpha = [0.0_f32; 4];
+    let mut adj_d_delta_alpha = [0.0_f32; 4];
     let mut adj_d_beta_rect = [0.0_f32; 4];
     let mut adj_d_b_dyn = [0.0_f32; 4];
     let d_a = cell.d.alpha.to_array();
+    let d_da = cell.d.delta_alpha.to_array();
     let d_bs = cell.d.beta_signed.to_array();
     let d_br = cell.d.beta_rect.to_array();
     let d_lk = cell.d.stereo_link.to_array();
@@ -131,6 +160,7 @@ pub(super) fn backprop_cell_stereo8(
     while l < 4 {
         let dp = DynDScalarParams {
             alpha: d_a[l],
+            delta_alpha: d_da[l],
             beta_signed: d_bs[l],
             beta_rect: d_br[l],
             stereo_link: d_lk[l],
@@ -170,6 +200,7 @@ pub(super) fn backprop_cell_stereo8(
         adj_ym_l[l] = gd.adj_u_l[0];
         adj_ym_r[l] = gd.adj_u_r[0];
         adj_d_alpha[l] = gd.adj_alpha;
+        adj_d_delta_alpha[l] = gd.adj_delta_alpha;
         adj_d_beta_rect[l] = gd.adj_beta_rect;
         adj_d_b_dyn[l] = gd.adj_b_dyn;
         l += 1;
@@ -269,11 +300,14 @@ pub(super) fn backprop_cell_stereo8(
         adj_m_cols: gm.adj_cols,
         adj_m_ms_couple: gm.adj_ms_couple,
         adj_d_alpha,
+        adj_d_delta_alpha,
         adj_d_beta_rect,
         adj_d_b_dyn,
         adj_s_drive,
         adj_s_g_even,
         adj_s_wf_mix,
         adj_s_lin_mix,
+        adj_s_hyst_rho,
+        adj_s_hyst_eta,
     }
 }

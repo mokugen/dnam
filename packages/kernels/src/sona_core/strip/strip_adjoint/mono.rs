@@ -16,7 +16,8 @@ use crate::sona_core::strip::runner::{
     StripHighwayInMono, StripHotStateMono4, StripParamsV5, project_mono_strip_highway_vec4,
 };
 use crate::sona_core::strip::shape_s::{
-    ShapeSScalarParams, ShapeSStateMono4, eval_shape_s_step_adjoint, step_shape_s_vec4,
+    ShapeSOutAdjoint, ShapeSScalarParams, ShapeSStateMono4, ShapeSStepIn,
+    eval_shape_s_step_adjoint, step_shape_s_vec4,
 };
 use crate::sona_core::tpt_svf::{
     TptSvfLtvOutAdjoint, TptSvfLtvStepContext, eval_tpt_svf_ltv_step_adjoint,
@@ -43,12 +44,15 @@ pub struct StripV5StepGradsMono {
     pub adj_l4_c_u: [f32; 4],
     pub adj_m_cols: [[[f32; 4]; 4]; SONA_V5_STAGES_M],
     pub adj_d_alpha: [[f32; 4]; SONA_V5_CELLS_PER_STRIP],
+    pub adj_d_delta_alpha: [[f32; 4]; SONA_V5_CELLS_PER_STRIP],
     pub adj_d_beta_rect: [[f32; 4]; SONA_V5_CELLS_PER_STRIP],
     pub adj_d_b_dyn: [[f32; 4]; SONA_V5_CELLS_PER_STRIP],
     pub adj_s_drive: [[f32; 4]; SONA_V5_CELLS_PER_STRIP],
     pub adj_s_g_even: [[f32; 4]; SONA_V5_CELLS_PER_STRIP],
     pub adj_s_wf_mix: [[f32; 4]; SONA_V5_CELLS_PER_STRIP],
     pub adj_s_lin_mix: [[f32; 4]; SONA_V5_CELLS_PER_STRIP],
+    pub adj_s_hyst_rho: [[f32; 4]; SONA_V5_CELLS_PER_STRIP],
+    pub adj_s_hyst_eta: [[f32; 4]; SONA_V5_CELLS_PER_STRIP],
 }
 
 #[inline(always)]
@@ -144,10 +148,12 @@ pub fn eval_strip_v5_step_adjoint_mono4(
         let mut s_st = ShapeSStateMono4 {
             adaa_prev: st.s_adaa_prev[c],
             d_prev: st.s_d_prev[c],
+            play_prev: st.s_play_prev[c],
         };
         let y_s = step_shape_s_vec4(y_d, &mut s_st, &cell_p.s);
         st.s_adaa_prev[c] = s_st.adaa_prev;
         st.s_d_prev[c] = s_st.d_prev;
+        st.s_play_prev[c] = s_st.play_prev;
         x_curr = y_s;
         e_curr = e_next;
         c += 1;
@@ -242,12 +248,15 @@ pub fn eval_strip_v5_step_adjoint_mono4(
     let mut adj_l_w_g = [[0.0_f32; 4]; SONA_V5_STAGES_L];
     let mut adj_m_cols = [[[0.0_f32; 4]; 4]; SONA_V5_STAGES_M];
     let mut adj_d_alpha = [[0.0_f32; 4]; SONA_V5_CELLS_PER_STRIP];
+    let mut adj_d_delta_alpha = [[0.0_f32; 4]; SONA_V5_CELLS_PER_STRIP];
     let mut adj_d_beta_rect = [[0.0_f32; 4]; SONA_V5_CELLS_PER_STRIP];
     let mut adj_d_b_dyn = [[0.0_f32; 4]; SONA_V5_CELLS_PER_STRIP];
     let mut adj_s_drive = [[0.0_f32; 4]; SONA_V5_CELLS_PER_STRIP];
     let mut adj_s_g_even = [[0.0_f32; 4]; SONA_V5_CELLS_PER_STRIP];
     let mut adj_s_wf_mix = [[0.0_f32; 4]; SONA_V5_CELLS_PER_STRIP];
     let mut adj_s_lin_mix = [[0.0_f32; 4]; SONA_V5_CELLS_PER_STRIP];
+    let mut adj_s_hyst_rho = [[0.0_f32; 4]; SONA_V5_CELLS_PER_STRIP];
+    let mut adj_s_hyst_eta = [[0.0_f32; 4]; SONA_V5_CELLS_PER_STRIP];
 
     let p_a = p_carrier.to_array();
     let e3_a = e_in[4].to_array();
@@ -357,27 +366,40 @@ pub fn eval_strip_v5_step_adjoint_mono4(
         let ge = cell.s.g_even.to_array();
         let wf = cell.s.wf_mix.to_array();
         let lm = cell.s.lin_mix.to_array();
+        let h_rho = cell.s.hyst_rho.to_array();
+        let h_eta = cell.s.hyst_eta.to_array();
         let mut adj_yd = [0.0_f32; 4];
         let mut l = 0_usize;
         while l < 4 {
             let gs = eval_shape_s_step_adjoint(
-                state_in.s_adaa_prev[ci].to_array()[l],
-                state_in.s_d_prev[ci].to_array()[l],
-                y_d_arr[ci].to_array()[l],
+                &ShapeSStepIn {
+                    r_prev: state_in.s_adaa_prev[ci].to_array()[l],
+                    play_prev: state_in.s_play_prev[ci].to_array()[l],
+                    d_prev: state_in.s_d_prev[ci].to_array()[l],
+                    d_curr: y_d_arr[ci].to_array()[l],
+                },
                 &ShapeSScalarParams {
                     drive: dr[l],
                     g_even: ge[l],
                     wf_mix: wf[l],
                     lin_mix: lm[l],
+                    hyst_rho: h_rho[l],
+                    hyst_eta: h_eta[l],
+                    alpha_demag: cell.s.alpha_demag,
                 },
-                adj_x[l],
-                0.0,
+                &ShapeSOutAdjoint {
+                    adj_y: adj_x[l],
+                    adj_r_curr: 0.0,
+                    adj_play_curr: 0.0,
+                },
             );
             adj_yd[l] = gs.adj_d_curr;
             adj_s_drive[ci][l] = gs.adj_drive;
             adj_s_g_even[ci][l] = gs.adj_g_even;
             adj_s_wf_mix[ci][l] = gs.adj_wf_mix;
             adj_s_lin_mix[ci][l] = gs.adj_lin_mix;
+            adj_s_hyst_rho[ci][l] = gs.adj_hyst_rho;
+            adj_s_hyst_eta[ci][l] = gs.adj_hyst_eta;
             l += 1;
         }
 
@@ -386,6 +408,7 @@ pub fn eval_strip_v5_step_adjoint_mono4(
         while l < 4 {
             let dp = DynDScalarParams {
                 alpha: cell.d.alpha.to_array()[l],
+                delta_alpha: cell.d.delta_alpha.to_array()[l],
                 beta_signed: cell.d.beta_signed.to_array()[l],
                 beta_rect: cell.d.beta_rect.to_array()[l],
                 stereo_link: 0.0,
@@ -423,6 +446,7 @@ pub fn eval_strip_v5_step_adjoint_mono4(
             );
             adj_ym[l] = gd.adj_u_l[0];
             adj_d_alpha[ci][l] = gd.adj_alpha;
+            adj_d_delta_alpha[ci][l] = gd.adj_delta_alpha;
             adj_d_beta_rect[ci][l] = gd.adj_beta_rect;
             adj_d_b_dyn[ci][l] = gd.adj_b_dyn;
             l += 1;
@@ -520,12 +544,15 @@ pub fn eval_strip_v5_step_adjoint_mono4(
         adj_l4_c_u,
         adj_m_cols,
         adj_d_alpha,
+        adj_d_delta_alpha,
         adj_d_beta_rect,
         adj_d_b_dyn,
         adj_s_drive,
         adj_s_g_even,
         adj_s_wf_mix,
         adj_s_lin_mix,
+        adj_s_hyst_rho,
+        adj_s_hyst_eta,
     }
 }
 

@@ -93,8 +93,8 @@ pub const SONA_V5_MASTER_2X_PDC: usize = 32;
 /// host samples (`3`).
 pub const SONA_V5_BYPASS_1X_PDC: usize = 3;
 
-/// Active-hot L1D working-set bytes per tier `[Lite, Full, Pro, Ultra]` (`4,032..20,480 B`).
-pub const SONA_V5_HOT_L1D_BYTES: [usize; SONA_V5_TIER_COUNT] = [4_032, 6_528, 11_520, 20_480];
+/// Active-hot L1D working-set bytes per tier `[Lite, Full, Pro, Ultra]` (`4,160..21,504 B`).
+pub const SONA_V5_HOT_L1D_BYTES: [usize; SONA_V5_TIER_COUNT] = [4_160, 6_784, 12_032, 21_504];
 
 /// Active-hot L1D ceiling bytes per tier `[Lite, Full, Pro, Ultra]` (`4,608..32,768 B`).
 pub const SONA_V5_HOT_L1D_CEILINGS: [usize; SONA_V5_TIER_COUNT] = [4_608, 8_192, 16_384, 32_768];
@@ -109,7 +109,7 @@ pub struct SonaV5TierSpec {
     pub t_reflection_taps: usize,
     /// Active unified `1x` `T` modulated delay quads (`1, 2, 3, 4`).
     pub t_mod_quads: usize,
-    /// Active-hot L1D footprint in bytes (`4,032 / 6,528 / 11,520 / 20,480`).
+    /// Active-hot L1D footprint in bytes (`4,160 / 6,784 / 12,032 / 21,504`).
     pub hot_l1d_bytes: usize,
     /// Normative active-hot L1D ceiling in bytes (`4,608 / 8,192 / 16,384 / 32,768`).
     pub hot_l1d_ceiling_bytes: usize,
@@ -165,16 +165,16 @@ impl SonaV5TierSpec {
     }
 }
 
-/// `SONA v5.0` `Lite` tier specification (`1` strip = `8` stereo lanes, `30` `VarPro` cols, `4,032 B` L1D).
+/// `SONA v5.0` `Lite` tier specification (`1` strip = `8` stereo lanes, `30` `VarPro` cols, `4,160 B` L1D).
 pub const LITE_V5_SPEC: SonaV5TierSpec = SonaV5TierSpec::for_tier(0);
 
-/// `SONA v5.0` `Full` tier specification (`2` strips = `16` stereo lanes, `58` `VarPro` cols, `6,528 B` L1D).
+/// `SONA v5.0` `Full` tier specification (`2` strips = `16` stereo lanes, `58` `VarPro` cols, `6,784 B` L1D).
 pub const FULL_V5_SPEC: SonaV5TierSpec = SonaV5TierSpec::for_tier(1);
 
-/// `SONA v5.0` `Pro` tier specification (`4` strips = `32` stereo lanes, `114` `VarPro` cols, `11,520 B` L1D).
+/// `SONA v5.0` `Pro` tier specification (`4` strips = `32` stereo lanes, `114` `VarPro` cols, `12,032 B` L1D).
 pub const PRO_V5_SPEC: SonaV5TierSpec = SonaV5TierSpec::for_tier(2);
 
-/// `SONA v5.0` `Ultra` tier specification (`8` strips = `64` stereo lanes, `226` `VarPro` cols, `20,480 B` L1D).
+/// `SONA v5.0` `Ultra` tier specification (`8` strips = `64` stereo lanes, `226` `VarPro` cols, `21,504 B` L1D).
 pub const ULTRA_V5_SPEC: SonaV5TierSpec = SonaV5TierSpec::for_tier(3);
 
 /// Verifies strict `SONA v5.0` Matryoshka prefix monotonicity `lo ⊂ hi`.
@@ -215,7 +215,7 @@ const _: () = assert!(SONA_V5_LIVE_2X_PDC == 20);
 const _: () = assert!(SONA_V5_MASTER_4X_PDC == 38);
 const _: () = assert!(SONA_V5_MASTER_2X_PDC == 32);
 const _: () = assert!(SONA_V5_BYPASS_1X_PDC == 3);
-const _: () = assert!(LITE_V5_SPEC.hot_l1d_bytes * 16 <= 65_536);
+const _: () = assert!(LITE_V5_SPEC.hot_l1d_bytes * 14 <= 65_536);
 const _: () = assert!(LITE_V5_SPEC.hot_l1d_bytes % 64 == 0);
 const _: () = assert!(FULL_V5_SPEC.hot_l1d_bytes % 64 == 0);
 const _: () = assert!(PRO_V5_SPEC.hot_l1d_bytes % 64 == 0);

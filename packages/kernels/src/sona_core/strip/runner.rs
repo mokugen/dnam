@@ -151,6 +151,9 @@ mod tests {
                 g_even: GpuVec4::zero(),
                 wf_mix: GpuVec4::zero(),
                 lin_mix: GpuVec4::splat(lin_mix),
+                hyst_rho: GpuVec4::zero(),
+                hyst_eta: GpuVec4::zero(),
+                alpha_demag: 0.0,
             };
         }
         // Match L_2 and L_4 SVF coefficients so binomial L_2 [LP, BP] vs 0-delay L_4 [LP, BP]
@@ -509,6 +512,142 @@ mod tests {
                 max_db - min_db
             );
         }
+
+        // Active demagnetized Play-ADAA1 hysteresis inside coercive floor |r| < rho also preserves
+        // REQ-5.5 < 0.06 dB single-weight parity across all 8 rates (44.1..384 kHz) & Live/Master.
+        let mut h_min = f64::INFINITY;
+        let mut h_max = f64::NEG_INFINITY;
+        for &sr in &rates {
+            for &is_master in &[false, true] {
+                let f_s_core = if sr >= 300_000.0 {
+                    sr
+                } else if !is_master || sr > 100_000.0 {
+                    2.0 * sr
+                } else {
+                    4.0 * sr
+                };
+                let mut params = StripParamsV5::<GpuVec4>::identity_bypass();
+                let adem = (-1.0_f64 / (0.025 * f64::from(f_s_core))).exp() as f32;
+                for c in 0..4 {
+                    // (1 - eta) * 1.5 * drive = 0.5 * 1.5 * (4/3) = 1.0 (0 dB unity slope).
+                    params.cells[c].s.drive = GpuVec4::splat(4.0 / 3.0);
+                    params.cells[c].s.lin_mix = GpuVec4::zero();
+                    params.cells[c].s.hyst_rho = GpuVec4::splat(0.25);
+                    params.cells[c].s.hyst_eta = GpuVec4::splat(0.5);
+                    params.cells[c].s.alpha_demag = adem;
+                }
+                let bracket = os_rate_bracket_from_sr_hz(sr);
+                let live_tbl = decim47_live_table_index(bracket).min(DECIM47_TABLE_COUNT - 1);
+                let master_tbl = decim63_master_table_index(bracket);
+                let sharp_tbl = sharp3_table_index(bracket);
+                let mut st = StripHotStateStereo8::<InterleavedStereo8<GpuVec4>>::zero();
+                let mut b2 = StripMasterBox2StateStereo8::<InterleavedStereo8<GpuVec4>>::zero();
+                let mut up31 = HbFir31UpsamplerStereo::new();
+                let mut dn47 = Decim47Downsampler2Ch::new();
+                let mut up63 = HbFir63UpsamplerStereo::new();
+                let mut up23 = HbFir23UpsamplerStereo::new();
+                let mut dn23 = HbFir23Downsampler2Ch::new();
+                let mut dn63 = Decim63Downsampler2Ch::new();
+                let mut sharp3 = Sharpener3Stereo::new();
+                let mut z1_2x = [0.0_f32; 2];
+                let (warmup, meas) = (128_usize, 512_usize);
+                let k_bin = (14_000.0_f64 * (meas as f64) / f64::from(sr))
+                    .floor()
+                    .max(1.0);
+                let omega = core::f64::consts::TAU * k_bin / (meas as f64);
+                let amp = 1.0e-3_f32;
+                let (mut re, mut im) = (0.0_f64, 0.0_f64);
+                for m in 0..(warmup + meas) {
+                    let x = amp * (omega * (m as f64)).cos() as f32;
+                    let y = if sr >= 300_000.0 {
+                        let o = step_strip_v5_stereo8(
+                            StripHighwayInStereo::from_u_in([x, x]),
+                            InterleavedStereo8::zero(),
+                            StripCoreMode::Bypass1x,
+                            &mut st,
+                            None,
+                            &params,
+                        )
+                        .s_core_out;
+                        sharp3.step_with_table(o, sharp_tbl)
+                    } else if !is_master {
+                        let s = up31.step([x, x]);
+                        let o0 = step_strip_v5_stereo8(
+                            StripHighwayInStereo::from_u_in(s[0]),
+                            InterleavedStereo8::zero(),
+                            StripCoreMode::Live2x,
+                            &mut st,
+                            None,
+                            &params,
+                        )
+                        .s_core_out;
+                        let o1 = step_strip_v5_stereo8(
+                            StripHighwayInStereo::from_u_in(s[1]),
+                            InterleavedStereo8::zero(),
+                            StripCoreMode::Live2x,
+                            &mut st,
+                            None,
+                            &params,
+                        )
+                        .s_core_out;
+                        dn47.step_with_table(o0, o1, live_tbl)
+                    } else if sr <= 100_000.0 {
+                        let s2 = up63.step([x, x]);
+                        let (d0, d1) = (z1_2x, s2[0]);
+                        z1_2x = s2[1];
+                        let (sa, sb) = (up23.step(d0), up23.step(d1));
+                        let mut step4 = |sub: [f32; 2]| {
+                            step_strip_v5_stereo8(
+                                StripHighwayInStereo::from_u_in(sub),
+                                InterleavedStereo8::zero(),
+                                StripCoreMode::Master4x,
+                                &mut st,
+                                Some(&mut b2),
+                                &params,
+                            )
+                            .s_core_out
+                        };
+                        let (o0, o1, o2, o3) =
+                            (step4(sa[0]), step4(sa[1]), step4(sb[0]), step4(sb[1]));
+                        dn63.step_with_table(dn23.step(o0, o1), dn23.step(o2, o3), master_tbl)
+                    } else {
+                        let s2 = up63.step([x, x]);
+                        let o0 = step_strip_v5_stereo8(
+                            StripHighwayInStereo::from_u_in(s2[0]),
+                            InterleavedStereo8::zero(),
+                            StripCoreMode::Live2x,
+                            &mut st,
+                            None,
+                            &params,
+                        )
+                        .s_core_out;
+                        let o1 = step_strip_v5_stereo8(
+                            StripHighwayInStereo::from_u_in(s2[1]),
+                            InterleavedStereo8::zero(),
+                            StripCoreMode::Live2x,
+                            &mut st,
+                            None,
+                            &params,
+                        )
+                        .s_core_out;
+                        dn63.step_with_table(o0, o1, master_tbl)
+                    };
+                    if m >= warmup {
+                        let ang = omega * (m as f64);
+                        re += f64::from(y[0]) * ang.cos();
+                        im -= f64::from(y[0]) * ang.sin();
+                    }
+                }
+                let db = 20.0 * ((2.0 * re.hypot(im)) / ((meas as f64) * f64::from(amp))).log10();
+                h_min = h_min.min(db);
+                h_max = h_max.max(db);
+            }
+        }
+        assert!(
+            (h_max - h_min) < 0.055,
+            "active Play-ADAA1 8-rate parity exceeded 0.055 dB: {:.5} dB",
+            h_max - h_min
+        );
     }
 
     /// verify[arch.topology.io-router]
@@ -573,6 +712,7 @@ mod tests {
         let mut p_link = StripParamsV5::<GpuVec4>::identity_bypass();
         p_link.cells[0].d = DynDParams4 {
             alpha: GpuVec4::splat(0.5),
+            delta_alpha: GpuVec4::zero(),
             beta_signed: GpuVec4::zero(),
             beta_rect: GpuVec4::splat(1.0),
             stereo_link: GpuVec4::splat(1.0),

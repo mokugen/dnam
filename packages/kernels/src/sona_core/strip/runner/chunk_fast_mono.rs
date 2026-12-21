@@ -9,6 +9,7 @@
 mod linear_l;
 
 use crate::simd::{KernelVec4, SONA_V5_L2_READOUT_OFFSET, SONA_V5_L4_READOUT_OFFSET};
+use crate::sona_core::paralru::soft_rect_quartic_vec4;
 use crate::sona_core::poly_adaa::{
     eval_alg_adaa1_with_wavefolder_cached_vec4, prepare_alg_adaa1_endpoint_vec4,
     scrub_clamped_alg_endpoint_vec4,
@@ -18,7 +19,7 @@ use crate::sona_core::strip::dyn_d::{
     eval_unified_log_knee_vca_lanes_preclamped_vec4, smooth_full_wave_rect_vec4,
 };
 use crate::sona_core::strip::shape_s::{
-    SHAPE_S_SAFETY_RAIL, ShapeSMasterBox2StateMono4, ShapeSParams4,
+    SHAPE_S_SAFETY_RAIL, ShapeSMasterBox2StateMono4, ShapeSParams4, step_play_hyst_vec4,
 };
 
 use super::types::{
@@ -65,6 +66,7 @@ fn run_cell_d_mono4<V: KernelVec4, const M: usize, const ACCUM_D0: bool>(
     let vca_idle = p.vca.slope.abs().all_le(zero) && p.vca.b_makeup.abs().all_le(zero);
     let w_p_zero = p.w_p.abs().all_le(zero);
     let b_dyn_zero = p.b_dyn.abs().all_le(zero);
+    let delta_zero = p.delta_alpha.all_le(zero);
 
     let mut e = e_state.flush_recursive_state();
     let mut d0_last = zero;
@@ -76,12 +78,16 @@ fn run_cell_d_mono4<V: KernelVec4, const M: usize, const ACCUM_D0: bool>(
         x_buf[m] = u_c;
         let r_rect = smooth_full_wave_rect_vec4(u_c);
         let drive = p.beta_signed.mul(u_c).fma(p.beta_rect, r_rect);
-        e = p
-            .alpha
-            .mul(e)
-            .fma(one_m_alpha, drive)
-            .clamp(neg_rail, rail)
-            .flush_recursive_state();
+        let e_lin = p.alpha.mul(e).fma(one_m_alpha, drive);
+        e = if delta_zero {
+            e_lin.clamp(neg_rail, rail).flush_recursive_state()
+        } else {
+            let (phi, _) = soft_rect_quartic_vec4(drive.sub(e));
+            e_lin
+                .fma(p.delta_alpha, phi)
+                .clamp(neg_rail, rail)
+                .flush_recursive_state()
+        };
         e_buf[m] = e;
         if ACCUM_D0 {
             d0_sum = d0_sum.add(e);
@@ -131,11 +137,11 @@ fn run_cell_d_mono4<V: KernelVec4, const M: usize, const ACCUM_D0: bool>(
 fn run_cell_s_mono4<V: KernelVec4, const M: usize>(
     x_buf: &mut [V; M],
     mode: StripCoreMode,
-    adaa_prev_slot: &mut V,
-    d_prev_slot: &mut V,
+    state_slots: (&mut V, &mut V, &mut V),
     box2_slot: Option<&mut ShapeSMasterBox2StateMono4<V>>,
     params: &ShapeSParams4<V>,
 ) {
+    let (adaa_prev_slot, d_prev_slot, play_prev_slot) = state_slots;
     let p = params.clamped();
     let zero = V::zero();
     let one = V::splat(1.0);
@@ -147,11 +153,12 @@ fn run_cell_s_mono4<V: KernelVec4, const M: usize>(
     let one_m_lin = one.sub(p.lin_mix);
     let wf_zero = p.wf_mix.all_le(zero);
     let one_m_wf = one.sub(p.wf_mix);
+    let hyst_zero = p.hyst_rho.mul(p.hyst_eta).all_le(zero);
     let is_master4x = matches!(mode, StripCoreMode::Master4x) && box2_slot.is_some();
 
     let mut d_prev = d_prev_slot.flush_recursive_state().clamp(neg_rail, rail);
 
-    if !is_master4x && one_m_lin.all_le(zero) {
+    if !is_master4x && one_m_lin.all_le(zero) && hyst_zero {
         let mut m = 0_usize;
         while m < M {
             let d_c = x_buf[m].flush_recursive_state().clamp(neg_rail, rail);
@@ -167,6 +174,7 @@ fn run_cell_s_mono4<V: KernelVec4, const M: usize>(
     }
 
     let mut prev_ep = prepare_alg_adaa1_endpoint_vec4(*adaa_prev_slot);
+    let mut play_prev = *play_prev_slot;
     let (mut nonlin_prev, mut d_prev2) = if let Some(b2) = box2_slot.as_deref() {
         (
             b2.nonlin_prev.flush_recursive_state(),
@@ -179,13 +187,20 @@ fn run_cell_s_mono4<V: KernelVec4, const M: usize>(
     let mut m = 0_usize;
     while m < M {
         let d_c = x_buf[m].flush_recursive_state().clamp(neg_rail, rail);
-        let (odd, even, curr_ep) = eval_alg_adaa1_with_wavefolder_cached_vec4(
-            prev_ep,
-            d_c.mul(p.drive),
-            p.wf_mix,
-            one_m_wf,
-            wf_zero,
-        );
+        let r_raw = d_c.mul(p.drive);
+        let r_eff = if hyst_zero {
+            r_raw
+        } else {
+            step_play_hyst_vec4(
+                scrub_clamped_alg_endpoint_vec4(r_raw),
+                &mut play_prev,
+                p.hyst_rho,
+                p.hyst_eta,
+                p.alpha_demag,
+            )
+        };
+        let (odd, even, curr_ep) =
+            eval_alg_adaa1_with_wavefolder_cached_vec4(prev_ep, r_eff, p.wf_mix, one_m_wf, wf_zero);
         let nonlin = odd.fma(p.g_even, even);
         if is_master4x {
             let box2 = nonlin.add(nonlin_prev).mul(half);
@@ -210,6 +225,7 @@ fn run_cell_s_mono4<V: KernelVec4, const M: usize>(
 
     *adaa_prev_slot = prev_ep.r;
     *d_prev_slot = d_prev;
+    *play_prev_slot = play_prev;
     if let Some(b2) = box2_slot
         && is_master4x
     {
@@ -272,8 +288,11 @@ pub(super) fn run_strip_v5_chunk_mono4_inner<V: KernelVec4, const M: usize>(
         run_cell_s_mono4(
             &mut x_buf,
             mode,
-            &mut state.s_adaa_prev[0],
-            &mut state.s_d_prev[0],
+            (
+                &mut state.s_adaa_prev[0],
+                &mut state.s_d_prev[0],
+                &mut state.s_play_prev[0],
+            ),
             master_box2.as_deref_mut().map(|b| &mut b.s_box2[0]),
             &cell.s,
         );
@@ -301,8 +320,11 @@ pub(super) fn run_strip_v5_chunk_mono4_inner<V: KernelVec4, const M: usize>(
         run_cell_s_mono4(
             &mut x_buf,
             mode,
-            &mut state.s_adaa_prev[1],
-            &mut state.s_d_prev[1],
+            (
+                &mut state.s_adaa_prev[1],
+                &mut state.s_d_prev[1],
+                &mut state.s_play_prev[1],
+            ),
             master_box2.as_deref_mut().map(|b| &mut b.s_box2[1]),
             &cell.s,
         );
@@ -330,8 +352,11 @@ pub(super) fn run_strip_v5_chunk_mono4_inner<V: KernelVec4, const M: usize>(
         run_cell_s_mono4(
             &mut x_buf,
             mode,
-            &mut state.s_adaa_prev[2],
-            &mut state.s_d_prev[2],
+            (
+                &mut state.s_adaa_prev[2],
+                &mut state.s_d_prev[2],
+                &mut state.s_play_prev[2],
+            ),
             master_box2.as_deref_mut().map(|b| &mut b.s_box2[2]),
             &cell.s,
         );
@@ -359,8 +384,11 @@ pub(super) fn run_strip_v5_chunk_mono4_inner<V: KernelVec4, const M: usize>(
         run_cell_s_mono4(
             &mut x_buf,
             mode,
-            &mut state.s_adaa_prev[3],
-            &mut state.s_d_prev[3],
+            (
+                &mut state.s_adaa_prev[3],
+                &mut state.s_d_prev[3],
+                &mut state.s_play_prev[3],
+            ),
             master_box2.as_deref_mut().map(|b| &mut b.s_box2[3]),
             &cell.s,
         );
@@ -433,6 +461,11 @@ mod tests {
                 0.0,
             );
             p.cells[c].d.alpha = GpuVec4::from_array([0.85, 0.90, 0.75, 0.95]);
+            p.cells[c].d.delta_alpha = if vca {
+                GpuVec4::from_array([0.35, 0.25, 0.0, 0.45])
+            } else {
+                GpuVec4::zero()
+            };
             p.cells[c].d.beta_signed = GpuVec4::from_array([0.25, -0.15, 0.10, 0.20]);
             p.cells[c].d.beta_rect = GpuVec4::from_array([0.45, 0.35, 0.50, 0.40]);
             p.cells[c].d.w_p = if ltv {
@@ -460,6 +493,17 @@ mod tests {
                 g_even: GpuVec4::from_array([0.12, -0.18, 0.25, 0.0]),
                 wf_mix: GpuVec4::splat(wf_mix),
                 lin_mix: GpuVec4::splat(lin_mix),
+                hyst_rho: if ltv {
+                    GpuVec4::from_array([0.2, 0.0, 0.45, 0.3])
+                } else {
+                    GpuVec4::zero()
+                },
+                hyst_eta: if ltv {
+                    GpuVec4::from_array([0.55, 0.4, 0.0, 0.7])
+                } else {
+                    GpuVec4::zero()
+                },
+                alpha_demag: 0.999,
             };
         }
         p.l4.g_base = GpuVec4::from_array([0.12, 0.28, 0.52, 0.88]);

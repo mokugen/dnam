@@ -103,6 +103,7 @@ pub fn step_strip_v5_stereo8<S: StereoVec8>(
         let mut s_st = ShapeSStateStereo8 {
             adaa_prev: state.s_adaa_prev[c],
             d_prev: state.s_d_prev[c],
+            play_prev: state.s_play_prev[c],
         };
         let y_s = match (mode, master_box2.as_deref_mut()) {
             (StripCoreMode::Master4x, Some(b2)) => {
@@ -112,6 +113,7 @@ pub fn step_strip_v5_stereo8<S: StereoVec8>(
         };
         state.s_adaa_prev[c] = s_st.adaa_prev;
         state.s_d_prev[c] = s_st.d_prev;
+        state.s_play_prev[c] = s_st.play_prev;
         x = y_s;
         e_prev = e_c;
         c += 1;
@@ -241,6 +243,7 @@ pub fn step_strip_v5_mono4<V: KernelVec4>(
         let mut s_st = ShapeSStateMono4 {
             adaa_prev: state.s_adaa_prev[c],
             d_prev: state.s_d_prev[c],
+            play_prev: state.s_play_prev[c],
         };
         let y_s = match (mode, master_box2.as_deref_mut()) {
             (StripCoreMode::Master4x, Some(b2)) => {
@@ -250,6 +253,7 @@ pub fn step_strip_v5_mono4<V: KernelVec4>(
         };
         state.s_adaa_prev[c] = s_st.adaa_prev;
         state.s_d_prev[c] = s_st.d_prev;
+        state.s_play_prev[c] = s_st.play_prev;
         x = y_s;
         e_prev = e_c;
         c += 1;

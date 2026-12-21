@@ -141,8 +141,10 @@ pub fn eval_unified_log_knee_vca_lanes_stereo8<S: StereoVec8>(
 /// Four-lane parameters for `SONA v5.0` Atom `D` (`ref[dsp.op-n.core.matryoshka-blocks]`).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct DynDParams4<V: KernelVec4> {
-    /// 1-pole leaky decay pole `alpha in [0.0, MAX_PARALRU_R_F32]`.
+    /// 1-pole release decay pole `alpha_rel in [0.0, MAX_PARALRU_R_F32]`.
     pub alpha: V,
+    /// Branchless $C^2$ asymmetric attack delta `delta_alpha = alpha_rel - alpha_atk in [0.0, alpha]`.
+    pub delta_alpha: V,
     /// Signed leaky flux drive weight `beta_signed in [-4.0, 4.0]`.
     pub beta_signed: V,
     /// Full-wave $C^2$-rectified envelope drive weight `beta_rect in [0.0, 4.0]`.
@@ -164,6 +166,7 @@ impl<V: KernelVec4> DynDParams4<V> {
     pub fn identity() -> Self {
         Self {
             alpha: V::zero(),
+            delta_alpha: V::zero(),
             beta_signed: V::zero(),
             beta_rect: V::zero(),
             stereo_link: V::zero(),
@@ -177,8 +180,11 @@ impl<V: KernelVec4> DynDParams4<V> {
     #[inline(always)]
     #[must_use]
     pub fn clamped(self) -> Self {
+        let alpha = clamp_vec4_safe(self.alpha, 0.0, MAX_PARALRU_R_F32, 0.0);
+        let delta_alpha = clamp_vec4_safe(self.delta_alpha, 0.0, MAX_PARALRU_R_F32, 0.0).min(alpha);
         Self {
-            alpha: clamp_vec4_safe(self.alpha, 0.0, MAX_PARALRU_R_F32, 0.0),
+            alpha,
+            delta_alpha,
             beta_signed: clamp_vec4_safe(self.beta_signed, -MAX_DYN_D_BETA, MAX_DYN_D_BETA, 0.0),
             beta_rect: clamp_vec4_safe(self.beta_rect, 0.0, MAX_DYN_D_BETA, 0.0),
             stereo_link: clamp_vec4_safe(self.stereo_link, 0.0, 1.0, 0.0),
@@ -222,10 +228,11 @@ pub fn step_dyn_d_vec4<V: KernelVec4>(
     let r_rect = smooth_full_wave_rect_vec4(u_c);
     let drive = p.beta_signed.mul(u_c).fma(p.beta_rect, r_rect);
     let one_m_alpha = one.sub(p.alpha);
-    let e_new = p
-        .alpha
-        .mul(e_state.flush_recursive_state())
-        .fma(one_m_alpha, drive)
+    let e_prev = e_state.flush_recursive_state();
+    let e_lin = p.alpha.mul(e_prev).fma(one_m_alpha, drive);
+    let (phi_atk, _) = soft_rect_quartic_vec4(drive.sub(e_prev));
+    let e_new = e_lin
+        .fma(p.delta_alpha, phi_atk)
         .clamp(neg_rail, rail)
         .flush_recursive_state();
     *e_state = e_new;
@@ -294,16 +301,18 @@ pub fn step_dyn_d_stereo8<S: StereoVec8>(
     let drive_r = p.beta_signed.mul(u_r).fma(p.beta_rect, r_link_r);
 
     let one_m_alpha = one.sub(p.alpha);
-    let e_new_l = p
-        .alpha
-        .mul(e_prev_l.flush_recursive_state())
-        .fma(one_m_alpha, drive_l)
+    let ep_l = e_prev_l.flush_recursive_state();
+    let ep_r = e_prev_r.flush_recursive_state();
+    let e_lin_l = p.alpha.mul(ep_l).fma(one_m_alpha, drive_l);
+    let e_lin_r = p.alpha.mul(ep_r).fma(one_m_alpha, drive_r);
+    let (phi_l, _) = soft_rect_quartic_vec4(drive_l.sub(ep_l));
+    let (phi_r, _) = soft_rect_quartic_vec4(drive_r.sub(ep_r));
+    let e_new_l = e_lin_l
+        .fma(p.delta_alpha, phi_l)
         .clamp(neg_rail, rail)
         .flush_recursive_state();
-    let e_new_r = p
-        .alpha
-        .mul(e_prev_r.flush_recursive_state())
-        .fma(one_m_alpha, drive_r)
+    let e_new_r = e_lin_r
+        .fma(p.delta_alpha, phi_r)
         .clamp(neg_rail, rail)
         .flush_recursive_state();
     let e_new = S::from_lr(e_new_l, e_new_r);
@@ -375,6 +384,7 @@ mod tests {
         };
         let linked_params = DynDParams4 {
             alpha: GpuVec4::splat(0.9),
+            delta_alpha: GpuVec4::zero(),
             beta_signed: GpuVec4::zero(),
             beta_rect: GpuVec4::splat(1.0),
             stereo_link: GpuVec4::splat(1.0),
@@ -410,6 +420,7 @@ mod tests {
         };
         let gate_params = DynDParams4 {
             alpha: GpuVec4::splat(0.5),
+            delta_alpha: GpuVec4::zero(),
             beta_signed: GpuVec4::zero(),
             beta_rect: GpuVec4::splat(1.0),
             stereo_link: GpuVec4::zero(),
@@ -477,6 +488,7 @@ mod tests {
             };
             let params = DynDParams4 {
                 alpha: GpuVec4::from_array([0.85, 0.92, 0.97, 0.5]),
+                delta_alpha: GpuVec4::from_array([0.35, 0.0, 0.62, 0.25]),
                 beta_signed: GpuVec4::from_array([0.2, -0.3, 0.0, 0.15]),
                 beta_rect: GpuVec4::from_array([0.8, 0.5, 1.0, 0.6]),
                 stereo_link: GpuVec4::splat(link),
@@ -499,6 +511,125 @@ mod tests {
             prop_assert_eq!(ds.right.to_array().map(f32::to_bits), dm.to_array().map(f32::to_bits));
             prop_assert_eq!(es.left.to_array().map(f32::to_bits), em.to_array().map(f32::to_bits));
             prop_assert_eq!(es.right.to_array().map(f32::to_bits), em.to_array().map(f32::to_bits));
+        }
+    }
+
+    /// verify[dsp.op-n.core.matryoshka-blocks]
+    /// verify[dsp.op-n.commuted.dc-equilibrium]
+    #[test]
+    fn test_asymmetric_paralru_10ms_attack_1500ms_release_and_contraction_bounds() {
+        let fs_core = 96_000.0_f64;
+        let alpha_atk = (-1.0_f64 / (0.010 * fs_core)).exp() as f32;
+        let alpha_rel = (-1.0_f64 / (1.500 * fs_core)).exp() as f32;
+        let delta_alpha = (alpha_rel - alpha_atk).max(0.0);
+
+        let params = DynDParams4 {
+            alpha: GpuVec4::splat(alpha_rel),
+            delta_alpha: GpuVec4::splat(delta_alpha),
+            beta_signed: GpuVec4::zero(),
+            beta_rect: GpuVec4::splat(1.0),
+            stereo_link: GpuVec4::zero(),
+            vca: UnifiedLogKneeVcaParamsVec4::idle(),
+            w_p: GpuVec4::zero(),
+            b_dyn: GpuVec4::zero(),
+        };
+
+        // Clamping ensures delta_alpha <= alpha <= MAX_PARALRU_R_F32.
+        let over = DynDParams4 {
+            alpha: GpuVec4::splat(0.4),
+            delta_alpha: GpuVec4::splat(0.9),
+            ..DynDParams4::identity()
+        }
+        .clamped();
+        assert_eq!(over.delta_alpha.to_array(), [0.4; 4]);
+
+        // Step up from 0 -> 1.0: reaches (1 - e^-1) in ~10 ms (960 subsamples @ 96 kHz).
+        let mut e = GpuVec4::zero();
+        let target_atk = 1.0_f32 - (-1.0_f32).exp();
+        let mut atk_samples = 0_usize;
+        for m in 1..=20_000 {
+            let (_, en) = step_dyn_d_vec4(GpuVec4::splat(1.0), GpuVec4::zero(), &mut e, &params);
+            let val = en.to_array()[0];
+            if atk_samples == 0 && val >= target_atk {
+                atk_samples = m;
+            }
+        }
+        let atk_ms = (atk_samples as f64) * 1_000.0 / fs_core;
+        assert!(
+            (atk_ms - 10.0).abs() < 0.25,
+            "expected ~10 ms attack, got {atk_ms:.3} ms ({atk_samples} subsamples)"
+        );
+        // Inside z < 2*eps (0.002), the C^2 transition blends smoothly toward tau_rel (1.5 s),
+        // so after 208 ms (20.8 * tau_atk) e sits within 2*eps of drive_dc, and drive_dc itself
+        // is an exact fixed point (z = 0 => phi_quartic(0) = 0).
+        let drive_dc = smooth_full_wave_rect_vec4(GpuVec4::splat(1.0)).to_array()[0];
+        assert!(
+            (e.to_array()[0] - drive_dc).abs() < 2.0e-3,
+            "expected attack settle within 2*eps of {drive_dc}, got {}",
+            e.to_array()[0]
+        );
+        let mut e_eq = GpuVec4::splat(drive_dc);
+        for _ in 0..1_000 {
+            let _ = step_dyn_d_vec4(GpuVec4::splat(1.0), GpuVec4::zero(), &mut e_eq, &params);
+        }
+        assert!(
+            (e_eq.to_array()[0] - drive_dc).abs() < 1.0e-6,
+            "expected exact DC fixed point {drive_dc}, got {}",
+            e_eq.to_array()[0]
+        );
+
+        // Step down to 0.0: decays to e^-1 of plateau in ~1,500 ms (144,000 subsamples @ 96 kHz).
+        let start_val = e.to_array()[0];
+        let target_rel = start_val * (-1.0_f32).exp();
+        let mut rel_samples = 0_usize;
+        for m in 1..=200_000 {
+            let (_, en) = step_dyn_d_vec4(GpuVec4::zero(), GpuVec4::zero(), &mut e, &params);
+            let val = en.to_array()[0];
+            if rel_samples == 0 && val <= target_rel {
+                rel_samples = m;
+                break;
+            }
+        }
+        let rel_ms = (rel_samples as f64) * 1_000.0 / fs_core;
+        assert!(
+            (rel_ms - 1_500.0).abs() < 15.0,
+            "expected ~1500 ms release, got {rel_ms:.2} ms ({rel_samples} subsamples)"
+        );
+
+        // Per-step Jacobian de[m]/de[m-1] strictly inside [alpha_atk, alpha_rel] subset [0, 1).
+        for &u_val in &[0.0_f32, 0.25, 0.5, 0.501, 1.0, 2.5] {
+            let e0 = 0.5_f32;
+            let eps = 1.0e-4_f32;
+            let mut ep = GpuVec4::splat(e0 + eps);
+            let mut em = GpuVec4::splat(e0 - eps);
+            let (_, yp) = step_dyn_d_vec4(GpuVec4::splat(u_val), GpuVec4::zero(), &mut ep, &params);
+            let (_, ym) = step_dyn_d_vec4(GpuVec4::splat(u_val), GpuVec4::zero(), &mut em, &params);
+            let jac = (yp.to_array()[0] - ym.to_array()[0]) / (2.0 * eps);
+            assert!(
+                jac >= alpha_atk - 5.0e-3 && jac <= alpha_rel + 5.0e-3,
+                "Jacobian out of [alpha_atk={alpha_atk}, alpha_rel={alpha_rel}] at u={u_val}: {jac}"
+            );
+        }
+
+        // Exact 0-ULP legacy identity when delta_alpha == 0.0.
+        let p_sym = DynDParams4 {
+            alpha: GpuVec4::splat(0.875),
+            delta_alpha: GpuVec4::zero(),
+            beta_signed: GpuVec4::splat(0.2),
+            beta_rect: GpuVec4::splat(0.8),
+            stereo_link: GpuVec4::zero(),
+            vca: UnifiedLogKneeVcaParamsVec4::idle(),
+            w_p: GpuVec4::zero(),
+            b_dyn: GpuVec4::zero(),
+        };
+        let mut e_cur = GpuVec4::splat(0.15);
+        let mut e_ref = 0.15_f32;
+        for &u in &[0.8_f32, -0.4, 0.0, 1.25, -0.9] {
+            let (_, en) = step_dyn_d_vec4(GpuVec4::splat(u), GpuVec4::zero(), &mut e_cur, &p_sym);
+            let rect = smooth_full_wave_rect_vec4(GpuVec4::splat(u)).to_array()[0];
+            let drive = 0.2 * u + 0.8 * rect;
+            e_ref = crate::simd::canonicalize_zero_f32_bits(0.875 * e_ref + 0.125 * drive);
+            assert_eq!(en.to_array()[0].to_bits(), e_ref.to_bits());
         }
     }
 }
