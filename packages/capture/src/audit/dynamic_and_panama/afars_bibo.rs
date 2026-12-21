@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! `< 1.5 µs` cubic-Bernstein convex-box Phase-3 dynamic BIBO verification for unified Arena 0
-//! `ControlBusAfarsV5Wire` (`ref[dsp.ctrl.gra.bibo-convex-hull]`,
+//! `ControlBusAfarsV5Wire` (`ref[dsp.ctrl.afars.bibo-convex-hull]`,
 //! `ref[train.audit.phase3.clamp-dynamic]`).
 
 use dnam_engine::schema::DnamError;

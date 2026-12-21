@@ -5,7 +5,7 @@
 //!
 //! Canonical References:
 //! - `docs/specs/training/webgpu_and_varpro_solver.md` (`ref[train.pipeline.control-projection-fit]`)
-//! - `docs/specs/dsp/parametric_control_bus.md` (`ref[dsp.ctrl.gra.bibo-convex-hull]`)
+//! - `docs/specs/dsp/parametric_control_bus.md` (`ref[dsp.ctrl.afars.bibo-convex-hull]`)
 //! - `docs/specs/containers/project_container_format.md` (`ref[container.proj.stat-uplo-u]`)
 
 mod board_prep;

@@ -1,5 +1,5 @@
 //! Linear-mute `SO(8)` `w_ro_head[0]` basis embedding for dead-default (`-inf dBFS`) origin
-//! shifting (`ADR-0030`, `REQ-1.6`, `ref[dsp.ctrl.accum.cp1-scaling]`).
+//! shifting (`ADR-0030`, `REQ-1.6`, `ref[dsp.ctrl.accum.afars-scaling]`).
 //!
 //! Embeds a strip's active board readout `w_ro_board` directly into `w_ro_head[0]` and
 //! Gram–Schmidt orthogonalizes `w_ro_head[1..8]` (preserving `rank == 8` `SO(8)` closure) so

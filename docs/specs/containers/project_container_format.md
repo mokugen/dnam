@@ -169,8 +169,8 @@ The manifest slice at `[manifest_offset .. manifest_offset + manifest_len)` stor
 | :--- | :--- | :--- |
 | Envelope & Nested `base` Header | `version = "5.0.0"`, `container_kind = "dnam-proj"`, `base` (v5.0 JSON header with `base.container_kind = "dnam"`, `base.architecture = "sona"`) | Shares the exact validated v5.0 `"sona"` JSON header schema (`ref[container.dnam.jcs-header-schema]`). |
 | `project_meta`, `rig_routing` & `calibration_summary` | `project_meta.{project_id, rig_notes, updated_at}`, `rig_routing.{sample_rate_device_hz, bit_depth, input_channels, output_channels, reamp_send_channel}`, `calibration_summary` | Tracks project identity, native hardware rate (8..384 kHz), bit depth (`int12`, `int16`, `int24`, `int32`, `float32`), and 64-byte `CALB` v5 telemetry. |
-| `stems_registry` | Ordered `StemRegistryEntry` list (`stem_id`, `chunk_id`, `enabled`, `is_star_center`, `controls_meta`, `provenance`, `user_metadata`, `extracted_physics`) | Binds each stem's `chunk_id` (`u16` `STMC` `stem_index`), marks the active Reference Pivot `w⋆` via `is_star_center` (matching `STMC_FLAG_STAR_CENTER`), binds SHA-256 dry/wet `<f4` PCM provenance, and records `DNAM-GRAM-INPUT-V3` (REQ-3.2); optional `extracted_physics` carries the 12 physical descriptor fields defined below under strict unknown-key rejection. |
-| `audit_report` & `solver_telemetry` | `audit_report` (`AuditReport`), `solver_telemetry.{active_stem_count, total_solve_ms, tier_phase_lock_db, fidelity_advisory?}` | Persists < 1.5 µs Bernstein convex-box BIBO clamps, deterministic 54-D `NW-PANAMA` recommendations inside `audit_report.prescriptions`, 4-tier PhaseLock_dB plus optional non-blocking `fidelity_advisory` (`FidelityAdvisoryReport` / `TierFidelityProfile` schema in [dnam_binary_format.md §5](dnam_binary_format.md#5-canonical-dnam-json-header-schema) and [psychoacoustic_quality_and_tiers.md §3](../architecture/psychoacoustic_quality_and_tiers.md#3-hard-safety-gates-vs-non-blocking-creator-advisory), never blocking vault export or signing) |
+| `stems_registry` | Ordered `StemRegistryEntry` list (`stem_id`, `chunk_id`, `enabled`, `is_reference_pivot`, `controls_meta`, `provenance`, `user_metadata`, `extracted_physics`) | Binds each stem's `chunk_id` (`u16` `STMC` `stem_index`), marks the active `ReferencePivot` `w⋆` via `is_reference_pivot` (matching `STMC_FLAG_REFERENCE_PIVOT` and `GRAS_FLAG_REFERENCE_PIVOT`), binds SHA-256 dry/wet `<f4` PCM provenance, and records `DNAM-GRAM-INPUT-V3` (REQ-3.2); optional `extracted_physics` carries the 12 physical descriptor fields defined below under strict unknown-key rejection. |
+| `audit_report` & `solver_telemetry` | `audit_report` (`AuditReport`), `solver_telemetry.{active_stem_count, total_solve_ms, tier_phase_lock_db, fidelity_advisory?}` | Persists < 1.5 µs Bernstein convex-box BIBO clamps, deterministic < 1.5 ms `PAFA` (`uatt_jnd`) probe prescriptions inside `audit_report.prescriptions`, 4-tier PhaseLock_dB plus optional non-blocking `fidelity_advisory` (`FidelityAdvisoryReport` / `TierFidelityProfile` schema in [dnam_binary_format.md §5](dnam_binary_format.md#5-canonical-dnam-json-header-schema) and [psychoacoustic_quality_and_tiers.md §3](../architecture/psychoacoustic_quality_and_tiers.md#3-hard-safety-gates-vs-non-blocking-creator-advisory), never blocking vault export or signing) |
 
 Under `stems_registry[*].extracted_physics`, strict JCS schema decoding retains `delays_ms`, `lfo_freqs_hz`, and `decay_gains_lin` (number arrays, empty default), `detected_grain_size_ms` and `detected_pitch_shift_semitones` (numbers, 0.0 default), and adds seven optional defaulting capture fields:
 
@@ -232,14 +232,14 @@ Relative bytes 0..16 of `schedule_320` hold four `u32le` header fields (`num_car
 
 Each stem s in `stems_registry` owns a dedicated STMC chunk (`chunk_id == stem_index`) of 64 B-aligned size covering 96,000–120,000 frames (2.0–2.5 s). Mono captures occupy 388,800–484,800 B and stereo captures occupy 772,800–964,800 B, keeping compacted multi-control stereo projects up to P = 16 strictly under 20 MB per REQ-3.3. Loaders determine channel count strictly from the STMC `STEREO` flag (`1<<3`) and INPC `channels` field, never inferring channel count from byte length.
 
-Flag bit `STMC_FLAG_STAR_CENTER` (`1<<1`, matching manifest `is_star_center`) designates the highest-observability active Reference Pivot $w^\star$ stem that backs `STAT`, anchors Stage 1 SIMO Circuit-Union synthesis, and roots Stage 2 MST homotopy waves; on zero-control snapshots or active defaults, $w^\star$ coincides with the declared default pose $(s_0, \mathbf{u}_0)$ .
+Flag bit `STMC_FLAG_REFERENCE_PIVOT` (`1<<1`, matching manifest `is_reference_pivot` and `GRAS_FLAG_REFERENCE_PIVOT = 1<<1`) designates the highest-observability active `ReferencePivot` $w^\star$ stem that backs `STAT`, anchors Stage 1 SIMO Circuit-Union synthesis, roots Stage 2 MST homotopy waves, and anchors active companion controls in `PAFA`; on zero-control snapshots or active defaults, $w^\star$ coincides with the declared `DefaultOrigin` pose $(s_0, \mathbf{u}_0)$ .
 
 | Offset | Bytes | LE Wire Type | Field Name | Clean-Room Invariant |
 | :---: | :---: | :--- | :--- | :--- |
 | 0..4 | 4 | `u8[4]` | `magic` | Exact `"STMC"` |
 | 4..6 | 2 | `u16le` | `version` | Must equal 5 |
 | 6..8 | 2 | `u16le` | `stem_index` | Matches `stems_registry[*].chunk_id` |
-| 8..10 | 2 | `u16le` | `flags` | `1<<0 ENABLED`, `1<<1 STAR_CENTER` (active Reference Pivot `w⋆`), `1<<2 MODE_A_SWEEP`, `1<<3 STEREO`, `1<<4 WET_POLARITY_INVERTED` (`KNOWN_MASK = 0x001F`) |
+| 8..10 | 2 | `u16le` | `flags` | `1<<0 ENABLED`, `1<<1 REFERENCE_PIVOT` (active `ReferencePivot` `w⋆`), `1<<2 MODE_A_SWEEP`, `1<<3 STEREO`, `1<<4 WET_POLARITY_INVERTED` (`KNOWN_MASK = 0x001F`) |
 | 10..12 | 2 | `u16le` | `n_windows` | Active trajectory window count `R` (1–36 = `STMC_MAX_TRAJECTORY_WINDOWS`) |
 | 12..16 | 4 | `f32le` | `pad_gain_f32` | Finite hardware input pad gain |
 | 16..20 | 4 | `f32le` | `fractional_lag_samples_f32` | Finite sub-sample alignment lag |
@@ -269,7 +269,7 @@ Immediately after the trajectory windows, `spectral_summary_4096` (`[704..4,800)
 
 `r[container.proj.stat-uplo-u]`
 
-The `STAT` chunk (`chunk_id = 0`) stores cached Reference Pivot $w^\star$ (`STMC_FLAG_STAR_CENTER`) SONA v5.0 trajectories paired with fixed nested tier dimensions (30 / 58 / 114 / 226 active columns = `28 * strips + 2` `G_di` inside the 64 / 128 / 192 / 256 tier block dimensions and 256-column ceiling, zero capture-time resizing) as tier-ordered column-major upper-triangular (`uplo = 'U'`) IEEE-754 float64 VarPro sufficient statistics (Lite ⊂ Full ⊂ Pro ⊂ Ultra, REQ-5.3):
+The `STAT` chunk (`chunk_id = 0`) stores cached `ReferencePivot` $w^\star$ (`STMC_FLAG_REFERENCE_PIVOT`) SONA v5.0 trajectories paired with fixed nested tier dimensions (30 / 58 / 114 / 226 active columns = `28 * strips + 2` `G_di` inside the 64 / 128 / 192 / 256 tier block dimensions and 256-column ceiling, zero capture-time resizing) as tier-ordered column-major upper-triangular (`uplo = 'U'`) IEEE-754 float64 VarPro sufficient statistics (Lite ⊂ Full ⊂ Pro ⊂ Ultra, REQ-5.3):
 $$\mathrm{idx}(i, j) = i + \frac{j(j + 1)}{2}, \qquad 0 \le i \le j < D_T$$
 
 Block-Triangular Residual `STAT` solves each tier block sequentially against locked lower-tier weights via $\mathbf{G}_{tt}\mathbf{w}_t^* = \mathbf{c}_t - \sum_{j < t}\mathbf{G}_{tj}\mathbf{w}_j^*$ in < 0.2 ms with zero WAV re-scanning and zero lower-tier byte mutation.
@@ -289,7 +289,7 @@ Every persisted `"GRAS"` record stores `theta_hat_delta` and `z_head_hat_per_str
 
 | `"GRAS"` Record Offset (`W_s × 7,104 B`) | Size | LE Type | Field & Pullback Sufficiency Role |
 | :---: | :---: | :--- | :--- |
-| 0..192 | 192 B | header | `magic = "GRAS"`, `version = 5`, `schema_kind = 1`, `stem_index`, `flags`, `num_controls`, `num_coords <= 128`, `rank_r <= 8`, `switch_opts[16]`, `u_norm[16]`, `stem_weight`, `uatt_loss`, `board_digest[32]` (`digest(Theta_base)`), 46 B reserved |
+| 0..192 | 192 B | header | `magic = "GRAS"`, `version = 5`, `schema_kind = 1`, `stem_index`, `flags` (`GRAS_FLAG_REFERENCE_PIVOT = 1<<1`), `num_controls`, `num_coords <= 128`, `rank_r <= 8`, `switch_opts[16]`, `u_norm[16]`, `stem_weight`, `uatt_loss`, `board_digest[32]` (`digest(Theta_base)`), 46 B reserved |
 | 192..448 | 256 B | `u16le[128]` | `target_ids` matching Arena 0 tier-sorted natural-coordinate slots |
 | 448..1,472 | 1,024 B | `f64le[128]` | `theta_hat_delta`: per-window solved optimum in origin-centered `Theta_base` coordinates |
 | 1,472..1,984 | 512 B | `f32le[2][8][8]` | `z_head_hat_per_strip` (8 × 8, `Theta_base`-relative) and `z_head_prec` precision weights (8 × 8) |

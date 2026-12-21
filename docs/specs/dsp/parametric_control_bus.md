@@ -65,7 +65,7 @@ At each control boundary with 4-frame aligned stride $K_{\text{ctrl}}(f_{s,\math
 
 Across each control window at `f_{s,vm} == f_{s,host}`, ControlBus v5 micro-ramps all active unaliased targets (`0..tier_target_end[active_tier]`) and dense `z_head[0..8]` **once per 4-frame microchunk** (`alpha_chunk = 4 / K_ctrl = 0.25`; switch toggles use `switch_ramp_frames` in 16..64 frames; Master mode delays core-bound snapshots through a cold microchunk delay ring `delta_D_up`), while recursive slews update strictly when `ctrl_sub_counter == 0`. Under 4-frame aligned `K_ctrl`, execution runs in 4-frame microchunk latches with zero 1-frame peeling, preserving 0 ULP equivalence across 44.1–384 kHz.
 
-Ticking is gated strictly on `is_dirty || ramp_chunks_remaining > 0 || has_internal_modulators`, yielding 100% deterministic execution with zero static CPU control MACs when idle and preserving 0-ULP `StarCenter` pass-through identity across `Live` and `Master` render modes.
+Ticking is gated strictly on `is_dirty || ramp_chunks_remaining > 0 || has_internal_modulators`, yielding 100% deterministic execution with zero static CPU control MACs when idle and preserving 0-ULP `DefaultOrigin` pass-through identity across Live and Master render modes.
 
 At every `K_ctrl` boundary, a full-graph VM latches the **16-sample CIC-boxcar anti-aliased** `D_0` front-end detector outputs `[e_0, e_1, e_2, e_3]` ([router_and_crossbar_topology.md §2.6](router_and_crossbar_topology.md#26-d_0-front-end-dynamics-sensing--input-vca)) into ControlBus `env_states[0..4]` (`q3`).
 
@@ -140,7 +140,7 @@ Outward-rounded verification (`nextup` via bit increment on positive `f64`) form
 
 Six `f64` Newton steps seeded from $y_0 = 2^{-\lfloor (E_s + 2)/2 \rfloor}$, where $E_s = \lfloor \log_2 S \rfloor$ is the unbiased IEEE-754 binary64 exponent of $S$, yield fast candidate $t_{\text{fast}} = \min(1 - 2^{-20}, \rho_{\max} y_6 (1 - 2^{-20}))$, falling back to 32 bisection steps on boundary cases (`rel_err < 1.185e-6 * rho_max`).
 
-#### 1.2.2 Static-Control Basis Skip, 0-ULP `StarCenter` & Idle Zero-MAC Fast Exit
+#### 1.2.2 Static-Control Basis Skip, 0-ULP `DefaultOrigin` & Idle Zero-MAC Fast Exit
 
 `r[dsp.ctrl.op-n.static-and-interior-fastpath]`
 
@@ -148,7 +148,7 @@ Control-bus ticking gates strictly on `is_dirty || ramp_chunks_remaining > 0 || 
 
 When `is_dirty == false`, `Op-N[Ctrl]` skips static `AFARS` evaluation and retains cached static target deltas and `z_head[0..8]` intact, stepping only active dynamic gates when modulators or ramp chunks remain active.
 
-At the declared default pose $\mathbf{u}_0$ (`StarCenter`), every switch matches `default_switch_opts` so zero switch rows fire, every 1D curve sits on `anchor_idx` where `y_knots_fp16[anchor_idx] === 0.0` at 0 ULP, and every vanishing-boundary 2D/3D clique vanishes identically, yielding exact `+0.0` across all active targets and `z_head[0..8]` with 0 ULP equivalence across tiers and after Lite stripping.
+At the declared `DefaultOrigin` pose $(s_0, \mathbf{u}_0)$ , every switch matches `default_switch_opts` so zero switch rows fire, every 1D curve sits on `anchor_idx` where `y_knots_fp16[anchor_idx] === 0.0` at 0 ULP, and every vanishing-boundary 2D/3D clique vanishes identically, yielding exact `+0.0` across all active targets and `z_head[0..8]` with 0 ULP equivalence across tiers and after Lite stripping.
 
 ---
 
@@ -198,7 +198,7 @@ With exact endpoint pins $\tilde{t}(t \le 0) = 0$ and $\tilde{t}(t \ge 1) = 1$, 
 
 ### 2.3 Unified Arena 0 `ControlBus` v5 Latent Scaling
 
-`r[dsp.ctrl.accum.cp1-scaling]`
+`r[dsp.ctrl.accum.afars-scaling]`
 
 All base control descriptors, the fixed 11,968 B (187 × 64 B) Arena 0 AFARS control table (magic `"AFV5"`), static base binary32 `W_ro[28]`, and per-strip cold binary16 `W_ro_head[8][2][28]` readout basis reside inside the exact SONA v5.0 tier arenas (`ARENA_TIER_BYTES = [15_552, 18_624, 24_320, 35_264] B`, 0 B hot L1D growth).
 
@@ -281,11 +281,11 @@ Up to 4 vanishing-boundary 2D/3D coupled cliques (`cliques[0..4]`, `clique_terms
 
 Because the signed-quadrant/octant products are mutually exclusive across octants and vanish on every coordinate axis, fitting 2D/3D coupled cliques preserves the anchor state and every 1D knob sweep at 0 ULP. Dense `z_head[0..8]` contracts identically across all four `AFARS` levels (`sw_z_head_fp16`, `curve1d_z_head_fp16`, `clique_z_head_fp16`, and `dyn_z_head_fp16`) against per-strip cold `fp16` `W_ro_head[8][2][28]`.
 
-#### 2.4.4 Exact Zero-Anchored Origin Invariance (0-ULP `StarCenter`)
+#### 2.4.4 Exact Zero-Anchored Origin Invariance (0-ULP `DefaultOrigin`)
 
 `r[dsp.ctrl.accum.exact-int]`
 
-Algebraic origin centering shifts every active `AFARS` table to the declared default pose $\mathbf{u}_0$ (`StarCenter`) so closed sweeps back to $\mathbf{u}_0$ accumulate zero floating-point drift:
+Algebraic origin centering shifts every active `AFARS` table to the declared `DefaultOrigin` pose $(s_0, \mathbf{u}_0)$ so closed sweeps back to $(s_0, \mathbf{u}_0)$ accumulate zero floating-point drift:
 
 - At $\mathbf{u}_0$, every switch matches `default_switch_opts` so zero `sw_rows` trigger, every 1D curve lands on `anchor_idx` with `y_knots_fp16[anchor_idx] === 0.0` at 0 ULP, and every clique half-axis coordinate equals `+0.0`.
 - Evaluating all static `AFARS` levels in unfused binary32 (`FP_CONTRACT OFF`) yields exact `+0.0` deltas at $\mathbf{u}_0$ and exits with zero static MACs whenever controls are idle.
@@ -308,7 +308,7 @@ Cold init and reset zero `lfo_phases_q192`, `rate_delta_state[0..4]`, and `env_s
 
 Every tier evaluates the unified Arena 0 AFARS control table (11,968 B) over its tier-sorted target directory (`target_ids[0..tier_target_end[active_tier]]`) and fixed-offset dense `z_head[0..8]` block to emit unaliased 4-frame micro-ramped natural-coordinate physical deltas across every strip, pooled bus, and modulator degree of freedom.
 
-Each 16-bit `AfarsTargetId` packs `(owner_tier: u2 | unit: u3 | param_lane: u11)` and directly addresses one physical parameter without stage/lane collisions. Containers with zero active `AFARS` entries emit `+0.0` across all targets and `z_head[0..8]`, keeping deterministic 0 ULP `StarCenter` pass-through ([dnam_binary_format.md](../containers/dnam_binary_format.md)).
+Each 16-bit `AfarsTargetId` packs `(owner_tier: u2 | unit: u3 | param_lane: u11)` and directly addresses one physical parameter without stage/lane collisions. Containers with zero active `AFARS` entries emit `+0.0` across all targets and `z_head[0..8]`, keeping deterministic 0 ULP `DefaultOrigin` pass-through ([dnam_binary_format.md](../containers/dnam_binary_format.md)).
 
 Non-recursive send safety is enforced structurally by $S_{\text{ret}\to\text{send}} = 0$ in the host-shell patchbay, while all active `AFARS` targets and `z_head[0..8]` update once per 4-frame microchunk (`alpha_chunk = 4 / K_ctrl = 0.25`, [§3.2](#32-division-free-linear-micro-ramping)).
 
@@ -343,7 +343,7 @@ Each strip stores static base binary32 `W_ro[28]` coupled with cold binary16 `W_
 
 #### 3.1.2 `ControlBus` v5 Anchored Functional-ANOVA Rational-Simplicial (`AFARS`) Pipeline
 
-`r[dsp.ctrl.gra.rational-and-entmax]`
+`r[dsp.ctrl.afars.rational-and-cliques]`
 
 Inside the fixed 11,968 B (187 × 64 B) Arena 0 AFARS payload, `ControlBus` v5 evaluates five deterministic steps on active control ticks with zero static MACs when idle:
 
@@ -361,7 +361,7 @@ Because every target and every `z_head[0..8]` coordinate shares the exact segmen
 
 #### 3.1.3 Global Bernstein Convex-Box BIBO Stability
 
-`r[dsp.ctrl.gra.bibo-convex-hull]`
+`r[dsp.ctrl.afars.bibo-convex-hull]`
 
 To certify global BIBO, Lyapunov, $\mathcal{H}_2$, and Zero-DC stability across $\mathcal{S} \times [-1, +1]^P$ in under 1.5 µs without exponential corner sampling, heap allocation, `FDIV`, or `FSQRT`, the Arena 0 AFARS verifier converts each Möbius-warped 1D cubic Hermite segment into its four exact cubic Bernstein control points over $\tilde{t} \in [0, 1]$ in 4 scalar operations:
 

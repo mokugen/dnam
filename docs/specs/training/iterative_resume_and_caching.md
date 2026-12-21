@@ -34,7 +34,7 @@ It specifies < 0.2 ms Block-Triangular `STAT` readout updates, < 2 ms 0-ULP reve
 ```mermaid
 flowchart TD
     Edit["Vault Mutation on v5.0 .dnam-proj:<br/>Add / Remove / Replace / Enable-Disable Stem"] --> Gate{"Did Reference Pivot w* or<br/>Shared Board Theta_base Change?"}
-    Gate -- "No (Non-Pivot Stem Toggle / Edit)" --> Fast["Path 1 (< 2 ms Helmert ANOVA, < 0.2 ms STAT):<br/>Freeze Theta_base & Block-Triangular STAT<br/>0-ULP Reversible Re-Solve via W_s x 7,104 B GRAS + 54-D NW-PANAMA"]
+    Gate -- "No (Non-Pivot Stem Toggle / Edit)" --> Fast["Path 1 (< 2 ms Helmert ANOVA, < 0.2 ms STAT):<br/>Freeze Theta_base & Block-Triangular STAT<br/>0-ULP Reversible Re-Solve via W_s x 7,104 B GRAS + < 1.5 ms PAFA"]
     Gate -- "Yes (Shared Board Invalidated or Basis Drift)" --> Full["Path 2 (Raw-Audio-Free Full Re-Pool):<br/>Replay SPCM or 2.0-2.5s fp32 Capsules<br/>Re-Run w* Circuit-Union + MST Homotopy + Helmert ANOVA via WebGPU / Worker Pool"]
     Fast --> Audit["Recompute < 1.5 us Bernstein Convex-Box BIBO<br/>+ Emit v5.0 .dnam-bin inside WGHT ([STAB-ZERO-DC])"]
     Full --> Audit
@@ -46,7 +46,7 @@ flowchart TD
 
 `r[train.resume.kronecker-reassembly]`
 
-Singleton Block-Triangular `STAT` (`chunk_id = 0`) stores the cached active Reference Pivot $w^\star$ (`STMC_FLAG_STAR_CENTER`) `uplo = 'U'` Gram and cross-correlation statistics $(\mathbf{G}_0, \mathbf{C}_0)$ determining static base readout in < 0.2 ms ([project_container_format.md §2](../containers/project_container_format.md#2-capture-capsules--compositional-sufficient-statistics)).
+Singleton Block-Triangular `STAT` (`chunk_id = 0`) stores the cached active `ReferencePivot` $w^\star$ (`STMC_FLAG_REFERENCE_PIVOT`) `uplo = 'U'` Gram and cross-correlation statistics $(\mathbf{G}_0, \mathbf{C}_0)$ determining static base readout in < 0.2 ms ([project_container_format.md §2](../containers/project_container_format.md#2-capture-capsules--compositional-sufficient-statistics)).
 
 Active control stems retain compact fp32 `STMC` capsules paired with a 64 B-aligned multi-record packed `W_s × 7,104 B` `"GRAS"` chunk (`W_s = 1` stationary, `W_s = 5` merged knots per 9-knot symmetric V-fold sweep) storing origin-centered `(u_norm, switch_opts, target_ids[128], theta_hat_delta[128], z_head_hat/prec, hess_diag[128], pullback_b_factors[8][128])` relative to post-shift `Theta_base` (`board_digest = digest(Theta_base)`).
 
@@ -80,8 +80,8 @@ Vault mutations execute through either an incremental host fast-path or a full c
 
 | Execution Path | Trigger Condition | Execution Scope & Guarantees |
 | :--- | :--- | :--- |
-| Path 1 — Incremental Fast-Path (< 2 ms `GRAS`, < 0.2 ms `STAT`) | Post-shift `board_digest == digest(Theta_base)` and `extracted_physics` remain valid across stem addition, removal, replacement, or enablement toggles (including D-Optimal / 54-D `NW-PANAMA` corners) | Freezes `Theta_base` (`[L -> M -> D -> S] × 4 + [L_4 -> M_4 -> L_5]` strips, `base_w_ro_lr`, `dyn_gate_base_fp16`, `w_ro_head[1..7]`, unified 1× `T`) and `[30..226]` Reference Pivot `STAT` at 0 ULP (REQ-4.2); solves Helmert-gauge Joint Sparse Functional-ANOVA directly anchored at `c_0 = 0` in the frozen `Theta_base` frame (no re-shifting), 40 B `"TSYN"`, and `lfo_skew_fp16` in host binary64 from packed `W_s × 7,104 B` `"GRAS"` records with 0-ULP toggle reversibility; runs < 1.5 µs Bernstein BIBO and updates `WGHT` |
-| Path 2 — Full Re-Pool (Zero Raw Audio) | Shared board is invalidated, Reference Pivot `w⋆` is disabled (promoting the next highest-observability enabled stem), or a new capture alters the active `w⋆` physics union | Re-runs Stage 1 `w⋆`-anchored SIMO Circuit-Union board synthesis, Stage 2 dual harmonic-scaling router + MST-rooted parallel `P = 0` solves, Stage 3 < 2 ms Helmert Joint Functional-ANOVA + `z_head` linear-mute origin shift + `DynGateCh` header absorption + prefix-safe `w_ro_head[1..7]` projection, and mode-matched `Live 2×` / `Master 4×` progressive cached strip boosting over `SPCM` or adaptive 2.0–2.5 s (96,000–120,000-frame) `INPC`/`STMC` capsules (< 20 MB, REQ-3.3) via WebGPU or WASM Worker Pool without external WAVs, emitting updated `STAT`, origin-centered `W_s × 7,104 B` `"GRAS"`, 54-D `NW-PANAMA` prescriptions, and `WGHT` |
+| Path 1 — Incremental Fast-Path (< 2 ms `GRAS`, < 0.2 ms `STAT`) | Post-shift `board_digest == digest(Theta_base)` and `extracted_physics` remain valid across stem addition, removal, replacement, or enablement toggles (including `PAFA` active interior probes) | Freezes `Theta_base` (`[L -> M -> D -> S] × 4 + [L_4 -> M_4 -> L_5]` strips, `base_w_ro_lr`, `dyn_gate_base_fp16`, `w_ro_head[1..7]`, unified 1× `T`) and `[30..226]` `ReferencePivot` `STAT` at 0 ULP (REQ-4.2); solves Helmert-gauge Joint Sparse Functional-ANOVA directly anchored at `c_0 = 0` in the frozen `Theta_base` frame (no re-shifting), 40 B `"TSYN"`, and `lfo_skew_fp16` in host binary64 from packed `W_s × 7,104 B` `"GRAS"` records with 0-ULP toggle reversibility; runs < 1.5 µs Bernstein BIBO, updates < 1.5 ms `PAFA` (`uatt_jnd`) prescriptions, and updates `WGHT` |
+| Path 2 — Full Re-Pool (Zero Raw Audio) | Shared board is invalidated, `ReferencePivot` `w⋆` is disabled (promoting the next highest-observability enabled stem), or a new capture alters the active `w⋆` physics union | Re-runs Stage 1 `w⋆`-anchored SIMO Circuit-Union board synthesis, Stage 2 dual harmonic-scaling router + MST-rooted parallel `P = 0` solves, Stage 3 < 2 ms Helmert Joint Functional-ANOVA + `z_head` linear-mute origin shift + `DynGateCh` header absorption + prefix-safe `w_ro_head[1..7]` projection, and mode-matched `Live 2×` / `Master 4×` progressive cached strip boosting over `SPCM` or adaptive 2.0–2.5 s (96,000–120,000-frame) `INPC`/`STMC` capsules (< 20 MB, REQ-3.3) via WebGPU or WASM Worker Pool without external WAVs, emitting updated `STAT`, origin-centered `W_s × 7,104 B` `"GRAS"`, < 1.5 ms `PAFA` (`uatt_jnd`) prescriptions, and `WGHT` |
 
 #### Cryptographic Provenance & Dependency Invalidation
 
@@ -111,9 +111,9 @@ Desktop worker memory stays at <= 1.5 GiB inside the 1–2 GiB WebGPU worker cei
 
 All reusable calibration (`CALB`), adaptive 2.0–2.5 s binary32 condensed 4-regime excitation (`INPC`), and per-stem response (`STMC`) capsules reside inside a single < 20 MB v5.0 `.dnam-proj` vault (`ref[container.proj.lifecycle-states]`, REQ-3.3), while active uncompacted Reference Pivot $w^\star$ captures may temporarily retain full 8.0–12.0 s `SPCM` audio ahead of < 1 ms compaction.
 
-The same DNPJ vault retains Block-Triangular Reference Pivot STAT trajectories, origin-centered packed `W_s × 7,104 B` `"GRAS"` pullback sufficiency capsules, runtime WGHT weights, and deterministic 54-D NW-PANAMA corner prescriptions (N_int >= 2 LOOCV) inside `audit_report.prescriptions`, packing the compiled Layer-0 `.dnam-bin` payload cleanly inside WGHT (`dbin_offset`, `cext_len == 0`, `crc_dbin_prefix`).
+The same DNPJ vault retains Block-Triangular ReferencePivot STAT trajectories, origin-centered packed `W_s × 7,104 B` `"GRAS"` pullback sufficiency capsules, runtime WGHT weights, and deterministic sub-1.5 ms PAFA (`uatt_jnd`) probe prescriptions inside `audit_report.prescriptions`, packing the compiled Layer-0 `.dnam-bin` payload cleanly inside WGHT (`dbin_offset`, `cext_len == 0`, `crc_dbin_prefix`).
 
-Compacted projects preserve non-destructive stem addition, removal, replacement, and toggle editing across interactive 54-D NW-PANAMA corner captures alongside < 0.2 ms runtime `.dnam` export or `.dnam-bin` slicing, stripping training-only chunks (CALB, INPC, STMC, STAT, GRAS) from exported models (`ref[container.proj.wght-and-export]`, `ref[container.dnam.vm-binary]`).
+Compacted projects preserve non-destructive stem addition, removal, replacement, and toggle editing across interactive `PAFA` probe captures alongside < 0.2 ms runtime `.dnam` export or `.dnam-bin` slicing, stripping training-only chunks (CALB, INPC, STMC, STAT, GRAS) from exported models (`ref[container.proj.wght-and-export]`, `ref[container.dnam.vm-binary]`).
 
 ---
 

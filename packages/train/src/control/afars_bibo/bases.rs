@@ -1,6 +1,6 @@
 //! Physical base-parameter extraction (`SonaV5ModelF64` / `DnamBinView` -> `AfarsPhysicalBasesF32`)
 //! and Fritsch–Carlson monotone cubic Hermite slope limiting (`ADR-0030`,
-//! `ref[dsp.ctrl.gra.bibo-convex-hull]`).
+//! `ref[dsp.ctrl.afars.bibo-convex-hull]`).
 
 use dnam_kernels::{MAX_LTV_TPT_K_BASE, SONA_V5_MAX_STRIPS, SONA_V5_STAGES_L, fp16_to_f32};
 use dnam_vm::Tier;
@@ -178,7 +178,7 @@ pub fn build_afars_physical_bases_from_view(
 
 /// Enforces Fritsch–Carlson monotone / overshoot-bounded cubic Hermite slopes `s[0..n_knots]` on
 /// `knots[0..n_knots]` (`2 <= n_knots <= 5`) so every cubic-Bernstein control point stays tightly
-/// bounded without artificial Runge overshoot (`ref[dsp.ctrl.gra.bibo-convex-hull]`).
+/// bounded without artificial Runge overshoot (`ref[dsp.ctrl.afars.bibo-convex-hull]`).
 pub fn enforce_fritsch_carlson_slopes_f32(
     knots: &[f32; AFARS_MAX_KNOTS],
     n_knots: usize,

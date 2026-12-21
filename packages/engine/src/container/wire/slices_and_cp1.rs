@@ -1,7 +1,7 @@
 //! Model-Declared Delay Histories, `64 B`-Aligned Strip-Highway & `1x` `T` Reflection Slices, and
 //! Unified Arena 0 `ControlBus` v5 Profile Validation (`ref[container.dnam.delay-histories]`,
 //! `ref[container.dnam.load-validation]`, `ref[container.dnam.cabinet-slices]`,
-//! `ref[container.dnam.cp1-profile]`).
+//! `ref[container.dnam.afars-profile]`).
 
 pub mod delay_and_convolver;
 
@@ -18,7 +18,7 @@ use crate::schema::DnamError;
 /// Validates the unified Arena 0 [`ControlBusAfarsV5Wire`] profile (`11,968 B == 187 x 64 B`,
 /// `"AFV5"`, `128` tier-sorted unaliased targets, `9` switch rows, `20` Möbius `Padé-[1/1]` 1D
 /// curves, `4` cliques, `80` dynamic edges, and fixed-offset `SO(8)`-closed dense `z_head[0..8]`)
-/// inside an Arena 0 Lite payload (`ref[container.dnam.cp1-profile]`,
+/// inside an Arena 0 Lite payload (`ref[container.dnam.afars-profile]`,
 /// `ref[container.dnam.load-validation]`).
 pub fn validate_arena0_control_bus_v5_profile(arena0_bytes: &[u8]) -> Result<(), DnamError> {
     if arena0_bytes.len() < ARENA0_LITE_BYTES {
@@ -35,7 +35,7 @@ pub fn validate_arena0_control_bus_v5_profile(arena0_bytes: &[u8]) -> Result<(),
 
 /// Validates a standalone [`ControlBusAfarsV5Wire`] header, reserved bytes, tier-sorted
 /// `target_ids`, `StarCenter` zero-anchor knots, positive Möbius warp weights, and finite
-/// `fp16` / `f32` weights (`ref[container.dnam.cp1-profile]`).
+/// `fp16` / `f32` weights (`ref[container.dnam.afars-profile]`).
 pub fn validate_control_bus_afars_v5_wire(bus: &ControlBusAfarsV5Wire) -> Result<(), DnamError> {
     bus.validate()
         .map_err(|_| DnamError::SchemaValidationError("invalid AFARS control bus profile".into()))
@@ -101,7 +101,7 @@ mod tests {
 
     /// verify[container.dnam.load-validation]
     /// verify[container.dnam.cabinet-slices]
-    /// verify[container.dnam.cp1-profile]
+    /// verify[container.dnam.afars-profile]
     #[test]
     fn test_v5_unified_arena0_control_bus_profile_and_acoustic_slices() {
         let a0 = Arena0LiteWire::default_v5();

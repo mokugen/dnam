@@ -275,7 +275,7 @@ $$\Delta_{\text{comm}}[n] \le \frac{B_u \nu_{\text{ctrl}}}{f_s} \cdot \frac{r_k}
 
 `r[dsp.op-n.commuted.dc-equilibrium]`
 
-With decoupled 1-D `ParaLRU` recurrence using the $C^2$ quartic spline `soft_rect` satisfying $\phi_{\text{rect}}(0) = +0.0$, analytical zero-DC resting bias centering at `StarCenter` where $u_{\text{eq}} = +0.0$, `AlgADAA1(0.5)` zero equilibrium satisfying $\mathcal{A}_{\mathrm{odd}}^{\mathrm{alg}}(+0.0, +0.0) = \mathcal{A}_{\mathrm{even}}^{\mathrm{alg}}(+0.0, +0.0) = +0.0$, and zero-initialized integrators, all recursive state settles at exact 0.000000 DC equilibrium (`h_eq == +0.0`, `b_head == 0.0`):
+With decoupled 1-D `ParaLRU` recurrence using the $C^2$ quartic spline `soft_rect` satisfying $\phi_{\text{rect}}(0) = +0.0$, analytical zero-DC resting bias centering at `DefaultOrigin` $(s_0, \mathbf{u}_0)$ where $u_{\text{eq}} = +0.0$, `AlgADAA1(0.5)` zero equilibrium satisfying $\mathcal{A}_{\mathrm{odd}}^{\mathrm{alg}}(+0.0, +0.0) = \mathcal{A}_{\mathrm{even}}^{\mathrm{alg}}(+0.0, +0.0) = +0.0$, and zero-initialized integrators, all recursive state settles at exact 0.000000 DC equilibrium (`h_eq == +0.0`, `b_head == 0.0`):
 
 1. Core `ParaLRU` lanes initialize at $v_{\text{init}} = +0.0$ across 16, 24, 32, or 40 lanes per channel from Lite through Ultra.
 2. `TPT-SVF` and AC coupling filters initialize states $s_1 = s_2 = +0.0$ at idle equilibrium.

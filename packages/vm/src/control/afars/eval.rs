@@ -2,7 +2,7 @@
 //! `0` static MACs when `!is_dirty`, `0 FDIV`/`0 FSQRT`/`0 IDIV`/`0 libm`, `0-ULP` `StarCenter`
 //! origin invariance, `0-ULP` `Scalar <-> SIMD` parity, and `REQ-5.6` `tier_target_end[active_tier]`
 //! prefix isolation (`#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`, `ADR-0030`,
-//! `ref[dsp.ctrl.gra.rational-and-entmax]`, `ref[dsp.ctrl.op-n.engine]`).
+//! `ref[dsp.ctrl.afars.rational-and-cliques]`, `ref[dsp.ctrl.op-n.engine]`).
 
 #![forbid(unsafe_code)]
 
@@ -697,7 +697,7 @@ mod tests {
         w
     }
 
-    /// verify[dsp.ctrl.gra.rational-and-entmax]
+    /// verify[dsp.ctrl.afars.rational-and-cliques]
     /// verify[dsp.ctrl.accum.anova-fm]
     /// verify[dsp.ctrl.accum.exact-int]
     /// verify[dsp.ctrl.op-n.engine]

@@ -265,7 +265,7 @@ reason = "Owned and verified by packages/vm (.dnam-bin tensor arena directory)"
 [rules."container.dnam.cabinet-slices"]
 scope = "engine"
 
-[rules."container.dnam.cp1-profile"]
+[rules."container.dnam.afars-profile"]
 scope = "engine"
 
 [rules."container.dnam.conditional-rules"]
@@ -609,9 +609,9 @@ reason = "Owned and verified by packages/vm (ControlBus f32 rank bounds)"
 scope = "out-of-scope"
 reason = "Owned and verified by packages/vm (ControlBus Lobatto basis)"
 
-[rules."dsp.ctrl.accum.cp1-scaling"]
+[rules."dsp.ctrl.accum.afars-scaling"]
 scope = "out-of-scope"
-reason = "Owned and verified by packages/vm (ControlBus CP1 scaling)"
+reason = "Owned and verified by packages/vm (ControlBus v5 AFARS scaling)"
 
 [rules."dsp.ctrl.switch.option-contributors"]
 scope = "out-of-scope"
@@ -685,11 +685,11 @@ reason = "Owned and verified by packages/vm (TempoSync coprime delay inversion)"
 scope = "out-of-scope"
 reason = "Owned and verified by packages/vm (TempoSync transport jump)"
 
-[rules."dsp.ctrl.gra.rational-and-entmax"]
+[rules."dsp.ctrl.afars.rational-and-cliques"]
 scope = "out-of-scope"
 reason = "Owned and verified by packages/vm (ControlBus v5 AFARS ANOVA switches, Mobius Pade-[1/1] 1D Hermite splines, and 2D/3D cliques)"
 
-[rules."dsp.ctrl.gra.bibo-convex-hull"]
+[rules."dsp.ctrl.afars.bibo-convex-hull"]
 scope = "out-of-scope"
 reason = "Owned and verified by packages/vm and packages/capture (ControlBus v5 AFARS < 1.5 us Bernstein convex-box BIBO audit)"
 
@@ -902,7 +902,7 @@ reason = "Clean-pad level calibration owned by packages/capture and packages/stu
 
 [rules."train.capture.planner.schedule"]
 scope = "out-of-scope"
-reason = "StarCenter + commutator capture schedule planner owned by packages/capture"
+reason = "Hub-free ReferencePivot + 9-knot V-fold + PAFA capture schedule planner owned by packages/capture"
 
 [rules."train.capture.planner.null-homing"]
 scope = "out-of-scope"

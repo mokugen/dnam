@@ -1,7 +1,7 @@
 //! Anchored Functional-ANOVA Rational-Simplicial (`AFARS`) runtime math primitives and
 //! `< 1.5 µs` cubic-Bernstein convex-box BIBO verifier (`#![no_std]`, `!alloc`,
 //! `#![forbid(unsafe_code)]`, zero `FDIV`/`FSQRT`/`IDIV`/`libm`, `ADR-0030`,
-//! `ref[dsp.ctrl.gra.rational-and-entmax]`, `ref[dsp.ctrl.gra.bibo-convex-hull]`).
+//! `ref[dsp.ctrl.afars.rational-and-cliques]`, `ref[dsp.ctrl.afars.bibo-convex-hull]`).
 
 #![forbid(unsafe_code)]
 

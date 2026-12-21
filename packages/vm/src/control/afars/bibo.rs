@@ -1,6 +1,6 @@
 //! `< 1.5 µs` `#![no_std]` `!alloc` `0-FDIV`/`0-FSQRT` cubic-Bernstein + mutually-exclusive
 //! octant + switch + `ConditionalClampRule` + `L1` `12`-channel dynamic Padé convex-box BIBO,
-//! Lyapunov, `H_2`, and Zero-DC verifier (`ADR-0030`, `ref[dsp.ctrl.gra.bibo-convex-hull]`,
+//! Lyapunov, `H_2`, and Zero-DC verifier (`ADR-0030`, `ref[dsp.ctrl.afars.bibo-convex-hull]`,
 //! `ref[train.audit.phase1.clamp-stability]`, `ref[train.audit.phase3.clamp-dynamic]`).
 
 #![forbid(unsafe_code)]
@@ -120,7 +120,7 @@ impl AfarsBiboReportF32 {
 /// Audits global BIBO, Lyapunov, `H_2`, and Zero-DC stability across `S x [-1, +1]^P` in
 /// `< 1.5 µs` (`0 FDIV`, `0 FSQRT`, `!alloc`) using exact cubic-Bernstein segment envelopes,
 /// mutually-exclusive octant bounds, exact switch-tuple enumeration under `ConditionalClampRule`,
-/// and `L1` `12`-channel dynamic Padé bounds (`ref[dsp.ctrl.gra.bibo-convex-hull]`).
+/// and `L1` `12`-channel dynamic Padé bounds (`ref[dsp.ctrl.afars.bibo-convex-hull]`).
 #[inline(never)]
 #[must_use]
 pub fn audit_afars_bibo_f32(
@@ -631,7 +631,7 @@ mod tests {
         (wire, descs)
     }
 
-    /// verify[dsp.ctrl.gra.bibo-convex-hull]
+    /// verify[dsp.ctrl.afars.bibo-convex-hull]
     /// verify[train.audit.phase1.clamp-stability]
     /// verify[train.audit.phase3.clamp-dynamic]
     #[test]

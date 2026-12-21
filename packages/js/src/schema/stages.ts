@@ -9,7 +9,7 @@
 
 /**
  * Unified Arena 0 `AFARS` Control-Bus configuration (`header.controlBus`,
- * `ref[container.dnam.cp1-profile]`, `ref[container.dnam.jcs-header-schema]`).
+ * `ref[container.dnam.afars-profile]`, `ref[container.dnam.jcs-header-schema]`).
  */
 export interface ControlBusConfig {
   readonly envelopes: number;

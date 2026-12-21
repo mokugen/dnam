@@ -418,11 +418,11 @@ Because every higher tier is strictly additive over locked lower-tier wire weigh
 
 #### Unified Arena 0 `ControlBus` Profile
 
-`r[container.dnam.cp1-profile]`
+`r[container.dnam.afars-profile]`
 
 The unified Arena 0 AFARS ControlBus (11,968 B == 187 × 64 B, magic `"AFV5"`) stores its 128 B header (`tier_target_end[4]`, 4× Q0.192 skewed LFOs with Log-u8 inertia and 0.0 Hz brake, D_0 CIC-16 Padé denominators, switch mask/defaults, `switch_ramp_frames` in 16..64, `dyn_gate_base_fp16[12]`), 256 B tier-sorted `target_ids[128]`, 2,592 B switch rows, 4,352 B Möbius Padé-[1/1] 1D curves/terms, 896 B 2D/3D cliques/terms, 320 B dynamic 12-ch edges, and 3,424 B fixed-offset SO(8)-closed dense `z_head[0..8]` block (including 16 B tail pad).
 
-Stripping a container to Lite (`REQ-5.6`) truncates Arena 1..3 cleanly without mutating Arena 0 or altering `ARENA_TIER_BYTES` (`[15_552, 18_624, 24_320, 35_264] B`). Clamping dispatch to `slot < tier_target_end[active_tier]` guarantees 0 ULP lower-tier invariance across all `(s, u, t)`, maintaining exact `+0.0` offset and zero static MACs at `StarCenter`.
+Stripping a container to Lite (`REQ-5.6`) truncates Arena 1..3 cleanly without mutating Arena 0 or altering `ARENA_TIER_BYTES` (`[15_552, 18_624, 24_320, 35_264] B`). Clamping dispatch to `slot < tier_target_end[active_tier]` guarantees 0 ULP lower-tier invariance across all `(s, u, t)`, maintaining exact `+0.0` offset and zero static MACs at `DefaultOrigin` $(s_0, \mathbf{u}_0)$ .
 
 #### Conditional Control Rules
 

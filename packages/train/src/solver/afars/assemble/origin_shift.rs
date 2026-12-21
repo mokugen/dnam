@@ -1,7 +1,7 @@
 //! Algebraic origin shifting of the shared SIMO Circuit-Union board (`Theta_board`) to the
 //! declared default pose `(s_0, u_0)` so `AFARS(s_0, u_0) === 0` (`0` idle MACs, `0-ULP` origin
 //! invariance) while keeping every modulated multiplicative base strictly positive (`ADR-0030`,
-//! `ref[dsp.ctrl.accum.cp1-scaling]`, `ref[train.pipeline.control-projection-fit]`).
+//! `ref[dsp.ctrl.accum.afars-scaling]`, `ref[train.pipeline.control-projection-fit]`).
 
 use dnam_kernels::{
     MAX_DYN_D_B_DYN, MAX_DYN_D_BETA, MAX_DYN_D_W_P, MAX_LTV_OCT_WEIGHT, MAX_LTV_TPT_K_BASE,

@@ -1,5 +1,5 @@
 //! Fail-closed validation for [`ControlBusAfarsV5Wire`] (`#![no_std]`, `!alloc`,
-//! `#![forbid(unsafe_code)]`, `ADR-0030`, `ref[container.dnam.cp1-profile]`).
+//! `#![forbid(unsafe_code)]`, `ADR-0030`, `ref[container.dnam.afars-profile]`).
 
 #![forbid(unsafe_code)]
 
@@ -512,8 +512,8 @@ mod tests {
         wire
     }
 
-    /// verify[container.dnam.cp1-profile]
-    /// verify[dsp.ctrl.accum.cp1-scaling]
+    /// verify[container.dnam.afars-profile]
+    /// verify[dsp.ctrl.accum.afars-scaling]
     #[test]
     fn test_afars_wire_roundtrip_and_fail_closed_validation() {
         let inactive = ControlBusAfarsV5Wire::inactive_default();

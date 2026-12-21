@@ -36,7 +36,7 @@ packages/capture/
 │   ├── stimulus/               # FFT, A1..A6 waveforms, safeguards, laws, physics_probe, pipeline, null_test, batch
 │   ├── targets.rs              # DistillationTarget, CaptureBitDepth & stem batch types
 │   ├── resampler.rs            # Zero-phase Kaiser-sinc 8..192 kHz <-> 48 kHz resampler
-│   ├── audit.rs                # 3-Phase Control-Space Audit, AFARS Bernstein BIBO & 54-D NW-PANAMA helpers
+│   ├── audit.rs                # 3-Phase Control-Space Audit, AFARS Bernstein BIBO & < 1.5 ms PAFA helpers
 │   ├── proj.rs                 # .dnam-proj (DNPJ v5.0) constants, uplo='U' & fp16 helpers
 │   ├── proj/                   # schema, directory, capsules (CALB/INPC/STMC/STAT/GRAS), bundle & vault
 │   ├── metrics.rs              # 8-Domain UATT certification, repeatability & advisory exports

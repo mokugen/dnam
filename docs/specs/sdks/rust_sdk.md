@@ -95,7 +95,7 @@ It forbids dependencies on `dnam-train`, `dnam-capture`, `dnam-fixtures`, or tra
 
 Training solves execute the four-stage deterministic Circuit-Union + AFARS pipeline: center-free SIMO Multi-Port Circuit-Union board synthesis (dual-rate 1..=6 short-lag 1× ER priority, R_s^2-weighted SVD + tap-mode-orthogonal `w_ro_head[0..8]`), plus label-free harmonic-scaling stage routing and parallel 2-pass star-ray homotopy P = 0 solves with nullspace-projected proximal anchor.
 
-Assembly runs sub-10 ms closed-form pullback-metric AFARS fitting (7,104 B `AfarsGrasCapsuleWire` `"GRAS"`), mode-matched Live 2× / Master 4× progressive cached Strip-Highway boosting + Block-Triangular `STAT` (`uplo = 'U'`), 54-D `NW-PANAMA`, and under-1.5 µs `#![no_std]` `!alloc` Bernstein convex-box BIBO clamping.
+Assembly runs sub-2 ms Helmert-gauge Joint Functional-ANOVA AFARS fitting (packed 7,104 B `AfarsGrasCapsuleWire` `"GRAS"`), mode-matched Live 2× / Master 4× progressive cached Strip-Highway boosting + Block-Triangular `STAT` (`uplo = 'U'`), < 1.5 ms `PAFA` (`uatt_jnd`) probe acquisition, and under-1.5 µs `#![no_std]` `!alloc` Bernstein convex-box BIBO clamping.
 
 Sibling `dnam-capture` executes solely over pure in-memory audio and container buffers without Python, PyTorch, CUDA, clap, cpal, or external linear-algebra dependencies (`REQ-1.6`, `REQ-1.9`, [ADR-0020](../../adr/0020-modular-monorepo-and-dnam-proj-container.md)), passing full-coreset `Pass1ProbeResult` physics once across passes without duplicate probing.
 

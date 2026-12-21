@@ -1,7 +1,7 @@
 //! Post-`fp16` cubic-Bernstein convex-box BIBO / Lyapunov / passive-feedback (`||G_loop|| < 1`)
 //! projector, Fritsch–Carlson monotone slope limiter, and `3-Phase` unobserved control clamping
 //! for unified Arena 0 [`ControlBusAfarsV5Wire`] (`ADR-0030`, `REQ-5.6`,
-//! `ref[dsp.ctrl.gra.bibo-convex-hull]`, `ref[train.audit.phase1.clamp-stability]`).
+//! `ref[dsp.ctrl.afars.bibo-convex-hull]`, `ref[train.audit.phase1.clamp-stability]`).
 
 mod bases;
 
@@ -311,7 +311,7 @@ fn clamp_unobserved_controls_in_wire(
 /// Sanitizes finiteness, applies `3-Phase` unobserved control clamping, enforces Fritsch–Carlson
 /// cubic Hermite slope bounds and origin-anchor invariants, and projects [`ControlBusAfarsV5Wire`]
 /// onto the exact `< 1.5 us` `dnam_vm::audit_afars_bibo_with_bases_f32` convex-box BIBO /
-/// Lyapunov / passive-feedback domain (`ref[dsp.ctrl.gra.bibo-convex-hull]`,
+/// Lyapunov / passive-feedback domain (`ref[dsp.ctrl.afars.bibo-convex-hull]`,
 /// `ref[train.audit.phase1.clamp-stability]`).
 pub fn project_afars_wire_bibo_in_place(
     wire: &mut ControlBusAfarsV5Wire,
@@ -517,12 +517,12 @@ mod tests {
     use dnam_vm::bin::{AfarsSpline1DTermWire, AfarsSwitchRowWire, StripSParam};
     use zerocopy::FromZeros;
 
-    /// verify[dsp.ctrl.gra.bibo-convex-hull]
+    /// verify[dsp.ctrl.afars.bibo-convex-hull]
     /// verify[train.audit.phase1.clamp-stability]
     /// verify[train.audit.phase1.clamp-range]
     /// verify[train.audit.phase1.clamp-switch]
     /// verify[dsp.ctrl.range.f32-rank-bounds]
-    /// verify[dsp.ctrl.gra.rational-and-entmax]
+    /// verify[dsp.ctrl.afars.rational-and-cliques]
     #[test]
     fn test_afars_bibo_projection_enforces_bernstein_box_and_3phase_unobserved_clamps() {
         let specs = vec![

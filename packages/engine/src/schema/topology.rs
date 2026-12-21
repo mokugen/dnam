@@ -57,7 +57,7 @@ const _: () = assert!(default_max_dyn_terms() == 80);
 const _: () = assert!(default_z_head_modes() == 8);
 
 /// Unified Arena 0 `AFARS` Control-Bus configuration (`control_bus`,
-/// `ref[container.dnam.cp1-profile]`, `ref[container.dnam.jcs-header-schema]`).
+/// `ref[container.dnam.afars-profile]`, `ref[container.dnam.jcs-header-schema]`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ControlBusConfig {

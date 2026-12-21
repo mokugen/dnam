@@ -58,7 +58,7 @@ Because clamped AlgADAA1(4096) odd/even channels preserve parity, 1-pole ballist
 | :--- | :--- | :--- |
 | Seven-Atom Strip (`[L -> M -> D -> S] × 4 + [L_4 -> M_4 -> L_5]`) | 1 / 1 / 2 / 4 added strips in Arena 0..3 (1 / 2 / 4 / 8 cum.) | Multiply `w_in_mid/side`, `w_in_hwy`, `w_in_t`, and `lru_bias_drive_fp16[l]` by `s[lane]` (nonzero sign-bit XOR); toggle bit `l` of explicit `u16` `rect_sign_mask` whenever `s[lane] < 0.0`; multiply contractive `M_0..M_4` entries by `s_dst * s_src`; XOR `0x8000` on sign-odd single-lane `AFARS` target rows (`D_c.b_dyn`, `D_c.beta_signed`, `S_c.g_even`, both `y_knots` and `s_knots`); swap `unit_idx` in `target_ids` on intra-tier strip swaps (`2 <-> 3`, `4..7`); leave `lin_mix` and `log2_g_strip[0..8]` untouched |
 | Strip-Highway & Crossbar Coupling | Arena 0..3 strip coupling matrices | Multiply odd inter-stage weights by `s_dst * s_src` and even/LRU weights by `s_dst`; leave scalar `g_strip[0..8]` gates untouched |
-| `LinearReadout` Odd Linear Readout & `W_ro_head` | 28 features per strip in Arena 0..3 | Multiply odd `W_ro[28]` / `W_ro_head[8][2][28]` columns by `s[lane]`; leave even/LRU columns untouched (activating `StarCenter`-muted lanes cleanly via `0 + delta != 0`) |
+| `LinearReadout` Odd Linear Readout & `W_ro_head` | 28 features per strip in Arena 0..3 | Multiply odd `W_ro[28]` / `W_ro_head[8][2][28]` columns by `s[lane]`; leave even/LRU columns untouched (activating `DefaultOrigin`-muted lanes cleanly via `0 + delta != 0`) |
 
 #### Control Plane Continuous `SO(4)`/`SO(8)` Rotation & Layer 2 Spectral Pole-Angle Phase Coding
 

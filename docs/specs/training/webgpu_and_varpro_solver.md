@@ -54,7 +54,7 @@ flowchart LR
     Stems["Aligned Stereo Dry/Wet + V-Fold Sweeps, OA Strata & D-Optimal Probes"] --> P1["Stage 1: Reference Pivot w* SIMO Circuit-Union Board Theta_board<br/>ERB VF (1..=6 ER Priority), GCC-PHAT, SSM-LFO, Pooled Q & R_s^2 SVD w_ro_head"]
     P1 --> P2["Stage 2: Dual Harmonic-Scaling Stage Router & MST Homotopy (Root w*)<br/>Control-Space MST Tree-Depth Waves + 5-Knot V-Fold Slew Merge<br/>Nullspace Proximal Gauge Anchor + Warm-State MODE_A_SWEEP -> (theta_hat^(w), B_w)"]
     P2 --> P4["Stage 3: < 2 ms Helmert Joint Sparse Functional-ANOVA & Packed GRAS<br/>Helmert uplo='U' Cholesky + Mobius/Fritsch-Carlson + 2D/3D Cliques<br/>w* Strip Boost + z_head Mute Origin Shift + Prefix-Safe w_ro_head[1..7]"]
-    P4 --> P5["Stage 4 & Export: Per-Window WASM/CPU Sharding, < 1.5 us Bernstein BIBO,<br/>Host Parity, LUFS, 54-D NW-PANAMA & L1..L6 Qualification"]
+    P4 --> P5["Stage 4 & Export: Per-Window WASM/CPU Sharding, < 1.5 us Bernstein BIBO,<br/>Host Parity, LUFS, < 1.5 ms PAFA & L1..L6 Qualification"]
 ```
 
 The solver operates as a 100% black-box, fixed-shape asymptotic identifier (`REQ-1.6`, `REQ-1.9`, `ref[repo.code.universal-black-box]`) with zero external pretraining, zero circuit-specific seed templates, zero hardcoded crossover frequencies, and zero capture-time tier resizing (`ref[arch.tiers.maximize-quality-within-budget]`).
@@ -81,7 +81,7 @@ The identification solver unifies Stage 1 Reference Pivot $w^\star$ SIMO Multi-P
 
 `r[train.pipeline.physics-probe]`
 
-Stage 1 anchors shared physics synthesis on the highest-observability Reference Pivot $w^\star$ (`STMC_FLAG_STAR_CENTER`) while pooling excited BLA spectra, unexcited distortion bins, GCC-PHAT delays, and dynamic compression quantiles across all active captured stems and V-fold sweep knots (excluding muted windows below -70 dBFS from spectral ratios and degenerating to the single snapshot when P = 0) with zero device names, control-name matching, or circuit templates (`REQ-1.6`, `REQ-1.9`). It extracts `BLA`, even/odd nonlinear distortion products, `R = 3` empirical repeatability variance, and Schroeder energy-decay curves.
+Stage 1 anchors shared physics synthesis on the highest-observability `ReferencePivot` $w^\star$ (`STMC_FLAG_REFERENCE_PIVOT`) while pooling excited BLA spectra, unexcited distortion bins, GCC-PHAT delays, and dynamic compression quantiles across all active captured stems and V-fold sweep knots (excluding muted windows below -70 dBFS from spectral ratios and degenerating to the single snapshot when P = 0) with zero device names, control-name matching, or circuit templates (`REQ-1.6`, `REQ-1.9`). It extracts `BLA`, even/odd nonlinear distortion products, `R = 3` empirical repeatability variance, and Schroeder energy-decay curves.
 
 Pass 1 persists both `extracted_physics` summaries and the empirical R = 3 `RepeatabilityBaseline` (`reg_rep_diff_e`, `reg_rep_sig_e`, per-domain repeat distances `d_rep`, or deterministic `gamma_r^2 = 1.0, d_rep = 0.0` when R = 1) for identical consumption across all downstream stages without recomputation or truncation.
 
@@ -267,7 +267,7 @@ Because step 0 matches tier $t - 1$ at 0 ULP across every stem and `STE` wire-sn
 
 Periodic inner refreshes and tier completion contract wire-snapped Reference Pivot $w^\star$ features across 30, 58, 114, and 226 active columns (`28 * strips + 2` `G_di` <= 256) to emit the exact unwhitened Block-Triangular `uplo='U'` `STAT` sufficient-statistic payload (< 0.2 ms Path 1 readout updates) and `DNAM-GRAM-INPUT-V3` digest (`REQ-5.3`, `ref[container.proj.stat-uplo-u]`).
 
-### 2.5 Stage 3 — Helmert Joint Functional-ANOVA `AFARS` Assembly, Packed `GRAS` & `NW-PANAMA`
+### 2.5 Stage 3 — Helmert Joint Functional-ANOVA `AFARS` Assembly, Packed `GRAS` & `PAFA`
 
 `r[train.pipeline.control-projection-fit]`
 
@@ -284,7 +284,7 @@ To represent true negative-infinity dBFS muted defaults at $(s_0, \mathbf{u}_0)$
 
 Static `DynGateCh` offsets at $(s_0, \mathbf{u}_0)$ absorb directly into `dyn_gate_base_fp16[12]` so gated modulators stay identically zero at idle.
 
-In parallel, Stage 3 updates the active corner recommender via 54-D `NW-PANAMA` (38-D base telemetry + 16-D harmonic/spectral/modulation features under `N_int >= 2` LOOCV validation) to prioritize maximally informative physical corner captures without redundant grids.
+In parallel, Stage 3 updates active probe recommendations via < 1.5 ms `PAFA` (`uatt_jnd`) directly over packed 7,104 B `"GRAS"` capsules across all unaliased targets $D \le 128$ plus `z_head[0..8]` (`ref[train.audit.report.prescription]`), prioritizing mutually orthogonal unmeasured or aliased probes above 0.15 `uatt_jnd` without redundant grids.
 
 Stage 3 propagates actual stereo capture status (`is_stereo = !mono_out`, never hardcoded mono), Pass 1's shared `RepeatabilityBaseline`, and dry `DryGuide`, fitting Quad-LFO inertia (`tau_up`, `tau_dn` in `LOG_INERTIA_ALPHA_3K_LUT`) and `HostTempoPhaseLock` ([ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md)).
 
@@ -329,7 +329,7 @@ To maximize model quality inside locked v5.0 runtime shapes (`REQ-1.9`, `REQ-5.3
 | **Residual-Band Weighting (`RBA`)** | §2.2 Bi-Level Outer Loop (`P == 0` & `P >= 1`) | Noise-floored 2D weighting over 36 ERB bands × 4 time regimes (`N_floor` noise-gated) directing capacity toward residual-heavy cells without chasing converter noise |
 | **Two-Stage Delay Dictionary** | Pass 1 `Op-T` delay seeding | Coarse correlation + 524,288-pt FFT GCC-PHAT dictionary over 1..240,000 samples (5.0 s at 48 kHz) subtracting active `D_os` (20 in Live 2× `HB31_LIVE`/`DECIM47_LIVE` at 44.1..192 kHz, 3 at 352.8..384 kHz) and enforcing `tau >= 4` on `v_T -> Strip` returns |
 | **Macro `EnvOT` & `TF-Sinkhorn`** | §2.2 Bi-Level Macro Windows (`>= 32,768` frames) | Multi-scale macro-window Envelope Optimal Transport and 64×32 TF-Sinkhorn alignment locking slow reverbs, echoes, B+ sag, and optical release curves |
-| **54-D `NW-PANAMA` Selector** | Stage 3 (§2.5) active corner recommender | Expands telemetry to 54 physical/modulation descriptors under `N_int >= 2` LOOCV validation to pick minimum-uncertainty control corners |
+| **Sub-1.5 ms `PAFA` (`uatt_jnd`) Selector** | Stage 3 (§2.5) active probe recommender | Consumes packed 7,104 B `"GRAS"` capsules across all `D <= 128` targets + `z_head[0..8]` with DuMouchel–Jones alias decomposition and sequential Schur downdating to pick orthogonal probes above 0.15 `uatt_jnd` |
 | **Quad-Bus `SSM-LFO` Seeder** | Pass 1 modulation/shimmer init | 4-pole 25 Hz anti-aliased LFO state-space seeder over 4 normalized observables (up to 4 peaks <= 16 Hz) plus ±64 Hz Doppler/shimmer rates (+1.5 Hz preserved) |
 
 ---

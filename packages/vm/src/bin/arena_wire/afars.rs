@@ -3,7 +3,7 @@
 //! `9` ANOVA switch rows, `20` Möbius-warped `Padé-[1/1]` cubic Hermite 1D curves, `4`
 //! vanishing-boundary 2D/3D cliques, `80` dynamic 12-ch edges, and fixed-offset `3,408 B`
 //! `SO(8)`-closed & Tardos Role-B dense `z_head[0..8]` sub-block; `#![no_std]`, `!alloc`,
-//! `#![forbid(unsafe_code)]`, `ADR-0030`, `ref[container.dnam.cp1-profile]`).
+//! `#![forbid(unsafe_code)]`, `ADR-0030`, `ref[container.dnam.afars-profile]`).
 
 #![forbid(unsafe_code)]
 
@@ -279,7 +279,7 @@ pub struct AfarsDynTermWire {
 }
 
 /// Fixed `11,968 B` (`187 x 64 B`, `align(1)`) unified all-tier Arena 0 `AFARS` control table
-/// (`ref[dsp.ctrl.accum.cp1-scaling]`, `ref[container.dnam.cp1-profile]`).
+/// (`ref[dsp.ctrl.accum.afars-scaling]`, `ref[container.dnam.afars-profile]`).
 #[repr(C)]
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned,
