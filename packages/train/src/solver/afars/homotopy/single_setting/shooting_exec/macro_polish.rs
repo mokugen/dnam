@@ -355,3 +355,68 @@ pub(super) fn run_macro_horizon_polish(
         Ok(None)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use dnam_vm::Tier;
+
+    use super::*;
+    use crate::perceptual::loss::UattLossWeights;
+    use crate::solver::eval::eval_v5_model_forward;
+
+    #[test]
+    fn test_macro_horizon_polish_zero_gradient_locked_z_returns_none() {
+        let sr = 48_000.0;
+        let n = 1_024;
+        let dry: Vec<f64> = (0..n)
+            .map(|i| 0.15 * (core::f64::consts::TAU * 330.0 * (i as f64) / sr).sin())
+            .collect();
+        let mut board = SonaV5ModelF64::new(sr);
+        board.oversample_factor = 1;
+        board.g_di_lr = [0.7, 0.7];
+        let eval_cfg = SonaV5EvalConfig {
+            tier: Tier::Lite,
+            sample_rate_hz: sr,
+            oversample_factor: 1,
+            ..SonaV5EvalConfig::default()
+        };
+        let y = eval_v5_model_forward(&board, &dry, &dry, &eval_cfg).unwrap();
+        let kinds = [AfarsTargetKind::Slot31 { ch: 0 }];
+        let mut theta = vec![0.0_f64];
+        let mut z_head = [0.0_f64; AFARS_Z_HEAD_DIM];
+        let cfg = AfarsHomotopyConfig {
+            tier: Tier::Lite,
+            sample_rate_hz: sr,
+            oversample_factor: 1,
+            ..AfarsHomotopyConfig::default()
+        };
+        let out = run_macro_horizon_polish(
+            &board,
+            &eval_cfg,
+            &dry,
+            &dry,
+            &y.out_l,
+            &y.out_r,
+            ShootingWindow {
+                regime_index: 0,
+                start: 256,
+                len: 512,
+            },
+            &kinds,
+            &[(-3.0, 3.0)],
+            1,
+            &[],
+            &[],
+            &[1.0; AFARS_Z_HEAD_DIM],
+            true,
+            &UattLossWeights::homotopy_at(0.75),
+            &cfg,
+            &[0.0],
+            &[0.0; AFARS_Z_HEAD_DIM],
+            &mut theta,
+            &mut z_head,
+        )
+        .unwrap();
+        assert!(out.is_none());
+    }
+}

@@ -585,5 +585,40 @@ mod tests {
             (0.0, vec![0.2], [0.0; AFARS_Z_HEAD_DIM]),
         ];
         assert!(extract_wave1_curve_tangent(&flat, 1).is_none());
+
+        // Degenerate SubspaceLmState guards: mismatched dimensions, NaN gradients, GN fallback.
+        let basis = ObservableSubspaceBasis::build(
+            2,
+            1,
+            &[],
+            &[1.0, 0.0],
+            &[],
+            &[1.0, 0.0],
+            &[(-2.0, 2.0); 2],
+        );
+        let short_rows: [Vec<f64>; SUBSPACE_LM_GROUP_COUNT] =
+            core::array::from_fn(|_| vec![0.0_f64; 0]);
+        let mut lm = SubspaceLmState::new(
+            &basis,
+            vec![],
+            &[1.0; AFARS_Z_HEAD_DIM],
+            &short_rows,
+            &[[0.0; AFARS_Z_HEAD_DIM]; SUBSPACE_LM_GROUP_COUNT],
+        );
+        lm.refresh_group_rows(
+            &basis,
+            &short_rows,
+            &[[0.0; AFARS_Z_HEAD_DIM]; SUBSPACE_LM_GROUP_COUNT],
+        );
+        lm.update_broyden_and_secant(&[], &[1.0; 4], &[0.0; 4], &[]);
+        assert!(lm.solve_trust_step(&[f64::NAN]).is_none());
+        assert_eq!(lm.predicted_reduction(&[], &[]), 1.0e-12);
+        // Corrupt h_uplo with NaN to trigger GN fallback path cleanly.
+        lm.h_uplo.fill(f64::NAN);
+        assert!(lm.solve_trust_step(&[0.5]).is_some());
+        let (hd, br) =
+            lm.export_gras_pullback(&basis, Some(&core::array::from_fn(|_| vec![f64::NAN, 0.0])));
+        assert_eq!(hd.len(), 2);
+        assert!(br.is_empty());
     }
 }

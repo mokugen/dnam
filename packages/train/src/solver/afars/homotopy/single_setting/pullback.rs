@@ -274,4 +274,76 @@ mod tests {
             calibrate_iter0_ultra_dual_weights(eval_mask, &UattLossWeights::zero(), &raw);
         assert!(fallback.w_phase_lock > 0.0 && fallback.w_stereo == 0.0);
     }
+
+    #[test]
+    fn test_build_uatt_pullback_factors_appends_secant_rows_and_respects_rank_cap() {
+        use crate::perceptual::loss::{UattLossConfig, build_dry_guide_signal};
+        use crate::solver::afars::ctrl_latch::apply_afars_targets_to_model_f64;
+        use crate::solver::eval::{SonaV5EvalConfig, eval_v5_model_forward};
+        let sr = 48_000.0;
+        let n = 512;
+        let dry: Vec<f64> = (0..n)
+            .map(|i| 0.25 * (core::f64::consts::TAU * 440.0 * (i as f64) / sr).sin())
+            .collect();
+        let mut board = SonaV5ModelF64::new(sr);
+        board.oversample_factor = 1;
+        board.g_di_lr = [0.8, 0.8];
+        let eval_cfg = SonaV5EvalConfig {
+            tier: Tier::Lite,
+            sample_rate_hz: sr,
+            oversample_factor: 1,
+            ..SonaV5EvalConfig::default()
+        };
+        let kinds = [AfarsTargetKind::Slot31 { ch: 0 }];
+        let app_tgt = apply_afars_targets_to_model_f64(
+            &board,
+            &eval_cfg,
+            &kinds,
+            &[0.3],
+            &[0.0; AFARS_Z_HEAD_DIM],
+        );
+        let y_tgt = eval_v5_model_forward(&app_tgt.model, &dry, &dry, &app_tgt.eval_cfg).unwrap();
+        let app0 = apply_afars_targets_to_model_f64(
+            &board,
+            &eval_cfg,
+            &kinds,
+            &[0.0],
+            &[0.0; AFARS_Z_HEAD_DIM],
+        );
+        let y0 = eval_v5_model_forward(&app0.model, &dry, &dry, &app0.eval_cfg).unwrap();
+        let guide = build_dry_guide_signal(&dry, &dry, true);
+        let mut weights = UattLossWeights::zero();
+        weights.w_phase_lock = 1.0;
+        let mut uatt = UattLossEvaluator::new(
+            &guide,
+            &y_tgt.out_l,
+            &y_tgt.out_r,
+            UattLossConfig {
+                sample_rate_hz: sr,
+                warmup: 64,
+                is_stereo: false,
+                weights,
+                ..UattLossConfig::default()
+            },
+        )
+        .unwrap();
+        let secants = vec![vec![0.5_f32]; GRAS_MAX_RANK + 2];
+        let (h_diag, b_rows) = build_uatt_pullback_factors(
+            &board,
+            &app0,
+            &dry,
+            &dry,
+            &y0.out_l,
+            &y0.out_r,
+            &mut uatt,
+            &weights,
+            &kinds,
+            &[0.0],
+            None,
+            &secants,
+        );
+        assert_eq!(h_diag.len(), 1);
+        assert!(h_diag[0] > 0.25);
+        assert_eq!(b_rows.len(), GRAS_MAX_RANK);
+    }
 }
