@@ -11,6 +11,10 @@ mod stagger_d;
 
 use core::f64::consts::{PI, TAU};
 
+pub use dual_mode::{
+    H_DIFF_DEFAULT_REL_WEIGHT, H_DIFF_NUM_BINS, build_analytical_h_diff_gram_uplo_u,
+    solve_h_diff_regularized_varpro_readout,
+};
 pub(super) use dual_mode::{
     dual_mode_score, dual_mode_score_with_rms_guard, eval_master4x_aligned_uatt,
     eval_master4x_aligned_uatt_and_rms, eval_small_signal_live_master_parity_db,

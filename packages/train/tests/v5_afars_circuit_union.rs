@@ -14,7 +14,7 @@ use std::time::Instant;
 use dnam_train::{
     AfarsAssemblyConfig, AfarsControlMeta, AfarsControlStem, AfarsGrasCapsuleWire,
     AfarsHomotopyConfig, AfarsTierBoostConfig, CORE_PDC_LIVE_2X, CircuitUnionBoardConfig,
-    ConstructiveBoosterConfig, GRAS_WIRE_BYTES, MIN_LANE_CUTOFF_GAP_OCT,
+    ConstructiveBoosterConfig, GRAS_WIRE_BYTES, MIN_LANE_CUTOFF_GAP_OCT, MultiRhsAuxStem,
     ORIGIN_SHIFT_MIN_POSITIVE_DRIVE, ParallelRunnerConfig, SonaV5EvalConfig, SonaV5ModelF64,
     StripDStageF64, UattEvaluator, assemble_afars_from_solved_settings,
     boost_afars_upper_tiers_monotone, build_afars_physical_bases_from_model,
@@ -608,6 +608,10 @@ fn test_stage_b_and_c_dual_mode_parametric_drive_micro_oracle() {
         controls: ctrl_descs,
         lock_g_di_zero: sc.lock_g_di_zero,
         lock_dynamics_dormant: sc.lock_dynamics_dormant,
+        multi_rhs_stems: vec![MultiRhsAuxStem {
+            target_l: y_sw1_sh.clone(),
+            target_r: y_sw1_sh.clone(),
+        }],
         parallel: ParallelRunnerConfig::with_threads(4),
         ..ConstructiveBoosterConfig::default()
     };

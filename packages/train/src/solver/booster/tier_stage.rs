@@ -5,6 +5,13 @@
 //! `ref[train.pipeline.backbone-trajectory-opt]`, `ref[train.pipeline.joint-qat-monotone-and-stat]`).
 
 mod reduced_opt;
+mod s3_homotopy;
+
+pub use s3_homotopy::{
+    S3_HOMOTOPY_MAX_G_DI_ENERGY_FRAC, S3_HOMOTOPY_MIN_HF_ROLLOFF_DB, S3_HOMOTOPY_PLATEAU_BETAS,
+    S3_WIENER_MIN_REL_FLOOR, S3HomotopyContext, S3HomotopyEval, S3HomotopyGate,
+    s3_homotopy_beta_for_step,
+};
 
 use dnam_vm::Tier;
 
@@ -233,10 +240,20 @@ pub(super) fn optimize_single_tier_candidate_scored(
         lock_g_di_zero: ctx.lock_g_di_zero,
     };
     refresh_closed_form_readouts(&mut cand, ctx, &vp_ctx, &vp_cfg)?;
-    let (cand_init_dual, cand_init_dual_ss) =
-        solve_dual_mode_varpro_readout_pair(&cand, ctx.locked_base, pairs, &ctx.eval_cfg, &vp_cfg)?;
-    let cand_init_m4 =
-        solve_master4x_varpro_readout(&cand, ctx.locked_base, pairs, &ctx.eval_cfg, &vp_cfg)?;
+    // When Multi-RHS shared-backbone co-training is active on `Lite`, skip pre-optimization
+    // single-stem `cand_init_*` snapshots so single-stem `ReferencePivot` ranking cannot silently
+    // discard co-trained `M_0..M_4` and `L/D/S` weights.
+    let retain_pre_opt_snapshots = !(tier == Tier::Lite && !ctx.multi_rhs_stems.is_empty());
+    let (cand_init_dual, cand_init_dual_ss) = if retain_pre_opt_snapshots {
+        solve_dual_mode_varpro_readout_pair(&cand, ctx.locked_base, pairs, &ctx.eval_cfg, &vp_cfg)?
+    } else {
+        (None, None)
+    };
+    let cand_init_m4 = if retain_pre_opt_snapshots {
+        solve_master4x_varpro_readout(&cand, ctx.locked_base, pairs, &ctx.eval_cfg, &vp_cfg)?
+    } else {
+        None
+    };
 
     // 2. Reduced-manifold Envelope-Theorem VarPro + 8-Domain UATT L-BFGS + STE wire polish.
     let mask = TierParamMask {

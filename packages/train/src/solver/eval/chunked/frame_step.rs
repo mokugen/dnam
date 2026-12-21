@@ -16,7 +16,7 @@ use super::super::d0_front_bptt::{
 use super::super::hb31::{Hb31DownStateF64, Hb31UpStateF64, Sharp3StateF64};
 use super::super::pooled_p_bptt::{PooledPStateF64, PooledPSubRec};
 use super::super::strip_bptt::{
-    StripHighwayInF64, StripStepTapeF64, step_strip_forward_f64, step_strip_reverse_f64,
+    StripHighwayInF64, StripStepTapeF64, step_strip_forward_f64, step_strip_reverse_with_s3_adj_f64,
 };
 use super::super::t_refl_bptt::{
     TReflReverseCarryF64, pullback_u_pdc_frame_rev, step_t_refl_hydrated_forward_f64,
@@ -50,6 +50,13 @@ pub(crate) struct ChunkFrameTape {
     q_post_dg_dzh: [f64; 2],
     post_pre_s31: [f64; 2],
     folded_raw: [f64; 2],
+}
+
+impl ChunkFrameTape {
+    #[inline]
+    pub(super) fn strip0_s3_sub_out(&self, sub: usize) -> [[f64; 4]; 2] {
+        self.strip_tapes[0][sub].s3_output_lr()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -408,7 +415,38 @@ pub(crate) fn step_host_frame_reverse_post_sum(
 pub(crate) fn step_host_frame_reverse_core_and_front(
     t: usize,
     adj_sum_pre_q: [f64; 2],
+    adj_y_strips: [f64; 2],
+    model: &SonaV5ModelF64,
+    cfg: &SonaV5EvalConfig,
+    plan: &ResolvedEvalPlan,
+    tape: &ChunkFrameTape,
+    op_t_fwd: &[Option<OpTQuadStepState>; 4],
+    op_t_rev: &mut [Option<OpTQuadReverseState>; 4],
+    adj_state: &mut SonaV5EvalState,
+    grads: &mut SonaV5EvalGrads,
+) {
+    step_host_frame_reverse_core_and_front_with_s3(
+        t,
+        adj_sum_pre_q,
+        adj_y_strips,
+        None,
+        model,
+        cfg,
+        plan,
+        tape,
+        op_t_fwd,
+        op_t_rev,
+        adj_state,
+        grads,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn step_host_frame_reverse_core_and_front_with_s3(
+    t: usize,
+    adj_sum_pre_q: [f64; 2],
     mut adj_y_strips: [f64; 2],
+    adj_s3_strip0: Option<&[[[f64; 4]; 2]; 2]>,
     model: &SonaV5ModelF64,
     cfg: &SonaV5EvalConfig,
     plan: &ResolvedEvalPlan,
@@ -498,11 +536,17 @@ pub(crate) fn step_host_frame_reverse_core_and_front(
 
             let mut adj_hwy_from_ti = [0.0_f64; 2];
             for s in tier_strip_range_by_idx(ti).rev() {
-                let rev = step_strip_reverse_f64(
+                let s3_inj = if s == 0 {
+                    adj_s3_strip0.map(|arr| arr[sub])
+                } else {
+                    None
+                };
+                let rev = step_strip_reverse_with_s3_adj_f64(
                     &model.strips[s],
                     cfg.g_strip[s],
                     &tape.strip_tapes[s][sub],
                     adj_out_ti,
+                    s3_inj,
                     plan.f_s_core,
                     plan.mono_4lane,
                     &mut adj_state.strips[s],

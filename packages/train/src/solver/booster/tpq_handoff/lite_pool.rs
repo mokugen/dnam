@@ -8,15 +8,18 @@ use dnam_vm::Tier;
 
 use crate::error::TrainError;
 use crate::perceptual::uatt::{UattEvaluator, UattTierSummary};
-use crate::solver::model::{SonaV5ModelF64, SonaV5StripF64};
+use crate::solver::eval::eval_v5_model_forward;
+use crate::solver::model::{SonaV5ModelF64, SonaV5StripF64, StereoTrainingPairs};
+use crate::solver::varpro::PreweightedVarProContext;
 use crate::solver::vector_fit::{
     ErbSpectrum2048, WienerHammersteinSplitResult, seed_strip_l0_from_pre_spectrum,
-    seed_strip_two_stage_pre_cascade,
+    seed_strip_l0_l1_allpass_sections, seed_strip_two_stage_pre_cascade,
 };
 
 use super::super::ConstructiveBoosterConfig;
 use super::super::seeding::{
-    seed_broadband_modulatable_strip, seed_linear_svf_strip_from_spectrum, seed_strip_at_erb_peak,
+    DynamicVarProConfig, seed_broadband_modulatable_strip, seed_linear_svf_strip_from_spectrum,
+    seed_model_harmonic_then_dynamic_varpro, seed_strip_at_erb_peak,
 };
 use super::super::tier_stage::{TierCandidateCtx, optimize_single_tier_candidate_scored};
 use super::super::wire_snap::prepare_unfrozen_additive_t_reflections;
@@ -44,6 +47,68 @@ fn restore_pass1_post_clip_modal(dst: &mut SonaV5StripF64, pass1_strip0: &SonaV5
     dst.post_s3_b_modal = pass1_strip0.post_s3_b_modal;
 }
 
+/// Applies `Harmonic-VarPro` (`Atom S`) strictly before series `5x5` `Dynamic-VarPro` (`Atom D`)
+/// on `Strip 0`, returning `Some(seeded)` strictly when `Lite` `UattScore` improves after
+/// closed-form `VarPro` readout projection (`ADR-0030`, `REQ-1.6`).
+fn build_uatt_gated_harmonic_dynamic_cell_seed(
+    base_seed: &SonaV5ModelF64,
+    ctx: &TierCandidateCtx<'_>,
+    uatt_eval: &UattEvaluator,
+) -> Option<SonaV5ModelF64> {
+    let mut trial = base_seed.clone();
+    let dyn_cfg = DynamicVarProConfig {
+        sample_rate_hz: ctx.eval_cfg.sample_rate_hz,
+        oversample_factor: ctx.eval_cfg.oversample_factor,
+        warmup_frames: ctx.warmup,
+        is_stereo: ctx.is_stereo,
+        has_active_dynamics: !ctx.lock_dynamics_dormant,
+        lock_dynamics_dormant: ctx.lock_dynamics_dormant,
+    };
+    seed_model_harmonic_then_dynamic_varpro(
+        &mut trial,
+        ctx.dry_l,
+        ctx.dry_r,
+        ctx.target_l,
+        ctx.target_r,
+        &dyn_cfg,
+    )
+    .ok()?;
+    let pairs = StereoTrainingPairs {
+        in_l: ctx.dry_l,
+        in_r: ctx.dry_r,
+        target_l: ctx.target_l,
+        target_r: ctx.target_r,
+    };
+    let vp_ctx = PreweightedVarProContext::build(
+        pairs,
+        ctx.eval_cfg.sample_rate_hz,
+        ctx.warmup,
+        ctx.ridge_rel.max(1.0e-6),
+        ctx.mean_gamma_phase_sq,
+        0,
+    )
+    .ok()?
+    .with_lock_g_di_zero(ctx.lock_g_di_zero);
+    let mut base_eval = base_seed.clone();
+    let mut trial_eval = trial.clone();
+    vp_ctx
+        .project_readout_exact_cholesky(&mut base_eval, ctx.dry_l, ctx.dry_r, &ctx.eval_cfg)
+        .ok()?;
+    vp_ctx
+        .project_readout_exact_cholesky(&mut trial_eval, ctx.dry_l, ctx.dry_r, &ctx.eval_cfg)
+        .ok()?;
+    let fb = eval_v5_model_forward(&base_eval, ctx.dry_l, ctx.dry_r, &ctx.eval_cfg).ok()?;
+    let ft = eval_v5_model_forward(&trial_eval, ctx.dry_l, ctx.dry_r, &ctx.eval_cfg).ok()?;
+    let sb = uatt_eval
+        .evaluate(Tier::Lite, &fb.out_l, &fb.out_r, false)
+        .ok()?;
+    let st = uatt_eval
+        .evaluate(Tier::Lite, &ft.out_l, &ft.out_r, false)
+        .ok()?;
+    (st.composite_score(ctx.is_stereo, false) < sb.composite_score(ctx.is_stereo, false))
+        .then_some(trial)
+}
+
 /// Evaluates `Lite` (`Stage t = 0`) candidate seeds in deterministic `0-ULP` parallel order.
 pub(in crate::solver::booster) fn run_lite_candidate_pool(
     inp: &LiteCandidatePoolInput<'_>,
@@ -69,12 +134,44 @@ pub(in crate::solver::booster) fn run_lite_candidate_pool(
     let add_pre_broadband_mod =
         has_controls && !zero_direct_tap && cfg.run_erb_vector_fit && wh_active;
     let add_tpq_carrier = tpq.carrier_strip0_seed.is_some();
+    let add_allpass_seed =
+        wh_split.is_some_and(|w| w.split_active && !w.pre_allpass_sections.is_empty());
+    let cell_seed_opt = if !zero_direct_tap
+        && !tpq.has_active_tpq
+        && (!has_controls || !cfg.multi_rhs_stems.is_empty())
+    {
+        let mut cell_base = base_model.clone();
+        seed_strip_at_erb_peak(
+            &mut cell_base.strips[0],
+            lite_peaks[0],
+            0,
+            cfg.sample_rate_hz,
+            false,
+        );
+        if pass1_modal_valid {
+            restore_pass1_post_clip_modal(&mut cell_base.strips[0], &base_model.strips[0]);
+        }
+        if let Some(wh) = wh_split.filter(|w| w.split_active) {
+            seed_strip_l0_from_pre_spectrum(
+                &mut cell_base.strips[0],
+                &wh.pre_spec,
+                cfg.sample_rate_hz,
+                cfg.oversample_factor,
+            );
+        }
+        build_uatt_gated_harmonic_dynamic_cell_seed(&cell_base, lite_ctx, uatt_eval)
+    } else {
+        None
+    };
+    let add_cell_seed = cell_seed_opt.is_some();
 
     let idx_unseeded_post = k_lite;
     let idx_broadband = idx_unseeded_post + usize::from(add_unseeded_post);
     let idx_pre_broadband = idx_broadband + usize::from(add_broadband_mod);
     let idx_tpq_carrier = idx_pre_broadband + usize::from(add_pre_broadband_mod);
-    let total_lite = idx_tpq_carrier + usize::from(add_tpq_carrier);
+    let idx_allpass = idx_tpq_carrier + usize::from(add_tpq_carrier);
+    let idx_cell_seed = idx_allpass + usize::from(add_allpass_seed);
+    let total_lite = idx_cell_seed + usize::from(add_cell_seed);
 
     let results =
         crate::runner::parallel::deterministic_map_ordered(total_lite, cfg.parallel, |c_idx| {
@@ -137,6 +234,31 @@ pub(in crate::solver::booster) fn run_lite_candidate_pool(
                 if pass1_modal_valid {
                     restore_pass1_post_clip_modal(&mut lite_seed.strips[0], &fitted_s0);
                 }
+            } else if add_allpass_seed
+                && c_idx == idx_allpass
+                && let Some(wh) = wh_split
+            {
+                seed_strip_at_erb_peak(
+                    &mut lite_seed.strips[0],
+                    lite_peaks[0],
+                    0,
+                    cfg.sample_rate_hz,
+                    false,
+                );
+                if pass1_modal_valid {
+                    restore_pass1_post_clip_modal(&mut lite_seed.strips[0], &base_model.strips[0]);
+                }
+                seed_strip_l0_l1_allpass_sections(
+                    &mut lite_seed.strips[0],
+                    &wh.pre_allpass_sections,
+                    cfg.sample_rate_hz,
+                    cfg.oversample_factor,
+                );
+            } else if add_cell_seed
+                && c_idx == idx_cell_seed
+                && let Some(seeded) = cell_seed_opt.as_ref()
+            {
+                lite_seed = seeded.clone();
             } else {
                 seed_strip_at_erb_peak(
                     &mut lite_seed.strips[0],
@@ -420,17 +542,6 @@ mod tests {
         restore_pass1_post_clip_modal(&mut unsplit_cand.strips[0], &unsplit_base.strips[0]);
         let dry_guide = crate::perceptual::loss::build_dry_guide_signal(&dry, &dry, true);
         let uatt_eval = UattEvaluator::new(&dry_guide, &target, &target, sr, 0.0, false).unwrap();
-        let pdc_master = dnam_kernels::SONA_V5_MASTER_4X_PDC;
-        let n_m4 = dry.len() - pdc_master;
-        let uatt_master = UattEvaluator::new(
-            &dry_guide[..n_m4],
-            &target[pdc..pdc + n_m4],
-            &target[pdc..pdc + n_m4],
-            sr,
-            0.0,
-            false,
-        )
-        .unwrap();
         let unsplit_ctx = TierCandidateCtx {
             locked_base: &unsplit_base,
             lower_cache: None,
@@ -445,8 +556,8 @@ mod tests {
                 oversample_factor: 2,
                 ..SonaV5EvalConfig::default()
             },
-            uatt_live: None,
-            uatt_master: Some(&uatt_master),
+            uatt_live: Some(&uatt_eval),
+            uatt_master: Some(&uatt_eval),
             er_pool: &[],
             multi_rhs_stems: &[],
             warmup: n_per,

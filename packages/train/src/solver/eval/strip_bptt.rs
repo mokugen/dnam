@@ -10,6 +10,7 @@ mod cell_math;
 mod forward;
 
 pub use adjoint::step_strip_reverse_f64;
+pub(crate) use adjoint::step_strip_reverse_with_s3_adj_f64;
 pub use forward::step_strip_forward_f64;
 pub(crate) use forward::step_strip_forward_with_mode_f64;
 
@@ -302,6 +303,13 @@ impl Default for StripStepTapeF64 {
 }
 
 impl StripStepTapeF64 {
+    /// Returns the exact 4-lane stereo core-rate `S_3` output (`l_in[4][ch][lane]`).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn s3_output_lr(&self) -> [[f64; 4]; 2] {
+        self.l_in[4]
+    }
+
     /// Extracts the `8`-D `L_2 [LP, BP]`, `8`-D `L_4 [LP, BP]`, and `12`-D `L_5 [LP, BP, HP]`
     /// readout taps per stereo channel, with `post_s3_b_modal` applied to `L_4` and `L_5` taps so
     /// basis inner products match `dnam-vm` `W_ro_eff` identically.

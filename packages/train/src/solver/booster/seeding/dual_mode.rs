@@ -9,12 +9,21 @@
 //! into one `f64` `uplo='U'` Cholesky solve so a single locked `[W_ro, G_di]` vector remains
 //! accurate across both `Live 2x` (`Lite`/`Full`) and `Master 4x` (`Pro`/`Ultra`).
 
+mod h_diff;
+mod small_signal;
+
+pub use h_diff::{
+    H_DIFF_DEFAULT_REL_WEIGHT, H_DIFF_NUM_BINS, build_analytical_h_diff_gram_uplo_u,
+    solve_h_diff_regularized_varpro_readout,
+};
+use small_signal::build_deterministic_small_signal_1e6_probe;
+pub(in crate::solver::booster) use small_signal::eval_small_signal_live_master_parity_db;
+
 use dnam_kernels::SONA_V5_MASTER_4X_PDC;
 use dnam_vm::bin::DnamBinView;
 use dnam_vm::{SonaVm, Tier};
 
 use crate::error::TrainError;
-use crate::losses::fft::{Radix2FftPlan, build_hann_window, compute_welch_seg_starts};
 use crate::math::DefaultMathBackend;
 use crate::perceptual::uatt::{UattEvaluator, UattTierSummary};
 use crate::solver::eval::SonaV5EvalConfig;
@@ -40,191 +49,11 @@ const DUAL_MODE_MASTER_VARPRO_WEIGHT: f64 = 1.0 - DUAL_MODE_LIVE_VARPRO_WEIGHT;
 const DUAL_MODE_SMALL_SIGNAL_PARITY_WEIGHT: f64 = 0.35;
 const SMALL_SIGNAL_PROBE_LEN: usize = 1_024;
 const SMALL_SIGNAL_PROBE_WARMUP: usize = 64;
-const SMALL_SIGNAL_EVAL_LEN: usize = 2_048;
-const SMALL_SIGNAL_EVAL_WARMUP: usize = 256;
 
 const _: () = assert!(DUAL_MODE_LIVE_VARPRO_WEIGHT > 0.0 && DUAL_MODE_MASTER_VARPRO_WEIGHT > 0.0);
 const _: () = assert!((DUAL_MODE_LIVE_VARPRO_WEIGHT + DUAL_MODE_MASTER_VARPRO_WEIGHT) == 1.0);
 const _: () = assert!(DUAL_MODE_SMALL_SIGNAL_PARITY_WEIGHT > 0.0);
 const _: () = assert!(SMALL_SIGNAL_PROBE_LEN > SMALL_SIGNAL_PROBE_WARMUP + 256);
-
-fn build_deterministic_small_signal_1e6_probe(
-    len: usize,
-    sample_rate_hz: f64,
-    is_stereo: bool,
-) -> (Vec<f64>, Vec<f64>) {
-    let make_ch = |mut prng: u64| -> Vec<f64> {
-        let mut next_angle = || -> f64 {
-            prng = prng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-            (((prng >> 33) as f64) / ((1_u64 << 31) as f64)) * core::f64::consts::TAU
-        };
-        if len.is_power_of_two()
-            && let Ok(plan) = Radix2FftPlan::new(len)
-        {
-            let sr = sample_rate_hz.max(8_000.0);
-            let df = sr / (len as f64);
-            let k_lo = ((40.0 / df).ceil() as usize).max(1);
-            let k_hi = ((19_500.0_f64.min(0.45 * sr) / df).floor() as usize).min(len / 2 - 1);
-            let mut re = vec![0.0_f64; len];
-            let mut im = vec![0.0_f64; len];
-            for k in k_lo..=k_hi {
-                let ph = next_angle();
-                let (s, c) = ph.sin_cos();
-                re[k] = c;
-                im[k] = s;
-                re[len - k] = c;
-                im[len - k] = -s;
-            }
-            plan.ifft_in_place(&mut re, &mut im);
-            let rms = (re.iter().map(|&v| v * v).sum::<f64>() / (len as f64)).sqrt();
-            let scale = if rms > 1.0e-18 {
-                (1.0e-6 / 3.0_f64.sqrt()) / rms
-            } else {
-                0.0
-            };
-            for v in &mut re {
-                *v *= scale;
-            }
-            return re;
-        }
-        (0..len)
-            .map(|_| {
-                prng = prng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-                (((prng >> 33) as f64) / ((1_u64 << 31) as f64) - 1.0) * 1.0e-6
-            })
-            .collect()
-    };
-    let l = make_ch(0x55AA_1234_9E37_79B9_u64);
-    let r = if is_stereo {
-        make_ch(0x9E37_79B9_55AA_1234_u64)
-    } else {
-        l.clone()
-    };
-    (l, r)
-}
-
-/// Measures fast (`< 0.5 ms`) single-weight `REQ-5.5` `40 Hz..20 kHz` small-signal (`1e-6`)
-/// broadband Welch passband magnitude parity in dB between `Live 2x` and `Master 4x` on `model`.
-pub(in crate::solver::booster) fn eval_small_signal_live_master_parity_db(
-    model: &SonaV5ModelF64,
-    tier: Tier,
-    sample_rate_hz: f64,
-    oversample_factor: u16,
-    is_stereo: bool,
-) -> Option<f64> {
-    if oversample_factor < 2 || sample_rate_hz > 100_000.0 {
-        return None;
-    }
-    let bin = encode_v5_model_to_dnam_bin(model, tier).ok()?;
-    let view = DnamBinView::parse(&bin).ok()?;
-    let (pl, pr) = build_deterministic_small_signal_1e6_probe(
-        SMALL_SIGNAL_EVAL_LEN,
-        sample_rate_hz,
-        is_stereo,
-    );
-    let render_mode = |offline: bool| -> Option<(Vec<f64>, Vec<f64>)> {
-        let mut vm = SonaVm::<DefaultMathBackend>::from_view_owned(
-            &view,
-            tier,
-            sample_rate_hz as f32,
-            offline,
-        )
-        .ok()?;
-        let lat = vm.get_latency_samples();
-        let n_pad = SMALL_SIGNAL_EVAL_LEN + lat;
-        let mut in_l = Vec::with_capacity(n_pad);
-        let mut in_r = Vec::with_capacity(n_pad);
-        in_l.extend(pl.iter().map(|&v| v as f32));
-        in_r.extend(pr.iter().map(|&v| v as f32));
-        in_l.resize(n_pad, 0.0);
-        in_r.resize(n_pad, 0.0);
-        let mut ol = vec![0.0_f32; n_pad];
-        let mut or = vec![0.0_f32; n_pad];
-        vm.process_block(&in_l, &in_r, &mut ol, &mut or).ok()?;
-        Some((
-            ol[lat + SMALL_SIGNAL_EVAL_WARMUP..lat + SMALL_SIGNAL_EVAL_LEN]
-                .iter()
-                .map(|&v| f64::from(v))
-                .collect(),
-            or[lat + SMALL_SIGNAL_EVAL_WARMUP..lat + SMALL_SIGNAL_EVAL_LEN]
-                .iter()
-                .map(|&v| f64::from(v))
-                .collect(),
-        ))
-    };
-    let (ll, lr) = render_mode(false)?;
-    let (ml, mr) = render_mode(true)?;
-    let n_act = ll.len().min(ml.len());
-    if n_act < 256 {
-        return Some(0.0);
-    }
-    let n_fft = 1_024_usize.min(n_act.next_power_of_two());
-    let plan = Radix2FftPlan::new(n_fft).ok()?;
-    let (win, _) = build_hann_window(n_fft);
-    let starts = if n_act <= n_fft {
-        vec![0_usize]
-    } else {
-        compute_welch_seg_starts(n_act, n_fft).1
-    };
-    let half = n_fft / 2;
-    let mut p_live = vec![0.0_f64; half + 1];
-    let mut p_mast = vec![0.0_f64; half + 1];
-    let (mut l_re, mut l_im) = (vec![0.0_f64; n_fft], vec![0.0_f64; n_fft]);
-    let (mut m_re, mut m_im) = (vec![0.0_f64; n_fft], vec![0.0_f64; n_fft]);
-    for &st in &starts {
-        l_re.fill(0.0);
-        l_im.fill(0.0);
-        m_re.fill(0.0);
-        m_im.fill(0.0);
-        let lim = (st + n_fft).min(n_act) - st;
-        for i in 0..lim {
-            let w = win[i];
-            let idx = st + i;
-            l_re[i] = ll[idx] * w;
-            l_im[i] = if is_stereo { lr[idx] } else { ll[idx] } * w;
-            m_re[i] = ml[idx] * w;
-            m_im[i] = if is_stereo { mr[idx] } else { ml[idx] } * w;
-        }
-        plan.fft_in_place(&mut l_re, &mut l_im);
-        plan.fft_in_place(&mut m_re, &mut m_im);
-        for k in 0..=half {
-            let km = if k == 0 || k == half { k } else { n_fft - k };
-            let ll_re = 0.5 * (l_re[k] + l_re[km]);
-            let ll_im = 0.5 * (l_im[k] - l_im[km]);
-            let lr_re = 0.5 * (l_im[k] + l_im[km]);
-            let lr_im = 0.5 * (l_re[km] - l_re[k]);
-            p_live[k] += ll_re * ll_re + ll_im * ll_im + lr_re * lr_re + lr_im * lr_im;
-
-            let ml_re = 0.5 * (m_re[k] + m_re[km]);
-            let ml_im = 0.5 * (m_im[k] - m_im[km]);
-            let mr_re = 0.5 * (m_im[k] + m_im[km]);
-            let mr_im = 0.5 * (m_re[km] - m_re[k]);
-            p_mast[k] += ml_re * ml_re + ml_im * ml_im + mr_re * mr_re + mr_im * mr_im;
-        }
-    }
-    let df = sample_rate_hz / (n_fft as f64);
-    let k_lo = ((40.0 / df).ceil() as usize).max(1);
-    let k_hi = ((20_000.0 / df).floor() as usize).min(half);
-    let peak_p = p_mast[k_lo..=k_hi].iter().copied().fold(0.0_f64, f64::max);
-    if peak_p <= 1.0e-24 {
-        return Some(0.0);
-    }
-    let floor = peak_p * 1.0e-3;
-    let mut sum_w = 0.0_f64;
-    let mut sum_sq = 0.0_f64;
-    for k in k_lo..=k_hi {
-        if p_mast[k] >= floor && p_live[k] > 1.0e-30 {
-            let db = 10.0 * (p_live[k] / p_mast[k]).log10();
-            sum_w += p_mast[k];
-            sum_sq += p_mast[k] * db * db;
-        }
-    }
-    Some(if sum_w <= 1.0e-30 {
-        0.0
-    } else {
-        (sum_sq / sum_w).sqrt()
-    })
-}
 
 /// Evaluates a wire-snapped `SonaV5ModelF64` at `tier` through `SonaVm` in `Master 4x`
 /// (`offline_bounce = true`, `REQ-5.5`), returning both its `delta_pdc`-aligned `UattTierSummary`
@@ -475,8 +304,8 @@ pub(in crate::solver::booster) fn solve_dual_mode_varpro_readout_pair(
         ..*vp_cfg
     };
 
-    let solve_stacked =
-        |ss_opt: Option<(&SonaV5BasisMatrix, &SonaV5BasisMatrix, f64, usize)>| -> Result<SonaV5ModelF64, TrainError> {
+    let build_stacked =
+        |ss_opt: Option<(&SonaV5BasisMatrix, &SonaV5BasisMatrix, f64, usize)>| -> (SonaV5BasisMatrix, Vec<f64>, Vec<f64>) {
             let n_ss_act = ss_opt.map_or(0, |(_, _, _, na)| na);
             let n_dual = 2 * n + n_ss_act;
             let mut yw_l = vec![0.0_f64; n_dual];
@@ -538,28 +367,35 @@ pub(in crate::solver::booster) fn solve_dual_mode_varpro_readout_pair(
                 cols_l,
                 cols_r,
             };
-            let sol = solve_preweighted_varpro_uplo_u(
-                &psi_dual,
-                &yw_l,
-                &yw_r,
-                &vp_dual,
-                (vp_cfg.unlock_from_col > 0).then_some(cur_wl.as_slice()),
-                (vp_cfg.unlock_from_col > 0).then_some(cur_wr.as_slice()),
-            )?;
-            let mut cand = out.clone();
-            unpack_readout_weights_into_model(
-                &mut cand,
-                eval_cfg.tier,
-                &sol.w_l,
-                &sol.w_r,
-                vp_cfg.unlock_from_col,
-            );
-            enforce_lower_tier_lock(&mut cand, locked_base, eval_cfg.tier);
-            snap_tier_to_exact_wire(&mut cand, eval_cfg.tier)?;
-            Ok(cand)
+            (psi_dual, yw_l, yw_r)
         };
+    let solve_from_dual = |psi_dual: &SonaV5BasisMatrix,
+                           yw_l: &[f64],
+                           yw_r: &[f64]|
+     -> Result<SonaV5ModelF64, TrainError> {
+        let sol = solve_preweighted_varpro_uplo_u(
+            psi_dual,
+            yw_l,
+            yw_r,
+            &vp_dual,
+            (vp_cfg.unlock_from_col > 0).then_some(cur_wl.as_slice()),
+            (vp_cfg.unlock_from_col > 0).then_some(cur_wr.as_slice()),
+        )?;
+        let mut cand = out.clone();
+        unpack_readout_weights_into_model(
+            &mut cand,
+            eval_cfg.tier,
+            &sol.w_l,
+            &sol.w_r,
+            vp_cfg.unlock_from_col,
+        );
+        enforce_lower_tier_lock(&mut cand, locked_base, eval_cfg.tier);
+        snap_tier_to_exact_wire(&mut cand, eval_cfg.tier)?;
+        Ok(cand)
+    };
 
-    let unreg = solve_stacked(None)?;
+    let (psi_dual_base, yw_l_base, yw_r_base) = build_stacked(None);
+    let unreg = solve_from_dual(&psi_dual_base, &yw_l_base, &yw_r_base)?;
     let unreg_ss = eval_small_signal_live_master_parity_db(
         &unreg,
         eval_cfg.tier,
@@ -570,6 +406,23 @@ pub(in crate::solver::booster) fn solve_dual_mode_varpro_readout_pair(
     .unwrap_or(0.0);
     if unreg_ss <= 0.055 {
         return Ok((Some(unreg), None));
+    }
+
+    // Try fast `~15 us` analytical `64`-bin `H_diff` regularization directly on the dual-rate
+    // `0.30 * Live 2x + 0.70 * Master 4x` basis first (`REQ-5.5 < 0.06 dB`), falling back to
+    // empirical small-signal `Master 4x` basis stacking only if needed.
+    if let Some(hdiff_reg) = h_diff::try_h_diff_fast_parity_candidate(
+        &out,
+        locked_base,
+        &psi_dual_base,
+        &yw_l_base,
+        &yw_r_base,
+        eval_cfg,
+        vp_cfg,
+        is_stereo_ss,
+        unreg_ss,
+    ) {
+        return Ok((Some(unreg), Some(hdiff_reg)));
     }
 
     let (ss_l, ss_r) = build_deterministic_small_signal_1e6_probe(
@@ -597,7 +450,8 @@ pub(in crate::solver::booster) fn solve_dual_mode_varpro_readout_pair(
             .map(|(&l, &r)| l * l + r * r)
             .sum();
         let n_ss_act = SMALL_SIGNAL_PROBE_LEN - SMALL_SIGNAL_PROBE_WARMUP;
-        let reg = solve_stacked(Some((&sl, &sm, ss_in_e, n_ss_act)))?;
+        let (psi_ss, yw_l_ss, yw_r_ss) = build_stacked(Some((&sl, &sm, ss_in_e, n_ss_act)));
+        let reg = solve_from_dual(&psi_ss, &yw_l_ss, &yw_r_ss)?;
         let reg_ss = eval_small_signal_live_master_parity_db(
             &reg,
             eval_cfg.tier,

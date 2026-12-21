@@ -5,6 +5,9 @@
 //! `ref[train.pipeline.backbone-trajectory-opt]`, `ref[train.pipeline.isomorphism-parity]`).
 
 mod frame_step;
+mod s3_tap;
+
+pub(crate) use s3_tap::{eval_v5_lite_bptt_with_s3_adjoint, eval_v5_lite_s3_aligned_lanes};
 
 use dnam_kernels::{
     OS_RATE_THRESH_192K_352K8_HZ, decim47_live_table_index, os_rate_bracket_from_sr_hz,

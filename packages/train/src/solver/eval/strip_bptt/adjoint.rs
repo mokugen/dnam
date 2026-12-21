@@ -35,6 +35,34 @@ pub fn step_strip_reverse_f64(
     adj_state: &mut StripStateF64,
     grads: &mut SonaV5StripGradsF64,
 ) -> StripRevStepOutF64 {
+    step_strip_reverse_with_s3_adj_f64(
+        strip,
+        g_strip,
+        tape,
+        adj_out_lr,
+        None,
+        f_s_core_hz,
+        mono_4lane,
+        adj_state,
+        grads,
+    )
+}
+
+/// Exact reverse-mode step matching [`super::step_strip_forward_f64`], optionally injecting an
+/// auxiliary core-rate adjoint `adj_s3_inject` (`[ch][lane]`) directly at the output of `S_3`
+/// (`tape.l_in[4]`) for `S_3` virtual-internal-wave homotopy (`ADR-0030`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn step_strip_reverse_with_s3_adj_f64(
+    strip: &SonaV5StripF64,
+    g_strip: f64,
+    tape: &StripStepTapeF64,
+    adj_out_lr: [f64; 2],
+    adj_s3_inject: Option<[[f64; 4]; 2]>,
+    f_s_core_hz: f64,
+    mono_4lane: bool,
+    adj_state: &mut StripStateF64,
+    grads: &mut SonaV5StripGradsF64,
+) -> StripRevStepOutF64 {
     let num_ch = if mono_4lane { 1 } else { 2 };
     let adj_out = if mono_4lane {
         [adj_out_lr[0] + adj_out_lr[1], 0.0]
@@ -207,6 +235,20 @@ pub fn step_strip_reverse_f64(
             grads.stages_l[4].env_w_g[l] += awg;
             grads.stages_l[4].p_w_g[l] += awp;
             grads.stages_l[4].env_w_k[l] += awk;
+        }
+    }
+
+    if let Some(inj) = adj_s3_inject {
+        if mono_4lane {
+            for l in 0..4 {
+                adj_x[0][l] += inj[0][l] + inj[1][l];
+            }
+        } else {
+            for ch in 0..2 {
+                for l in 0..4 {
+                    adj_x[ch][l] += inj[ch][l];
+                }
+            }
         }
     }
 

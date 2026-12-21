@@ -10,6 +10,7 @@
 //!    (`ADR-0030`, `ref[train.pipeline.backbone-trajectory-opt]`, `ref[train.pipeline.joint-qat-monotone-and-stat]`).
 
 mod eval_helpers;
+mod phase1_vp;
 
 use crate::error::TrainError;
 use crate::perceptual::loss::{
@@ -17,7 +18,7 @@ use crate::perceptual::loss::{
     UattLossEvaluator, project_capped_simplex, tier_budget_variances,
 };
 use crate::solver::model::SonaV5ModelF64;
-use crate::solver::varpro::{MultiRhsVarProContext, PreweightedVarProContext, VarProConfig};
+use crate::solver::varpro::{PreweightedVarProContext, VarProConfig};
 
 use super::super::params::{
     EmpiricalFisherLbfgs, TierParamMask, pack_tier_params, pack_tier_poincare_h0_scales,
@@ -26,17 +27,11 @@ use super::super::params::{
 use super::super::wire_snap::enforce_lower_tier_lock;
 use super::TierCandidateCtx;
 pub(super) use eval_helpers::refresh_closed_form_readouts;
-use eval_helpers::{
-    build_4band_kaufman_vp_sketch, eval_multi_rhs_vp_grad, eval_multi_rhs_vp_trial, eval_uatt_fwd,
-    eval_uatt_grad, eval_vp_grad, eval_vp_trial, refresh_perceptual_gn_vpro_readouts,
-};
+use eval_helpers::{eval_uatt_fwd, eval_uatt_grad, refresh_perceptual_gn_vpro_readouts};
+use phase1_vp::run_phase1_varpro_lbfgs;
 
 /// Periodic closed-form `VarPro` readout refresh cadence during continuous `UATT` `L-BFGS` (`4` steps).
 const VARPRO_REFRESH_CADENCE: usize = 4;
-
-/// Macro-block refresh cadence (`8` steps) for freezing scale-equivariant column-energy ridge
-/// weights `s_c = ridge_rel * (||psi_{W,c}(theta_block)||_2^2 + eps_0)` during Phase-1 `VarPro`.
-const EQUIV_RIDGE_MACRO_CADENCE: usize = 8;
 
 /// Outer macro-epoch cadence for [`AdaptiveDualWeights::step_outer`] updates (`12` steps).
 const DUAL_WEIGHTS_OUTER_CADENCE: usize = 12;
@@ -133,218 +128,19 @@ pub(super) fn run_reduced_manifold_candidate_opt_with_stats(
 
     // =========================================================================
     // Phase 1: Exact Envelope-Theorem Reduced-Manifold VarPro L-BFGS
-    // Freeze scale-equivariant column-energy ridge weights at macro-block boundaries (8 steps)
-    // so intra-block FD stays exact (< 1e-7) while restoring T_refl scale equivariance. On
-    // `Tier::Lite` with multi-RHS off-pivot stems, pull back joint `0.55 * L_0 + 0.45 * L_aux`
-    // Envelope-Theorem gradients into shared `M_0..M_4` and `L/D/S` while locking `w_ro_lr` to
-    // stem `0` (`ReferencePivot`).
+    // (macro-frozen equivariant ridge + Multi-RHS + S_3 homotopy + Poincare/Kaufman)
     // =========================================================================
-    let vp_mask = TierParamMask {
-        opt_acoustic: mask.opt_acoustic,
-        ..mask
-    };
-    let (mut x_vp, lo_vp, hi_vp) = pack_tier_params(cand, vp_mask);
-    let vp_dim = x_vp.len();
-    if switch_step > 0 && vp_dim > 0 {
-        let mut vp_ctx_local = vp_ctx.clone();
-        vp_ctx_local.freeze_equivariant_column_ridge_for_model(
+    if switch_step > 0 {
+        x = run_phase1_varpro_lbfgs(
             cand,
-            ctx.dry_l,
-            ctx.dry_r,
-            &ctx.eval_cfg,
-            ctx.lower_cache,
+            ctx,
+            vp_ctx,
+            vp_cfg,
+            mask,
+            switch_step,
+            &mut gl_buf,
+            &mut gr_buf,
         )?;
-        let multi_rhs = (tier == dnam_vm::Tier::Lite && !ctx.multi_rhs_stems.is_empty())
-            .then(|| MultiRhsVarProContext::build(&vp_ctx_local, ctx.multi_rhs_stems))
-            .filter(MultiRhsVarProContext::is_multi_rhs);
-
-        let mut vp_opt = EmpiricalFisherLbfgs::new(vp_dim);
-        let mut best_x_vp = x_vp.clone();
-        let (m0, mut cur_proj, mut cur_vp_loss, mut cur_grad) = if let Some(ref mr) = multi_rhs {
-            let (m0, p0) = eval_multi_rhs_vp_trial(cand, ctx, &vp_ctx_local, mr, vp_mask, &x_vp)?;
-            let g0 = eval_multi_rhs_vp_grad(&m0, &p0, ctx, &vp_ctx_local, mr, vp_mask)?;
-            let loss0 = p0.joint_loss;
-            (m0, p0.pivot, loss0, g0)
-        } else {
-            let (m0, p0) = eval_vp_trial(cand, ctx, &vp_ctx_local, vp_mask, &x_vp)?;
-            let g0 = eval_vp_grad(
-                &m0,
-                &p0,
-                ctx,
-                &vp_ctx_local,
-                vp_mask,
-                &mut gl_buf,
-                &mut gr_buf,
-            )?;
-            let loss0 = p0.vp_loss;
-            (m0, p0, loss0, g0)
-        };
-        let mut best_vp_loss = cur_vp_loss;
-        *cand = m0;
-        let mut clean_streak = 0_usize;
-        let mut kaufman_refreshes = 0_usize;
-
-        for step in 0..switch_step {
-            if step > 0 && step % EQUIV_RIDGE_MACRO_CADENCE == 0 {
-                vp_ctx_local.freeze_equivariant_column_ridge_for_model(
-                    cand,
-                    ctx.dry_l,
-                    ctx.dry_r,
-                    &ctx.eval_cfg,
-                    ctx.lower_cache,
-                )?;
-                vp_opt.reset_history();
-                if let Some(ref mr) = multi_rhs {
-                    let (mr_m, mr_p) =
-                        eval_multi_rhs_vp_trial(cand, ctx, &vp_ctx_local, mr, vp_mask, &x_vp)?;
-                    cur_grad =
-                        eval_multi_rhs_vp_grad(&mr_m, &mr_p, ctx, &vp_ctx_local, mr, vp_mask)?;
-                    cur_vp_loss = mr_p.joint_loss;
-                    cur_proj = mr_p.pivot;
-                    *cand = mr_m;
-                } else {
-                    let (mr_m, mr_p) = eval_vp_trial(cand, ctx, &vp_ctx_local, vp_mask, &x_vp)?;
-                    cur_grad = eval_vp_grad(
-                        &mr_m,
-                        &mr_p,
-                        ctx,
-                        &vp_ctx_local,
-                        vp_mask,
-                        &mut gl_buf,
-                        &mut gr_buf,
-                    )?;
-                    cur_vp_loss = mr_p.vp_loss;
-                    cur_proj = mr_p;
-                    *cand = mr_m;
-                }
-                best_vp_loss = cur_vp_loss;
-                best_x_vp.clone_from(&x_vp);
-            }
-            vp_opt.set_poincare_h0_scales(&pack_tier_poincare_h0_scales(cand, vp_mask));
-            let dir = vp_opt.compute_direction(&cur_grad);
-            let mut alpha = 1.0_f64;
-            let mut accepted = false;
-            let mut ls_backtracks = 0_usize;
-            let mut x_next = vec![0.0_f64; vp_dim];
-            for ls in 0..8 {
-                for k in 0..vp_dim {
-                    x_next[k] = (x_vp[k] + alpha * dir[k]).clamp(lo_vp[k], hi_vp[k]);
-                }
-                let g0_eff = if alpha > 0.0 {
-                    (0..vp_dim)
-                        .map(|k| cur_grad[k] * (x_next[k] - x_vp[k]))
-                        .sum::<f64>()
-                        / alpha
-                } else {
-                    0.0
-                };
-                if let Some(ref mr) = multi_rhs {
-                    let (m_tr, proj_tr) =
-                        eval_multi_rhs_vp_trial(cand, ctx, &vp_ctx_local, mr, vp_mask, &x_next)?;
-                    if proj_tr.joint_loss.is_finite() && proj_tr.joint_loss < cur_vp_loss {
-                        let new_grad = eval_multi_rhs_vp_grad(
-                            &m_tr,
-                            &proj_tr,
-                            ctx,
-                            &vp_ctx_local,
-                            mr,
-                            vp_mask,
-                        )?;
-                        let s_vec: Vec<f64> = (0..vp_dim).map(|k| x_next[k] - x_vp[k]).collect();
-                        let y_vec: Vec<f64> =
-                            (0..vp_dim).map(|k| new_grad[k] - cur_grad[k]).collect();
-                        vp_opt.record_curvature(s_vec, y_vec);
-                        x_vp = x_next;
-                        cur_vp_loss = proj_tr.joint_loss;
-                        cur_grad = new_grad;
-                        cur_proj = proj_tr.pivot;
-                        *cand = m_tr;
-                        if cur_vp_loss < best_vp_loss {
-                            best_vp_loss = cur_vp_loss;
-                            best_x_vp = x_vp.clone();
-                        }
-                        ls_backtracks = ls;
-                        accepted = true;
-                        break;
-                    }
-                    alpha = safeguarded_quadratic_armijo_step(
-                        cur_vp_loss,
-                        proj_tr.joint_loss,
-                        g0_eff,
-                        alpha,
-                    );
-                } else {
-                    let (m_tr, proj_tr) =
-                        eval_vp_trial(cand, ctx, &vp_ctx_local, vp_mask, &x_next)?;
-                    if proj_tr.vp_loss.is_finite() && proj_tr.vp_loss < cur_vp_loss {
-                        let new_grad = eval_vp_grad(
-                            &m_tr,
-                            &proj_tr,
-                            ctx,
-                            &vp_ctx_local,
-                            vp_mask,
-                            &mut gl_buf,
-                            &mut gr_buf,
-                        )?;
-                        let s_vec: Vec<f64> = (0..vp_dim).map(|k| x_next[k] - x_vp[k]).collect();
-                        let y_vec: Vec<f64> =
-                            (0..vp_dim).map(|k| new_grad[k] - cur_grad[k]).collect();
-                        vp_opt.record_curvature(s_vec, y_vec);
-                        x_vp = x_next;
-                        cur_vp_loss = proj_tr.vp_loss;
-                        cur_grad = new_grad;
-                        cur_proj = proj_tr;
-                        *cand = m_tr;
-                        if cur_vp_loss < best_vp_loss {
-                            best_vp_loss = cur_vp_loss;
-                            best_x_vp = x_vp.clone();
-                        }
-                        ls_backtracks = ls;
-                        accepted = true;
-                        break;
-                    }
-                    alpha = safeguarded_quadratic_armijo_step(
-                        cur_vp_loss,
-                        proj_tr.vp_loss,
-                        g0_eff,
-                        alpha,
-                    );
-                }
-            }
-            vp_opt.record_tr_outcome(accepted, ls_backtracks);
-            if accepted && ls_backtracks == 0 {
-                clean_streak += 1;
-                if clean_streak >= 2 {
-                    vp_opt.clear_kaufman_sketch();
-                }
-            } else {
-                clean_streak = 0;
-                if (!accepted || ls_backtracks >= 4) && kaufman_refreshes < 2 {
-                    let sketch = build_4band_kaufman_vp_sketch(
-                        cand,
-                        &cur_proj,
-                        ctx,
-                        &vp_ctx_local,
-                        vp_mask,
-                        vp_dim,
-                    )?;
-                    vp_opt.set_kaufman_sketch(sketch);
-                    kaufman_refreshes += 1;
-                    if !accepted {
-                        vp_opt.reset_history();
-                        continue;
-                    }
-                }
-            }
-            if !accepted {
-                break;
-            }
-        }
-        unpack_tier_params(cand, vp_mask, &best_x_vp);
-        enforce_lower_tier_lock(cand, ctx.locked_base, tier);
-        refresh_closed_form_readouts(cand, ctx, vp_ctx, vp_cfg)?;
-        let (x_repacked, _, _) = pack_tier_params(cand, mask);
-        x = x_repacked;
     }
 
     // =========================================================================
@@ -494,9 +290,8 @@ pub(super) fn run_reduced_manifold_candidate_opt_with_stats(
         let dir = opt.compute_direction(&cur_grad);
         let mut alpha = if ste { 0.35 } else { 1.0 };
         let mut accepted = false;
-        let mut ls_backtracks = 0_usize;
         let mut x_next = vec![0.0_f64; dim];
-        for ls in 0..8 {
+        for _ls in 0..8 {
             for k in 0..dim {
                 x_next[k] = (x[k] + alpha * dir[k]).clamp(lo[k], hi[k]);
             }
@@ -539,13 +334,11 @@ pub(super) fn run_reduced_manifold_candidate_opt_with_stats(
                     best_template = ro_template.clone();
                     best_raw = new_raw;
                 }
-                ls_backtracks = ls;
                 accepted = true;
                 break;
             }
             alpha = safeguarded_quadratic_armijo_step(cur_loss, trial, g0_eff, alpha);
         }
-        opt.record_tr_outcome(accepted, ls_backtracks);
         if full_weights != weights_at_step_start {
             stats.mid_segment_weight_mutations += 1;
         }
