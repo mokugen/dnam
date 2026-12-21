@@ -1,36 +1,42 @@
-//! Saddle-breaking series `5x5` `Dynamic-VarPro` seeder for `SONA v5.0` Atom `D_0..D_3`
+//! Saddle-breaking series `6x6` asymmetric `Dynamic-VarPro` seeder for `SONA v5.0` Atom `D_0..D_3`
 //! (`UnifiedLogKneeVca`), breaking the `vca_slope = 0` (`dg_de = 0`) saddle point across
-//! `[1.5, 12, 60, 250] ms` series timescales while strictly preserving
-//! `stagger_d::seed_staggered_dynamic_stage` and enforcing the 4-point stationary multisine
-//! false-positive guard (`ADR-0030`, `ref[train.pipeline.backbone-trajectory-opt]`,
-//! `ref[dsp.op-n.core.matryoshka-blocks]`).
+//! staggered asymmetric `[1.5/40, 5/150, 12/400, 30/1500] ms` attack/release timescales while
+//! strictly preserving `stagger_d::seed_staggered_dynamic_stage` and enforcing the 4-point
+//! stationary multisine false-positive guard (`ADR-0030`,
+//! `ref[train.pipeline.backbone-trajectory-opt]`, `ref[dsp.op-n.core.matryoshka-blocks]`).
 
 mod gate;
+mod solve;
 
-use dnam_kernels::{LOG_VCA_MAX_ENV, LOG_VCA_MIN_C_KNEE};
 use dnam_vm::Tier;
 
 use crate::error::TrainError;
-use crate::linalg::cholesky::solve_uplo_u_cholesky;
 use crate::perceptual::loss::build_dry_guide_signal;
 use crate::perceptual::uatt::UattEvaluator;
 use crate::solver::eval::{SonaV5EvalConfig, eval_v5_model_forward};
 use crate::solver::model::{SonaV5ModelF64, SonaV5StripF64, StereoTrainingPairs};
-use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
 
 use super::harmonic_s::{HarmonicVarProConfig, HarmonicVarProLaneSeed, seed_strip_harmonic_varpro};
-use super::stagger_d::{STAGGERED_D_DEFAULT_KNEE, STAGGERED_D_TAU_SECONDS};
+use super::stagger_d::{
+    STAGGERED_D_TAU_ATK_SECONDS, STAGGERED_D_TAU_REL_SECONDS, STAGGERED_D_TAU_SECONDS,
+};
 
 pub use gate::evaluate_dynamic_varpro_gate;
 pub(in crate::solver::booster) use gate::stimulus_has_dynamic_level_spread;
 
 use gate::{
-    RmsWindowFrames, estimate_stereo_link, extract_10ms_rms_frames, filter_l0_subband_lane,
-    l0_is_subband_split, quantile_sorted, trace_envelope_at_centers,
+    estimate_stereo_link, extract_10ms_rms_frames, filter_l0_subband_lane, l0_is_subband_split,
 };
+use solve::{SeriesCellVcaFit, solve_series_6x6_log_vca};
 
-/// Series ballistic timescales `[1.5, 12, 60, 250] ms` mapped across cells `D_0 -> D_1 -> D_2 -> D_3`.
+/// Legacy symmetric series ballistic timescales `[1.5, 12, 60, 250] ms` retained for gate bounds.
 pub const DYNAMIC_VARPRO_SERIES_TAU_S: [f64; 4] = STAGGERED_D_TAU_SECONDS;
+
+/// Staggered asymmetric series attack timescales `[1.5, 5.0, 12.0, 30.0] ms` across `D_0..D_3`.
+pub const DYNAMIC_VARPRO_SERIES_TAU_ATK_S: [f64; 4] = STAGGERED_D_TAU_ATK_SECONDS;
+
+/// Staggered asymmetric series release timescales `[40.0, 150.0, 400.0, 1500.0] ms` across `D_0..D_3`.
+pub const DYNAMIC_VARPRO_SERIES_TAU_REL_S: [f64; 4] = STAGGERED_D_TAU_REL_SECONDS;
 
 /// Mild intra-cell lane stagger `[0.80, 0.95, 1.05, 1.25] * tau_c` keeping all 4 lanes active and
 /// linearly independent inside each series `D_c` cell.
@@ -108,14 +114,14 @@ pub struct DynamicGateDiagnostics {
     pub hysteresis_db: f64,
 }
 
-/// Result of `5x5` `Dynamic-VarPro` seeding (including `Harmonic-VarPro` ordering diagnostics).
+/// Result of `6x6` asymmetric `Dynamic-VarPro` seeding (including `Hysteretic-VarPro` ordering).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct DynamicVarProResult {
     /// Gate evaluation diagnostics (stationary multisine false-positive guard).
     pub gate: DynamicGateDiagnostics,
-    /// `true` when `L_0` split subbands (`max_fc / min_fc > 2.0`) triggered per-lane `5x5` solves.
+    /// `true` when `L_0` split subbands (`max_fc / min_fc > 2.0`) triggered per-lane `6x6` solves.
     pub used_subband_mode: bool,
-    /// `true` when full `5x5` `Dynamic-VarPro` improved `Lite` `UattScore` (or direct strip solve).
+    /// `true` when full `6x6` `Dynamic-VarPro` improved `Lite` `UattScore` (or direct strip solve).
     pub accepted_full_seed: bool,
     /// `true` when `±0.05` `vca_slope` saddle-breaker was retained after `UattScore` tie/fallback.
     pub retained_saddle_breaker: bool,
@@ -125,135 +131,21 @@ pub struct DynamicVarProResult {
     pub cell_slopes: [f64; 4],
     /// Solved per-cell `vca_b_makeup` across `D_0..D_3` (lane `0` summary in subband mode).
     pub cell_makeups: [f64; 4],
+    /// Solved per-cell attack time constants `tau_atk` (seconds) across `D_0..D_3`.
+    pub cell_tau_atk_s: [f64; 4],
+    /// Solved per-cell release time constants `tau_rel` (seconds) across `D_0..D_3`.
+    pub cell_tau_rel_s: [f64; 4],
+    /// Solved `6th` column attack/release asymmetry contrast coefficient (`> 0` slower hold, `< 0` faster release).
+    pub asymmetry_coeff: f64,
 }
 
-/// Combined result of running `Harmonic-VarPro` (`Atom S`) strictly before `Dynamic-VarPro` (`Atom D`).
+/// Combined result of running `Hysteretic-VarPro` (`Atom S`) strictly before `Dynamic-VarPro` (`Atom D`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct HarmonicThenDynamicSeedResult {
-    /// Per-lane `Harmonic-VarPro` (`ShapeS`) seeding results on `S_0`.
+    /// Per-lane `Hysteretic-VarPro` (`ShapeS`) seeding results on `S_0`.
     pub harmonic_s0: [HarmonicVarProLaneSeed; 4],
-    /// Series `5x5` `Dynamic-VarPro` (`Atom D_0..D_3`) seeding results.
+    /// Series `6x6` asymmetric `Dynamic-VarPro` (`Atom D_0..D_3`) seeding results.
     pub dynamic_d: DynamicVarProResult,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct SeriesCellVcaFit {
-    theta: [f64; 4],
-    c_knee: [f64; 4],
-    l_scale: [f64; 4],
-    slope: [f64; 4],
-    b_makeup: [f64; 4],
-    psi_95: [f64; 4],
-    sse: f64,
-}
-
-/// Solves the `5x5` `uplo='U'` log2-envelope Cholesky system across series timescales
-/// `D_0 -> D_1 -> D_2 -> D_3`, enforcing the active-quantile `l_scale` guard and downward-gate
-/// peak-boost clamp (`b_c <= 0.25 + s_c * psi_95`).
-fn solve_series_5x5_log_vca(
-    env_sig: &[f64],
-    frames: &RmsWindowFrames,
-    sr: f64,
-) -> Option<SeriesCellVcaFit> {
-    let m = frames.centers.len();
-    if m < 6 {
-        return None;
-    }
-
-    let mut theta = [0.0_f64; 4];
-    let mut c_knee = [STAGGERED_D_DEFAULT_KNEE; 4];
-    let mut l_scale = [0.0_f64; 4];
-    let mut psi = [
-        vec![0.0_f64; m],
-        vec![0.0_f64; m],
-        vec![0.0_f64; m],
-        vec![0.0_f64; m],
-    ];
-    let mut psi_95 = [0.0_f64; 4];
-    let min_ck = f64::from(LOG_VCA_MIN_C_KNEE);
-    let max_env = f64::from(LOG_VCA_MAX_ENV);
-
-    for c in 0..4 {
-        let e_win =
-            trace_envelope_at_centers(env_sig, sr, DYNAMIC_VARPRO_SERIES_TAU_S[c], &frames.centers);
-        let mut sorted = e_win.clone();
-        sorted.sort_by(f64::total_cmp);
-        let th = quantile_sorted(&sorted, DYNAMIC_VARPRO_THETA_QUANTILES[c]).clamp(0.0, max_env);
-        let e_p90 = quantile_sorted(&sorted, 0.90).clamp(0.0, max_env);
-        let ck = (0.15 * e_p90).clamp(min_ck, STAGGERED_D_DEFAULT_KNEE);
-        let max_ls =
-            ((e_p90 - th).max(0.0) + ck).log2() - DYNAMIC_VARPRO_ACTIVE_QUANTILE_MARGIN_OCT;
-        let ls = ck.log2().min(max_ls).clamp(-16.0, 16.0);
-        theta[c] = th;
-        c_knee[c] = ck;
-        l_scale[c] = ls;
-
-        for i in 0..m {
-            let ex = (e_win[i] - th).max(0.0) + ck;
-            psi[c][i] = (ex.log2() - ls).max(0.0);
-        }
-        let mut p_sort = psi[c].clone();
-        p_sort.sort_by(f64::total_cmp);
-        psi_95[c] = quantile_sorted(&p_sort, 0.95);
-    }
-
-    let mut gram = vec![0.0_f64; uplo_u_packed_len(5)];
-    let mut rhs = [0.0_f64; 5];
-    for i in 0..m {
-        let row = [1.0, -psi[0][i], -psi[1][i], -psi[2][i], -psi[3][i]];
-        let y = frames.dg_oct[i];
-        for c in 0..5 {
-            rhs[c] += row[c] * y;
-            let off = uplo_u_index(0, c);
-            for r in 0..=c {
-                gram[off + r] += row[r] * row[c];
-            }
-        }
-    }
-    let mut dmax = 0.0_f64;
-    for c in 0..5 {
-        dmax = dmax.max(gram[uplo_u_index(c, c)]);
-    }
-    let slope_ridge = (dmax * 1.0e-3).max(1.0e-6);
-    for c in 1..5 {
-        let idx = uplo_u_index(c, c);
-        gram[idx] += slope_ridge;
-    }
-    let sol = solve_uplo_u_cholesky(&gram, &rhs, 1.0e-10).ok()?;
-
-    let b_tot = sol[0].clamp(-16.0, 12.0);
-    let mut slope = [0.0_f64; 4];
-    let mut b_makeup = [0.0_f64; 4];
-    for c in 0..4 {
-        let sc = sol[c + 1].clamp(-3.0, 3.0);
-        let mut bc = b_tot * 0.25;
-        if sc < 0.0 {
-            let max_gate_b = DYNAMIC_VARPRO_GATE_MAX_PEAK_OCT + sc * psi_95[c];
-            bc = bc.min(max_gate_b);
-        }
-        slope[c] = sc;
-        b_makeup[c] = bc.clamp(-5.0, 4.0);
-    }
-
-    let mut sse = 0.0_f64;
-    for i in 0..m {
-        let mut pred = 0.0_f64;
-        for c in 0..4 {
-            pred += (b_makeup[c] - slope[c] * psi[c][i]).clamp(-5.0, 4.0);
-        }
-        let err = pred - frames.dg_oct[i];
-        sse += err * err;
-    }
-
-    Some(SeriesCellVcaFit {
-        theta,
-        c_knee,
-        l_scale,
-        slope,
-        b_makeup,
-        psi_95,
-        sse,
-    })
 }
 
 fn write_cell_lane_fit(
@@ -269,11 +161,12 @@ fn write_cell_lane_fit(
         1.0
     };
     for c in 0..4 {
-        let tau_cl = DYNAMIC_VARPRO_SERIES_TAU_S[c] * DYNAMIC_VARPRO_INTRA_CELL_STAGGER[lane];
-        let rate = 1.0 / tau_cl;
+        let stag = DYNAMIC_VARPRO_INTRA_CELL_STAGGER[lane];
+        let tau_atk_cl = fit.tau_atk_s[c] * stag;
+        let tau_rel_cl = fit.tau_rel_s[c] * stag;
         let ds = &mut strip.stages_d[c];
-        ds.tau_atk_inv_hz[lane] = rate;
-        ds.tau_rel_inv_hz[lane] = rate;
+        ds.tau_atk_inv_hz[lane] = 1.0 / tau_atk_cl;
+        ds.tau_rel_inv_hz[lane] = 1.0 / tau_rel_cl;
         ds.beta_signed[lane] = 0.0;
         ds.beta_rect[lane] = 1.0;
         ds.stereo_link[lane] = stereo_link;
@@ -339,11 +232,14 @@ pub fn seed_strip_dynamic_varpro(
             let dl_sub = filter_l0_subband_lane(&l0, lane, &dry_g, sr);
             let tl_sub = filter_l0_subband_lane(&l0, lane, &tgt_g, sr);
             let frames = extract_10ms_rms_frames(&dl_sub, &tl_sub, sr, cfg.warmup_frames);
-            if let Some(fit) = solve_series_5x5_log_vca(&dl_sub, &frames, sr) {
+            if let Some(fit) = solve_series_6x6_log_vca(&dl_sub, &frames, sr) {
                 write_cell_lane_fit(strip, lane, &fit, stereo_link, false);
                 if lane == 0 {
                     res.cell_slopes = fit.slope;
                     res.cell_makeups = fit.b_makeup;
+                    res.cell_tau_atk_s = fit.tau_atk_s;
+                    res.cell_tau_rel_s = fit.tau_rel_s;
+                    res.asymmetry_coeff = fit.asymmetry_coeff;
                 }
                 any_fit = true;
             }
@@ -351,12 +247,15 @@ pub fn seed_strip_dynamic_varpro(
         res.accepted_full_seed = any_fit;
     } else {
         let frames = extract_10ms_rms_frames(&dry_g, &tgt_g, sr, cfg.warmup_frames);
-        if let Some(fit) = solve_series_5x5_log_vca(&dry_g, &frames, sr) {
+        if let Some(fit) = solve_series_6x6_log_vca(&dry_g, &frames, sr) {
             for lane in 0..4 {
                 write_cell_lane_fit(strip, lane, &fit, stereo_link, false);
             }
             res.cell_slopes = fit.slope;
             res.cell_makeups = fit.b_makeup;
+            res.cell_tau_atk_s = fit.tau_atk_s;
+            res.cell_tau_rel_s = fit.tau_rel_s;
+            res.asymmetry_coeff = fit.asymmetry_coeff;
             res.accepted_full_seed = true;
         }
     }
@@ -569,15 +468,17 @@ mod tests {
         let frames_g = extract_10ms_rms_frames(&dry, &tgt_gate, sr, 64);
         for c in 0..4 {
             let ds = &strip_g.stages_d[c];
+            assert!(ds.tau_atk_inv_hz[0] > ds.tau_rel_inv_hz[0] && ds.tau_rel_inv_hz[0] > 0.0);
             if ds.vca_slope[0] < 0.0 {
-                let mut e_win = trace_envelope_at_centers(
+                let mut e_win = gate::trace_asym_envelope_at_centers(
                     &dry,
                     sr,
-                    DYNAMIC_VARPRO_SERIES_TAU_S[c],
+                    res_g.cell_tau_atk_s[c],
+                    res_g.cell_tau_rel_s[c],
                     &frames_g.centers,
                 );
                 e_win.sort_by(f64::total_cmp);
-                let e_95 = quantile_sorted(&e_win, 0.95);
+                let e_95 = gate::quantile_sorted(&e_win, 0.95);
                 let psi_95 = (((e_95 - ds.vca_theta_lin[0]).max(0.0) + ds.vca_c_knee[0]).log2()
                     - ds.vca_l_scale[0])
                     .max(0.0);
@@ -722,12 +623,15 @@ mod tests {
 
         let mut strip_sb = SonaV5StripF64::identity();
         let fit_neg = SeriesCellVcaFit {
+            tau_atk_s: DYNAMIC_VARPRO_SERIES_TAU_ATK_S,
+            tau_rel_s: DYNAMIC_VARPRO_SERIES_TAU_REL_S,
             theta: [0.05; 4],
             c_knee: [0.02; 4],
             l_scale: [-4.0; 4],
             slope: [-0.25; 4],
             b_makeup: [-0.1; 4],
             psi_95: [1.5; 4],
+            asymmetry_coeff: 0.0,
             sse: 0.0,
         };
         let fit_pos = SeriesCellVcaFit {
@@ -737,5 +641,62 @@ mod tests {
         write_cell_lane_fit(&mut strip_sb, 0, &fit_neg, 0.0, true);
         write_cell_lane_fit(&mut strip_sb, 1, &fit_pos, 0.0, true);
         assert!(strip_sb.stages_d[0].vca_slope[0] < 0.0 && strip_sb.stages_d[0].vca_slope[1] > 0.0);
+        assert!(strip_sb.stages_d[0].tau_atk_inv_hz[0] > strip_sb.stages_d[0].tau_rel_inv_hz[0]);
+    }
+
+    #[test]
+    fn test_dynamic_varpro_6x6_recovers_asymmetric_fast_attack_slow_release() {
+        let sr = 48_000.0;
+        let n = 48_000_usize;
+        // 50 ms loud transient bursts followed by 250 ms quiet tails so a 350 ms release decays visibly.
+        let dry: Vec<f64> = (0..n)
+            .map(|i| {
+                let t = (i as f64) / sr;
+                let phase = i % 14_400;
+                let amp = if phase < 2_400 { 0.85 } else { 0.05 };
+                amp * (0.7 * (TAU * 220.0 * t).sin() + 0.3 * (TAU * 580.0 * t + 0.5).sin())
+            })
+            .collect();
+        // Synthesize asymmetric 2 ms attack / 350 ms release limiter target.
+        let a_atk = (-1.0 / (2.0e-3 * sr)).exp();
+        let a_rel = (-1.0 / (350.0e-3 * sr)).exp();
+        let mut env = 0.0_f64;
+        let tgt: Vec<f64> = dry
+            .iter()
+            .map(|&u| {
+                let d = gate::smooth_full_wave_f64(u);
+                env = a_rel * env
+                    + (1.0 - a_rel) * d
+                    + (a_rel - a_atk) * gate::soft_rect_quartic_val_f64(d - env);
+                let ex = (env - 0.08).max(0.0) + 0.04;
+                let psi = (ex.log2() - 0.04_f64.log2()).max(0.0);
+                u * 2.0_f64.powf((-0.85 * psi).clamp(-5.0, 4.0))
+            })
+            .collect();
+        let cfg = DynamicVarProConfig {
+            sample_rate_hz: sr,
+            oversample_factor: 1,
+            warmup_frames: 64,
+            is_stereo: false,
+            has_active_dynamics: true,
+            lock_dynamics_dormant: false,
+        };
+        let mut strip = SonaV5StripF64::identity();
+        let res = seed_strip_dynamic_varpro(&mut strip, &dry, &dry, &tgt, &tgt, &cfg);
+        assert!(res.gate.enabled && res.accepted_full_seed);
+        assert!(
+            res.cell_slopes.iter().sum::<f64>() > 0.25,
+            "expected positive compression slope sum, got {res:?}"
+        );
+        for c in 0..4 {
+            assert!(res.cell_slopes[c] >= 0.0);
+            assert!(res.cell_tau_rel_s[c] > res.cell_tau_atk_s[c]);
+            for l in 0..4 {
+                assert!(
+                    strip.stages_d[c].tau_atk_inv_hz[l] > strip.stages_d[c].tau_rel_inv_hz[l]
+                        && strip.stages_d[c].tau_rel_inv_hz[l] > 0.0
+                );
+            }
+        }
     }
 }

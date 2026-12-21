@@ -6,6 +6,7 @@
 mod dual_mode;
 mod dynamic_d;
 mod harmonic_s;
+mod ltv_ridge;
 mod spec_probe;
 mod stagger_d;
 
@@ -24,23 +25,31 @@ pub(in crate::solver::booster) use dynamic_d::stimulus_has_dynamic_level_spread;
 pub use dynamic_d::{
     DYNAMIC_VARPRO_ACTIVE_QUANTILE_MARGIN_OCT, DYNAMIC_VARPRO_GATE_MAX_PEAK_OCT,
     DYNAMIC_VARPRO_INTRA_CELL_STAGGER, DYNAMIC_VARPRO_MIN_GAIN_SHIFT_DB,
-    DYNAMIC_VARPRO_SADDLE_BREAKER_SLOPE, DYNAMIC_VARPRO_SERIES_TAU_S,
-    DYNAMIC_VARPRO_THETA_QUANTILES, DynamicGateDiagnostics, DynamicVarProConfig,
-    DynamicVarProResult, HarmonicThenDynamicSeedResult, evaluate_dynamic_varpro_gate,
+    DYNAMIC_VARPRO_SADDLE_BREAKER_SLOPE, DYNAMIC_VARPRO_SERIES_TAU_ATK_S,
+    DYNAMIC_VARPRO_SERIES_TAU_REL_S, DYNAMIC_VARPRO_SERIES_TAU_S, DYNAMIC_VARPRO_THETA_QUANTILES,
+    DynamicGateDiagnostics, DynamicVarProConfig, DynamicVarProResult,
+    HarmonicThenDynamicSeedResult, evaluate_dynamic_varpro_gate,
     seed_model_harmonic_then_dynamic_varpro, seed_strip_dynamic_varpro,
 };
 pub use harmonic_s::{
-    HARMONIC_VARPRO_HPF_HZ, HARMONIC_VARPRO_NL_ACTIVE_FLOOR, HARMONIC_VARPRO_WF_RANK_FLOOR,
-    HarmonicVarProConfig, HarmonicVarProLaneSeed, build_shape_s_basis_columns,
+    HARMONIC_VARPRO_HPF_HZ, HARMONIC_VARPRO_HYST_MAX_SSE_RATIO, HARMONIC_VARPRO_HYST_MIN_ETA,
+    HARMONIC_VARPRO_NL_ACTIVE_FLOOR, HARMONIC_VARPRO_WF_RANK_FLOOR, HarmonicVarProConfig,
+    HarmonicVarProLaneSeed, build_shape_s_basis_columns, build_shape_s_hysteretic_basis_columns,
     seed_strip_harmonic_varpro, solve_shape_s_harmonic_varpro_lane,
+};
+pub use ltv_ridge::{
+    LTV_RIDGE_FFT_LEN, LTV_RIDGE_MAX_FRAMES, LTV_RIDGE_MIN_EXCURSION_OCT, LTV_RIDGE_MIN_R2,
+    LTV_RIDGE_MIN_SPREAD_EXCURSION_OCT, LTV_RIDGE_MIN_SPREAD_R2, LtvCentroidRidgeConfig,
+    LtvCentroidRidgeResult, estimate_ltv_centroid_ridge, seed_strip_ltv_centroid_ridge,
 };
 pub(super) use spec_probe::{
     apply_post_modal_fit_for_model, apply_post_modal_fit_to_model, spec_has_narrowband_resonance,
 };
 pub use stagger_d::{
     SEEDED_M_INTERIOR_DIAG, STAGGERED_D_DEFAULT_KNEE, STAGGERED_D_DEFAULT_L_SCALE,
-    STAGGERED_D_DEFAULT_THETA_LIN, STAGGERED_D_TAU_INV_HZ, STAGGERED_D_TAU_SECONDS,
-    seed_staggered_dynamic_stage, seed_strip_staggered_m_and_d,
+    STAGGERED_D_DEFAULT_THETA_LIN, STAGGERED_D_TAU_ATK_INV_HZ, STAGGERED_D_TAU_ATK_SECONDS,
+    STAGGERED_D_TAU_INV_HZ, STAGGERED_D_TAU_REL_INV_HZ, STAGGERED_D_TAU_REL_SECONDS,
+    STAGGERED_D_TAU_SECONDS, seed_staggered_dynamic_stage, seed_strip_staggered_m_and_d,
 };
 
 use dnam_kernels::{OS_RATE_THRESH_192K_352K8_HZ, SONA_V5_FEATURES_PER_STRIP};

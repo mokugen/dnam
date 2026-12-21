@@ -1,15 +1,20 @@
-//! Exact `4x4` `Harmonic-VarPro` saddle-breaking seeder for `SONA v5.0` Atom `S` (`ShapeS`:
-//! delay-matched `d_al` + `AlgADAA1(0.5)` `(a_odd, a_even)` + $C^2$ wavefolder `w_odd`) with
-//! `20 Hz` HPF / mean-centering for unipolar `a_even >= 0`, automatic `3x3` `w_odd` rank-drop,
-//! and exact active-set simplex recovery (`lin_mix`, `wf_mix`, `g_even`; `ADR-0030`,
-//! `ref[train.pipeline.backbone-trajectory-opt]`, `ref[dsp.op-n.polyadaa.linear-residual]`).
+//! Exact `5x5` `Hysteretic-VarPro` saddle-breaking seeder for `SONA v5.0` Atom `S` (`ShapeS`:
+//! delay-matched `d_al` + `AlgADAA1(0.5)` `(a_odd, a_even)` + $C^2$ wavefolder `w_odd` +
+//! demagnetized `Play-ADAA1` quadrature loop `h_quad`) with `20 Hz` HPF / mean-centering for
+//! unipolar `a_even >= 0`, automatic rank-drop of collinear `w_odd` or `h_quad` columns below
+//! `1e-4 * ||a_odd||^2`, and exact active-set simplex recovery (`lin_mix`, `wf_mix`, `g_even`,
+//! `hyst_rho`, `hyst_eta`; `ADR-0030`, `ref[train.pipeline.backbone-trajectory-opt]`,
+//! `ref[dsp.op-n.polyadaa.linear-residual]`).
 //!
-//! Always executed **before** `Dynamic-VarPro` (`Atom D`) so static waveshaping harmonics are
-//! separated prior to dynamic envelope-gain identification.
+//! Always executed **before** `Dynamic-VarPro` (`Atom D`) so static and hysteretic waveshaping
+//! harmonics are separated prior to dynamic envelope-gain identification.
 
 use core::f64::consts::PI;
 
-use dnam_kernels::{MAX_ALG_R, MAX_SHAPE_S_DRIVE, MAX_SHAPE_S_G_EVEN, SHAPE_S_SAFETY_RAIL};
+use dnam_kernels::{
+    MAX_ALG_R, MAX_SHAPE_S_DRIVE, MAX_SHAPE_S_G_EVEN, MAX_SHAPE_S_HYST_ETA, MAX_SHAPE_S_HYST_RHO,
+    MIN_SHAPE_S_ACTIVE_HYST_RHO, SHAPE_S_DEMAG_TAU_SEC, SHAPE_S_SAFETY_RAIL,
+};
 
 use crate::linalg::cholesky::solve_uplo_u_cholesky;
 use crate::solver::eval::strip_bptt::{StripHighwayInF64, StripStateF64, step_strip_forward_f64};
@@ -28,10 +33,22 @@ pub const HARMONIC_VARPRO_WF_RANK_FLOOR: f64 = 1.0e-4;
 /// `ShapeS` (`<= 1e-4` falls back cleanly to linear pass-through `(1.0, 0.0, 0.0)`).
 pub const HARMONIC_VARPRO_NL_ACTIVE_FLOOR: f64 = 1.0e-4;
 
+/// Maximum `5x5 / 4x4` SSE ratio (`0.95`, `>= 0.22 dB` variance improvement) required to arm
+/// `Play-ADAA1` magnetic hysteresis `(hyst_rho, hyst_eta)` over a memoryless fit.
+pub const HARMONIC_VARPRO_HYST_MAX_SSE_RATIO: f64 = 0.95;
+
+/// Minimum solved `hyst_eta` required to arm `Play-ADAA1` magnetic hysteresis.
+pub const HARMONIC_VARPRO_HYST_MIN_ETA: f64 = 0.02;
+
+/// Normalized `r_peak` fractions probed for `Play-ADAA1` backlash radius `hyst_rho`.
+const HYST_RHO_PEAK_FRACS: [f64; 3] = [0.18, 0.40, 0.68];
+
 const _: () = {
     assert!(HARMONIC_VARPRO_HPF_HZ >= 10.0 && HARMONIC_VARPRO_HPF_HZ <= 40.0);
     assert!(HARMONIC_VARPRO_WF_RANK_FLOOR > 0.0 && HARMONIC_VARPRO_WF_RANK_FLOOR <= 1.0e-2);
     assert!(HARMONIC_VARPRO_NL_ACTIVE_FLOOR > 0.0 && HARMONIC_VARPRO_NL_ACTIVE_FLOOR <= 1.0e-2);
+    assert!(HARMONIC_VARPRO_HYST_MAX_SSE_RATIO > 0.5 && HARMONIC_VARPRO_HYST_MAX_SSE_RATIO < 1.0);
+    assert!(HARMONIC_VARPRO_HYST_MIN_ETA > 0.0 && HARMONIC_VARPRO_HYST_MIN_ETA <= 0.2);
 };
 
 /// Configuration for exact `4x4` `Harmonic-VarPro` `ShapeS` seeding.
@@ -59,7 +76,7 @@ impl Default for HarmonicVarProConfig {
     }
 }
 
-/// Recovered exact `ShapeS` simplex parameters and diagnostics for one lane.
+/// Recovered exact `ShapeS` simplex and `Play-ADAA1` hysteresis parameters for one lane.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HarmonicVarProLaneSeed {
     /// Delay-matched linear bypass mix `lin_mix in [0, 1]`.
@@ -68,10 +85,16 @@ pub struct HarmonicVarProLaneSeed {
     pub wf_mix: f64,
     /// Zero-DC even harmonic mix `g_even in [-MAX_SHAPE_S_G_EVEN, MAX_SHAPE_S_G_EVEN]`.
     pub g_even: f64,
+    /// Demagnetized `Play-ADAA1` half-backlash radius `hyst_rho` (`0.0` when memoryless).
+    pub hyst_rho: f64,
+    /// Demagnetized `Play-ADAA1` hysteretic blend `hyst_eta in [0, MAX_SHAPE_S_HYST_ETA]`.
+    pub hyst_eta: f64,
     /// Recovered signed linear output scale `sign * (c_0 + c_1 + c_2)`.
     pub scale: f64,
-    /// `true` when `||w_odd||^2 <= 1e-4 * ||a_odd||^2` triggered the exact `3x3` solve.
+    /// `true` when `||w_odd||^2 <= 1e-4 * ||a_odd||^2` dropped `w_odd`.
     pub dropped_wf_col: bool,
+    /// `true` when `h_quad` fell below the `1e-4 * ||a_odd||^2` energy/orthogonal floor.
+    pub dropped_hyst_col: bool,
     /// Target variance reduction in dB achieved over the baseline linear pass-through (`>= 0`).
     pub residual_reduction_db: f64,
 }
@@ -82,8 +105,11 @@ impl Default for HarmonicVarProLaneSeed {
             lin_mix: 1.0,
             wf_mix: 0.0,
             g_even: 0.0,
+            hyst_rho: 0.0,
+            hyst_eta: 0.0,
             scale: 1.0,
             dropped_wf_col: false,
+            dropped_hyst_col: true,
             residual_reduction_db: 0.0,
         }
     }
@@ -217,22 +243,227 @@ pub fn build_shape_s_basis_columns(
     [c0, c1, c2, c3]
 }
 
-/// Evaluates `0.5 * ||B c - y||^2` directly from precomputed `4x4` Gram `g` and `rhs` `b`.
+/// Evaluates only the odd branch of `AlgADAA1(0.5)` for fast `Play-ADAA1` quadrature tracing.
 #[inline]
-fn eval_quad_sse(y_norm_sq: f64, g: &[[f64; 4]; 4], b: &[f64; 4], c: &[f64; 4]) -> f64 {
+fn eval_alg_adaa1_odd_val_f64(r_prev: f64, r_curr: f64) -> f64 {
+    let lim = f64::from(MAX_ALG_R);
+    let rp = r_prev.clamp(-lim, lim);
+    let rn = r_curr.clamp(-lim, lim);
+    if rp.abs().max(rn.abs()) == 0.0 {
+        return 0.0;
+    }
+    let sp = (1.0 + rp * rp).sqrt();
+    let sn = (1.0 + rn * rn).sqrt();
+    let raw_odd = (rn + rp) / (sn + sp) * (1.0 + 0.5 / (sn * sp));
+    raw_odd.clamp(-1.0, 1.0)
+}
+
+/// Evaluates `Play-ADAA1` quadrature loop difference column `h_quad = a_odd(play) - a_odd(r_raw)`
+/// matching `strip_bptt::forward` (`alpha_demag = exp(-1 / (sr_core * SHAPE_S_DEMAG_TAU_SEC))`).
+fn build_play_quadrature_column(
+    d_in: &[f64],
+    drive: f64,
+    hyst_rho: f64,
+    sr_core_hz: f64,
+    master_4x_box2: bool,
+    a_odd_raw: &[f64],
+) -> Vec<f64> {
+    let n = d_in.len().min(a_odd_raw.len());
+    let mut h_quad = vec![0.0_f64; n];
+    let min_rho = f64::from(MIN_SHAPE_S_ACTIVE_HYST_RHO);
+    if hyst_rho < min_rho || n == 0 {
+        return h_quad;
+    }
+    let rho = hyst_rho.min(f64::from(MAX_SHAPE_S_HYST_RHO));
+    let drv = drive.clamp(0.0, f64::from(MAX_SHAPE_S_DRIVE));
+    let s_rail = f64::from(SHAPE_S_SAFETY_RAIL);
+    let r_lim = f64::from(MAX_ALG_R);
+    let alpha_demag = (-1.0 / (sr_core_hz.max(8_000.0) * f64::from(SHAPE_S_DEMAG_TAU_SEC))).exp();
+
+    let mut p_prev = 0.0_f64;
+    let mut ap_prev = 0.0_f64;
+    for i in 0..n {
+        let dc = d_in[i].clamp(-s_rail, s_rail);
+        let r_raw = (dc * drv).clamp(-r_lim, r_lim);
+        let diff = r_raw - alpha_demag * p_prev;
+        let p_new = (r_raw - diff.clamp(-rho, rho)).clamp(-r_lim, r_lim);
+        let ap = eval_alg_adaa1_odd_val_f64(p_prev, p_new);
+        p_prev = p_new;
+        if master_4x_box2 {
+            h_quad[i] = 0.5 * (ap + ap_prev) - a_odd_raw[i];
+            ap_prev = ap;
+        } else {
+            h_quad[i] = ap - a_odd_raw[i];
+        }
+    }
+    h_quad
+}
+
+/// Builds all 5 `ShapeS` `Hysteretic-VarPro` basis columns `[d_al, a_odd, w_odd, a_even, h_quad]`
+/// matching `eval::strip_bptt::forward` (`1x/2x` and `Master 4x Box2`).
+pub fn build_shape_s_hysteretic_basis_columns(
+    d_in: &[f64],
+    drive: f64,
+    hyst_rho: f64,
+    sr_core_hz: f64,
+    master_4x_box2: bool,
+) -> [Vec<f64>; 5] {
+    let [c0, c1, c2, c3] = build_shape_s_basis_columns(d_in, drive, master_4x_box2);
+    let c4 = build_play_quadrature_column(d_in, drive, hyst_rho, sr_core_hz, master_4x_box2, &c1);
+    [c0, c1, c2, c3, c4]
+}
+
+/// Evaluates `||B c - y||^2` directly from precomputed `5x5` Gram `g` and `rhs` `b`.
+#[inline]
+fn eval_quad_sse5(y_norm_sq: f64, g: &[[f64; 5]; 5], b: &[f64; 5], c: &[f64; 5]) -> f64 {
     let mut sse = y_norm_sq;
-    for i in 0..4 {
+    for i in 0..5 {
+        if c[i] == 0.0 {
+            continue;
+        }
         sse -= 2.0 * c[i] * b[i];
-        for j in 0..4 {
-            sse += c[i] * g[i][j] * c[j];
+        for j in 0..5 {
+            if c[j] != 0.0 {
+                sse += c[i] * g[i][j] * c[j];
+            }
         }
     }
     sse.max(0.0)
 }
 
-/// Solves exact `4x4` (or `3x3` when `||w_odd||^2 <= 1e-4 * ||a_odd||^2`) `Harmonic-VarPro` for one
-/// `ShapeS` lane, enforcing `c_0, c_1, c_2 >= 0` across both target polarities and exact simplex
-/// recovery `(lin_mix, wf_mix, g_even)` (`ADR-0030`, `ref[dsp.op-n.polyadaa.linear-residual]`).
+#[allow(clippy::too_many_arguments)]
+fn solve_active_set_5x5(
+    g_full: &[[f64; 5]; 5],
+    b_pos: &[f64; 5],
+    y_sq: f64,
+    sse_lin_base: f64,
+    ridge: f64,
+    dropped_wf_col: bool,
+    dropped_hyst_col: bool,
+    hyst_rho_cand: f64,
+    require_hyst: bool,
+) -> (f64, HarmonicVarProLaneSeed) {
+    let max_g_even = f64::from(MAX_SHAPE_S_G_EVEN);
+    let max_eta = f64::from(MAX_SHAPE_S_HYST_ETA);
+    let base_nonneg: &[usize] = if dropped_wf_col { &[0, 1] } else { &[0, 1, 2] };
+    let n_masks = 1_usize << base_nonneg.len();
+    let mut best_sse = f64::INFINITY;
+    let mut best_seed = HarmonicVarProLaneSeed {
+        dropped_wf_col,
+        dropped_hyst_col,
+        ..HarmonicVarProLaneSeed::default()
+    };
+
+    for &pol in &[1.0_f64, -1.0_f64] {
+        let b = [
+            pol * b_pos[0],
+            pol * b_pos[1],
+            pol * b_pos[2],
+            pol * b_pos[3],
+            pol * b_pos[4],
+        ];
+        for mask in 1..n_masks {
+            let mut active = Vec::with_capacity(5);
+            let mut has_odd = false;
+            let mut has_nl = false;
+            for (bit, &col_idx) in base_nonneg.iter().enumerate() {
+                if (mask & (1 << bit)) != 0 {
+                    active.push(col_idx);
+                    if col_idx == 1 {
+                        has_odd = true;
+                        has_nl = true;
+                    } else if col_idx == 2 {
+                        has_nl = true;
+                    }
+                }
+            }
+            if require_hyst {
+                if dropped_hyst_col || !has_odd {
+                    continue;
+                }
+                active.push(4);
+            }
+            if has_nl && g_full[3][3] > 1.0e-18 {
+                active.push(3);
+            }
+            let dim = active.len();
+            let mut g_sub = vec![0.0_f64; uplo_u_packed_len(dim)];
+            let mut b_sub = vec![0.0_f64; dim];
+            for (ci, &col_i) in active.iter().enumerate() {
+                b_sub[ci] = b[col_i];
+                let off = uplo_u_index(0, ci);
+                for (ri, &row_i) in active.iter().enumerate().take(ci + 1) {
+                    g_sub[off + ri] = g_full[row_i][col_i];
+                }
+            }
+            let Ok(sol) = solve_uplo_u_cholesky(&g_sub, &b_sub, ridge) else {
+                continue;
+            };
+            let mut c = [0.0_f64; 5];
+            let mut feasible = true;
+            for (&col_i, &val) in active.iter().zip(&sol) {
+                if col_i != 3 && val < -1.0e-12 {
+                    feasible = false;
+                    break;
+                }
+                c[col_i] = if col_i != 3 { val.max(0.0) } else { val };
+            }
+            if !feasible {
+                continue;
+            }
+            let a_sum = c[0] + c[1] + c[2];
+            if a_sum <= 1.0e-12 {
+                continue;
+            }
+            let nl_sum = c[1] + c[2];
+            let (lin_mix, wf_mix, g_even, hyst_rho, hyst_eta, c_clamped) =
+                if nl_sum <= HARMONIC_VARPRO_NL_ACTIVE_FLOOR * a_sum {
+                    (1.0, 0.0, 0.0, 0.0, 0.0, [a_sum, 0.0, 0.0, 0.0, 0.0])
+                } else {
+                    let lm = (c[0] / a_sum).clamp(0.0, 1.0);
+                    let wm = (c[2] / nl_sum).clamp(0.0, 1.0);
+                    let ge = (c[3] / nl_sum).clamp(-max_g_even, max_g_even);
+                    let (hr, he, c4_cl) = if require_hyst && c[1] > 1.0e-12 && c[4] > 0.0 {
+                        let eta = (c[4] / c[1]).clamp(0.0, max_eta);
+                        if eta >= HARMONIC_VARPRO_HYST_MIN_ETA {
+                            (hyst_rho_cand, eta, eta * c[1])
+                        } else {
+                            (0.0, 0.0, 0.0)
+                        }
+                    } else {
+                        (0.0, 0.0, 0.0)
+                    };
+                    (lm, wm, ge, hr, he, [c[0], c[1], c[2], ge * nl_sum, c4_cl])
+                };
+            let sse = eval_quad_sse5(y_sq, g_full, &b, &c_clamped);
+            if sse < best_sse {
+                best_sse = sse;
+                let red_db = if sse_lin_base > 1.0e-18 {
+                    (10.0 * (sse_lin_base / sse.max(1.0e-18)).log10()).max(0.0)
+                } else {
+                    0.0
+                };
+                best_seed = HarmonicVarProLaneSeed {
+                    lin_mix,
+                    wf_mix,
+                    g_even,
+                    hyst_rho,
+                    hyst_eta,
+                    scale: pol * a_sum,
+                    dropped_wf_col,
+                    dropped_hyst_col,
+                    residual_reduction_db: red_db,
+                };
+            }
+        }
+    }
+    (best_sse, best_seed)
+}
+
+/// Solves exact `5x5` `Hysteretic-VarPro` (automatically dropping collinear `w_odd` or `h_quad`
+/// below `1e-4 * ||a_odd||^2`) for one `ShapeS` lane, enforcing `c_0, c_1, c_2, c_4 >= 0` across
+/// both target polarities and exact simplex + `Play-ADAA1` `(hyst_rho, hyst_eta)` recovery
+/// (`ADR-0030`, `ref[dsp.op-n.polyadaa.linear-residual]`).
 #[must_use]
 pub fn solve_shape_s_harmonic_varpro_lane(
     d_in: &[f64],
@@ -247,15 +478,21 @@ pub fn solve_shape_s_harmonic_varpro_lane(
     }
 
     let sr_core = cfg.sample_rate_core_hz.max(8_000.0);
-    let mut cols = build_shape_s_basis_columns(&d_in[..n], drive, cfg.master_4x_box2);
+    let raw_cols = build_shape_s_basis_columns(&d_in[..n], drive, cfg.master_4x_box2);
+    let mut cols = [
+        raw_cols[0].clone(),
+        raw_cols[1].clone(),
+        raw_cols[2].clone(),
+        raw_cols[3].clone(),
+    ];
     let mut tgt = target[..n].to_vec();
     for col in &mut cols {
         hpf_and_center_in_place(col, sr_core, w0);
     }
     hpf_and_center_in_place(&mut tgt, sr_core, w0);
 
-    let mut g_full = [[0.0_f64; 4]; 4];
-    let mut b_pos = [0.0_f64; 4];
+    let mut g_full = [[0.0_f64; 5]; 5];
+    let mut b_pos = [0.0_f64; 5];
     let mut y_sq = 0.0_f64;
     for i in w0..n {
         let y = tgt[i];
@@ -277,106 +514,99 @@ pub fn solve_shape_s_harmonic_varpro_lane(
         return HarmonicVarProLaneSeed::default();
     }
 
-    // Rank guard: drop w_odd (col 2) to exact 3x3 solve when ||w_odd||^2 <= 1e-4 * ||a_odd||^2.
+    // Rank guard: drop w_odd (col 2) when ||w_odd||^2 <= 1e-4 * ||a_odd||^2.
     let dropped_wf_col =
         g_full[2][2] <= HARMONIC_VARPRO_WF_RANK_FLOOR * g_full[1][1] || g_full[2][2] <= 1.0e-18;
-    let nonneg_avail: &[usize] = if dropped_wf_col { &[0, 1] } else { &[0, 1, 2] };
-    let dmax = g_full[0][0]
+    let dmax4 = g_full[0][0]
         .max(g_full[1][1])
         .max(g_full[2][2])
         .max(g_full[3][3]);
-    let ridge = (dmax * cfg.ridge_rel.clamp(1.0e-12, 1.0e-2)).max(1.0e-14);
-    let max_g_even = f64::from(MAX_SHAPE_S_G_EVEN);
+    let ridge = (dmax4 * cfg.ridge_rel.clamp(1.0e-12, 1.0e-2)).max(1.0e-14);
 
     // Baseline linear-only SSE (signed scalar multiple of delay-matched d_al).
     let lin_c0 = b_pos[0] / (g_full[0][0] + ridge);
-    let sse_lin_base = eval_quad_sse(y_sq, &g_full, &b_pos, &[lin_c0, 0.0, 0.0, 0.0]);
+    let sse_lin_base = eval_quad_sse5(y_sq, &g_full, &b_pos, &[lin_c0, 0.0, 0.0, 0.0, 0.0]);
 
-    let mut best_sse = f64::INFINITY;
-    let mut best_seed = HarmonicVarProLaneSeed {
+    let (sse_memless, mut best_seed) = solve_active_set_5x5(
+        &g_full,
+        &b_pos,
+        y_sq,
+        sse_lin_base,
+        ridge,
         dropped_wf_col,
-        ..HarmonicVarProLaneSeed::default()
-    };
+        true,
+        0.0,
+        false,
+    );
 
-    let n_masks = 1_usize << nonneg_avail.len();
-    for &pol in &[1.0_f64, -1.0_f64] {
-        let b = [
-            pol * b_pos[0],
-            pol * b_pos[1],
-            pol * b_pos[2],
-            pol * b_pos[3],
-        ];
-        for mask in 1..n_masks {
-            let mut active = Vec::with_capacity(4);
-            let mut has_nl = false;
-            for (bit, &col_idx) in nonneg_avail.iter().enumerate() {
-                if (mask & (1 << bit)) != 0 {
-                    active.push(col_idx);
-                    if col_idx == 1 || col_idx == 2 {
-                        has_nl = true;
-                    }
+    // Probe 3 signal-scaled Play-ADAA1 backlash radii for the 5th quadrature loop column.
+    let drv = drive.clamp(0.0, f64::from(MAX_SHAPE_S_DRIVE));
+    let s_rail = f64::from(SHAPE_S_SAFETY_RAIL);
+    let r_lim = f64::from(MAX_ALG_R);
+    let mut r_peak = 0.0_f64;
+    for &x in &d_in[w0..n] {
+        r_peak = r_peak.max((x.clamp(-s_rail, s_rail) * drv).abs().min(r_lim));
+    }
+    let min_rho = f64::from(MIN_SHAPE_S_ACTIVE_HYST_RHO);
+    let max_rho = (0.85 * r_peak).min(f64::from(MAX_SHAPE_S_HYST_RHO));
+    if max_rho >= min_rho && g_full[1][1] > 1.0e-18 {
+        let mut best_hyst_sse = sse_memless * HARMONIC_VARPRO_HYST_MAX_SSE_RATIO;
+        let mut any_valid_hyst_col = false;
+        for &frac in &HYST_RHO_PEAK_FRACS {
+            let rho = (frac * r_peak).clamp(min_rho, max_rho);
+            let mut h_col = build_play_quadrature_column(
+                &d_in[..n],
+                drive,
+                rho,
+                sr_core,
+                cfg.master_4x_box2,
+                &raw_cols[1],
+            );
+            hpf_and_center_in_place(&mut h_col, sr_core, w0);
+            let mut g_trial = g_full;
+            let mut b_trial = b_pos;
+            let mut g44 = 0.0_f64;
+            let mut b4 = 0.0_f64;
+            let mut g04 = [0.0_f64; 4];
+            for i in w0..n {
+                let h = h_col[i];
+                g44 += h * h;
+                b4 += h * tgt[i];
+                for r in 0..4 {
+                    g04[r] += cols[r][i] * h;
                 }
             }
-            if has_nl && g_full[3][3] > 1.0e-18 {
-                active.push(3);
-            }
-            let dim = active.len();
-            let mut g_sub = vec![0.0_f64; uplo_u_packed_len(dim)];
-            let mut b_sub = vec![0.0_f64; dim];
-            for (ci, &col_i) in active.iter().enumerate() {
-                b_sub[ci] = b[col_i];
-                let off = uplo_u_index(0, ci);
-                for (ri, &row_i) in active.iter().enumerate().take(ci + 1) {
-                    g_sub[off + ri] = g_full[row_i][col_i];
-                }
-            }
-            let Ok(sol) = solve_uplo_u_cholesky(&g_sub, &b_sub, ridge) else {
-                continue;
-            };
-            let mut c = [0.0_f64; 4];
-            let mut feasible = true;
-            for (&col_i, &val) in active.iter().zip(&sol) {
-                if col_i < 3 && val < -1.0e-12 {
-                    feasible = false;
-                    break;
-                }
-                c[col_i] = if col_i < 3 { val.max(0.0) } else { val };
-            }
-            if !feasible {
+            let h_perp_sq = g44 - (g04[1] * g04[1]) / g_full[1][1];
+            let rank_floor = HARMONIC_VARPRO_WF_RANK_FLOOR * g_full[1][1];
+            if g44 <= rank_floor || h_perp_sq <= rank_floor || g44 <= 1.0e-18 {
                 continue;
             }
-            let a_sum = c[0] + c[1] + c[2];
-            if a_sum <= 1.0e-12 {
-                continue;
+            any_valid_hyst_col = true;
+            for r in 0..4 {
+                g_trial[r][4] = g04[r];
+                g_trial[4][r] = g04[r];
             }
-            let nl_sum = c[1] + c[2];
-            let (lin_mix, wf_mix, g_even, c_clamped) =
-                if nl_sum <= HARMONIC_VARPRO_NL_ACTIVE_FLOOR * a_sum {
-                    (1.0, 0.0, 0.0, [a_sum, 0.0, 0.0, 0.0])
-                } else {
-                    let lm = (c[0] / a_sum).clamp(0.0, 1.0);
-                    let wm = (c[2] / nl_sum).clamp(0.0, 1.0);
-                    let ge = (c[3] / nl_sum).clamp(-max_g_even, max_g_even);
-                    let c_cl = [c[0], c[1], c[2], ge * nl_sum];
-                    (lm, wm, ge, c_cl)
-                };
-            let sse = eval_quad_sse(y_sq, &g_full, &b, &c_clamped);
-            if sse < best_sse {
-                best_sse = sse;
-                let red_db = if sse_lin_base > 1.0e-18 {
-                    (10.0 * (sse_lin_base / sse.max(1.0e-18)).log10()).max(0.0)
-                } else {
-                    0.0
-                };
-                best_seed = HarmonicVarProLaneSeed {
-                    lin_mix,
-                    wf_mix,
-                    g_even,
-                    scale: pol * a_sum,
-                    dropped_wf_col,
-                    residual_reduction_db: red_db,
-                };
+            g_trial[4][4] = g44;
+            b_trial[4] = b4;
+            let ridge5 = (dmax4.max(g44) * cfg.ridge_rel.clamp(1.0e-12, 1.0e-2)).max(1.0e-14);
+            let (sse5, cand5) = solve_active_set_5x5(
+                &g_trial,
+                &b_trial,
+                y_sq,
+                sse_lin_base,
+                ridge5,
+                dropped_wf_col,
+                false,
+                rho,
+                true,
+            );
+            if cand5.hyst_eta >= HARMONIC_VARPRO_HYST_MIN_ETA && sse5 < best_hyst_sse {
+                best_hyst_sse = sse5;
+                best_seed = cand5;
             }
+        }
+        if !any_valid_hyst_col {
+            best_seed.dropped_hyst_col = true;
         }
     }
 
@@ -452,6 +682,8 @@ pub fn seed_strip_harmonic_varpro(
             strip.stages_s[cell_idx].lin_mix[l] = s.lin_mix;
             strip.stages_s[cell_idx].wf_mix[l] = s.wf_mix;
             strip.stages_s[cell_idx].g_even[l] = s.g_even;
+            strip.stages_s[cell_idx].hyst_rho[l] = s.hyst_rho;
+            strip.stages_s[cell_idx].hyst_eta[l] = s.hyst_eta;
         }
     }
     seeds
@@ -566,9 +798,72 @@ mod tests {
             "high-drive clipping must trigger 3x3 w_odd rank drop: {seed_hi:?}"
         );
         assert_eq!(seed_hi.wf_mix, 0.0);
+        assert_eq!(seed_hi.hyst_eta, 0.0);
         assert!(
             (seed_hi.lin_mix - 0.10).abs() < 2.0e-2 && (seed_hi.g_even + 0.35).abs() < 3.0e-2,
             "unexpected high-drive 3x3 recovery: {seed_hi:?}"
         );
+        assert_eq!(
+            seed1.hyst_eta, 0.0,
+            "memoryless target must keep hyst_eta=0"
+        );
+    }
+
+    #[test]
+    fn test_hysteretic_varpro_5x5_recovers_play_adaa1_loop_and_drops_collinear_rho() {
+        let sr = 48_000.0;
+        let n = 2_048_usize;
+        let x = test_signal(n, sr);
+        let cfg = HarmonicVarProConfig {
+            sample_rate_core_hz: sr,
+            warmup_frames: 64,
+            master_4x_box2: false,
+            ridge_rel: 1.0e-9,
+        };
+
+        // Synthesize true runtime Play-ADAA1 hysteretic ShapeS output via strip_bptt.
+        let mut strip_gt = SonaV5StripF64::identity();
+        strip_gt.w_in_mid = [1.0, 0.0, 0.0, 0.0];
+        strip_gt.w_in_side = [1.0, 0.0, 0.0, 0.0];
+        strip_gt.stages_s[0].drive[0] = 2.2;
+        strip_gt.stages_s[0].lin_mix[0] = 0.15;
+        strip_gt.stages_s[0].wf_mix[0] = 0.0;
+        strip_gt.stages_s[0].g_even[0] = 0.25;
+        strip_gt.stages_s[0].hyst_rho[0] = 0.45;
+        strip_gt.stages_s[0].hyst_eta[0] = 0.55;
+        let mut st = StripStateF64::default();
+        let mut y_hyst = vec![0.0_f64; n];
+        for t in 0..n {
+            let _ = step_strip_forward_f64(
+                &strip_gt,
+                1.0,
+                StripHighwayInF64::from_u_in([x[t], x[t]]),
+                [[0.0; 4]; 2],
+                sr,
+                true,
+                &mut st,
+                None,
+            );
+            y_hyst[t] = st.s_d_prev[1][0][0];
+        }
+
+        let seed = solve_shape_s_harmonic_varpro_lane(&x, &y_hyst, 2.2, &cfg);
+        assert!(!seed.dropped_hyst_col, "active Play loop must keep 5th col");
+        assert!(
+            seed.hyst_rho >= f64::from(MIN_SHAPE_S_ACTIVE_HYST_RHO)
+                && seed.hyst_eta >= 0.25
+                && seed.hyst_eta <= f64::from(MAX_SHAPE_S_HYST_ETA),
+            "expected Play-ADAA1 hysteresis recovery, got {seed:?}"
+        );
+        assert!(seed.residual_reduction_db > 6.0);
+
+        // Verify 5-column basis helper & degenerate zero/huge-rho drop.
+        let cols5 = build_shape_s_hysteretic_basis_columns(&x, 2.2, 0.45, sr, true);
+        assert!(cols5[4].iter().any(|&v| v.abs() > 1.0e-3));
+        let cols_zero = build_shape_s_hysteretic_basis_columns(&x, 2.2, 0.0, sr, false);
+        assert!(cols_zero[4].iter().all(|&v| v == 0.0));
+        let tiny_x: Vec<f64> = x.iter().map(|&v| v * 1.0e-3).collect();
+        let tiny_seed = solve_shape_s_harmonic_varpro_lane(&tiny_x, &tiny_x, 1.0, &cfg);
+        assert!(tiny_seed.dropped_hyst_col && tiny_seed.hyst_eta == 0.0);
     }
 }

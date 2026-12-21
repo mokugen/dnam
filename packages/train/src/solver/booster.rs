@@ -6,7 +6,7 @@
 
 mod cert_gate;
 mod params;
-mod seeding;
+pub mod seeding;
 mod tier_stage;
 mod tpq_handoff;
 mod wire_snap;

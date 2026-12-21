@@ -1,14 +1,23 @@
-//! Staggered logarithmic ballistic initialization for `SONA v5.0` Atom `D_0..D_3`
-//! (`[1.5 ms, 12 ms, 60 ms, 250 ms]`) ensuring step-0 non-collinear 4-lane envelope trajectories,
-//! unity-gain step-0 VCA pass-through, and strictly non-zero step-0 gradients across bidirectional
-//! `UnifiedLogKneeVca` (`slope > 0` compression/sag & `slope < 0` downward noise-gating) and
-//! causal `e_{c-1} -> L_c` LTV couplings (`ADR-0030`, `ref[train.pipeline.backbone-trajectory-opt]`).
+//! Staggered asymmetric logarithmic ballistic initialization for `SONA v5.0` Atom `D_0..D_3`
+//! (`[1.5/40, 5/150, 12/400, 30/1500] ms` attack/release) ensuring step-0 non-collinear 4-lane
+//! asymmetric envelope trajectories, unity-gain step-0 VCA pass-through, and strictly non-zero
+//! step-0 gradients across bidirectional `UnifiedLogKneeVca` (`slope > 0` compression/sag &
+//! `slope < 0` downward noise-gating) and causal `e_{c-1} -> L_c` LTV couplings (`ADR-0030`,
+//! `ref[train.pipeline.backbone-trajectory-opt]`).
 
 use crate::solver::model::{SonaV5StripF64, StripDStageF64};
 
-/// Canonical staggered 4-lane ballistic time constants `[1.5 ms, 12 ms, 60 ms, 250 ms]` spanning
-/// fast transient peak attack (`lanes 0..2`) through slow optical / B+ sag recovery (`lanes 2..4`).
+/// Legacy symmetric logarithmic ballistic time constants `[1.5 ms, 12 ms, 60 ms, 250 ms]` retained
+/// for backwards compatibility with symmetric gate bounds and parity harnesses.
 pub const STAGGERED_D_TAU_SECONDS: [f64; 4] = [1.5e-3, 12.0e-3, 60.0e-3, 250.0e-3];
+
+/// Canonical staggered 4-lane asymmetric attack time constants `[1.5, 5.0, 12.0, 30.0] ms`
+/// spanning fast transient peak attack (`lane 0`) through optical / B+ sag onset (`lane 3`).
+pub const STAGGERED_D_TAU_ATK_SECONDS: [f64; 4] = [1.5e-3, 5.0e-3, 12.0e-3, 30.0e-3];
+
+/// Canonical staggered 4-lane asymmetric release time constants `[40, 150, 400, 1500] ms`
+/// paired with [`STAGGERED_D_TAU_ATK_SECONDS`] (`tau_rel > tau_atk` across all 4 lanes).
+pub const STAGGERED_D_TAU_REL_SECONDS: [f64; 4] = [40.0e-3, 150.0e-3, 400.0e-3, 1_500.0e-3];
 
 const fn derive_staggered_tau_inv_hz(taus_s: [f64; 4]) -> [f64; 4] {
     [
@@ -22,6 +31,16 @@ const fn derive_staggered_tau_inv_hz(taus_s: [f64; 4]) -> [f64; 4] {
 /// Continuous-time reciprocal decay rates `1 / tau_l` (`s^-1`) derived at compile time from
 /// [`STAGGERED_D_TAU_SECONDS`].
 pub const STAGGERED_D_TAU_INV_HZ: [f64; 4] = derive_staggered_tau_inv_hz(STAGGERED_D_TAU_SECONDS);
+
+/// Continuous-time reciprocal attack rates `1 / tau_atk_l` (`s^-1`) derived at compile time from
+/// [`STAGGERED_D_TAU_ATK_SECONDS`].
+pub const STAGGERED_D_TAU_ATK_INV_HZ: [f64; 4] =
+    derive_staggered_tau_inv_hz(STAGGERED_D_TAU_ATK_SECONDS);
+
+/// Continuous-time reciprocal release rates `1 / tau_rel_l` (`s^-1`) derived at compile time from
+/// [`STAGGERED_D_TAU_REL_SECONDS`].
+pub const STAGGERED_D_TAU_REL_INV_HZ: [f64; 4] =
+    derive_staggered_tau_inv_hz(STAGGERED_D_TAU_REL_SECONDS);
 
 /// Default `UnifiedLogKneeVca` soft-knee curvature (`2^-4 = 0.0625`).
 pub const STAGGERED_D_DEFAULT_KNEE: f64 = 0.0625;
@@ -37,33 +56,40 @@ pub const STAGGERED_D_DEFAULT_THETA_LIN: [f64; 4] = [0.02, 0.03, 0.04, 0.05];
 /// Jacobians on both skew-symmetric rotations and symmetric contractions while remaining scalar-diagonal.
 pub const SEEDED_M_INTERIOR_DIAG: f64 = 0.99;
 
-const _: () = assert!(STAGGERED_D_TAU_SECONDS[0] > 0.0);
-const _: () = assert!(STAGGERED_D_TAU_SECONDS[0] < STAGGERED_D_TAU_SECONDS[1]);
-const _: () = assert!(STAGGERED_D_TAU_SECONDS[1] < STAGGERED_D_TAU_SECONDS[2]);
-const _: () = assert!(STAGGERED_D_TAU_SECONDS[2] < STAGGERED_D_TAU_SECONDS[3]);
-const _: () = assert!(STAGGERED_D_TAU_INV_HZ[0] > STAGGERED_D_TAU_INV_HZ[1]);
-const _: () = assert!(STAGGERED_D_TAU_INV_HZ[1] > STAGGERED_D_TAU_INV_HZ[2]);
-const _: () = assert!(STAGGERED_D_TAU_INV_HZ[2] > STAGGERED_D_TAU_INV_HZ[3]);
-const _: () = assert!(STAGGERED_D_TAU_INV_HZ[3] == 4.0);
-const _: () = assert!(SEEDED_M_INTERIOR_DIAG > 0.90 && SEEDED_M_INTERIOR_DIAG < 1.0);
+const _: () = {
+    assert!(STAGGERED_D_TAU_SECONDS[0] > 0.0);
+    assert!(STAGGERED_D_TAU_SECONDS[0] < STAGGERED_D_TAU_SECONDS[1]);
+    assert!(STAGGERED_D_TAU_SECONDS[1] < STAGGERED_D_TAU_SECONDS[2]);
+    assert!(STAGGERED_D_TAU_SECONDS[2] < STAGGERED_D_TAU_SECONDS[3]);
+    assert!(STAGGERED_D_TAU_INV_HZ[0] > STAGGERED_D_TAU_INV_HZ[1]);
+    assert!(STAGGERED_D_TAU_INV_HZ[1] > STAGGERED_D_TAU_INV_HZ[2]);
+    assert!(STAGGERED_D_TAU_INV_HZ[2] > STAGGERED_D_TAU_INV_HZ[3]);
+    assert!(STAGGERED_D_TAU_INV_HZ[3] == 4.0);
+    assert!(STAGGERED_D_TAU_ATK_SECONDS[0] > 0.0);
+    assert!(STAGGERED_D_TAU_ATK_SECONDS[0] < STAGGERED_D_TAU_ATK_SECONDS[1]);
+    assert!(STAGGERED_D_TAU_ATK_SECONDS[1] < STAGGERED_D_TAU_ATK_SECONDS[2]);
+    assert!(STAGGERED_D_TAU_ATK_SECONDS[2] < STAGGERED_D_TAU_ATK_SECONDS[3]);
+    assert!(STAGGERED_D_TAU_REL_SECONDS[0] < STAGGERED_D_TAU_REL_SECONDS[1]);
+    assert!(STAGGERED_D_TAU_REL_SECONDS[1] < STAGGERED_D_TAU_REL_SECONDS[2]);
+    assert!(STAGGERED_D_TAU_REL_SECONDS[2] < STAGGERED_D_TAU_REL_SECONDS[3]);
+    let mut l = 0;
+    while l < 4 {
+        assert!(STAGGERED_D_TAU_ATK_SECONDS[l] <= STAGGERED_D_TAU_SECONDS[l]);
+        assert!(STAGGERED_D_TAU_SECONDS[l] <= STAGGERED_D_TAU_REL_SECONDS[l]);
+        assert!(STAGGERED_D_TAU_ATK_INV_HZ[l] > STAGGERED_D_TAU_REL_INV_HZ[l]);
+        assert!(STAGGERED_D_TAU_REL_INV_HZ[l] > 0.0);
+        l += 1;
+    }
+    assert!(SEEDED_M_INTERIOR_DIAG > 0.90 && SEEDED_M_INTERIOR_DIAG < 1.0);
+};
 
-/// Initializes a single `D_c` stage with staggered `[1.5, 12, 60, 250] ms` ballistic envelope
-/// trackers (`lanes 0..2` on `tau_atk_inv_hz`, `lanes 2..4` on `tau_rel_inv_hz`) and exact unity
-/// step-0 audio transfer (`vca_slope = 0`, `vca_b_makeup = 0`, `b_dyn = 0`, `w_p = 0`).
+/// Initializes a single `D_c` stage with staggered asymmetric `[1.5/40, 5/150, 12/400, 30/1500] ms`
+/// attack/release ballistic envelope trackers and exact unity step-0 audio transfer
+/// (`vca_slope = 0`, `vca_b_makeup = 0`, `b_dyn = 0`, `w_p = 0`).
 pub fn seed_staggered_dynamic_stage(d: &mut StripDStageF64) {
     *d = StripDStageF64 {
-        tau_atk_inv_hz: [
-            STAGGERED_D_TAU_INV_HZ[0],
-            STAGGERED_D_TAU_INV_HZ[1],
-            0.0,
-            0.0,
-        ],
-        tau_rel_inv_hz: [
-            0.0,
-            0.0,
-            STAGGERED_D_TAU_INV_HZ[2],
-            STAGGERED_D_TAU_INV_HZ[3],
-        ],
+        tau_atk_inv_hz: STAGGERED_D_TAU_ATK_INV_HZ,
+        tau_rel_inv_hz: STAGGERED_D_TAU_REL_INV_HZ,
         beta_signed: [0.0; 4],
         beta_rect: [1.0; 4],
         stereo_link: [0.0; 4],

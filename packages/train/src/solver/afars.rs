@@ -92,7 +92,12 @@ pub use ro_head_svd::{
     seed_strip_w_ro_head_orthogonal_fallback, seed_strip0_w_ro_head_from_off_center_svd,
     so7_determinant, so7_identity, so7_orthogonality_error,
 };
-pub use router::{AfarsRoutingPlan, ControlEffectMask, route_controls_from_audio_observables};
+pub use router::{
+    AfarsRoutingPlan, ControlEffectMask, WASSERSTEIN_MIN_COHERENCE, WASSERSTEIN_MIN_SHIFT_OCT,
+    WassersteinTransport1D, analyze_vfold_sweep_pole_transport, compute_wasserstein_transport_1d,
+    eval_monge_quantile_transport_1d, interpolate_wasserstein_geodesic_1d,
+    route_controls_from_audio_observables,
+};
 pub use stem::{AfarsControlMeta, AfarsControlStem, SweepWindowSlice, compute_board_digest};
 pub use sweep_decode::{
     STEM_DIV_WEIGHT_BASE, STEM_DIV_WEIGHT_KAPPA, SweepKnotSpec,

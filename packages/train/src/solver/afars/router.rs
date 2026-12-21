@@ -9,6 +9,13 @@
 mod invariants;
 mod multivariate;
 mod scalar_probe;
+mod wasserstein;
+
+pub use wasserstein::{
+    WASSERSTEIN_MIN_COHERENCE, WASSERSTEIN_MIN_SHIFT_OCT, WassersteinTransport1D,
+    analyze_vfold_sweep_pole_transport, compute_wasserstein_transport_1d,
+    eval_monge_quantile_transport_1d, interpolate_wasserstein_geodesic_1d,
+};
 
 use dnam_kernels::{SONA_V5_CELLS_PER_STRIP, SONA_V5_STAGES_L};
 use dnam_vm::Tier;
@@ -42,6 +49,8 @@ pub struct ControlEffectMask {
     pub quantizer: bool,
     /// Parallel unclipped dry blend bus (`G_di`) variation.
     pub parallel_dry: bool,
+    /// Coherent 1-D Wasserstein pole frequency translation routed directly to `StripLParam::Log2Fc`.
+    pub pole_translation: bool,
     /// Pure post-circuit multiplicative output scalar gain / trim (`Slot31` only, `z_head == 0`).
     pub pure_output_gain: bool,
 }
@@ -58,6 +67,7 @@ impl ControlEffectMask {
             || self.carrier_lfo
             || self.quantizer
             || self.parallel_dry
+            || self.pole_translation
             || self.pure_output_gain
     }
 }
@@ -176,6 +186,33 @@ fn collect_targets_for_effect_mask(
                         stage: 0,
                         lane: l as u8,
                         param: StripLParam::CU,
+                    },
+                );
+            }
+        }
+    }
+
+    if eff.pole_translation {
+        // Coherent 1-D Wasserstein pole frequency translation routes directly into strip
+        // `Log2Fc` (and damping `K`) rather than linear `w_ro_head` crossfades.
+        for st in [0_u8, 1, 2, 4, 5] {
+            for l in 0..4 {
+                push_kind(
+                    out,
+                    AfarsTargetKind::StripL {
+                        strip: 0,
+                        stage: st,
+                        lane: l as u8,
+                        param: StripLParam::Log2Fc,
+                    },
+                );
+                push_kind(
+                    out,
+                    AfarsTargetKind::StripL {
+                        strip: 0,
+                        stage: st,
+                        lane: l as u8,
+                        param: StripLParam::K,
                     },
                 );
             }
@@ -442,7 +479,11 @@ fn target_priority_bucket(kind: AfarsTargetKind) -> u8 {
         | AfarsTargetKind::D0SenseVcaLogBias
         | AfarsTargetKind::GlobalReflGainMod
         | AfarsTargetKind::ReflBankGain { .. } => 0,
-        AfarsTargetKind::StripS { .. } => 1,
+        AfarsTargetKind::StripS { .. }
+        | AfarsTargetKind::StripL {
+            param: StripLParam::Log2Fc,
+            ..
+        } => 1,
         AfarsTargetKind::StripD { .. } => 2,
         AfarsTargetKind::StripL { lane, .. } if lane < 2 => 3,
         AfarsTargetKind::StripL { .. } => 4,

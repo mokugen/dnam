@@ -1,6 +1,7 @@
 //! 4-point stationary multisine false-positive guard, `10 ms` (`2 ms` hop) windowed RMS
-//! gain-trajectory extraction, `L_0` subband filter, and stereo-link detector for series `5x5`
-//! `Dynamic-VarPro` (`ADR-0030`, `ref[train.pipeline.backbone-trajectory-opt]`,
+//! gain-trajectory extraction, branchless `[0, 2*eps]` asymmetric `ParaLRU` envelope tracer,
+//! `L_0` subband filter, and stereo-link detector for series `6x6` asymmetric `Dynamic-VarPro`
+//! (`ADR-0030`, `ref[train.pipeline.backbone-trajectory-opt]`,
 //! `ref[dsp.op-n.core.matryoshka-blocks]`).
 
 use core::f64::consts::PI;
@@ -10,26 +11,35 @@ use dnam_kernels::SOFT_RECT_EPS;
 use crate::perceptual::loss::build_dry_guide_signal;
 use crate::solver::model::StripLStageF64;
 
-use super::{
-    DYNAMIC_VARPRO_MIN_GAIN_SHIFT_DB, DynamicGateDiagnostics, DynamicVarProConfig,
-    solve_series_5x5_log_vca,
-};
+use super::solve::solve_series_6x6_log_vca;
+use super::{DYNAMIC_VARPRO_MIN_GAIN_SHIFT_DB, DynamicGateDiagnostics, DynamicVarProConfig};
 
 /// Minimum input level spread (`p90 - p10 >= 4.0 dB`) required to distinguish stepped/burst
 /// dynamics from stationary R1 multisine excitation.
 const DYNAMIC_VARPRO_MIN_INPUT_SPREAD_DB: f64 = 4.0;
 const SUBBAND_FC_RATIO_THRESHOLD: f64 = 2.0;
 
+/// Branchless $C^2$ quartic soft-rectifier on `[0, 2*eps]` matching
+/// `dnam_kernels::soft_rect_quartic_f32` and `strip_bptt::cell_math::soft_rect_quartic_f64`
+/// (`phi(x <= 0) == 0.0`, `[STAB-ZERO-DC]`).
+#[inline]
+pub(super) fn soft_rect_quartic_val_f64(x: f64) -> f64 {
+    let eps = f64::from(SOFT_RECT_EPS);
+    let two_eps = 2.0 * eps;
+    if x <= 0.0 || !x.is_finite() {
+        return 0.0;
+    }
+    if x >= two_eps {
+        return x - eps;
+    }
+    let t = x / two_eps;
+    let t2 = t * t;
+    eps * (t2 * t) * (2.0 - t)
+}
+
 #[inline]
 pub(super) fn smooth_full_wave_f64(u: f64) -> f64 {
-    let eps = f64::from(SOFT_RECT_EPS);
-    let ax = u.abs();
-    if ax >= eps {
-        return ax;
-    }
-    let up = (u + eps) / (2.0 * eps);
-    let un = (-u + eps) / (2.0 * eps);
-    eps * (up * up * up * (2.0 - up) + un * un * un * (2.0 - un))
+    soft_rect_quartic_val_f64(u) + soft_rect_quartic_val_f64(-u)
 }
 
 #[inline]
@@ -209,29 +219,103 @@ pub fn evaluate_dynamic_varpro_gate(
     diag
 }
 
-/// Traces a single 1-pole soft-full-wave envelope at time constant `tau_s` and returns its values
-/// sampled at `centers`.
-pub(super) fn trace_envelope_at_centers(
+/// Traces a branchless `[0, 2*eps]` asymmetric `ParaLRU` envelope `(tau_atk_s, tau_rel_s)`
+/// matching `strip_bptt::forward` bit-for-bit and returns its values sampled at `centers`.
+#[cfg(test)]
+pub(super) fn trace_asym_envelope_at_centers(
     sig: &[f64],
     sr: f64,
-    tau_s: f64,
+    tau_atk_s: f64,
+    tau_rel_s: f64,
     centers: &[usize],
 ) -> Vec<f64> {
-    let alpha = (-1.0 / (tau_s.max(1.0e-5) * sr))
+    let alpha_atk = (-1.0 / (tau_atk_s.max(1.0e-5) * sr))
         .exp()
-        .clamp(0.0, 0.999_999);
-    let one_m_a = 1.0 - alpha;
+        .clamp(0.0, 0.999_999_5);
+    let alpha_rel = (-1.0 / (tau_rel_s.max(tau_atk_s.max(1.0e-5)) * sr))
+        .exp()
+        .clamp(alpha_atk, 0.999_999_5);
+    let one_m_rel = 1.0 - alpha_rel;
+    let delta_alpha = (alpha_rel - alpha_atk).max(0.0);
     let mut env = 0.0_f64;
     let mut out = vec![0.0_f64; centers.len()];
     let mut next_c = 0_usize;
     for (t, &x) in sig.iter().enumerate() {
-        env = alpha * env + one_m_a * smooth_full_wave_f64(x);
+        let drive = smooth_full_wave_f64(x);
+        let e_lin = alpha_rel * env + one_m_rel * drive;
+        env = if delta_alpha > 0.0 {
+            e_lin + delta_alpha * soft_rect_quartic_val_f64(drive - env)
+        } else {
+            e_lin
+        };
         while next_c < centers.len() && centers[next_c] == t {
             out[next_c] = env;
             next_c += 1;
         }
     }
     out
+}
+
+/// Fused single-pass tracer evaluating all `4` staggered asymmetric `(tau_atk, tau_rel)` `ParaLRU`
+/// envelopes plus the fast symmetric attack reference `tau_atk[0]` at `centers` in one memory scan.
+pub(super) fn trace_series_asym_envelopes_at_centers(
+    sig: &[f64],
+    sr: f64,
+    tau_atk_s: [f64; 4],
+    tau_rel_s: [f64; 4],
+    centers: &[usize],
+) -> ([Vec<f64>; 4], Vec<f64>) {
+    let m = centers.len();
+    let mut alpha_rel = [0.0_f64; 4];
+    let mut one_m_rel = [0.0_f64; 4];
+    let mut delta_alpha = [0.0_f64; 4];
+    for c in 0..4 {
+        let a_atk = (-1.0 / (tau_atk_s[c].max(1.0e-5) * sr))
+            .exp()
+            .clamp(0.0, 0.999_999_5);
+        let a_rel = (-1.0 / (tau_rel_s[c].max(tau_atk_s[c].max(1.0e-5)) * sr))
+            .exp()
+            .clamp(a_atk, 0.999_999_5);
+        alpha_rel[c] = a_rel;
+        one_m_rel[c] = 1.0 - a_rel;
+        delta_alpha[c] = (a_rel - a_atk).max(0.0);
+    }
+    let a_fast = (-1.0 / (tau_atk_s[0].max(1.0e-5) * sr))
+        .exp()
+        .clamp(0.0, 0.999_999_5);
+    let one_m_fast = 1.0 - a_fast;
+
+    let mut env = [0.0_f64; 4];
+    let mut env_fast = 0.0_f64;
+    let mut out = [
+        vec![0.0_f64; m],
+        vec![0.0_f64; m],
+        vec![0.0_f64; m],
+        vec![0.0_f64; m],
+    ];
+    let mut out_fast = vec![0.0_f64; m];
+    let mut next_c = 0_usize;
+
+    for (t, &x) in sig.iter().enumerate() {
+        let drive = smooth_full_wave_f64(x);
+        for c in 0..4 {
+            let e_lin = alpha_rel[c] * env[c] + one_m_rel[c] * drive;
+            env[c] = if delta_alpha[c] > 0.0 {
+                e_lin + delta_alpha[c] * soft_rect_quartic_val_f64(drive - env[c])
+            } else {
+                e_lin
+            };
+        }
+        env_fast = a_fast * env_fast + one_m_fast * drive;
+        while next_c < m && centers[next_c] == t {
+            for c in 0..4 {
+                out[c][next_c] = env[c];
+            }
+            out_fast[next_c] = env_fast;
+            next_c += 1;
+        }
+    }
+    (out, out_fast)
 }
 
 /// Applies `L_0` lane `l` folded `TPT-SVF` response to `input` for subband `Dynamic-VarPro`.
@@ -303,10 +387,10 @@ pub(super) fn estimate_stereo_link(
         .map(|i| 0.5 * (smooth_full_wave_f64(dry_l[i]) + smooth_full_wave_f64(dry_r[i])))
         .collect();
     let (Some(il), Some(ir), Some(ll), Some(lr)) = (
-        solve_series_5x5_log_vca(&dry_l[..n], &fl, sr),
-        solve_series_5x5_log_vca(&dry_r[..n], &fr, sr),
-        solve_series_5x5_log_vca(&avg_sig, &fl, sr),
-        solve_series_5x5_log_vca(&avg_sig, &fr, sr),
+        solve_series_6x6_log_vca(&dry_l[..n], &fl, sr),
+        solve_series_6x6_log_vca(&dry_r[..n], &fr, sr),
+        solve_series_6x6_log_vca(&avg_sig, &fl, sr),
+        solve_series_6x6_log_vca(&avg_sig, &fr, sr),
     ) else {
         return 0.0;
     };
@@ -380,12 +464,17 @@ mod tests {
             0.0
         );
         assert!(
-            solve_series_5x5_log_vca(
+            solve_series_6x6_log_vca(
                 &short_sine[..32],
                 &extract_10ms_rms_frames(&short_sine[..32], &short_sine[..32], sr, 64),
                 sr
             )
             .is_none()
         );
+        assert_eq!(soft_rect_quartic_val_f64(0.0), 0.0);
+        assert_eq!(smooth_full_wave_f64(0.0), 0.0);
+        let tr = trace_asym_envelope_at_centers(&short_sine[..128], sr, 1.5e-3, 40.0e-3, &[64]);
+        assert_eq!(tr.len(), 1);
+        assert!(tr[0] > 0.0);
     }
 }

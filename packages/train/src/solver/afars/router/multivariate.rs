@@ -16,6 +16,9 @@ use super::invariants::{
     DB_PER_OCTAVE, MIN_CTRL_SPAN, NUM_ACOUSTIC_INVARIANTS, WindowInvariants, band16_shape_diff_db,
     detect_single_varying_sweep_axis,
 };
+use super::wasserstein::{
+    WASSERSTEIN_MIN_COHERENCE, WASSERSTEIN_MIN_SHIFT_OCT, compute_band16_wasserstein_transport,
+};
 
 /// Relative ridge weight `lambda = RIDGE_REL * tr(D^T W D) / rank` for multivariate regression.
 const MULTIVARIATE_RIDGE_REL: f64 = 1.0e-3;
@@ -30,6 +33,8 @@ struct ControlEffectAmplitudes {
     delta_tilt_oct: f64,
     delta_mid_oct: f64,
     delta_erb_shape_db: f64,
+    delta_wasserstein_oct: f64,
+    wasserstein_coherence: f64,
     delta_crest_oct: f64,
     delta_crest_raw: f64,
     delta_env_slope_oct: f64,
@@ -49,6 +54,7 @@ struct ControlEffectAmplitudes {
 fn accumulate_pair_diff(
     a: &WindowInvariants,
     b: &WindowInvariants,
+    sample_rate_hz: f64,
     dst: &mut ControlEffectAmplitudes,
 ) {
     dst.has_active_observation = true;
@@ -64,6 +70,13 @@ fn accumulate_pair_diff(
     dst.delta_mid_oct = dst.delta_mid_oct.max((a.feat[3] - b.feat[3]).abs());
     if let Some(shape_db) = band16_shape_diff_db(a, b) {
         dst.delta_erb_shape_db = dst.delta_erb_shape_db.max(shape_db);
+    }
+    if let Some(tr) = compute_band16_wasserstein_transport(a, b, sample_rate_hz)
+        && tr.delta_log2_fc_oct.abs() > dst.delta_wasserstein_oct
+        && tr.coherence >= dst.wasserstein_coherence.min(WASSERSTEIN_MIN_COHERENCE)
+    {
+        dst.delta_wasserstein_oct = tr.delta_log2_fc_oct.abs();
+        dst.wasserstein_coherence = dst.wasserstein_coherence.max(tr.coherence);
     }
     dst.delta_crest_oct = dst.delta_crest_oct.max((a.feat[4] - b.feat[4]).abs());
     dst.delta_crest_raw = dst
@@ -98,6 +111,7 @@ fn apply_within_stem_partial_differences(
     stems: &[AfarsControlStem<'_>],
     meta: &AfarsControlMeta,
     windows: &[WindowInvariants],
+    sample_rate_hz: f64,
     amps: &mut [ControlEffectAmplitudes],
 ) {
     let p = meta.num_controls.min(16);
@@ -108,8 +122,35 @@ fn apply_within_stem_partial_differences(
         if axis >= p {
             continue;
         }
-        let stem_wins: Vec<&WindowInvariants> =
+        let mut stem_wins: Vec<&WindowInvariants> =
             windows.iter().filter(|w| w.stem_pos == stem_pos).collect();
+        stem_wins.sort_by(|a, b| a.u_norm[axis].total_cmp(&b.u_norm[axis]));
+
+        // Accumulate adjacent-knot V-fold 1-D Wasserstein CDF pole transport along the sorted axis.
+        let mut net_w_delta = 0.0_f64;
+        let mut min_adj_coh = 1.0_f64;
+        let mut any_adj_w = false;
+        for pair in stem_wins.windows(2) {
+            if !pair[0].is_muted
+                && !pair[1].is_muted
+                && let Some(tr) =
+                    compute_band16_wasserstein_transport(pair[0], pair[1], sample_rate_hz)
+            {
+                net_w_delta += tr.delta_log2_fc_oct;
+                if tr.w1_distance_oct > 0.05 {
+                    min_adj_coh = min_adj_coh.min(tr.coherence);
+                    any_adj_w = true;
+                }
+            }
+        }
+        if any_adj_w
+            && net_w_delta.abs() > amps[axis].delta_wasserstein_oct
+            && min_adj_coh >= WASSERSTEIN_MIN_COHERENCE
+        {
+            amps[axis].delta_wasserstein_oct = net_w_delta.abs();
+            amps[axis].wasserstein_coherence = amps[axis].wasserstein_coherence.max(min_adj_coh);
+        }
+
         for (i, wa) in stem_wins.iter().enumerate() {
             for wb in stem_wins.iter().skip(i + 1) {
                 let du = if meta.is_switch(axis) {
@@ -118,7 +159,7 @@ fn apply_within_stem_partial_differences(
                     f64::from((wa.u_norm[axis] - wb.u_norm[axis]).abs())
                 };
                 if du > 0.10 {
-                    accumulate_pair_diff(wa, wb, &mut amps[axis]);
+                    accumulate_pair_diff(wa, wb, sample_rate_hz, &mut amps[axis]);
                 }
             }
         }
@@ -147,7 +188,7 @@ fn apply_within_stem_partial_differences(
                 }
             }
             if !multi && let Some(c) = diff_ctrl {
-                accumulate_pair_diff(wa, wb, &mut amps[c]);
+                accumulate_pair_diff(wa, wb, sample_rate_hz, &mut amps[c]);
             }
         }
     }
@@ -422,15 +463,25 @@ pub(super) fn classify_controls_dual_multivariate(
 ) -> Vec<ControlEffectMask> {
     let p = meta.num_controls.min(16);
     let mut amps = vec![ControlEffectAmplitudes::default(); p];
-    apply_within_stem_partial_differences(stems, meta, windows, &mut amps);
+    apply_within_stem_partial_differences(
+        stems,
+        meta,
+        windows,
+        board.board_model.sample_rate_hz,
+        &mut amps,
+    );
     apply_adaptive_ridge_multivariate(meta, windows, &mut amps);
 
     let mut masks = Vec::with_capacity(p);
     for a in &amps {
         let pre_nonlinear = a.delta_thd_ratio > 0.04
             || (board.has_active_nonlinear && (a.delta_log2_thd > 0.45 || a.delta_gain_db > 3.0));
-        let spectral_eq_changed =
-            a.delta_erb_shape_db > 0.35 || a.delta_tilt_oct > 0.18 || a.delta_mid_oct > 0.18;
+        let pole_translation = a.delta_wasserstein_oct >= WASSERSTEIN_MIN_SHIFT_OCT
+            && a.wasserstein_coherence >= WASSERSTEIN_MIN_COHERENCE;
+        let spectral_eq_changed = pole_translation
+            || a.delta_erb_shape_db > 0.35
+            || a.delta_tilt_oct > 0.18
+            || a.delta_mid_oct > 0.18;
         let mut eff = ControlEffectMask {
             pre_nonlinear,
             post_nonlinear: spectral_eq_changed || (!pre_nonlinear && a.delta_gain_db > 0.5),
@@ -451,6 +502,7 @@ pub(super) fn classify_controls_dual_multivariate(
                     && (a.delta_alias_oct > 0.45 || a.delta_thd_ratio > 0.04)),
             parallel_dry: board.needs_parallel_gdi
                 && (a.delta_dry_r2 > 0.10 || a.delta_dry_coh > 0.25),
+            pole_translation,
             pure_output_gain: false,
         };
 
