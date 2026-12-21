@@ -16,12 +16,13 @@ use crate::solver::model::{SonaV5ModelF64, encode_v5_model_to_dnam_bin};
 
 use super::super::super::ctrl_latch::{AppliedAfarsModelF64, apply_afars_targets_to_model_f64};
 
-/// Analytical `Live 2x` -> `Master 4x` dual-mode Pareto fractions evaluated against
-/// `0.20 * Live 2x + 0.80 * Master 4x`: exact full pre-warp (`1.0`) and `0.80` Pareto balance.
-const ANALYTICAL_PREWARP_SCALES: [f64; 2] = [1.0, 0.80];
+/// Analytical `Live 2x <-> Master 4x` dual-mode `0.80`-Pareto signed pre-warp scales matching
+/// `0.20 * Live 2x + 0.80 * Master 4x` across both LP rolloff (`-Delta`) and s-plane (`+Delta`)
+/// warping polarities.
+const ANALYTICAL_PREWARP_SCALES: [f64; 2] = [-0.80, 0.80];
 const MAX_ANALYTICAL_PREWARP_OCT: f64 = 0.50;
 
-const _: () = assert!(ANALYTICAL_PREWARP_SCALES[0] == 1.0 && ANALYTICAL_PREWARP_SCALES[1] > 0.0);
+const _: () = assert!(ANALYTICAL_PREWARP_SCALES[0] < 0.0 && ANALYTICAL_PREWARP_SCALES[1] > 0.0);
 const _: () = assert!(MAX_ANALYTICAL_PREWARP_OCT > 0.0 && MAX_ANALYTICAL_PREWARP_OCT <= 1.0);
 
 /// Computes the analytical `TPT-SVF` bilinear `Live 2x` (`2 * f_s`) to `Master 4x` (`4 * f_s`)
@@ -302,7 +303,7 @@ mod tests {
     #[test]
     fn test_polish_strip_l_log2_fc_improves_master4x_hf_cutoff_parity() {
         let sr = 48_000.0;
-        let n = 1_024;
+        let n = 4_096;
         let dry: Vec<f64> = (0..n)
             .map(|i| {
                 let t = (i as f64) / sr;
@@ -317,7 +318,7 @@ mod tests {
         board.header_flags = DNBN_FLAG_SINGLE_INPUT;
         set_strip_unity_passthrough(&mut board.strips[0]);
         board.strips[0].stages_l[4].log2_fc_hz = [10_000.0_f64.log2(); 4];
-        board.strips[0].stages_l[4].k = [0.707; 4];
+        board.strips[0].stages_l[4].k = [0.25; 4];
         board.strips[0].stages_l[4].c_lp = [1.0; 4];
         board.strips[0].stages_l[4].c_u = [0.0; 4];
         board.strips[0].w_ro_lr = [[0.0; 28]; 2];
@@ -345,6 +346,11 @@ mod tests {
             &[0.50],
             &[0.0; AFARS_Z_HEAD_DIM],
         );
+        // Simulate a Live-2x-over-warped HF cutoff (+Delta above true 14.14 kHz).
+        let delta_oct = analytical_tpt_svf_live2x_to_master4x_prewarp_oct(
+            board.strips[0].stages_l[4].log2_fc_hz[0] + 0.50,
+            sr,
+        );
         let (fwd_tgt, _) =
             eval_v5_model_forward_carrying_state(&app_live.model, &dry, &dry, &eval_cfg, None)
                 .unwrap();
@@ -363,9 +369,16 @@ mod tests {
             },
         )
         .unwrap();
+        let mut theta = [0.50 + delta_oct];
+        let app_start = apply_afars_targets_to_model_f64(
+            &board,
+            &eval_cfg,
+            &kinds,
+            &theta,
+            &[0.0; AFARS_Z_HEAD_DIM],
+        );
         let m4_before =
-            eval_applied_master4x_uatt_total(&app_live, &dry, &dry, &mut uatt, &weights).unwrap();
-        let mut theta = [0.50_f64];
+            eval_applied_master4x_uatt_total(&app_start, &dry, &dry, &mut uatt, &weights).unwrap();
         let polished = polish_strip_l_log2_fc_for_master4x(
             &board,
             &eval_cfg,
@@ -379,15 +392,67 @@ mod tests {
             &mut uatt,
             &weights,
         );
-        if let Some((pol_app, _)) = polished {
-            let m4_after =
-                eval_applied_master4x_uatt_total(&pol_app, &dry, &dry, &mut uatt, &weights)
-                    .unwrap();
-            assert!(
-                m4_after < m4_before,
-                "analytical pre-warp must improve Master 4x loss: before={m4_before}, after={m4_after}"
-            );
-            assert!(theta[0] > 0.50);
-        }
+        let (pol_app, _) = polished.expect("analytical pre-warp should accept improved HF cutoff");
+        let m4_after =
+            eval_applied_master4x_uatt_total(&pol_app, &dry, &dry, &mut uatt, &weights).unwrap();
+        assert!(
+            m4_after < m4_before,
+            "analytical pre-warp must improve Master 4x loss: before={m4_before}, after={m4_after}"
+        );
+        assert!(theta[0] < 0.50 + delta_oct);
+
+        // Edge guards: non-2x cfg, empty targets, zero delta, and non-Log2Fc targets return None.
+        let cfg_1x = SonaV5EvalConfig {
+            oversample_factor: 1,
+            ..eval_cfg
+        };
+        assert!(
+            polish_strip_l_log2_fc_for_master4x(
+                &board,
+                &cfg_1x,
+                &kinds,
+                &bounds,
+                &mut [0.50],
+                &[0.0; AFARS_Z_HEAD_DIM],
+                &dry,
+                &dry,
+                None,
+                &mut uatt,
+                &weights,
+            )
+            .is_none()
+        );
+        assert!(
+            polish_strip_l_log2_fc_for_master4x(
+                &board,
+                &eval_cfg,
+                &[],
+                &[],
+                &mut [],
+                &[0.0; AFARS_Z_HEAD_DIM],
+                &dry,
+                &dry,
+                None,
+                &mut uatt,
+                &weights,
+            )
+            .is_none()
+        );
+        assert!(
+            polish_strip_l_log2_fc_for_master4x(
+                &board,
+                &eval_cfg,
+                &kinds,
+                &bounds,
+                &mut [0.0],
+                &[0.0; AFARS_Z_HEAD_DIM],
+                &dry,
+                &dry,
+                None,
+                &mut uatt,
+                &weights,
+            )
+            .is_none()
+        );
     }
 }
