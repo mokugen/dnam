@@ -365,8 +365,9 @@ pub(super) fn capture_range_and_switch_stems(
     Ok(out)
 }
 
-/// Captures `1..=2` Pullback Fisher D-Optimal 2D/3D active interior probes (`±0.75`) replacing
-/// boundary-clamped Hadamard diagonals while maintaining exact `L5` multi-control supervision.
+/// Captures `1..=2` open-loop `PAFA` (`W_gras == 0`) active interior probes (`±0.75`), conditioned
+/// on the planned `ReferencePivot`, V-fold sweeps, switch anchors, and default-boundary stems so
+/// multi-control supervision targets informative interior octants rather than muted corners.
 pub(super) fn capture_hadamard_diagonal_stems(
     target: &mut dyn DistillationTarget,
     ctx: &SweepCaptureContext<'_>,
@@ -383,12 +384,28 @@ pub(super) fn capture_hadamard_diagonal_stems(
     }
 
     let _ = shape_spread_by_ctrl;
-    let probes = super::hub_free_plan::select_pafa_open_loop_probes(
+    let is_stereo_out = ctx.manifest.base.io_config.output_mode != "mono";
+    let plan = build_hub_free_capture_plan(
         ctx.manifest,
         ctx.base_ctrls,
-        active_range_indices,
-        &[],
+        is_stereo_out,
+        ctx.options.coreset_frames_48k,
     );
+    let probes = if active_range_indices.len() == plan.vfold_sweeps.len()
+        && active_range_indices
+            .iter()
+            .zip(plan.vfold_sweeps.iter())
+            .all(|(&idx, sw)| idx == sw.ctrl_idx)
+    {
+        plan.pafa_probes
+    } else {
+        super::hub_free_plan::select_pafa_open_loop_probes(
+            ctx.manifest,
+            ctx.base_ctrls,
+            active_range_indices,
+            &[],
+        )
+    };
     let pruned_count = total_possible_pairs.saturating_sub(probes.len());
     let mut specs = Vec::with_capacity(probes.len());
     let mut warnings = Vec::new();
