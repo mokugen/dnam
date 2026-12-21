@@ -1,12 +1,12 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs, missing_debug_implementations)]
-//! Deterministic `< 10 ms` `PANAMA` audit-time corner prescription generator
-//! (`dnam_capture::audit::dynamic_and_panama::panama`).
+//! Deterministic `< 1.5 ms` `PAFA` (`uatt_jnd`) audit-time probe prescription generator consuming
+//! packed `7,104 B` `"GRAS"` pullback capsules (`dnam_capture::audit::dynamic_and_pafa::pafa`).
 
 use dnam_engine::schema::{ControlKind, DnamError};
 use dnam_train::{
-    PanamaControlDesc, PanamaControlKind, PanamaInput, PanamaOutput, PanamaSampleRow,
-    recommend_panama_corners,
+    AfarsGrasCapsuleWire, PafaConfig, PafaControlDesc, PafaControlKind, PafaInput, PafaOutput,
+    recommend_pafa_probes,
 };
 use dnam_vm::bin::DnamBinView;
 use dnam_vm::control::ControlClampDescriptor;
@@ -15,23 +15,29 @@ use super::corners::switch_active_options;
 use super::map_err;
 use crate::proj::schema::DnamProjManifest;
 
-/// Evaluates deterministic `< 10 ms` `PANAMA` corner recommendations from Pass-4 solved sample rows,
-/// replacing any stale `[PANAMA]` entries in `manifest.audit_report.prescriptions`
-/// (`ref[train.audit.report.prescription]`).
-pub fn append_panama_prescriptions(
+/// Evaluates deterministic `< 1.5 ms` `PAFA` (`uatt_jnd`) probe recommendations directly over
+/// packed `"GRAS"` pullback capsules, replacing any stale `[AFARS-PROBE]` entries in
+/// `manifest.audit_report.prescriptions` (`ref[train.audit.report.prescription]`).
+pub fn append_pafa_prescriptions(
     manifest: &mut DnamProjManifest,
     dnam_bin: &[u8],
-    sample_rows: &[PanamaSampleRow],
-) -> Result<Option<PanamaOutput>, DnamError> {
+    gras_capsules: &[&AfarsGrasCapsuleWire],
+) -> Result<Option<PafaOutput>, DnamError> {
     if let Some(ar) = manifest.audit_report.as_mut() {
-        ar.prescriptions.retain(|p| !p.starts_with("[PANAMA]"));
+        ar.prescriptions.retain(|p| !p.starts_with("[AFARS-PROBE]"));
     }
-    if sample_rows.is_empty() || manifest.base.controls_schema.is_empty() {
+    if gras_capsules.is_empty() || manifest.base.controls_schema.is_empty() {
         return Ok(None);
     }
 
     let view = DnamBinView::parse(dnam_bin).map_err(map_err)?;
-    let controls: Vec<PanamaControlDesc> = manifest
+    let pivot_meta = manifest
+        .stems_registry
+        .iter()
+        .find(|s| s.enabled && s.is_star_center)
+        .map(|s| &s.controls_meta);
+
+    let controls: Vec<PafaControlDesc> = manifest
         .base
         .controls_schema
         .iter()
@@ -45,15 +51,21 @@ pub fn append_panama_prescriptions(
                         .unwrap_or([0.0, 1.0]);
                     let safe_min = f64::from(lo);
                     let safe_max = f64::from(hi).max(safe_min);
-                    let star_center = ctrl
+                    let default_val = ctrl
                         .default
                         .as_f64()
                         .unwrap_or(safe_min)
                         .clamp(safe_min, safe_max);
-                    PanamaControlKind::Range {
+                    let pivot_val = pivot_meta
+                        .and_then(|m| m.get(&ctrl.id))
+                        .and_then(serde_json::Value::as_f64)
+                        .unwrap_or(default_val)
+                        .clamp(safe_min, safe_max);
+                    PafaControlKind::Range {
                         safe_min,
                         safe_max,
-                        star_center,
+                        default_val,
+                        pivot_val,
                     }
                 }
                 ControlKind::Switch => {
@@ -75,23 +87,32 @@ pub fn append_panama_prescriptions(
                     };
                     active_options.sort_unstable();
                     active_options.dedup();
-                    let def_by_name = ctrl.default.as_str().and_then(|s| {
-                        declared_option_names
-                            .iter()
-                            .position(|d| d == s)
-                            .map(|idx| idx as u8)
-                    });
-                    let def_num = ctrl.default.as_u64().map(|v| v as u8);
+                    let parse_opt = |val: &serde_json::Value| -> Option<u8> {
+                        val.as_str()
+                            .and_then(|s| {
+                                declared_option_names
+                                    .iter()
+                                    .position(|d| d == s)
+                                    .map(|idx| idx as u8)
+                            })
+                            .or_else(|| val.as_u64().map(|v| v as u8))
+                    };
                     let fallback = active_options.first().copied().unwrap_or(0);
-                    let star_center_option = def_by_name.or(def_num).unwrap_or(fallback);
-                    PanamaControlKind::Switch {
+                    let default_option = parse_opt(&ctrl.default).unwrap_or(fallback);
+                    let pivot_option = pivot_meta
+                        .and_then(|m| m.get(&ctrl.id))
+                        .and_then(parse_opt)
+                        .filter(|o| active_options.contains(o))
+                        .unwrap_or(default_option);
+                    PafaControlKind::Switch {
                         active_options,
                         declared_option_names,
-                        star_center_option,
+                        default_option,
+                        pivot_option,
                     }
                 }
             };
-            PanamaControlDesc {
+            PafaControlDesc {
                 control_id: ctrl.id.clone(),
                 wire_ctrl_idx,
                 kind,
@@ -99,24 +120,19 @@ pub fn append_panama_prescriptions(
         })
         .collect();
 
-    let enabled_shas: Vec<String> = manifest
-        .stems_registry
-        .iter()
-        .filter(|s| s.enabled)
-        .map(|s| s.provenance.target_pcm_sha256.clone())
-        .collect();
-
-    let out = recommend_panama_corners(&PanamaInput {
-        view: &view,
+    let out = recommend_pafa_probes(&PafaInput {
+        view: Some(&view),
         controls: &controls,
-        sample_rows,
-        enabled_stem_target_sha256s: &enabled_shas,
+        gras_capsules,
+        open_loop_poses: &[],
+        config: PafaConfig::vault_prescriptions(),
     })
     .map_err(map_err)?;
 
-    if !out.prescriptions.is_empty() {
+    if !out.recommendations.is_empty() {
         let ar = manifest.audit_report.get_or_insert_with(Default::default);
-        ar.prescriptions.extend(out.prescriptions.iter().cloned());
+        ar.prescriptions
+            .extend(out.recommendations.iter().map(|r| r.prescription.clone()));
     }
     Ok(Some(out))
 }
@@ -129,8 +145,12 @@ mod tests {
     use crate::proj::schema::{AuditReport, StemProvenance, StemRegistryEntry};
     use crate::proj::vault::initialize_backbone_dnam_bin_if_needed;
     use dnam_engine::schema::{ControlSchemaDef, ControlUiHints};
-    use dnam_train::PANAMA_TARGET_DIM;
-    use dnam_vm::bin::{ControlClampDescriptorWire, DnamBinBuildInput, encode_dnam_bin};
+    use dnam_kernels::SONA_V5_MAX_STRIPS;
+    use dnam_train::{AfarsGrasBuildInput, GRAS_FLAG_ENABLED};
+    use dnam_vm::bin::{
+        AFARS_Z_HEAD_DIM, AfarsTargetId, AfarsTargetKind, ControlClampDescriptorWire,
+        DnamBinBuildInput, StripLParam, StripSParam, encode_dnam_bin,
+    };
 
     fn mk_range_wire(min: f32, max: f32, def: f32) -> ControlClampDescriptorWire {
         let mut d = ControlClampDescriptor::empty();
@@ -143,9 +163,9 @@ mod tests {
     }
 
     #[test]
-    fn test_append_panama_prescriptions_replaces_stale_lines_without_duplicates() {
+    fn test_append_pafa_prescriptions_replaces_stale_lines_and_uses_pivot_anchor() {
         let mut manifest = DnamProjManifest::default_reference();
-        let mk_ctrl = |id: &str| ControlSchemaDef {
+        let mk_ctrl = |id: &str, def: f64| ControlSchemaDef {
             id: id.into(),
             name: id.into(),
             kind: ControlKind::Range,
@@ -154,7 +174,7 @@ mod tests {
             anchor_nodes_norm: None,
             declared_range: Some([0.0, 10.0]),
             safe_clamped_range: Some([0.0, 10.0]),
-            default: serde_json::json!(0.0),
+            default: serde_json::json!(def),
             conditional_bounds: Vec::new(),
             represented_switch_options: None,
             declared_options: None,
@@ -164,10 +184,10 @@ mod tests {
             ui_hints: ControlUiHints::default(),
             user_metadata: BTreeMap::new(),
         };
-        manifest.base.controls_schema = vec![mk_ctrl("drive"), mk_ctrl("tone")];
+        manifest.base.controls_schema = vec![mk_ctrl("drive", 0.0), mk_ctrl("tone", 0.0)];
         let mut controls_meta = BTreeMap::new();
-        controls_meta.insert("drive".into(), serde_json::json!(0.0));
-        controls_meta.insert("tone".into(), serde_json::json!(0.0));
+        controls_meta.insert("drive".into(), serde_json::json!(5.0));
+        controls_meta.insert("tone".into(), serde_json::json!(5.0));
         manifest.stems_registry = vec![StemRegistryEntry {
             stem_id: "s0".into(),
             chunk_id: 1,
@@ -185,7 +205,7 @@ mod tests {
         manifest.audit_report = Some(AuditReport {
             prescriptions: vec![
                 "[CLAMP-RANGE] 'x'".into(),
-                "[PANAMA] Corner (stale=1.0000) (sigma2=0.5000)".into(),
+                "[AFARS-PROBE] Probe (stale=1.0000) (uatt_jnd=0.5000)".into(),
             ],
             ..Default::default()
         });
@@ -213,40 +233,74 @@ mod tests {
         })
         .unwrap();
 
-        let mut t_d = [0.0_f64; PANAMA_TARGET_DIM];
-        t_d[0] = 0.8;
-        let mut t_t = [0.0_f64; PANAMA_TARGET_DIM];
-        t_t[1] = 0.6;
-        let mut t_m = [0.0_f64; PANAMA_TARGET_DIM];
-        t_m[0] = 0.9;
-        t_m[1] = 0.7;
-        let mk_row = |id: &str, ctrls: Vec<f64>, tgt: [f64; PANAMA_TARGET_DIM]| PanamaSampleRow {
-            stem_id: id.into(),
-            window_idx: 0,
-            control_values: ctrls,
-            stage_targets: tgt,
-        };
-        let rows = vec![
-            mk_row("s0", vec![0.0, 0.0], [0.0; PANAMA_TARGET_DIM]),
-            mk_row("s1", vec![10.0, 0.0], t_d),
-            mk_row("s2", vec![0.0, 10.0], t_t),
-            mk_row("s3", vec![5.0, 5.0], t_m),
+        let tids = [
+            AfarsTargetId::encode(AfarsTargetKind::StripS {
+                strip: 0,
+                cell: 0,
+                lane: 0,
+                param: StripSParam::Log2Drive,
+            })
+            .unwrap(),
+            AfarsTargetId::encode(AfarsTargetKind::StripL {
+                strip: 0,
+                stage: 0,
+                lane: 0,
+                param: StripLParam::Log2Fc,
+            })
+            .unwrap(),
         ];
+        let b_row = [2.0_f32, 2.0];
+        let mut caps = Vec::new();
+        for (idx, &(u0, u1)) in [
+            (0.0_f32, 0.0_f32),
+            (-1.0, 0.0),
+            (1.0, 0.0),
+            (0.0, -1.0),
+            (0.0, 1.0),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut u = [0.0_f32; 16];
+            u[0] = u0;
+            u[1] = u1;
+            caps.push(
+                AfarsGrasCapsuleWire::from_components(&AfarsGrasBuildInput {
+                    stem_index: idx as u16,
+                    flags: GRAS_FLAG_ENABLED,
+                    num_controls: 2,
+                    active_tier: 0,
+                    switch_opts: [0; 16],
+                    u_norm: u,
+                    stem_weight: 1.0,
+                    uatt_loss: 0.01,
+                    board_digest: [0; 32],
+                    target_ids: &tids,
+                    theta_hat_delta: &[f64::from(u0), f64::from(u1)],
+                    z_head_hat_per_strip: [[0.0; AFARS_Z_HEAD_DIM]; SONA_V5_MAX_STRIPS],
+                    z_head_prec: [[0.0; AFARS_Z_HEAD_DIM]; SONA_V5_MAX_STRIPS],
+                    hess_diag: &[16.0, 16.0],
+                    pullback_b_rows: &[&b_row],
+                })
+                .unwrap(),
+            );
+        }
+        let cap_refs: Vec<&AfarsGrasCapsuleWire> = caps.iter().map(Box::as_ref).collect();
 
-        let out = append_panama_prescriptions(&mut manifest, &dbin, &rows)
+        let out = append_pafa_prescriptions(&mut manifest, &dbin, &cap_refs)
             .unwrap()
             .unwrap();
-        assert!(
-            !out.prototype_seeds.is_empty(),
-            "expected non-empty prototype_seeds from 54-D PANAMA"
-        );
-        let _ = append_panama_prescriptions(&mut manifest, &dbin, &rows).unwrap();
+        assert!(!out.recommendations.is_empty());
+        let _ = append_pafa_prescriptions(&mut manifest, &dbin, &cap_refs).unwrap();
         let presc = &manifest.audit_report.as_ref().unwrap().prescriptions;
         assert!(presc.iter().any(|l| l == "[CLAMP-RANGE] 'x'"));
         assert!(!presc.iter().any(|l| l.contains("stale=1.0000")));
         assert_eq!(
-            presc.iter().filter(|l| l.starts_with("[PANAMA]")).count(),
-            out.prescriptions.len()
+            presc
+                .iter()
+                .filter(|l| l.starts_with("[AFARS-PROBE]"))
+                .count(),
+            out.recommendations.len()
         );
     }
 }

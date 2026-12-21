@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs, missing_debug_implementations)]
 //! Extreme valid corner generation honoring [`ControlClampDescriptor`] bounds and active
-//! `cond_rules` (`dnam_capture::audit::dynamic_and_panama::corners`).
+//! `cond_rules` (`dnam_capture::audit::dynamic_and_pafa::corners`).
 
 use std::collections::BTreeSet;
 

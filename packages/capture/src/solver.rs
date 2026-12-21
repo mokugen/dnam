@@ -44,9 +44,9 @@ pub use stage_d_audit::{
     compute_integrated_lufs, derive_buyer_gauge_params, derive_buyer_phase_seed,
     derive_buyer_so8_gauge, derive_buyer_tardos_codebook, export_runtime_dnam_preview,
     export_runtime_dnam_watermarked, extract_arena_pole_angles_16, extract_arena_pole_angles_32,
-    extract_arena_pole_angles_34, finalize_stage_d_and_audit,
-    finalize_stage_d_and_audit_with_panama_rows, identify_pole_angles_blackbox_from_audio,
-    measure_live_master_passband_parity_db, render_blackbox_probe_response,
+    extract_arena_pole_angles_34, finalize_stage_d_and_audit, finalize_stage_d_and_audit_with_gras,
+    identify_pole_angles_blackbox_from_audio, measure_live_master_passband_parity_db,
+    render_blackbox_probe_response,
 };
 
 /// Quality vs. wall-clock stopping policy for the `v5.0` Constructive Strip Booster.

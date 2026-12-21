@@ -10,14 +10,12 @@
 
 mod board_prep;
 mod bus_helpers;
-mod panama_rows;
 mod sweep_windows;
 
 use std::collections::BTreeMap;
 
 use dnam_engine::schema::DnamError;
 use dnam_kernels::SONA_V5_MAX_STRIPS;
-use dnam_train::control::PanamaSampleRow;
 use dnam_train::{
     AfarsAssemblyConfig, AfarsControlMeta, AfarsControlStem, AfarsHomotopyConfig,
     AfarsTierBoostConfig, CircuitUnionBoardConfig, SweepWindowSlice,
@@ -34,12 +32,9 @@ use self::board_prep::{
     prepare_board_preserving_star_center, serialize_gras_capsules_by_chunk_id,
 };
 use self::bus_helpers::apply_extracted_lfo_physics_to_control_bus;
-pub(crate) use self::bus_helpers::{
-    build_panama_rows_for_dnam_bin, clear_dnam_bin_control_bus_state, parse_stem_control_values,
-};
+pub(crate) use self::bus_helpers::{clear_dnam_bin_control_bus_state, parse_stem_control_values};
 pub use self::bus_helpers::{decode_coreset_lr, star_center_control_values};
 
-use self::panama_rows::build_panama_sample_rows_from_fitted_bus;
 use crate::metrics::TargetRepeatabilityProfile;
 use crate::proj::bundle::compile_tsyn_entries_from_schema;
 use crate::proj::capsules::verify_proj_stmc_capsule;
@@ -53,9 +48,6 @@ pub struct StageCKnobsOutput {
     pub elapsed_ms: f32,
     /// Per-stem `64 B`-aligned `7,104 B` `"GRAS"` pullback sufficiency capsules keyed by `stem.chunk_id`.
     pub gras_chunks_by_id: BTreeMap<u32, Vec<u8>>,
-    /// Fitted Pass-4 static `ControlBus` sample rows across stationary and `MODE_A_SWEEP` stems,
-    /// sorted ascending by `(stem_id, window_idx)` for Stage D `PANAMA` corner recommendation.
-    pub panama_sample_rows: Vec<PanamaSampleRow>,
 }
 
 /// Options controlling [`solve_stage_c_knobs_with_options`].
@@ -148,7 +140,6 @@ pub(crate) fn solve_stage_c_knobs_with_options(
         return Ok(StageCKnobsOutput {
             elapsed_ms: elapsed_ms_since(timer),
             gras_chunks_by_id: BTreeMap::new(),
-            panama_sample_rows: Vec::new(),
         });
     }
 
@@ -183,7 +174,6 @@ pub(crate) fn solve_stage_c_knobs_with_options(
         return Ok(StageCKnobsOutput {
             elapsed_ms: elapsed_ms_since(timer),
             gras_chunks_by_id: BTreeMap::new(),
-            panama_sample_rows: Vec::new(),
         });
     }
 
@@ -487,17 +477,10 @@ pub(crate) fn solve_stage_c_knobs_with_options(
     }
 
     let _ = options.rep_profiles;
-    let panama_sample_rows = build_panama_sample_rows_from_fitted_bus(
-        manifest,
-        dnam_bin,
-        stmc_by_id,
-        options.active_frames_hint,
-    )?;
 
     Ok(StageCKnobsOutput {
         elapsed_ms: elapsed_ms_since(timer),
         gras_chunks_by_id,
-        panama_sample_rows,
     })
 }
 

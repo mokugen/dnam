@@ -5,7 +5,7 @@
 use core::f64::consts::TAU;
 
 use dnam_capture::CORESET_FP32_MIN_FRAMES_PER_STEM;
-use dnam_capture::audit::append_panama_prescriptions;
+use dnam_capture::audit::append_pafa_prescriptions;
 use dnam_capture::proj::{
     DnamProjManifest, DnamProjView, ProjChunkKind, export_runtime_dnam, export_runtime_dnam_bin,
     verify_proj_inpc_capsule, verify_proj_stmc_capsule,
@@ -23,14 +23,16 @@ use dnam_fixtures::{
     BlackBoxModel, Chain01SymmetricOd, Chain02GatedAsymmetricFuzz, Chain04TubeAmpFmv4x12,
     Chain05PureLtiCabAndRoom,
 };
+use dnam_kernels::SONA_V5_MAX_STRIPS;
 use dnam_train::control::{
-    PANAMA_TARGET_DIM, PanamaControlDesc, PanamaControlKind, PanamaInput, PanamaSampleRow,
-    recommend_panama_corners,
+    PAFA_MIN_UATT_JND, PafaConfig, PafaControlDesc, PafaControlKind, PafaInput,
+    recommend_pafa_probes,
 };
 use dnam_train::perceptual::{
     RBA_CELLS, RbaConfig, RbaWorkspace, TfSinkhornConfig, TfSinkhornPlan,
     check_uatt_adjacent_monotone, compute_rba_weights, env_ot_band_loss_and_vjp,
 };
+use dnam_train::{AfarsGrasBuildInput, AfarsGrasCapsuleWire, GRAS_FLAG_ENABLED};
 use dnam_train::{
     CORE_PDC_LIVE_2X, GCC_MAX_FFT_LEN, GCC_MAX_LAG_48K, SSM_LFO_MAX_HZ, SSM_SHIMMER_MAX_HZ,
     SonaV5ModelF64, detect_gcc_phat_cepstrum_peaks, encode_v5_model_to_dnam_bin,
@@ -38,7 +40,10 @@ use dnam_train::{
 };
 use dnam_vm::SonaVm;
 use dnam_vm::Tier;
-use dnam_vm::bin::{DnamBinView, strip_dnam_bin_to_tier};
+use dnam_vm::bin::{
+    AFARS_Z_HEAD_DIM, AfarsTargetId, AfarsTargetKind, DnamBinView, StripLParam, StripSParam,
+    strip_dnam_bin_to_tier,
+};
 use dnam_vm::math::DefaultMathBackend;
 
 use super::adapter::{
@@ -135,8 +140,8 @@ fn test_offline_attention_seeders_contract() {
         .expect("TF-Sinkhorn");
     assert!(s_div.is_finite() && s_div > 0.0 && g_tf.iter().any(|&v| v.abs() > 1.0e-9));
 
-    // 4. 54-D NW-PANAMA active corner recommender under N_int >= 2 LOOCV.
-    assert_eq!(PANAMA_TARGET_DIM, 54);
+    // 4. < 1.5 ms PAFA (uatt_jnd) acquisition over packed 7,104 B GRAS capsules.
+    assert!((PAFA_MIN_UATT_JND - 0.15).abs() < 1.0e-12);
     let mut manifest = DnamProjManifest::default_reference();
     manifest.base.controls_schema = vec![make_range_ctrl("drive"), make_range_ctrl("tone")];
     let mut model = SonaV5ModelF64::new(48_000.0);
@@ -150,56 +155,91 @@ fn test_offline_attention_seeders_contract() {
     let dbin = encode_v5_model_to_dnam_bin(&model, Tier::Ultra).unwrap();
     let view = DnamBinView::parse(&dbin).unwrap();
     let ctrl_descs = [
-        PanamaControlDesc {
+        PafaControlDesc {
             control_id: "drive".into(),
             wire_ctrl_idx: 0,
-            kind: PanamaControlKind::Range {
+            kind: PafaControlKind::Range {
                 safe_min: 0.0,
                 safe_max: 1.0,
-                star_center: 0.5,
+                default_val: 0.5,
+                pivot_val: 0.5,
             },
         },
-        PanamaControlDesc {
+        PafaControlDesc {
             control_id: "tone".into(),
             wire_ctrl_idx: 1,
-            kind: PanamaControlKind::Range {
+            kind: PafaControlKind::Range {
                 safe_min: 0.0,
                 safe_max: 1.0,
-                star_center: 0.5,
+                default_val: 0.5,
+                pivot_val: 0.5,
             },
         },
     ];
-    let make_row = |idx: usize, u0: f64, u1: f64, y0: f64| -> PanamaSampleRow {
-        let mut stage_targets = [0.0_f64; PANAMA_TARGET_DIM];
-        stage_targets[0] = y0;
-        stage_targets[1] = 0.5 * u0 + 0.3 * u1 + 0.4 * u0 * u1;
-        PanamaSampleRow {
-            stem_id: format!("stem_{idx}"),
-            window_idx: 0,
-            control_values: vec![u0, u1],
-            stage_targets,
-        }
-    };
-    let rows = vec![
-        make_row(0, 0.5, 0.5, 0.0),
-        make_row(1, 0.0, 0.5, -0.4),
-        make_row(2, 1.0, 0.5, 0.5),
-        make_row(3, 0.5, 0.0, -0.2),
-        make_row(4, 0.5, 1.0, 0.3),
-        make_row(5, 0.75, 0.25, 0.1),
-        make_row(6, 0.25, 0.75, -0.1),
+    let tids = [
+        AfarsTargetId::encode(AfarsTargetKind::StripS {
+            strip: 0,
+            cell: 0,
+            lane: 0,
+            param: StripSParam::Log2Drive,
+        })
+        .unwrap(),
+        AfarsTargetId::encode(AfarsTargetKind::StripL {
+            strip: 0,
+            stage: 0,
+            lane: 0,
+            param: StripLParam::Log2Fc,
+        })
+        .unwrap(),
     ];
-    let sha_list = vec!["0".repeat(64)];
-    let pan_out = recommend_panama_corners(&PanamaInput {
-        view: &view,
+    let b_row = [2.0_f32, 2.0];
+    let mut caps = Vec::new();
+    for (idx, &(u0, u1)) in [
+        (0.0_f32, 0.0_f32),
+        (-1.0, 0.0),
+        (1.0, 0.0),
+        (0.0, -1.0),
+        (0.0, 1.0),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut u = [0.0_f32; 16];
+        u[0] = u0;
+        u[1] = u1;
+        caps.push(
+            AfarsGrasCapsuleWire::from_components(&AfarsGrasBuildInput {
+                stem_index: idx as u16,
+                flags: GRAS_FLAG_ENABLED,
+                num_controls: 2,
+                active_tier: 0,
+                switch_opts: [0; 16],
+                u_norm: u,
+                stem_weight: 1.0,
+                uatt_loss: 0.01,
+                board_digest: [0; 32],
+                target_ids: &tids,
+                theta_hat_delta: &[f64::from(u0), f64::from(u1)],
+                z_head_hat_per_strip: [[0.0; AFARS_Z_HEAD_DIM]; SONA_V5_MAX_STRIPS],
+                z_head_prec: [[0.0; AFARS_Z_HEAD_DIM]; SONA_V5_MAX_STRIPS],
+                hess_diag: &[16.0, 16.0],
+                pullback_b_rows: &[&b_row],
+            })
+            .unwrap(),
+        );
+    }
+    let cap_refs: Vec<&AfarsGrasCapsuleWire> = caps.iter().map(Box::as_ref).collect();
+    let pafa_out = recommend_pafa_probes(&PafaInput {
+        view: Some(&view),
         controls: &ctrl_descs,
-        sample_rows: &rows,
-        enabled_stem_target_sha256s: &sha_list,
+        gras_capsules: &cap_refs,
+        open_loop_poses: &[],
+        config: PafaConfig::vault_prescriptions(),
     })
-    .expect("54-D NW-PANAMA");
+    .expect("PAFA acquisition");
     assert!(
-        !pan_out.candidates.is_empty(),
-        "NW-PANAMA must recommend high-uncertainty corners"
+        !pafa_out.recommendations.is_empty(),
+        "PAFA must recommend high-uncertainty unobserved 2D probes"
     );
 
     // 5. Quad-Bus SSM-LFO seeder (<= 16 Hz LFO + <= 64 Hz shimmer).
@@ -273,7 +313,7 @@ fn test_capture_attention_and_qualification_bridge_contract() {
         analysis.extracted.lfo_freqs_hz
     );
 
-    // 3. 54-D NW-PANAMA prescription bridge + non-blocking FidelityAdvisoryReport export.
+    // 3. < 1.5 ms PAFA prescription bridge + non-blocking FidelityAdvisoryReport export.
     let mut manifest = DnamProjManifest::default_reference();
     manifest.base.controls_schema = vec![make_range_ctrl("drive"), make_range_ctrl("tone")];
     let mut model = SonaV5ModelF64::new(48_000.0);
@@ -285,30 +325,60 @@ fn test_capture_attention_and_qualification_bridge_contract() {
         .map(|d| d.to_wire())
         .collect();
     let mut dbin = encode_v5_model_to_dnam_bin(&model, Tier::Ultra).unwrap();
-    let mut rows = Vec::new();
+    let tids = [
+        AfarsTargetId::encode(AfarsTargetKind::StripS {
+            strip: 0,
+            cell: 0,
+            lane: 0,
+            param: StripSParam::Log2Drive,
+        })
+        .unwrap(),
+        AfarsTargetId::encode(AfarsTargetKind::StripL {
+            strip: 0,
+            stage: 0,
+            lane: 0,
+            param: StripLParam::Log2Fc,
+        })
+        .unwrap(),
+    ];
+    let b_row = [2.0_f32, 2.0];
+    let mut caps = Vec::new();
     for (idx, (u0, u1)) in [
-        (0.5, 0.5),
-        (0.0, 0.5),
-        (1.0, 0.5),
-        (0.5, 0.0),
-        (0.5, 1.0),
-        (0.75, 0.25),
-        (0.25, 0.75),
+        (0.0_f32, 0.0_f32),
+        (-1.0, 0.0),
+        (1.0, 0.0),
+        (0.0, -1.0),
+        (0.0, 1.0),
     ]
     .into_iter()
     .enumerate()
     {
-        let mut stage_targets = [0.0_f64; PANAMA_TARGET_DIM];
-        stage_targets[0] = (u0 - 0.5) + 0.5 * (u1 - 0.5);
-        stage_targets[1] = 0.25 * (u0 - 0.5) * (u1 - 0.5);
-        rows.push(PanamaSampleRow {
-            stem_id: format!("s_{idx}"),
-            window_idx: 0,
-            control_values: vec![u0, u1],
-            stage_targets,
-        });
+        let mut u = [0.0_f32; 16];
+        u[0] = u0;
+        u[1] = u1;
+        caps.push(
+            AfarsGrasCapsuleWire::from_components(&AfarsGrasBuildInput {
+                stem_index: idx as u16,
+                flags: GRAS_FLAG_ENABLED,
+                num_controls: 2,
+                active_tier: 0,
+                switch_opts: [0; 16],
+                u_norm: u,
+                stem_weight: 1.0,
+                uatt_loss: 0.01,
+                board_digest: [0; 32],
+                target_ids: &tids,
+                theta_hat_delta: &[f64::from(u0), f64::from(u1)],
+                z_head_hat_per_strip: [[0.0; AFARS_Z_HEAD_DIM]; SONA_V5_MAX_STRIPS],
+                z_head_prec: [[0.0; AFARS_Z_HEAD_DIM]; SONA_V5_MAX_STRIPS],
+                hess_diag: &[16.0, 16.0],
+                pullback_b_rows: &[&b_row],
+            })
+            .unwrap(),
+        );
     }
-    let _ = append_panama_prescriptions(&mut manifest, &dbin, &rows).expect("PANAMA bridge");
+    let cap_refs: Vec<&AfarsGrasCapsuleWire> = caps.iter().map(Box::as_ref).collect();
+    let _ = append_pafa_prescriptions(&mut manifest, &dbin, &cap_refs).expect("PAFA bridge");
     let dry_lr: Vec<[f32; 2]> = dry[..4_096].iter().map(|&x| [x, x]).collect();
     let bad_wet: Vec<[f32; 2]> = dry_lr.iter().map(|&[l, r]| [-0.5 * l, -0.5 * r]).collect();
     let _ = finalize_stage_d_and_audit(

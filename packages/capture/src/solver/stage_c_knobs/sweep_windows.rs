@@ -1,6 +1,5 @@
 #![forbid(unsafe_code)]
-//! `MODE_A_SWEEP` uniform-knot schedule decoding and synchronous `M_max` Pass-4 sampling
-//! (`solver::stage_c_knobs::sweep_windows`).
+//! `MODE_A_SWEEP` uniform-knot schedule decoding (`solver::stage_c_knobs::sweep_windows`).
 //!
 //! Canonical References:
 //! - `docs/specs/training/webgpu_and_varpro_solver.md` (`ref[train.pipeline.dispatch-solve]`)
@@ -109,29 +108,6 @@ pub(super) fn eval_sweep_schedule_at_frame(
         .collect()
 }
 
-/// Samples canonical `M_max` synchronous Pass-4 rows (`window_idx = 0..M_max`) at
-/// `t_k = 0` when `M_max == 1` else `floor(window_idx * (N_active - 1) / (M_max - 1))`.
-#[must_use]
-pub(super) fn sample_synchronous_m_max_controls(
-    sched: &ModeASweepSchedule,
-    n_active: usize,
-) -> Vec<(usize, Vec<f32>)> {
-    let m_max = sched.m_max.max(1);
-    let mut rows = Vec::with_capacity(m_max);
-    for window_idx in 0..m_max {
-        let t_k = if m_max == 1 || n_active <= 1 {
-            0
-        } else {
-            (window_idx * (n_active - 1)) / (m_max - 1)
-        };
-        rows.push((
-            window_idx,
-            eval_sweep_schedule_at_frame(sched, t_k, n_active),
-        ));
-    }
-    rows
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,16 +169,12 @@ mod tests {
         assert!(u_mid[0].abs() < 1e-5);
         assert_eq!(u_mid[1], 2.0);
 
-        let rows = sample_synchronous_m_max_controls(&sched, 101);
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].0, 0);
-        assert_eq!(rows[1].0, 1);
-        assert!((rows[1].1[0] - 1.0).abs() < 1e-6);
+        let u_end = eval_sweep_schedule_at_frame(&sched, 100, 101);
+        assert!((u_end[0] - 1.0).abs() < 1e-6);
 
         // Edge cases: single-frame schedule & static fallback on non-finite base
         let static_sched = build_mode_a_sweep_schedule(&[], &[f32::NAN]);
         assert_eq!(static_sched.m_max, 1);
-        let static_rows = sample_synchronous_m_max_controls(&static_sched, 1);
-        assert_eq!(static_rows, vec![(0, vec![0.0])]);
+        assert_eq!(eval_sweep_schedule_at_frame(&static_sched, 0, 1), vec![0.0]);
     }
 }

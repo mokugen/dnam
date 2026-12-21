@@ -6,7 +6,7 @@
 //! `ref[train.audit.phase3.clamp-head-gain]`, `ref[train.audit.phase3.numeric-envelope]`,
 //! `ref[train.audit.report.prescription]`).
 
-pub mod dynamic_and_panama;
+pub mod dynamic_and_pafa;
 pub mod manifest;
 
 use std::collections::BTreeSet;
@@ -24,8 +24,8 @@ use dnam_vm::bin::{
 };
 use zerocopy::byteorder::little_endian::{F32, U16};
 
-pub use dynamic_and_panama::{
-    append_panama_prescriptions, audit_dynamic_corners_and_zero_dc, build_extreme_valid_corners,
+pub use dynamic_and_pafa::{
+    append_pafa_prescriptions, audit_dynamic_corners_and_zero_dc, build_extreme_valid_corners,
 };
 pub use manifest::{
     recompute_vault_phase1_audit_and_clamps, recompute_vault_phase1_audit_and_clamps_with_windows,
@@ -171,10 +171,10 @@ pub fn clamp_head_spectral_gain_linear(peak_gain_linear: f32) -> (f32, bool) {
 #[must_use]
 pub fn format_audit_prescription_report(model_name: &str, clamp_lines: &[&str]) -> String {
     let mut clamps = Vec::new();
-    let mut panama = Vec::new();
+    let mut pafa = Vec::new();
     for &line in clamp_lines {
-        if line.starts_with("[PANAMA]") {
-            panama.push(line);
+        if line.starts_with("[AFARS-PROBE]") {
+            pafa.push(line);
         } else {
             clamps.push(line);
         }
@@ -196,12 +196,9 @@ pub fn format_audit_prescription_report(model_name: &str, clamp_lines: &[&str]) 
     for (idx, line) in clamps.iter().enumerate() {
         out.push_str(&format!("  {}. {line}\n", idx + 1));
     }
-    if !panama.is_empty() {
-        out.push_str(&format!(
-            "\nPANAMA Corner Recommendations ({}):\n",
-            panama.len()
-        ));
-        for (idx, line) in panama.iter().enumerate() {
+    if !pafa.is_empty() {
+        out.push_str(&format!("\nPAFA Probe Recommendations ({}):\n", pafa.len()));
+        for (idx, line) in pafa.iter().enumerate() {
             out.push_str(&format!("  {}. {line}\n", idx + 1));
         }
     }
@@ -580,13 +577,13 @@ mod tests {
             "model",
             &[
                 "[CLAMP-RANGE] 'gain': Clamped declared [0.0, 10.0] -> safe [2.0, 8.0]",
-                "[PANAMA] Corner (gain=5.0000) (sigma2=0.1234)",
+                "[AFARS-PROBE] Probe (gain=5.0000) (uatt_jnd=0.4120)",
             ],
         );
         assert!(report.contains("DNAM TRAINING COMPLETE"));
         assert!(report.contains("Active Control Clamps Applied (1):"));
-        assert!(report.contains("PANAMA Corner Recommendations (1):"));
-        assert!(report.contains("[PANAMA] Corner (gain=5.0000) (sigma2=0.1234)"));
+        assert!(report.contains("PAFA Probe Recommendations (1):"));
+        assert!(report.contains("[AFARS-PROBE] Probe (gain=5.0000) (uatt_jnd=0.4120)"));
 
         let b_safe = compute_phase2_corner_barrier_loss(0.95, 0.85, 0.4, 32.0);
         let b_edge = compute_phase2_corner_barrier_loss(0.9994, 0.9989, 0.749, 4.01);

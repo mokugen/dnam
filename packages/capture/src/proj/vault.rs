@@ -26,12 +26,12 @@ pub use crate::audit::{
 use crate::solver::{
     SolverOptions, SolverQualityMode, StageBBackboneSpec, StageBSolveConfig, StageDAuditOptions,
     StageDFinalizeInputs, TrainerProgressHandle, TrainerProgressSnapshot, TrainingPhase,
-    TrainingStatus, decode_coreset_lr, finalize_stage_d_and_audit_with_panama_rows,
+    TrainingStatus, decode_coreset_lr, finalize_stage_d_and_audit_with_gras,
     run_stage_a_physics_probe_with_result, solve_stage_b_backbone_with_pass1,
 };
 
 use super::bundle::{VaultChunkInput, build_dnam_proj_container_from_vault_dbin};
-use super::capsules::stat::resolve_proj_gras_zero_wav;
+use super::capsules::stat::{resolve_proj_gras_zero_wav, verify_proj_gras_slice};
 use super::directory::{
     InpcHeader64BWire, ProjChunkKind, StmcHeader128BWire, StmcTrajectoryWindow,
     build_proj_stmc_capsule, verify_proj_inpc_capsule, verify_proj_stmc_capsule,
@@ -499,7 +499,7 @@ pub(super) fn rebuild_vault_container_with_progress(
             .iter()
             .all(|cid| state.gras_by_id.contains_key(cid));
 
-    let panama_sample_rows = if can_zero_wav_gras_resume {
+    if can_zero_wav_gras_resume {
         #[cfg(not(target_arch = "wasm32"))]
         let t_gras = std::time::Instant::now();
         let mut gras_inputs: Vec<(&[u8], bool, f64)> = Vec::new();
@@ -516,7 +516,6 @@ pub(super) fn rebuild_vault_container_with_progress(
             accum_solve_ms += t_gras.elapsed().as_secs_f32() * 1_000.0;
         }
         let _ = resolved;
-        crate::solver::stage_c_knobs::build_panama_rows_for_dnam_bin(&state.manifest, &dnam_bin)
     } else {
         let fast_stage_c = matches!(
             options.quality_mode,
@@ -544,8 +543,7 @@ pub(super) fn rebuild_vault_container_with_progress(
         for (cid, raw_gras) in stage_c.gras_chunks_by_id {
             state.gras_by_id.insert(cid, (raw_gras, None));
         }
-        stage_c.panama_sample_rows
-    };
+    }
 
     // Stage D: 3-Phase Audit, LUFS Loudness Trims (on Path 2), and `[STAB-ZERO-DC]` Certification
     emit_vault_phase(
@@ -576,7 +574,16 @@ pub(super) fn rebuild_vault_container_with_progress(
     let eval_end = star_wet_opt
         .as_deref()
         .map_or(active_end, |w| active_end.min(w.len()));
-    let _stage_d = finalize_stage_d_and_audit_with_panama_rows(
+    let mut live_gras_refs: Vec<&dnam_train::AfarsGrasCapsuleWire> = Vec::new();
+    for stem in &state.manifest.stems_registry {
+        if stem.enabled
+            && let Some((raw, _)) = state.gras_by_id.get(&stem.chunk_id)
+            && let Ok(caps) = verify_proj_gras_slice(raw)
+        {
+            live_gras_refs.extend(caps.iter());
+        }
+    }
+    let _stage_d = finalize_stage_d_and_audit_with_gras(
         &mut state.manifest,
         &mut dnam_bin,
         StageDFinalizeInputs {
@@ -585,7 +592,7 @@ pub(super) fn rebuild_vault_container_with_progress(
             fallback_phase_lock,
             prior_solve_ms: accum_solve_ms,
             audit_opts,
-            panama_sample_rows: &panama_sample_rows,
+            gras_capsules: &live_gras_refs,
         },
     )?;
     if !can_zero_wav_gras_resume

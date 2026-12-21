@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Unified Arena 0 `ControlBusAfarsV5Wire` `< 1.5 µs` cubic-Bernstein convex-box BIBO projection
 //! and `0-ULP StarCenter` contraction helpers for `[CLAMP-DYNAMIC]` and `[STAB-ZERO-DC]` auditing
-//! (`dnam_capture::audit::dynamic_and_panama::contract`).
+//! (`dnam_capture::audit::dynamic_and_pafa::contract`).
 
 use dnam_engine::schema::DnamError;
 use dnam_train::{

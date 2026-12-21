@@ -1,17 +1,17 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs, missing_debug_implementations)]
 //! Phase-3 `[CLAMP-DYNAMIC]` extreme-corner auditing, `< 1.5 µs` cubic-Bernstein `AFARS` BIBO
-//! projection, `256`-frame `[STAB-ZERO-DC]` verification, and deterministic `< 10 ms` `PANAMA`
-//! corner prescriptions (`dnam_capture::audit::dynamic_and_panama`).
+//! projection, `256`-frame `[STAB-ZERO-DC]` verification, and deterministic `< 1.5 ms` `PAFA`
+//! (`uatt_jnd`) probe prescriptions (`dnam_capture::audit::dynamic_and_pafa`).
 
 mod afars_bibo;
 mod contract;
 mod corners;
-mod panama;
+mod pafa;
 
 use contract::{contract_all_control_excursions, project_v5_control_bus_bibo};
 pub use corners::build_extreme_valid_corners;
-pub use panama::append_panama_prescriptions;
+pub use pafa::append_pafa_prescriptions;
 
 use dnam_engine::schema::DnamError;
 use dnam_train::{

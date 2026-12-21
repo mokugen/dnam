@@ -6,7 +6,6 @@ use std::collections::BTreeMap;
 
 use dnam_engine::schema::{ControlKind, DnamError};
 use dnam_kernels::f32_to_fp16;
-use dnam_train::control::PanamaSampleRow;
 use dnam_vm::bin::{
     AFARS_FLAG_LOG_INERTIA, AFARS_FLAG_QUAD_LFO, ControlBusAfarsV5Wire, DnamBinBuildInput,
     DnamBinView, encode_dnam_bin,
@@ -15,7 +14,6 @@ use zerocopy::FromBytes;
 use zerocopy::byteorder::little_endian::{F32, U16};
 
 use super::map_stage_err;
-use super::panama_rows::build_panama_sample_rows_from_fitted_bus;
 use crate::proj::schema::DnamProjManifest;
 
 /// Clears unified Arena 0 `ControlBusAfarsV5Wire` back to resting inactive default while preserving
@@ -44,17 +42,6 @@ pub(crate) fn clear_dnam_bin_control_bus_state(dnam_bin: &mut Vec<u8>) -> Result
     })
     .map_err(map_stage_err)?;
     Ok(())
-}
-
-/// Builds `NW-PANAMA` `54-D` sample rows directly from a solved `.dnam-bin` (zero-WAV Path-1
-/// vault resume helper).
-#[must_use]
-pub(crate) fn build_panama_rows_for_dnam_bin(
-    manifest: &DnamProjManifest,
-    dnam_bin: &[u8],
-) -> Vec<PanamaSampleRow> {
-    build_panama_sample_rows_from_fitted_bus(manifest, dnam_bin, &BTreeMap::new(), 0)
-        .unwrap_or_default()
 }
 
 /// Returns the default `StarCenter` (`s = 0`) physical/index control vector `[0..P]` from `manifest`.
