@@ -4,6 +4,8 @@
 //! `ref[train.pipeline.joint-qat-monotone-and-stat]`).
 
 mod dual_mode;
+mod dynamic_d;
+mod harmonic_s;
 mod spec_probe;
 mod stagger_d;
 
@@ -13,6 +15,20 @@ pub(super) use dual_mode::{
     dual_mode_score, dual_mode_score_with_rms_guard, eval_master4x_aligned_uatt,
     eval_master4x_aligned_uatt_and_rms, eval_small_signal_live_master_parity_db,
     signal_rms_db_slice, solve_dual_mode_varpro_readout_pair, solve_master4x_varpro_readout,
+};
+pub use dynamic_d::{
+    DYNAMIC_VARPRO_ACTIVE_QUANTILE_MARGIN_OCT, DYNAMIC_VARPRO_GATE_MAX_PEAK_OCT,
+    DYNAMIC_VARPRO_INTRA_CELL_STAGGER, DYNAMIC_VARPRO_MIN_GAIN_SHIFT_DB,
+    DYNAMIC_VARPRO_SADDLE_BREAKER_SLOPE, DYNAMIC_VARPRO_SERIES_TAU_S,
+    DYNAMIC_VARPRO_THETA_QUANTILES, DynamicGateDiagnostics, DynamicVarProConfig,
+    DynamicVarProResult, HarmonicThenDynamicSeedResult, evaluate_dynamic_varpro_gate,
+    seed_model_harmonic_then_dynamic_varpro, seed_strip_dynamic_varpro,
+    should_suppress_unsettled_short_window_dynamics,
+};
+pub use harmonic_s::{
+    HARMONIC_VARPRO_HPF_HZ, HARMONIC_VARPRO_NL_ACTIVE_FLOOR, HARMONIC_VARPRO_WF_RANK_FLOOR,
+    HarmonicVarProConfig, HarmonicVarProLaneSeed, build_shape_s_basis_columns,
+    seed_strip_harmonic_varpro, solve_shape_s_harmonic_varpro_lane,
 };
 pub(super) use spec_probe::{
     apply_post_modal_fit_for_model, apply_post_modal_fit_to_model, spec_has_narrowband_resonance,
@@ -712,6 +728,34 @@ mod tests {
             assert_eq!(st.c_lp, [0.0; 4]);
             assert_eq!(st.c_bp, [0.0; 4]);
             assert!(st.log2_fc_hz.windows(2).all(|w| w[0] < w[1]));
+        }
+
+        // Cover `find_top_erb_residual_peaks` short fallback and `seed_linear_svf_strip_from_spectrum`.
+        let fallback_peaks = find_top_erb_residual_peaks(&[0.1; 16], &[0.1; 16], 48_000.0, 0);
+        assert_eq!(fallback_peaks, [220.0, 720.0, 2_100.0, 5_400.0]);
+        let freqs: Vec<f64> = (0..64)
+            .map(|k| 40.0 * (16_000.0 / 40.0_f64).powf((k as f64) / 63.0))
+            .collect();
+        let h_bp: Vec<[f64; 2]> = freqs
+            .iter()
+            .map(|&f| {
+                let g = (-((f / 900.0).ln().powi(2)) * 2.0).exp();
+                [g, 0.0]
+            })
+            .collect();
+        let bp_spec = ErbSpectrum2048 {
+            sample_rate_hz: 48_000.0,
+            freqs_hz: freqs,
+            h_l: h_bp.clone(),
+            h_r: h_bp,
+            weights: vec![1.0; 64],
+            ir_l: Vec::new(),
+            ir_r: Vec::new(),
+        };
+        for seed_idx in 0..4 {
+            seed_linear_svf_strip_from_spectrum(&mut strip, &bp_spec, seed_idx, 48_000.0);
+            assert_eq!(strip.stages_s[0].lin_mix, [1.0; 4]);
+            assert_eq!(strip.w_ro_lr[0][0], 0.0);
         }
     }
 }

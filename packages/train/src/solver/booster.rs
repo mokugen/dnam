@@ -48,9 +48,19 @@ pub use params::{
     safeguarded_quadratic_armijo_step, spectral_norm_4x4, unpack_tier_params,
 };
 pub use seeding::{
-    SEEDED_M_INTERIOR_DIAG, STAGGERED_D_DEFAULT_KNEE, STAGGERED_D_DEFAULT_L_SCALE,
-    STAGGERED_D_DEFAULT_THETA_LIN, STAGGERED_D_TAU_INV_HZ, STAGGERED_D_TAU_SECONDS,
-    find_top_erb_residual_peaks, seed_staggered_dynamic_stage, seed_strip_staggered_m_and_d,
+    DYNAMIC_VARPRO_ACTIVE_QUANTILE_MARGIN_OCT, DYNAMIC_VARPRO_GATE_MAX_PEAK_OCT,
+    DYNAMIC_VARPRO_INTRA_CELL_STAGGER, DYNAMIC_VARPRO_MIN_GAIN_SHIFT_DB,
+    DYNAMIC_VARPRO_SADDLE_BREAKER_SLOPE, DYNAMIC_VARPRO_SERIES_TAU_S,
+    DYNAMIC_VARPRO_THETA_QUANTILES, DynamicGateDiagnostics, DynamicVarProConfig,
+    DynamicVarProResult, HARMONIC_VARPRO_HPF_HZ, HARMONIC_VARPRO_NL_ACTIVE_FLOOR,
+    HARMONIC_VARPRO_WF_RANK_FLOOR, HarmonicThenDynamicSeedResult, HarmonicVarProConfig,
+    HarmonicVarProLaneSeed, SEEDED_M_INTERIOR_DIAG, STAGGERED_D_DEFAULT_KNEE,
+    STAGGERED_D_DEFAULT_L_SCALE, STAGGERED_D_DEFAULT_THETA_LIN, STAGGERED_D_TAU_INV_HZ,
+    STAGGERED_D_TAU_SECONDS, build_shape_s_basis_columns, evaluate_dynamic_varpro_gate,
+    find_top_erb_residual_peaks, seed_model_harmonic_then_dynamic_varpro,
+    seed_staggered_dynamic_stage, seed_strip_dynamic_varpro, seed_strip_harmonic_varpro,
+    seed_strip_staggered_m_and_d, should_suppress_unsettled_short_window_dynamics,
+    solve_shape_s_harmonic_varpro_lane,
 };
 pub use tier_stage::{
     ReducedManifoldOptStats, build_uatt_dual_active_mask,
