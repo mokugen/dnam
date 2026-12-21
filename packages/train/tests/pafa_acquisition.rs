@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Direct `< 30 s` `PAFA` acquisition micro-oracles and `< 1.5 ms` `P = 16` timing contract
 //! (`docs/specs/training/control_space_audit.md` §2 `ref[train.audit.report.prescription]`).
 
