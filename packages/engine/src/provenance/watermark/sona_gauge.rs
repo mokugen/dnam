@@ -167,6 +167,10 @@ fn apply_lane_pair_swap_strip(strip: &mut SonaV5AtomicStripWire) {
         let hi = (mask >> 2) & 0x0003;
         s.rect_sign_mask = U16::new((lo << 2) | hi);
     }
+    for c in 0..4 {
+        swap_lane_pairs_4(&mut strip.hyst_rho_fp16[c]);
+        swap_lane_pairs_4(&mut strip.hyst_eta_fp16[c]);
+    }
     strip.post_s3_b_modal_f32.swap(0, 2);
     strip.post_s3_b_modal_f32.swap(1, 3);
     strip.post_s3_b_modal_f32.swap(4, 6);
@@ -586,6 +590,8 @@ mod tests {
                 strip.stages_s[c].wf_mix_fp16[l] =
                     U16::new(f32_to_fp16(if (l & 1) == 0 { 0.2 } else { 0.0 }));
                 strip.stages_s[c].lin_mix_fp16[l] = U16::new(f32_to_fp16(0.2));
+                strip.hyst_rho_fp16[c][l] = U16::new(f32_to_fp16(0.15 + 0.05 * (l as f32)));
+                strip.hyst_eta_fp16[c][l] = U16::new(f32_to_fp16(0.35 + 0.05 * (l as f32)));
             }
             for src in 0..4 {
                 for dst in 0..4 {

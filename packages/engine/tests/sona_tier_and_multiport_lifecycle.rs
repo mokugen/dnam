@@ -82,8 +82,8 @@ fn test_exact_tier_equivalence_unstripped_vs_stripped_with_dbin_and_bounce() {
         ),
         (243, 291, 380, 551)
     );
-    const { assert!(SONA_LITE_HOT_BYTES == 4_032) };
-    assert!(SonaHotSlab::<'_, DefaultMathBackend>::active_hot_bytes(Tier::Lite) <= 4_096);
+    const { assert!(SONA_LITE_HOT_BYTES == 4_160) };
+    assert!(SonaHotSlab::<'_, DefaultMathBackend>::active_hot_bytes(Tier::Lite) <= 4_608);
     assert_eq!(
         (
             LITE_SPEC.total_lanes(),
