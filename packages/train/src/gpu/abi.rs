@@ -42,16 +42,20 @@ pub const REQ_4_2_WORKGROUP_SRAM_CEILING_BYTES: usize = 15 * 1024;
 pub const MAX_WORKGROUP_SRAM_BYTES: usize = 4 * 1024;
 /// W3C WebGPU baseline limit for storage buffers per compute shader stage (`8`).
 pub const MAX_WEBGPU_STORAGE_BUFFERS_PER_STAGE: usize = 8;
+/// Maximum number of `256`-frame tiles supported by 2-level hierarchical GPU scans (`4 * 256 = 1,024`).
+pub const MAX_HIER_TILES: usize = 4 * TILE_FRAMES;
+/// Maximum core audio frames supported in a single hierarchical GPU wave (`1,024 * 256 = 262,144`).
+pub const MAX_HIER_FRAMES: usize = MAX_HIER_TILES * TILE_FRAMES;
 
 /// Fused `L + M` workgroup scan scratch (`1,024 x f32 = 4,096 B`).
 pub const STRIP_LM_SCAN_FLOATS: usize = 4 * TILE_FRAMES;
 /// Total workgroup SRAM footprint of `strip_lm_fwd_256` and `strip_lm_adj_256` (`4,096 B`).
 pub const STRIP_LM_SRAM_BYTES: usize = STRIP_LM_SCAN_FLOATS * size_of::<f32>();
-/// Fused `D + S` `1-D` scan scratch (`512 x f32 = 2,048 B`).
-pub const STRIP_DS_SCAN_FLOATS: usize = 2 * TILE_FRAMES;
-/// Fused `D + S` 1-element shared-memory boundary halo (`4 x f32 = 16 B`).
-pub const STRIP_DS_HALO_FLOATS: usize = 4;
-/// Total workgroup SRAM footprint of `strip_ds_fwd_256` and `strip_ds_adj_256` (`2,064 B`).
+/// Fused `D + S` `3-lane` scan scratch (`768 x f32 = 3,072 B`).
+pub const STRIP_DS_SCAN_FLOATS: usize = 3 * TILE_FRAMES;
+/// Fused `D + S` shared-memory boundary halo (`16 x f32 = 64 B`).
+pub const STRIP_DS_HALO_FLOATS: usize = 16;
+/// Total workgroup SRAM footprint of `strip_ds_fwd_256` and `strip_ds_adj_256` (`3,136 B <= 4,096 B`).
 pub const STRIP_DS_SRAM_BYTES: usize =
     (STRIP_DS_SCAN_FLOATS + STRIP_DS_HALO_FLOATS) * size_of::<f32>();
 /// Half-band history halo frames staged in `readout_downsample_256` (`64`).
@@ -83,6 +87,8 @@ pub const STRIP_LM_FLAG_MONO_4LANE: u32 = 1 << 0;
 pub const STRIP_LM_FLAG_EMIT_ORTHO_TAPS: u32 = 1 << 1;
 /// Flag enabling audio-rate LTV modulation inputs `(e, p_carrier)` in `mod_inputs`.
 pub const STRIP_LM_FLAG_HAS_MOD_INPUTS: u32 = 1 << 2;
+/// Flag enabling 2-level `256 x 1,024 = 262,144`-subsample hierarchical forward scan (`pass_mode 0..=2`).
+pub const STRIP_LM_FLAG_HIER_SCAN: u32 = 1 << 3;
 
 /// Canonical `20 x Vec4` (`320 B`) parameter/gradient slot layout for `strip_lm_{fwd,adj}_256`.
 pub mod lm_param_slots {
@@ -145,10 +151,14 @@ pub const STRIP_DS_FLAG_MONO_4LANE: u32 = 1 << 0;
 pub const STRIP_DS_FLAG_MASTER_4X: u32 = 1 << 1;
 /// Flag enabling pooled `P` carrier AM modulation input on `strip_ds_{fwd,adj}_256`.
 pub const STRIP_DS_FLAG_HAS_P_CARRIER: u32 = 1 << 2;
+/// Flag enabling 2-level `256 x 1,024 = 262,144`-subsample hierarchical forward scan (`pass_mode 0..=4`).
+pub const STRIP_DS_FLAG_HIER_SCAN: u32 = 1 << 3;
+/// Flag refining hierarchical `ParaLRU` tile summaries around `tile_checkpoints[t].e` via `Quasi-ELK`.
+pub const STRIP_DS_FLAG_HIER_REFINE: u32 = 1 << 4;
 
-/// Canonical `16 x Vec4` (`256 B`) parameter/gradient slot layout for `strip_ds_{fwd,adj}_256`.
+/// Canonical `20 x Vec4` (`320 B`) parameter/gradient slot layout for `strip_ds_{fwd,adj}_256`.
 pub mod ds_param_slots {
-    /// Ballistic envelope pole `alpha` (`Vec4`).
+    /// Ballistic envelope release pole `alpha` (`Vec4`).
     pub const ALPHA: usize = 0;
     /// Signed-flux detector weight `beta_signed` (`Vec4`).
     pub const BETA_SIGNED: usize = 1;
@@ -178,17 +188,25 @@ pub mod ds_param_slots {
     pub const S_WF_MIX: usize = 13;
     /// Static `S` delay-matched linear bypass mix `lin_mix` (`Vec4`).
     pub const S_LIN_MIX: usize = 14;
+    /// Asymmetric attack-release pole gap `delta_alpha = max(alpha_rel - alpha_atk, 0)` (`Vec4`).
+    pub const DELTA_ALPHA: usize = 15;
+    /// Demagnetized `Play-ADAA1` half-backlash radius `hyst_rho` (`Vec4`).
+    pub const S_HYST_RHO: usize = 16;
+    /// Demagnetized `Play-ADAA1` hysteretic blend ratio `hyst_eta` (`Vec4`).
+    pub const S_HYST_ETA: usize = 17;
+    /// Demagnetized `Play-ADAA1` leaky retention pole `alpha_demag` (`Vec4`).
+    pub const S_ALPHA_DEMAG: usize = 18;
     /// Reserved alignment slot (`Vec4::ZERO`).
-    pub const RESERVED: usize = 15;
-    /// Total `Vec4` slots per `(stem, strip)` (`16`).
+    pub const RESERVED: usize = 19;
+    /// Total `Vec4` slots per `(stem, strip)` (`20`).
     pub const TOTAL_SLOTS: usize = RESERVED + 1;
 }
 
 /// Number of `Vec4` vectors per `(stem, strip)` in `strip_ds` `cell_params` and `param_grads`.
 pub const DS_PARAMS_VEC4_STRIDE: usize = ds_param_slots::TOTAL_SLOTS;
 /// Number of `Vec4` vectors per `(stem, strip, tile)` in `strip_ds` `tile_checkpoints`
-/// (`e_L, e_R, adaa_prev_L, adaa_prev_R, d_prev_L, d_prev_R, nonlin_prev_L, nonlin_prev_R, d_prev2_L, d_prev2_R`).
-pub const DS_CKPT_VEC4_STRIDE: usize = 10;
+/// (`e_L, e_R, adaa_prev_L, adaa_prev_R, d_prev_L, d_prev_R, nonlin_prev_L, nonlin_prev_R, d_prev2_L, d_prev2_R, play_prev_L, play_prev_R`).
+pub const DS_CKPT_VEC4_STRIDE: usize = 12;
 /// Number of `Vec4` vectors per `(stem, strip)` in `strip_ds_adj_256` wave boundary header.
 pub const DS_EXIT_ADJ_VEC4_STRIDE: usize = 12;
 /// Number of `Vec4` vectors per `(stem, strip, tile)` in `strip_ds_adj_256` per-tile summaries.
@@ -411,7 +429,8 @@ const _: () = assert!(MAX_WEBGPU_STORAGE_BUFFERS_PER_STAGE == 8);
 const _: () =
     assert!(STRIP_LM_SRAM_BYTES == 4_096 && STRIP_LM_SRAM_BYTES <= MAX_WORKGROUP_SRAM_BYTES);
 const _: () =
-    assert!(STRIP_DS_SRAM_BYTES == 2_064 && STRIP_DS_SRAM_BYTES <= MAX_WORKGROUP_SRAM_BYTES);
+    assert!(STRIP_DS_SRAM_BYTES == 3_136 && STRIP_DS_SRAM_BYTES <= MAX_WORKGROUP_SRAM_BYTES);
+const _: () = assert!(MAX_HIER_TILES == 1_024 && MAX_HIER_FRAMES == 262_144);
 const _: () = assert!(
     READOUT_DOWNSAMPLE_SRAM_BYTES == 2_560
         && READOUT_DOWNSAMPLE_SRAM_BYTES <= MAX_WORKGROUP_SRAM_BYTES
@@ -427,7 +446,7 @@ const _: () = assert!(GPU_VARPRO_COLUMNS[0] == 30 && GPU_VARPRO_COLUMNS[3] == 22
 const _: () = assert!(GPU_VARPRO_COLUMNS[3] <= GPU_STAT_MAX_COLUMNS && GPU_STAT_MAX_COLUMNS == 256);
 const _: () = assert!(LM_PARAMS_VEC4_STRIDE == 20 && LM_CKPT_VEC4_STRIDE == 4);
 const _: () = assert!(LM_EXIT_ADJ_VEC4_STRIDE == 8 && LM_TILE_ADJ_VEC4_STRIDE == 16);
-const _: () = assert!(DS_PARAMS_VEC4_STRIDE == 16 && DS_CKPT_VEC4_STRIDE == 10);
+const _: () = assert!(DS_PARAMS_VEC4_STRIDE == 20 && DS_CKPT_VEC4_STRIDE == 12);
 const _: () = assert!(DS_EXIT_ADJ_VEC4_STRIDE == 12 && DS_TILE_ADJ_VEC4_STRIDE == 10);
 const _: () = assert!(READOUT_PARAMS_VEC4_STRIDE == 16);
 const _: () = assert!(OZAKI_WORDS_PER_PAIR == 6 && OZAKI_SPLIT64_WORDS_PER_PAIR == 4);

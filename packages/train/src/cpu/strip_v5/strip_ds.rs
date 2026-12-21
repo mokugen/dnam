@@ -14,8 +14,9 @@ use dnam_kernels::{
     IEEE754_F32_MANTISSA_MASK, IEEE754_F32_ONE_BITS, LOG_VCA_MAX_C_KNEE, LOG_VCA_MAX_ENV,
     LOG_VCA_MAX_OCT, LOG_VCA_MIN_C_KNEE, LOG_VCA_MIN_OCT, MAX_DYN_D_B_DYN, MAX_DYN_D_BETA,
     MAX_DYN_D_CARRIER, MAX_DYN_D_W_P, MAX_PARALRU_R_F32, MAX_SHAPE_S_DRIVE, MAX_SHAPE_S_G_EVEN,
-    SHAPE_S_SAFETY_RAIL, const_f32_pow2, eval_alg_adaa1_f32, eval_c2_wf_odd_val_and_deriv_f32,
-    exp2_clamped5_f32, scrub_clamped_alg_endpoint_f32, soft_rect_quartic_f32,
+    MAX_SHAPE_S_HYST_ETA, MAX_SHAPE_S_HYST_RHO, SHAPE_S_SAFETY_RAIL, const_f32_pow2,
+    eval_alg_adaa1_f32, eval_c2_wf_odd_val_and_deriv_f32, exp2_clamped5_f32,
+    scrub_clamped_alg_endpoint_f32, soft_rect_quartic_f32,
 };
 
 use super::{clamp_f32_fallback, flush_vec4, flush_zero, load_v4};
@@ -33,6 +34,7 @@ const LOG2_A2: f32 = 0.081_615_74;
 #[derive(Clone, Copy)]
 pub(super) struct DsParams {
     pub alpha: [f32; 4],
+    pub delta_alpha: [f32; 4],
     pub beta_signed: [f32; 4],
     pub beta_rect: [f32; 4],
     pub stereo_link: [f32; 4],
@@ -47,11 +49,15 @@ pub(super) struct DsParams {
     pub g_even: [f32; 4],
     pub wf_mix: [f32; 4],
     pub lin_mix: [f32; 4],
+    pub hyst_rho: [f32; 4],
+    pub hyst_eta: [f32; 4],
+    pub alpha_demag: [f32; 4],
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct DsLane {
     pub alpha: f32,
+    pub delta_alpha: f32,
     pub beta_signed: f32,
     pub beta_rect: f32,
     pub stereo_link: f32,
@@ -66,12 +72,16 @@ pub(super) struct DsLane {
     pub g_even: f32,
     pub wf_mix: f32,
     pub lin_mix: f32,
+    pub hyst_rho: f32,
+    pub hyst_eta: f32,
+    pub alpha_demag: f32,
 }
 
 impl DsParams {
     pub(super) fn load(params: &[[f32; 4]], base: usize) -> Self {
         Self {
             alpha: load_v4(params, base + ds_param_slots::ALPHA),
+            delta_alpha: load_v4(params, base + ds_param_slots::DELTA_ALPHA),
             beta_signed: load_v4(params, base + ds_param_slots::BETA_SIGNED),
             beta_rect: load_v4(params, base + ds_param_slots::BETA_RECT),
             stereo_link: load_v4(params, base + ds_param_slots::STEREO_LINK),
@@ -86,12 +96,17 @@ impl DsParams {
             g_even: load_v4(params, base + ds_param_slots::S_G_EVEN),
             wf_mix: load_v4(params, base + ds_param_slots::S_WF_MIX),
             lin_mix: load_v4(params, base + ds_param_slots::S_LIN_MIX),
+            hyst_rho: load_v4(params, base + ds_param_slots::S_HYST_RHO),
+            hyst_eta: load_v4(params, base + ds_param_slots::S_HYST_ETA),
+            alpha_demag: load_v4(params, base + ds_param_slots::S_ALPHA_DEMAG),
         }
     }
 
     pub(super) fn lane(&self, lane: usize) -> DsLane {
+        let alpha = clamp_f32_fallback(self.alpha[lane], 0.0, MAX_PARALRU_R_F32, 0.0);
         DsLane {
-            alpha: clamp_f32_fallback(self.alpha[lane], 0.0, MAX_PARALRU_R_F32, 0.0),
+            alpha,
+            delta_alpha: clamp_f32_fallback(self.delta_alpha[lane], 0.0, alpha, 0.0),
             beta_signed: clamp_f32_fallback(
                 self.beta_signed[lane],
                 -MAX_DYN_D_BETA,
@@ -126,6 +141,9 @@ impl DsParams {
             ),
             wf_mix: clamp_f32_fallback(self.wf_mix[lane], 0.0, 1.0, 0.0),
             lin_mix: clamp_f32_fallback(self.lin_mix[lane], 0.0, 1.0, 0.0),
+            hyst_rho: clamp_f32_fallback(self.hyst_rho[lane], 0.0, MAX_SHAPE_S_HYST_RHO, 0.0),
+            hyst_eta: clamp_f32_fallback(self.hyst_eta[lane], 0.0, MAX_SHAPE_S_HYST_ETA, 0.0),
+            alpha_demag: clamp_f32_fallback(self.alpha_demag[lane], 0.0, MAX_PARALRU_R_F32, 0.0),
         }
     }
 }
@@ -250,6 +268,32 @@ pub(super) fn eval_dyn_d_out(u_c: f32, p_raw: f32, e_new: f32, lp: &DsLane) -> f
 }
 
 #[inline(always)]
+pub(super) fn eval_asym_paralru_step_cpu(e_prev: f32, drive_e: f32, lp: &DsLane) -> f32 {
+    let ep = flush_zero(e_prev);
+    let e_lin = lp.alpha * ep + (1.0 - lp.alpha) * drive_e;
+    let e_raw = if lp.delta_alpha > 0.0 {
+        let (phi, _) = soft_rect_quartic_f32(drive_e - ep);
+        lp.delta_alpha * phi + e_lin
+    } else {
+        e_lin
+    };
+    clamp_f32_fallback(e_raw, -DYN_D_SAFETY_RAIL, DYN_D_SAFETY_RAIL, 0.0)
+}
+
+#[inline(always)]
+pub(super) fn eval_play_hyst_step_cpu(r_raw: f32, play_prev: f32, lp: &DsLane) -> (f32, f32) {
+    if lp.hyst_rho > 0.0 && lp.hyst_eta > 0.0 {
+        let p_prev = scrub_clamped_alg_endpoint_f32(play_prev);
+        let diff = r_raw - flush_zero(lp.alpha_demag * p_prev);
+        let p_new = flush_zero(r_raw - diff.clamp(-lp.hyst_rho, lp.hyst_rho));
+        let r_eff = scrub_clamped_alg_endpoint_f32(lp.hyst_eta * (p_new - r_raw) + r_raw);
+        (p_new, r_eff)
+    } else {
+        (0.0, r_raw)
+    }
+}
+
+#[inline(always)]
 pub(super) fn eval_shape_s_nonlin(r_prev: f32, r_curr: f32, lp: &DsLane) -> f32 {
     let (alg_odd, alg_even, _) = eval_alg_adaa1_f32(r_prev, r_curr);
     let odd_wf = if lp.wf_mix > 0.0 {
@@ -328,6 +372,10 @@ pub fn run_strip_ds_fwd_cpu(input: &StripDsFwdInput<'_>) -> Result<StripDsFwdOut
             tile_checkpoints[ckpt_ss_base + 8],
             tile_checkpoints[ckpt_ss_base + 9],
         ];
+        let mut st_play = [
+            tile_checkpoints[ckpt_ss_base + 10],
+            tile_checkpoints[ckpt_ss_base + 11],
+        ];
 
         for tile_idx in 0..num_tiles {
             if tile_idx > 0 {
@@ -342,6 +390,8 @@ pub fn run_strip_ds_fwd_cpu(input: &StripDsFwdInput<'_>) -> Result<StripDsFwdOut
                 tile_checkpoints[cb + 7] = flush_vec4(st_nl[1]);
                 tile_checkpoints[cb + 8] = flush_vec4(st_d2[0]);
                 tile_checkpoints[cb + 9] = flush_vec4(st_d2[1]);
+                tile_checkpoints[cb + 10] = flush_vec4(st_play[0]);
+                tile_checkpoints[cb + 11] = flush_vec4(st_play[1]);
             }
             let f0 = tile_idx * TILE_FRAMES;
             let f1 = (f0 + TILE_FRAMES).min(num_frames);
@@ -395,14 +445,8 @@ pub fn run_strip_ds_fwd_cpu(input: &StripDsFwdInput<'_>) -> Result<StripDsFwdOut
                     let u_ch = [ul_c, ur_c];
                     let ch_cnt = if is_mono { 1 } else { 2 };
                     for ch in 0..ch_cnt {
-                        let e_new = clamp_f32_fallback(
-                            lp.alpha * flush_zero(st_e[ch][lane])
-                                + (1.0 - lp.alpha)
-                                    * (lp.beta_signed * u_ch[ch] + lp.beta_rect * r_link[ch]),
-                            -DYN_D_SAFETY_RAIL,
-                            DYN_D_SAFETY_RAIL,
-                            0.0,
-                        );
+                        let drive_e = lp.beta_signed * u_ch[ch] + lp.beta_rect * r_link[ch];
+                        let e_new = eval_asym_paralru_step_cpu(st_e[ch][lane], drive_e, &lp);
                         let d_val = eval_dyn_d_out(u_ch[ch], p_v[ch][lane], e_new, &lp);
                         let d_c = clamp_f32_fallback(
                             d_val,
@@ -410,7 +454,9 @@ pub fn run_strip_ds_fwd_cpu(input: &StripDsFwdInput<'_>) -> Result<StripDsFwdOut
                             SHAPE_S_SAFETY_RAIL,
                             0.0,
                         );
-                        let r_curr = scrub_clamped_alg_endpoint_f32(d_c * lp.drive);
+                        let r_raw = scrub_clamped_alg_endpoint_f32(d_c * lp.drive);
+                        let (play_new, r_curr) =
+                            eval_play_hyst_step_cpu(r_raw, st_play[ch][lane], &lp);
                         let d_prev = clamp_f32_fallback(
                             st_d[ch][lane],
                             -SHAPE_S_SAFETY_RAIL,
@@ -439,6 +485,7 @@ pub fn run_strip_ds_fwd_cpu(input: &StripDsFwdInput<'_>) -> Result<StripDsFwdOut
                         }
                         st_e[ch][lane] = e_new;
                         st_r[ch][lane] = r_curr;
+                        st_play[ch][lane] = play_new;
                         st_d2[ch][lane] = d_prev;
                         st_d[ch][lane] = d_c;
                     }
@@ -463,6 +510,8 @@ pub fn run_strip_ds_fwd_cpu(input: &StripDsFwdInput<'_>) -> Result<StripDsFwdOut
         tile_checkpoints[ce + 7] = flush_vec4(st_nl[1]);
         tile_checkpoints[ce + 8] = flush_vec4(st_d2[0]);
         tile_checkpoints[ce + 9] = flush_vec4(st_d2[1]);
+        tile_checkpoints[ce + 10] = flush_vec4(st_play[0]);
+        tile_checkpoints[ce + 11] = flush_vec4(st_play[1]);
     }
 
     Ok(StripDsFwdOutput {

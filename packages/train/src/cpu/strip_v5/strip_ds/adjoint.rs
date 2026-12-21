@@ -4,17 +4,17 @@
 use dnam_kernels::{
     DYN_D_SAFETY_RAIL, MAX_ALG_R, MAX_DYN_D_CARRIER, SHAPE_S_SAFETY_RAIL,
     eval_alg_adaa1_backward_f32, eval_alg_adaa1_f32, eval_c2_wf_odd_val_and_deriv_f32,
-    scrub_clamped_alg_endpoint_f32,
+    scrub_clamped_alg_endpoint_f32, soft_rect_quartic_f32,
 };
 
 use super::{
-    DsLane, DsParams, eval_dyn_d_out, eval_shape_s_nonlin, eval_vca_val_and_derivs,
-    smooth_full_wave_val_and_deriv,
+    DsLane, DsParams, eval_asym_paralru_step_cpu, eval_dyn_d_out, eval_play_hyst_step_cpu,
+    eval_shape_s_nonlin, eval_vca_val_and_derivs, smooth_full_wave_val_and_deriv,
 };
 use crate::cpu::strip_v5::{clamp_f32_fallback, flush_vec4, flush_zero, load_v4};
 use crate::error::TrainError;
 use crate::gpu::abi::{
-    DS_CKPT_VEC4_STRIDE, DS_PARAMS_VEC4_STRIDE, STRIP_DS_FLAG_HAS_P_CARRIER,
+    DS_CKPT_VEC4_STRIDE, DS_PARAMS_VEC4_STRIDE, MAX_HIER_TILES, STRIP_DS_FLAG_HAS_P_CARRIER,
     STRIP_DS_FLAG_MASTER_4X, STRIP_DS_FLAG_MONO_4LANE, TILE_FRAMES, ds_param_slots,
 };
 use crate::runner::types::{StripDsAdjInput, StripDsAdjOutput};
@@ -32,6 +32,8 @@ struct DsChannelGrads {
     g_even: f32,
     wf_mix: f32,
     lin_mix: f32,
+    hyst_rho: f32,
+    hyst_eta: f32,
 }
 
 fn add_channel_ds_grads(
@@ -50,6 +52,8 @@ fn add_channel_ds_grads(
     tile_grads[ds_param_slots::S_G_EVEN][lane] += g.g_even;
     tile_grads[ds_param_slots::S_WF_MIX][lane] += g.wf_mix;
     tile_grads[ds_param_slots::S_LIN_MIX][lane] += g.lin_mix;
+    tile_grads[ds_param_slots::S_HYST_RHO][lane] += g.hyst_rho;
+    tile_grads[ds_param_slots::S_HYST_ETA][lane] += g.hyst_eta;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -62,6 +66,8 @@ fn step_ds_channel_adj(
     d_prev2: f32,
     d_val: f32,
     nl_prev: f32,
+    play_prev: f32,
+    play_cur: f32,
     adj_y: f32,
     adj_y_next_box2: f32,
     adj_y_next2_box2: f32,
@@ -69,15 +75,27 @@ fn step_ds_channel_adj(
     adj_e_carry: f32,
     adj_r_from_next: f32,
     adj_d_from_next: f32,
+    adj_p_carry: f32,
     is_master4x: bool,
     has_p: bool,
     lp: &DsLane,
-) -> (f32, f32, f32, f32, f32, DsChannelGrads) {
+) -> (f32, f32, f32, f32, f32, f32, DsChannelGrads) {
     let d_c = clamp_f32_fallback(d_val, -SHAPE_S_SAFETY_RAIL, SHAPE_S_SAFETY_RAIL, 0.0);
     let d_p = clamp_f32_fallback(d_prev, -SHAPE_S_SAFETY_RAIL, SHAPE_S_SAFETY_RAIL, 0.0);
     let d_p2 = clamp_f32_fallback(d_prev2, -SHAPE_S_SAFETY_RAIL, SHAPE_S_SAFETY_RAIL, 0.0);
     let r_p = scrub_clamped_alg_endpoint_f32(r_prev);
-    let r_curr = scrub_clamped_alg_endpoint_f32(d_c * lp.drive);
+    let r_raw_c = scrub_clamped_alg_endpoint_f32(d_c * lp.drive);
+    let hyst_active = lp.hyst_rho > 0.0 && lp.hyst_eta > 0.0;
+    let r_eff_raw = if hyst_active {
+        lp.hyst_eta * (play_cur - r_raw_c) + r_raw_c
+    } else {
+        r_raw_c
+    };
+    let r_curr = if hyst_active {
+        scrub_clamped_alg_endpoint_f32(r_eff_raw)
+    } else {
+        r_raw_c
+    };
 
     let (alg_odd, alg_even, _) = eval_alg_adaa1_f32(r_p, r_curr);
     let alg_bwd = eval_alg_adaa1_backward_f32(r_p, r_curr);
@@ -115,13 +133,45 @@ fn step_ds_channel_adj(
         + adj_alg_even * alg_bwd.d_even_dr_curr
         + adj_wf_odd * dwf_drn;
 
+    let adj_r_eff_tot = adj_r_curr_loc + adj_r_from_next;
+    let (adj_r_tot, next_play_carry, adj_hyst_rho, adj_hyst_eta) = if hyst_active {
+        let adj_re_in = if r_eff_raw.abs() < MAX_ALG_R {
+            adj_r_eff_tot
+        } else {
+            0.0
+        };
+        let adj_eta = adj_re_in * (play_cur - r_raw_c);
+        let adj_p_tot = adj_re_in * lp.hyst_eta + adj_p_carry;
+        let adj_r_dir = adj_re_in * (1.0 - lp.hyst_eta);
+        let p_prev_c = scrub_clamped_alg_endpoint_f32(play_prev);
+        let diff = r_raw_c - flush_zero(lp.alpha_demag * p_prev_c);
+        if diff.abs() < lp.hyst_rho {
+            (
+                adj_r_dir,
+                flush_zero(lp.alpha_demag * adj_p_tot),
+                0.0,
+                adj_eta,
+            )
+        } else {
+            let d_rho = if diff > 0.0 { -adj_p_tot } else { adj_p_tot };
+            (adj_r_dir + adj_p_tot, 0.0, d_rho, adj_eta)
+        }
+    } else {
+        (adj_r_eff_tot, 0.0, 0.0, 0.0)
+    };
+
     let r_raw = d_c * lp.drive;
     let adj_r_raw = if r_raw.abs() < MAX_ALG_R {
-        adj_r_curr_loc + adj_r_from_next
+        adj_r_tot
     } else {
         0.0
     };
-    let adj_d = adj_d_curr_lin + adj_d_from_next + adj_r_raw * lp.drive;
+    let adj_d_c = adj_d_curr_lin + adj_d_from_next + adj_r_raw * lp.drive;
+    let adj_d = if d_val.abs() < SHAPE_S_SAFETY_RAIL {
+        adj_d_c
+    } else {
+        0.0
+    };
     let adj_drive = adj_r_raw * d_c;
 
     let vca = eval_vca_val_and_derivs(e_val, lp);
@@ -147,6 +197,7 @@ fn step_ds_channel_adj(
         lam,
         adj_r_prev_loc,
         adj_d_prev_loc,
+        next_play_carry,
         adj_u_dir,
         adj_p,
         DsChannelGrads {
@@ -161,6 +212,8 @@ fn step_ds_channel_adj(
             g_even: adj_g_even,
             wf_mix: adj_wf_mix,
             lin_mix: adj_lin_mix,
+            hyst_rho: adj_hyst_rho,
+            hyst_eta: adj_hyst_eta,
         },
     )
 }
@@ -172,10 +225,10 @@ pub fn run_strip_ds_adj_cpu(input: &StripDsAdjInput<'_>) -> Result<StripDsAdjOut
     let num_strips = u.num_strips as usize;
     let num_stems = u.num_stems as usize;
     let num_tiles = (u.num_tiles as usize).max(num_frames.div_ceil(TILE_FRAMES));
-    if num_frames == 0 || num_strips == 0 || num_stems == 0 || num_tiles > TILE_FRAMES {
+    if num_frames == 0 || num_strips == 0 || num_stems == 0 || num_tiles > MAX_HIER_TILES {
         return Err(TrainError::InvalidDimensions {
             context: "strip_ds_adj_256",
-            expected: TILE_FRAMES,
+            expected: MAX_HIER_TILES,
             actual: num_tiles,
         });
     }
@@ -223,6 +276,14 @@ pub fn run_strip_ds_adj_cpu(input: &StripDsAdjInput<'_>) -> Result<StripDsAdjOut
             vec![[0.0_f32; 4]; num_frames],
             vec![[0.0_f32; 4]; num_frames],
         ];
+        let mut play_prev = [
+            vec![[0.0_f32; 4]; num_frames],
+            vec![[0.0_f32; 4]; num_frames],
+        ];
+        let mut play_cur = [
+            vec![[0.0_f32; 4]; num_frames],
+            vec![[0.0_f32; 4]; num_frames],
+        ];
 
         let mut st_e = [
             load_v4(input.tile_checkpoints, ckpt_ss_base),
@@ -243,6 +304,10 @@ pub fn run_strip_ds_adj_cpu(input: &StripDsAdjInput<'_>) -> Result<StripDsAdjOut
         let mut st_d2 = [
             load_v4(input.tile_checkpoints, ckpt_ss_base + 8),
             load_v4(input.tile_checkpoints, ckpt_ss_base + 9),
+        ];
+        let mut st_play = [
+            load_v4(input.tile_checkpoints, ckpt_ss_base + 10),
+            load_v4(input.tile_checkpoints, ckpt_ss_base + 11),
         ];
 
         for frame_idx in 0..num_frames {
@@ -273,6 +338,7 @@ pub fn run_strip_ds_adj_cpu(input: &StripDsAdjInput<'_>) -> Result<StripDsAdjOut
                 d_prev[ch][frame_idx] = st_d[ch];
                 d_prev2[ch][frame_idx] = st_d2[ch];
                 nl_prev[ch][frame_idx] = st_nl[ch];
+                play_prev[ch][frame_idx] = st_play[ch];
             }
             for lane in 0..4 {
                 let lp = params.lane(lane);
@@ -301,18 +367,13 @@ pub fn run_strip_ds_adj_cpu(input: &StripDsAdjInput<'_>) -> Result<StripDsAdjOut
                 let u_ch = [ul_c, ur_c];
                 let ch_cnt = if is_mono { 1 } else { 2 };
                 for ch in 0..ch_cnt {
-                    let e_n = clamp_f32_fallback(
-                        lp.alpha * flush_zero(st_e[ch][lane])
-                            + (1.0 - lp.alpha)
-                                * (lp.beta_signed * u_ch[ch] + lp.beta_rect * r_link[ch]),
-                        -DYN_D_SAFETY_RAIL,
-                        DYN_D_SAFETY_RAIL,
-                        0.0,
-                    );
+                    let drive_e = lp.beta_signed * u_ch[ch] + lp.beta_rect * r_link[ch];
+                    let e_n = eval_asym_paralru_step_cpu(st_e[ch][lane], drive_e, &lp);
                     let d_v = eval_dyn_d_out(u_ch[ch], p_v[ch][lane], e_n, &lp);
                     let d_c =
                         clamp_f32_fallback(d_v, -SHAPE_S_SAFETY_RAIL, SHAPE_S_SAFETY_RAIL, 0.0);
-                    let r_c = scrub_clamped_alg_endpoint_f32(d_c * lp.drive);
+                    let r_raw = scrub_clamped_alg_endpoint_f32(d_c * lp.drive);
+                    let (p_n, r_c) = eval_play_hyst_step_cpu(r_raw, st_play[ch][lane], &lp);
                     let nl_c = if is_master4x {
                         eval_shape_s_nonlin(
                             scrub_clamped_alg_endpoint_f32(st_r[ch][lane]),
@@ -324,8 +385,10 @@ pub fn run_strip_ds_adj_cpu(input: &StripDsAdjInput<'_>) -> Result<StripDsAdjOut
                     };
                     e_cur[ch][frame_idx][lane] = e_n;
                     d_cur[ch][frame_idx][lane] = d_v;
+                    play_cur[ch][frame_idx][lane] = p_n;
                     st_e[ch][lane] = e_n;
                     st_r[ch][lane] = r_c;
+                    st_play[ch][lane] = p_n;
                     st_d2[ch][lane] = clamp_f32_fallback(
                         st_d[ch][lane],
                         -SHAPE_S_SAFETY_RAIL,
@@ -341,6 +404,7 @@ pub fn run_strip_ds_adj_cpu(input: &StripDsAdjInput<'_>) -> Result<StripDsAdjOut
         let mut carry_e = [[0.0_f32; 4]; 2];
         let mut carry_r = [[0.0_f32; 4]; 2];
         let mut carry_d = [[0.0_f32; 4]; 2];
+        let mut carry_p = [[0.0_f32; 4]; 2];
         if let Some(exit) = input.exit_boundary_adjs {
             let eb = ss_idx * 6;
             carry_e[0] = load_v4(exit, eb);
@@ -448,7 +512,7 @@ pub fn run_strip_ds_adj_cpu(input: &StripDsAdjInput<'_>) -> Result<StripDsAdjOut
                         )
                     };
 
-                    let (lam_l, nrl, ndl, aud_l, ap_l, g_l) = step_ds_channel_adj(
+                    let (lam_l, nrl, ndl, npl, aud_l, ap_l, g_l) = step_ds_channel_adj(
                         ul_c,
                         p_l_v[lane],
                         e_cur[0][frame_idx][lane],
@@ -457,6 +521,8 @@ pub fn run_strip_ds_adj_cpu(input: &StripDsAdjInput<'_>) -> Result<StripDsAdjOut
                         d_prev2[0][frame_idx][lane],
                         d_cur[0][frame_idx][lane],
                         nl_prev[0][frame_idx][lane],
+                        play_prev[0][frame_idx][lane],
+                        play_cur[0][frame_idx][lane],
                         adj_y_l[lane],
                         adj_yn_l[lane],
                         adj_yn2_l[lane],
@@ -464,29 +530,33 @@ pub fn run_strip_ds_adj_cpu(input: &StripDsAdjInput<'_>) -> Result<StripDsAdjOut
                         carry_e[0][lane],
                         carry_r[0][lane],
                         carry_d[0][lane],
+                        carry_p[0][lane],
                         is_master4x,
                         has_p,
                         &lp,
                     );
-                    carry_e[0][lane] = flush_zero(lp.alpha * lam_l);
-                    carry_r[0][lane] = flush_zero(nrl);
-                    carry_d[0][lane] = flush_zero(ndl);
-
                     let one_m_a = 1.0 - lp.alpha;
                     let drive_l = lp.beta_signed * ul_c + lp.beta_rect * r_link_l;
-                    let adj_drive_l = lam_l * one_m_a;
+                    let ep_l = flush_zero(e_prev[0][frame_idx][lane]);
+                    let (phi_l, dphi_l) = soft_rect_quartic_f32(drive_l - ep_l);
+                    carry_e[0][lane] = flush_zero((lp.alpha - lp.delta_alpha * dphi_l) * lam_l);
+                    carry_r[0][lane] = flush_zero(nrl);
+                    carry_d[0][lane] = flush_zero(ndl);
+                    carry_p[0][lane] = flush_zero(npl);
+
+                    let adj_drive_l = lam_l * (one_m_a + lp.delta_alpha * dphi_l);
                     if is_mono {
                         let adj_rl = adj_drive_l * lp.beta_rect;
                         adj_u_l[lane] =
                             flush_zero(aud_l + adj_drive_l * lp.beta_signed + adj_rl * drl_du);
                         adj_p_l[lane] = flush_zero(ap_l);
-                        tile_grads[ds_param_slots::ALPHA][lane] +=
-                            lam_l * (e_prev[0][frame_idx][lane] - drive_l);
+                        tile_grads[ds_param_slots::ALPHA][lane] += lam_l * (ep_l - drive_l);
+                        tile_grads[ds_param_slots::DELTA_ALPHA][lane] += lam_l * phi_l;
                         tile_grads[ds_param_slots::BETA_SIGNED][lane] += adj_drive_l * ul_c;
                         tile_grads[ds_param_slots::BETA_RECT][lane] += adj_drive_l * r_link_l;
                         add_channel_ds_grads(&mut tile_grads, lane, &g_l);
                     } else {
-                        let (lam_r, nrr, ndr, aud_r, ap_r, g_r) = step_ds_channel_adj(
+                        let (lam_r, nrr, ndr, npr, aud_r, ap_r, g_r) = step_ds_channel_adj(
                             ur_c,
                             p_r_v[lane],
                             e_cur[1][frame_idx][lane],
@@ -495,6 +565,8 @@ pub fn run_strip_ds_adj_cpu(input: &StripDsAdjInput<'_>) -> Result<StripDsAdjOut
                             d_prev2[1][frame_idx][lane],
                             d_cur[1][frame_idx][lane],
                             nl_prev[1][frame_idx][lane],
+                            play_prev[1][frame_idx][lane],
+                            play_cur[1][frame_idx][lane],
                             adj_y_r[lane],
                             adj_yn_r[lane],
                             adj_yn2_r[lane],
@@ -502,16 +574,20 @@ pub fn run_strip_ds_adj_cpu(input: &StripDsAdjInput<'_>) -> Result<StripDsAdjOut
                             carry_e[1][lane],
                             carry_r[1][lane],
                             carry_d[1][lane],
+                            carry_p[1][lane],
                             is_master4x,
                             has_p,
                             &lp,
                         );
-                        carry_e[1][lane] = flush_zero(lp.alpha * lam_r);
+                        let drive_r = lp.beta_signed * ur_c + lp.beta_rect * r_link_r;
+                        let ep_r = flush_zero(e_prev[1][frame_idx][lane]);
+                        let (phi_r, dphi_r) = soft_rect_quartic_f32(drive_r - ep_r);
+                        carry_e[1][lane] = flush_zero((lp.alpha - lp.delta_alpha * dphi_r) * lam_r);
                         carry_r[1][lane] = flush_zero(nrr);
                         carry_d[1][lane] = flush_zero(ndr);
+                        carry_p[1][lane] = flush_zero(npr);
 
-                        let drive_r = lp.beta_signed * ur_c + lp.beta_rect * r_link_r;
-                        let adj_drive_r = lam_r * one_m_a;
+                        let adj_drive_r = lam_r * (one_m_a + lp.delta_alpha * dphi_r);
                         let adj_rlink_l = adj_drive_l * lp.beta_rect;
                         let adj_rlink_r = adj_drive_r * lp.beta_rect;
                         let half_link = 0.5 * lp.stereo_link;
@@ -526,9 +602,10 @@ pub fn run_strip_ds_adj_cpu(input: &StripDsAdjInput<'_>) -> Result<StripDsAdjOut
                         adj_p_l[lane] = flush_zero(ap_l);
                         adj_p_r[lane] = flush_zero(ap_r);
 
-                        tile_grads[ds_param_slots::ALPHA][lane] += lam_l
-                            * (e_prev[0][frame_idx][lane] - drive_l)
-                            + lam_r * (e_prev[1][frame_idx][lane] - drive_r);
+                        tile_grads[ds_param_slots::ALPHA][lane] +=
+                            lam_l * (ep_l - drive_l) + lam_r * (ep_r - drive_r);
+                        tile_grads[ds_param_slots::DELTA_ALPHA][lane] +=
+                            lam_l * phi_l + lam_r * phi_r;
                         tile_grads[ds_param_slots::BETA_SIGNED][lane] +=
                             adj_drive_l * ul_c + adj_drive_r * ur_c;
                         tile_grads[ds_param_slots::BETA_RECT][lane] +=

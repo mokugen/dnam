@@ -5,7 +5,8 @@
 
 use dnam_kernels::{
     MAX_DYN_D_B_DYN, MAX_DYN_D_BETA, MAX_DYN_D_W_P, MAX_LTV_OCT_WEIGHT, MAX_LTV_TPT_K_BASE,
-    MAX_LTV_TPT_W_K, MAX_MIX_M_MS_COUPLE, MAX_SHAPE_S_DRIVE, MAX_SHAPE_S_G_EVEN, MixMParams,
+    MAX_LTV_TPT_W_K, MAX_MIX_M_MS_COUPLE, MAX_SHAPE_S_DRIVE, MAX_SHAPE_S_G_EVEN,
+    MAX_SHAPE_S_HYST_ETA, MAX_SHAPE_S_HYST_RHO, MIN_SHAPE_S_ACTIVE_HYST_RHO, MixMParams,
     TANK_MAX_G_LIN_F32, TANK_MAX_SIGMA_SAT_F32, TANK_MAX_SIGMA_SAT_FP16, f32_to_fp16, fp16_to_f32,
 };
 use dnam_vm::bin::{
@@ -201,7 +202,19 @@ fn clamp_strip_wire(strip: &mut SonaV5AtomicStripWire) {
             sw.lin_mix_fp16[l] = clamp_fp16_wire(sw.lin_mix_fp16[l], 0.0, 1.0, 1.0);
         }
         sw.rect_sign_mask = U16::new(sw.rect_sign_mask.get() & STRIP_RECT_SIGN_MASK_VALID);
-        sw.reserved = U16::new(0);
+    }
+    for c in 0..4 {
+        for l in 0..4 {
+            let rho = fp16_to_f32(strip.hyst_rho_fp16[c][l].get());
+            let rho_c = if rho.is_finite() && rho >= MIN_SHAPE_S_ACTIVE_HYST_RHO {
+                rho.min(MAX_SHAPE_S_HYST_RHO)
+            } else {
+                0.0
+            };
+            strip.hyst_rho_fp16[c][l] = U16::new(f32_to_fp16(rho_c));
+            strip.hyst_eta_fp16[c][l] =
+                clamp_fp16_wire(strip.hyst_eta_fp16[c][l], 0.0, MAX_SHAPE_S_HYST_ETA, 0.0);
+        }
     }
     for b in &mut strip.post_s3_b_modal_f32 {
         let v = b.get();
@@ -211,7 +224,7 @@ fn clamp_strip_wire(strip: &mut SonaV5AtomicStripWire) {
             v.clamp(0.0625, 16.0)
         });
     }
-    strip._pad_64 = [0; 60];
+    strip._pad_64 = [0; 4];
 }
 
 fn clamp_reflection_bank_wire(bank: &mut TransportReflectionBank16Wire) {

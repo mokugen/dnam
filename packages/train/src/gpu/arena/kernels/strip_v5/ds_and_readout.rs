@@ -9,10 +9,12 @@ use super::VEC4_BYTES;
 use crate::error::TrainError;
 use crate::gpu::abi::{
     DS_CKPT_VEC4_STRIDE, DS_EXIT_ADJ_VEC4_STRIDE, DS_PARAMS_VEC4_STRIDE, DS_TILE_ADJ_VEC4_STRIDE,
-    GPU_FEATURES_PER_STRIP, READOUT_DIR_ASSEMBLE_PHI, READOUT_DIR_CONTRACT_DOWNSAMPLE_FWD,
-    READOUT_DIR_DOWNSAMPLE_CONTRACT_ADJ, READOUT_FLAG_EMIT_S_CORE, READOUT_FLAG_INCLUDE_DRY_G_DI,
-    READOUT_FLAG_MONO_4LANE, READOUT_PARAMS_VEC4_STRIDE, STRIP_DS_FLAG_HAS_P_CARRIER,
-    STRIP_DS_FLAG_MONO_4LANE, StripDsUniforms, TILE_FRAMES,
+    GPU_FEATURES_PER_STRIP, MAX_HIER_TILES, READOUT_DIR_ASSEMBLE_PHI,
+    READOUT_DIR_CONTRACT_DOWNSAMPLE_FWD, READOUT_DIR_DOWNSAMPLE_CONTRACT_ADJ,
+    READOUT_FLAG_EMIT_S_CORE, READOUT_FLAG_INCLUDE_DRY_G_DI, READOUT_FLAG_MONO_4LANE,
+    READOUT_PARAMS_VEC4_STRIDE, STRIP_DS_FLAG_HAS_P_CARRIER, STRIP_DS_FLAG_HIER_REFINE,
+    STRIP_DS_FLAG_HIER_SCAN, STRIP_DS_FLAG_MONO_4LANE, StripDsUniforms, TILE_FRAMES,
+    ds_param_slots,
 };
 use crate::gpu::arena::kernels::upload_or_dummy;
 use crate::gpu::arena::{
@@ -140,15 +142,59 @@ pub(in super::super::super) fn strip_ds_fwd_256(
         } else {
             encoder.clear_buffer(&b_ckpt, 0, Some(ckpt_bytes as u64));
         }
-        create_and_record_pass(
-            dev,
-            &mut encoder,
-            &pipe,
-            "strip_ds_fwd_256",
-            (1, num_strips as u32, num_stems as u32),
-            u_eff.as_bytes(),
-            &[&b_in, &b_p, &b_params, &b_ckpt, &b_ys, &b_e],
-        );
+        let use_hier = (2..=MAX_HIER_TILES).contains(&num_tiles) && num_frames >= 8 * num_tiles;
+        let bindings = [&b_in, &b_p, &b_params, &b_ckpt, &b_ys, &b_e];
+        if use_hier {
+            let any_asym = (0..total_ss).any(|ss| {
+                input.cell_params[ss * DS_PARAMS_VEC4_STRIDE + ds_param_slots::DELTA_ALPHA]
+                    .iter()
+                    .any(|&v| v.is_finite() && v > 0.0)
+            });
+            let base_flags =
+                (u_eff.mode_flags & !STRIP_DS_FLAG_HIER_REFINE) | STRIP_DS_FLAG_HIER_SCAN;
+            let mut record_hier = |pass_mode: u32, extra_flags: u32, wg_x: u32| {
+                let u_p = StripDsUniforms {
+                    pass_mode,
+                    mode_flags: base_flags | extra_flags,
+                    ..u_eff
+                };
+                create_and_record_pass(
+                    dev,
+                    &mut encoder,
+                    &pipe,
+                    "strip_ds_fwd_256",
+                    (wg_x, num_strips as u32, num_stems as u32),
+                    u_p.as_bytes(),
+                    &bindings,
+                );
+            };
+            record_hier(0, 0, num_tiles as u32);
+            record_hier(1, 0, 1);
+            if any_asym {
+                for _ in 0..4 {
+                    record_hier(0, STRIP_DS_FLAG_HIER_REFINE, num_tiles as u32);
+                    record_hier(1, STRIP_DS_FLAG_HIER_REFINE, 1);
+                }
+            }
+            record_hier(2, 0, num_tiles as u32);
+            record_hier(3, 0, 1);
+            record_hier(4, 0, num_tiles as u32);
+        } else {
+            let u_stream = StripDsUniforms {
+                mode_flags: u_eff.mode_flags
+                    & !(STRIP_DS_FLAG_HIER_SCAN | STRIP_DS_FLAG_HIER_REFINE),
+                ..u_eff
+            };
+            create_and_record_pass(
+                dev,
+                &mut encoder,
+                &pipe,
+                "strip_ds_fwd_256",
+                (1, num_strips as u32, num_stems as u32),
+                u_stream.as_bytes(),
+                &bindings,
+            );
+        }
 
         let rb_ckpt = encode_readback_copy(
             dev,
@@ -199,10 +245,10 @@ pub(in super::super::super) fn strip_ds_adj_256(
     let num_strips = u.num_strips as usize;
     let num_stems = u.num_stems as usize;
     let num_tiles = (u.num_tiles as usize).max(num_frames.div_ceil(TILE_FRAMES));
-    if num_frames == 0 || num_strips == 0 || num_stems == 0 || num_tiles > TILE_FRAMES {
+    if num_frames == 0 || num_strips == 0 || num_stems == 0 || num_tiles > MAX_HIER_TILES {
         return Err(TrainError::InvalidDimensions {
             context: "strip_ds_adj_256",
-            expected: TILE_FRAMES,
+            expected: MAX_HIER_TILES,
             actual: num_tiles,
         });
     }

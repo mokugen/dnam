@@ -8,7 +8,7 @@ use super::helpers::{
 use crate::cpu::strip_v5::{flush_vec4, flush_zero, load_v4, v4_add, v4_add_assign, v4_mul};
 use crate::error::TrainError;
 use crate::gpu::abi::{
-    LM_CKPT_VEC4_STRIDE, LM_PARAMS_VEC4_STRIDE, STRIP_LM_FLAG_EMIT_ORTHO_TAPS,
+    LM_CKPT_VEC4_STRIDE, LM_PARAMS_VEC4_STRIDE, MAX_HIER_TILES, STRIP_LM_FLAG_EMIT_ORTHO_TAPS,
     STRIP_LM_FLAG_HAS_MOD_INPUTS, STRIP_LM_FLAG_MONO_4LANE, STRIP_LM_STAGE_L0_MS_ENTRY,
     STRIP_LM_STAGE_L5_TERMINAL, TILE_FRAMES, lm_param_slots,
 };
@@ -21,10 +21,10 @@ pub fn run_strip_lm_adj_cpu(input: &StripLmAdjInput<'_>) -> Result<StripLmAdjOut
     let num_strips = u.num_strips as usize;
     let num_stems = u.num_stems as usize;
     let num_tiles = (u.num_tiles as usize).max(num_frames.div_ceil(TILE_FRAMES));
-    if num_frames == 0 || num_strips == 0 || num_stems == 0 || num_tiles > TILE_FRAMES {
+    if num_frames == 0 || num_strips == 0 || num_stems == 0 || num_tiles > MAX_HIER_TILES {
         return Err(TrainError::InvalidDimensions {
             context: "strip_lm_adj_256",
-            expected: TILE_FRAMES,
+            expected: MAX_HIER_TILES,
             actual: num_tiles,
         });
     }

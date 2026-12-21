@@ -8,14 +8,16 @@
 mod adjoint;
 mod cell_math;
 mod forward;
+pub mod simd_f64x4;
 
 pub use adjoint::step_strip_reverse_f64;
 pub(crate) use adjoint::step_strip_reverse_with_s3_adj_f64;
 pub use forward::step_strip_forward_f64;
 pub(crate) use forward::step_strip_forward_with_mode_f64;
+pub use simd_f64x4::SimdF64x4;
 
 use dnam_kernels::{
-    MAX_LTV_TPT_G, MAX_PARALRU_R_F32, MIN_TPT_G, SONA_V5_CELLS_PER_STRIP,
+    MAX_LTV_TPT_G, MAX_PARALRU_R_F32, MIN_TPT_G, SHAPE_S_DEMAG_TAU_SEC, SONA_V5_CELLS_PER_STRIP,
     SONA_V5_FEATURES_PER_STRIP, SONA_V5_L4_READOUT_OFFSET, SONA_V5_L5_READOUT_OFFSET,
     SONA_V5_STAGES_L, SONA_V5_STAGES_M,
 };
@@ -84,10 +86,12 @@ pub struct StripStateF64 {
     pub l_s2: [[[f64; 4]; 2]; SONA_V5_STAGES_L],
     /// `D_0..D_3` 1-pole envelope state `[cell][ch][lane]`.
     pub d_env: [[[f64; 4]; 2]; SONA_V5_CELLS_PER_STRIP],
-    /// `S_0..S_3` previous ADAA endpoint `r_prev` `[cell][ch][lane]`.
+    /// `S_0..S_3` previous ADAA endpoint `r_eff_prev` `[cell][ch][lane]`.
     pub s_r_prev: [[[f64; 4]; 2]; SONA_V5_CELLS_PER_STRIP],
     /// `S_0..S_3` previous linear input `d_prev` `[cell][ch][lane]`.
     pub s_d_prev: [[[f64; 4]; 2]; SONA_V5_CELLS_PER_STRIP],
+    /// `S_0..S_3` previous demagnetized `Play-ADAA1` magnetic play state `p_prev` `[cell][ch][lane]`.
+    pub s_play_prev: [[[f64; 4]; 2]; SONA_V5_CELLS_PER_STRIP],
     /// Pre-contracted `L_2` readout history `[l2[m-1], l2[m-2]]` for binomial `[1, 2, 1] / 4` alignment.
     pub l2_ro_delay: [[f64; 2]; 2],
 }
@@ -175,6 +179,8 @@ impl SonaV5StripGradsF64 {
             g_even: [0.0; 4],
             wf_mix: [0.0; 4],
             lin_mix: [0.0; 4],
+            hyst_rho: [0.0; 4],
+            hyst_eta: [0.0; 4],
             rect_sign_mask: 0,
         };
         Self {
@@ -241,6 +247,8 @@ impl SonaV5StripGradsF64 {
                 self.stages_s[c].g_even[l] += rhs.stages_s[c].g_even[l];
                 self.stages_s[c].wf_mix[l] += rhs.stages_s[c].wf_mix[l];
                 self.stages_s[c].lin_mix[l] += rhs.stages_s[c].lin_mix[l];
+                self.stages_s[c].hyst_rho[l] += rhs.stages_s[c].hyst_rho[l];
+                self.stages_s[c].hyst_eta[l] += rhs.stages_s[c].hyst_eta[l];
             }
         }
         for ch in 0..2 {
@@ -271,6 +279,8 @@ pub struct StripStepTapeF64 {
     pub(super) d_out: [[[f64; 4]; 2]; SONA_V5_CELLS_PER_STRIP],
     pub(super) s_r_prev: [[[f64; 4]; 2]; SONA_V5_CELLS_PER_STRIP],
     pub(super) s_d_prev: [[[f64; 4]; 2]; SONA_V5_CELLS_PER_STRIP],
+    pub(super) s_play_prev: [[[f64; 4]; 2]; SONA_V5_CELLS_PER_STRIP],
+    pub(super) s_play_cur: [[[f64; 4]; 2]; SONA_V5_CELLS_PER_STRIP],
     pub(super) l2_ro_delayed: [f64; 2],
     pub(super) l4_ro: [f64; 2],
     pub(super) l5_ro: [f64; 2],
@@ -295,6 +305,8 @@ impl Default for StripStepTapeF64 {
             d_out: [[[0.0; 4]; 2]; SONA_V5_CELLS_PER_STRIP],
             s_r_prev: [[[0.0; 4]; 2]; SONA_V5_CELLS_PER_STRIP],
             s_d_prev: [[[0.0; 4]; 2]; SONA_V5_CELLS_PER_STRIP],
+            s_play_prev: [[[0.0; 4]; 2]; SONA_V5_CELLS_PER_STRIP],
+            s_play_cur: [[[0.0; 4]; 2]; SONA_V5_CELLS_PER_STRIP],
             l2_ro_delayed: [0.0; 2],
             l4_ro: [0.0; 2],
             l5_ro: [0.0; 2],
@@ -399,26 +411,99 @@ pub(super) fn prewarp_g_and_dlog2(log2_fc_hz: f64, f_s_core_hz: f64) -> (f64, f6
     (g, dg)
 }
 
+/// Continuous-time hydrated asymmetric `ParaLRU` poles and exact derivatives wrt
+/// `(tau_atk_inv_hz, tau_rel_inv_hz)` matching `dnam-vm` `hydrate_d_asym_poles`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DAsymPolesF64 {
+    pub alpha: f64,
+    pub delta_alpha: f64,
+    pub d_alpha_dtatk: f64,
+    pub d_alpha_dtrel: f64,
+    pub d_delta_dtatk: f64,
+    pub d_delta_dtrel: f64,
+}
+
 #[inline]
-pub(super) fn hydrate_d_alpha_and_dtau(
-    tau_atk: f64,
-    tau_rel: f64,
-    f_s_core_hz: f64,
-) -> (f64, f64, bool) {
-    let use_rel = tau_rel > 0.0;
-    let rate = (if use_rel { tau_rel } else { tau_atk }).clamp(0.0, 1.0e6);
-    if rate <= 0.0 {
-        return (0.0, 0.0, use_rel);
+fn pole_and_drate_f64(rate: f64, f_s_core_hz: f64) -> (f64, f64) {
+    let r_c = rate.clamp(0.0, 1.0e6);
+    if r_c <= 0.0 {
+        return (0.0, 0.0);
     }
-    let raw = (-rate / f_s_core_hz).exp();
+    let raw = (-r_c / f_s_core_hz).exp();
     let max_r = f64::from(MAX_PARALRU_R_F32);
     let alpha = raw.clamp(0.0, max_r);
-    let d_alpha = if raw > 0.0 && raw < max_r && rate < 1.0e6 {
+    let d_alpha = if raw > 0.0 && raw < max_r && rate > 0.0 && rate < 1.0e6 {
         -alpha / f_s_core_hz
     } else {
         0.0
     };
-    (alpha, d_alpha, use_rel)
+    (alpha, d_alpha)
+}
+
+#[inline]
+pub(super) fn hydrate_d_asym_poles_and_derivs(
+    tau_atk: f64,
+    tau_rel: f64,
+    f_s_core_hz: f64,
+) -> DAsymPolesF64 {
+    if tau_atk > 0.0 && tau_rel > 0.0 {
+        let (a_rel, da_rel) = pole_and_drate_f64(tau_rel, f_s_core_hz);
+        let (a_atk, da_atk) = pole_and_drate_f64(tau_atk, f_s_core_hz);
+        if a_rel > a_atk {
+            DAsymPolesF64 {
+                alpha: a_rel,
+                delta_alpha: a_rel - a_atk,
+                d_alpha_dtatk: 0.0,
+                d_alpha_dtrel: da_rel,
+                d_delta_dtatk: -da_atk,
+                d_delta_dtrel: da_rel,
+            }
+        } else {
+            DAsymPolesF64 {
+                alpha: a_rel,
+                delta_alpha: 0.0,
+                d_alpha_dtatk: 0.0,
+                d_alpha_dtrel: da_rel,
+                d_delta_dtatk: 0.0,
+                d_delta_dtrel: 0.0,
+            }
+        }
+    } else if tau_rel > 0.0 {
+        let (a_rel, da_rel) = pole_and_drate_f64(tau_rel, f_s_core_hz);
+        DAsymPolesF64 {
+            alpha: a_rel,
+            delta_alpha: 0.0,
+            d_alpha_dtatk: 0.0,
+            d_alpha_dtrel: da_rel,
+            d_delta_dtatk: 0.0,
+            d_delta_dtrel: 0.0,
+        }
+    } else if tau_atk > 0.0 {
+        let (a_atk, da_atk) = pole_and_drate_f64(tau_atk, f_s_core_hz);
+        DAsymPolesF64 {
+            alpha: a_atk,
+            delta_alpha: 0.0,
+            d_alpha_dtatk: da_atk,
+            d_alpha_dtrel: 0.0,
+            d_delta_dtatk: 0.0,
+            d_delta_dtrel: 0.0,
+        }
+    } else {
+        DAsymPolesF64 {
+            alpha: 0.0,
+            delta_alpha: 0.0,
+            d_alpha_dtatk: 0.0,
+            d_alpha_dtrel: 0.0,
+            d_delta_dtatk: 0.0,
+            d_delta_dtrel: 0.0,
+        }
+    }
+}
+
+#[inline]
+pub(super) fn demag_alpha_f64(f_s_core_hz: f64) -> f64 {
+    let raw = (-1.0 / (f64::from(SHAPE_S_DEMAG_TAU_SEC) * f_s_core_hz)).exp();
+    raw.clamp(0.0, f64::from(MAX_PARALRU_R_F32))
 }
 
 #[cfg(test)]
@@ -455,7 +540,8 @@ mod tests {
             s.stages_m[m].ms_couple = 0.25;
         }
         for c in 0..4 {
-            s.stages_d[c].tau_rel_inv_hz = [18_000.0, 15_000.0, 20_000.0, 24_000.0];
+            s.stages_d[c].tau_atk_inv_hz = [18_000.0, 15_000.0, 20_000.0, 24_000.0];
+            s.stages_d[c].tau_rel_inv_hz = [6_000.0, 5_000.0, 7_000.0, 8_000.0];
             s.stages_d[c].beta_signed = [0.25, -0.20, 0.15, -0.10];
             s.stages_d[c].beta_rect = [0.65, 0.50, 0.75, 0.40];
             s.stages_d[c].stereo_link = [0.35, 0.50, 0.25, 0.60];
@@ -470,6 +556,8 @@ mod tests {
             s.stages_s[c].g_even = [0.18, -0.14, 0.22, -0.12];
             s.stages_s[c].wf_mix = [0.35, 0.25, 0.45, 0.15];
             s.stages_s[c].lin_mix = [0.20, 0.30, 0.15, 0.25];
+            s.stages_s[c].hyst_rho = [0.18, 0.22, 0.15, 0.0];
+            s.stages_s[c].hyst_eta = [0.42, 0.35, 0.48, 0.0];
         }
         for f in 0..SONA_V5_FEATURES_PER_STRIP {
             s.w_ro_lr[0][f] = 0.25 * ((f as f64) * 0.37 + 1.0).sin();
@@ -547,61 +635,106 @@ mod tests {
         }
 
         let eps = 2.5e-5;
+        let eps_tau = 1.0e-1;
         type MutFn = fn(&mut SonaV5StripF64, f64);
-        let probes: [(&str, f64, MutFn); 15] = [
-            ("w_hwy_mid[1]", grads.w_hwy_mid[1], |x, d| {
+        let probes: [(&str, f64, f64, MutFn); 19] = [
+            ("w_hwy_mid[1]", grads.w_hwy_mid[1], eps, |x, d| {
                 x.w_hwy_mid[1] += d
             }),
-            ("w_hwy_side[2]", grads.w_hwy_side[2], |x, d| {
+            ("w_hwy_side[2]", grads.w_hwy_side[2], eps, |x, d| {
                 x.w_hwy_side[2] += d
             }),
-            ("w_vt_mid[0]", grads.w_vt_mid[0], |x, d| x.w_vt_mid[0] += d),
-            ("w_vt_side[3]", grads.w_vt_side[3], |x, d| {
+            ("w_vt_mid[0]", grads.w_vt_mid[0], eps, |x, d| {
+                x.w_vt_mid[0] += d
+            }),
+            ("w_vt_side[3]", grads.w_vt_side[3], eps, |x, d| {
                 x.w_vt_side[3] += d
             }),
-            ("L1.env_w_g[0]", grads.stages_l[1].env_w_g[0], |x, d| {
-                x.stages_l[1].env_w_g[0] += d
-            }),
-            ("L4.log2_fc[1]", grads.stages_l[4].log2_fc_hz[1], |x, d| {
-                x.stages_l[4].log2_fc_hz[1] += d
-            }),
-            ("L4.c_bp[2]", grads.stages_l[4].c_bp[2], |x, d| {
+            (
+                "L1.env_w_g[0]",
+                grads.stages_l[1].env_w_g[0],
+                eps,
+                |x, d| x.stages_l[1].env_w_g[0] += d,
+            ),
+            (
+                "L4.log2_fc[1]",
+                grads.stages_l[4].log2_fc_hz[1],
+                eps,
+                |x, d| x.stages_l[4].log2_fc_hz[1] += d,
+            ),
+            ("L4.c_bp[2]", grads.stages_l[4].c_bp[2], eps, |x, d| {
                 x.stages_l[4].c_bp[2] += d
             }),
-            ("M4.cols[1][2]", grads.stages_m[4].cols[1][2], |x, d| {
-                x.stages_m[4].cols[1][2] += d
-            }),
-            ("M4.ms_couple", grads.stages_m[4].ms_couple, |x, d| {
+            (
+                "M4.cols[1][2]",
+                grads.stages_m[4].cols[1][2],
+                eps,
+                |x, d| x.stages_m[4].cols[1][2] += d,
+            ),
+            ("M4.ms_couple", grads.stages_m[4].ms_couple, eps, |x, d| {
                 x.stages_m[4].ms_couple += d
             }),
-            ("L5.log2_fc[0]", grads.stages_l[5].log2_fc_hz[0], |x, d| {
-                x.stages_l[5].log2_fc_hz[0] += d
-            }),
-            ("L5.env_w_g[2]", grads.stages_l[5].env_w_g[2], |x, d| {
-                x.stages_l[5].env_w_g[2] += d
-            }),
-            ("D3.beta_rect[2]", grads.stages_d[3].beta_rect[2], |x, d| {
-                x.stages_d[3].beta_rect[2] += d
-            }),
-            ("S0.drive[0]", grads.stages_s[0].drive[0], |x, d| {
+            (
+                "L5.log2_fc[0]",
+                grads.stages_l[5].log2_fc_hz[0],
+                eps,
+                |x, d| x.stages_l[5].log2_fc_hz[0] += d,
+            ),
+            (
+                "L5.env_w_g[2]",
+                grads.stages_l[5].env_w_g[2],
+                eps,
+                |x, d| x.stages_l[5].env_w_g[2] += d,
+            ),
+            (
+                "D0.tau_atk[0]",
+                grads.stages_d[0].tau_atk_inv_hz[0],
+                eps_tau,
+                |x, d| x.stages_d[0].tau_atk_inv_hz[0] += d,
+            ),
+            (
+                "D0.tau_rel[0]",
+                grads.stages_d[0].tau_rel_inv_hz[0],
+                eps_tau,
+                |x, d| x.stages_d[0].tau_rel_inv_hz[0] += d,
+            ),
+            (
+                "D3.beta_rect[2]",
+                grads.stages_d[3].beta_rect[2],
+                eps,
+                |x, d| x.stages_d[3].beta_rect[2] += d,
+            ),
+            ("S0.drive[0]", grads.stages_s[0].drive[0], eps, |x, d| {
                 x.stages_s[0].drive[0] += d
             }),
-            ("w_ro_lr[0][10]", grads.w_ro_lr[0][10], |x, d| {
+            (
+                "S0.hyst_rho[0]",
+                grads.stages_s[0].hyst_rho[0],
+                eps,
+                |x, d| x.stages_s[0].hyst_rho[0] += d,
+            ),
+            (
+                "S0.hyst_eta[0]",
+                grads.stages_s[0].hyst_eta[0],
+                eps,
+                |x, d| x.stages_s[0].hyst_eta[0] += d,
+            ),
+            ("w_ro_lr[0][10]", grads.w_ro_lr[0][10], eps, |x, d| {
                 x.w_ro_lr[0][10] += d
             }),
-            ("w_ro_lr[1][25]", grads.w_ro_lr[1][25], |x, d| {
+            ("w_ro_lr[1][25]", grads.w_ro_lr[1][25], eps, |x, d| {
                 x.w_ro_lr[1][25] += d
             }),
         ];
-        for (name, ana, mutate) in probes {
+        for (name, ana, h, mutate) in probes {
             let (mut sp1, mut sm1, mut sp2, mut sm2) = (s, s, s, s);
-            mutate(&mut sp1, eps);
-            mutate(&mut sm1, -eps);
-            mutate(&mut sp2, 2.0 * eps);
-            mutate(&mut sm2, -2.0 * eps);
+            mutate(&mut sp1, h);
+            mutate(&mut sm1, -h);
+            mutate(&mut sp2, 2.0 * h);
+            mutate(&mut sm2, -2.0 * h);
             let fd = (8.0 * (eval(&sp1, &hwy) - eval(&sm1, &hwy))
                 - (eval(&sp2, &hwy) - eval(&sm2, &hwy)))
-                / (12.0 * eps);
+                / (12.0 * h);
             let rel = (ana - fd).abs() / ana.abs().max(fd.abs()).max(1.0e-6);
             assert!(
                 rel < 1.0e-6,

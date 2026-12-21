@@ -14,8 +14,9 @@ use zerocopy::IntoBytes;
 
 use super::super::super::abi::{
     LM_CKPT_VEC4_STRIDE, LM_EXIT_ADJ_VEC4_STRIDE, LM_PARAMS_VEC4_STRIDE, LM_TILE_ADJ_VEC4_STRIDE,
-    STRIP_LM_FLAG_EMIT_ORTHO_TAPS, STRIP_LM_FLAG_HAS_MOD_INPUTS, STRIP_LM_FLAG_MONO_4LANE,
-    STRIP_LM_STAGE_L0_MS_ENTRY, STRIP_LM_STAGE_L5_TERMINAL, StripLmUniforms, TILE_FRAMES,
+    MAX_HIER_TILES, STRIP_LM_FLAG_EMIT_ORTHO_TAPS, STRIP_LM_FLAG_HAS_MOD_INPUTS,
+    STRIP_LM_FLAG_HIER_SCAN, STRIP_LM_FLAG_MONO_4LANE, STRIP_LM_STAGE_L0_MS_ENTRY,
+    STRIP_LM_STAGE_L5_TERMINAL, StripLmUniforms, TILE_FRAMES,
 };
 use super::super::super::dispatch::read_vec4_vec;
 use super::super::super::shaders::KernelId;
@@ -174,15 +175,41 @@ pub(in super::super) fn strip_lm_fwd_256(
             encoder.clear_buffer(&b_ckpt, 0, Some(ckpt_bytes as u64));
         }
 
-        create_and_record_pass(
-            dev,
-            &mut encoder,
-            &pipe,
-            "strip_lm_fwd_256",
-            (1, num_strips as u32, num_stems as u32),
-            u_eff.as_bytes(),
-            &[&b_in, &b_mod, &b_params, &b_ckpt, &b_out, &b_aux],
-        );
+        let use_hier = (2..=MAX_HIER_TILES).contains(&num_tiles) && num_frames >= 8 * num_tiles;
+        let bindings = [&b_in, &b_mod, &b_params, &b_ckpt, &b_out, &b_aux];
+        if use_hier {
+            let hier_flags = u_eff.mode_flags | STRIP_LM_FLAG_HIER_SCAN;
+            for (pass_mode, wg_x) in [(0_u32, num_tiles as u32), (1, 1), (2, num_tiles as u32)] {
+                let u_p = StripLmUniforms {
+                    pass_mode,
+                    mode_flags: hier_flags,
+                    ..u_eff
+                };
+                create_and_record_pass(
+                    dev,
+                    &mut encoder,
+                    &pipe,
+                    "strip_lm_fwd_256",
+                    (wg_x, num_strips as u32, num_stems as u32),
+                    u_p.as_bytes(),
+                    &bindings,
+                );
+            }
+        } else {
+            let u_stream = StripLmUniforms {
+                mode_flags: u_eff.mode_flags & !STRIP_LM_FLAG_HIER_SCAN,
+                ..u_eff
+            };
+            create_and_record_pass(
+                dev,
+                &mut encoder,
+                &pipe,
+                "strip_lm_fwd_256",
+                (1, num_strips as u32, num_stems as u32),
+                u_stream.as_bytes(),
+                &bindings,
+            );
+        }
 
         let rb_ckpt = encode_readback_copy(
             dev,
@@ -240,10 +267,10 @@ pub(in super::super) fn strip_lm_adj_256(
     let num_strips = u.num_strips as usize;
     let num_stems = u.num_stems as usize;
     let num_tiles = (u.num_tiles as usize).max(num_frames.div_ceil(TILE_FRAMES));
-    if num_frames == 0 || num_strips == 0 || num_stems == 0 || num_tiles > TILE_FRAMES {
+    if num_frames == 0 || num_strips == 0 || num_stems == 0 || num_tiles > MAX_HIER_TILES {
         return Err(TrainError::InvalidDimensions {
             context: "strip_lm_adj_256",
-            expected: TILE_FRAMES,
+            expected: MAX_HIER_TILES,
             actual: num_tiles,
         });
     }

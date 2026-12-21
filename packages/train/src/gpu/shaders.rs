@@ -50,9 +50,9 @@ pub enum KernelId {
     StripLmFwd256,
     /// Fused `L + M` 3-pass reverse BPTT adjoint scan (`4,096 B` SRAM).
     StripLmAdj256,
-    /// Fused `D + S` forward scan (`2,064 B` SRAM).
+    /// Fused `D + S` forward scan (`3,136 B` SRAM).
     StripDsFwd256,
-    /// Fused `D + S` 3-pass reverse BPTT adjoint scan (`2,064 B` SRAM).
+    /// Fused `D + S` 3-pass reverse BPTT adjoint scan (`3,136 B` SRAM).
     StripDsAdj256,
     /// Pre-downsample `W_ro * Phi` contraction, `Phi` assembly, and FIR-transpose adjoint (`2,560 B` SRAM).
     ReadoutDownsample256,

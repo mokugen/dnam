@@ -4,7 +4,8 @@
 
 use dnam_kernels::{
     MAX_DYN_D_B_DYN, MAX_DYN_D_BETA, MAX_DYN_D_W_P, MAX_LTV_OCT_WEIGHT, MAX_LTV_TPT_K_BASE,
-    MAX_LTV_TPT_W_K, MAX_MIX_M_MS_COUPLE, MAX_SHAPE_S_DRIVE, MAX_SHAPE_S_G_EVEN, MixMParams,
+    MAX_LTV_TPT_W_K, MAX_MIX_M_MS_COUPLE, MAX_SHAPE_S_DRIVE, MAX_SHAPE_S_G_EVEN,
+    MAX_SHAPE_S_HYST_ETA, MAX_SHAPE_S_HYST_RHO, MIN_SHAPE_S_ACTIVE_HYST_RHO, MixMParams,
     SONA_V5_CELLS_PER_STRIP, SONA_V5_FEATURES_PER_STRIP, SONA_V5_STAGES_L, SONA_V5_STAGES_M,
     f32_to_fp16, fp16_to_f32,
 };
@@ -327,8 +328,8 @@ impl StripDStageF64 {
     }
 }
 
-/// High-precision (`f64`) `S` (`AlgADAA1(4096, NR3)` + `g_even` + `C^2` wavefolder + `lin_mix`
-/// + `rect_sign_mask`) stage parameters.
+/// High-precision (`f64`) `S` (`AlgADAA1(4096, NR3)` + demagnetized `Play-ADAA1` + `g_even` +
+/// `C^2` wavefolder + `lin_mix` + `rect_sign_mask`) stage parameters.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StripSStageF64 {
     /// Pre-activation linear drive `[0.0, 32.0]`.
@@ -339,6 +340,10 @@ pub struct StripSStageF64 {
     pub wf_mix: [f64; 4],
     /// Delay-matched linear bypass mix `[0.0, 1.0]`.
     pub lin_mix: [f64; 4],
+    /// Demagnetized `Play-ADAA1` half-backlash radius (`0.0` disabled or `[0.02, 4.0]`).
+    pub hyst_rho: [f64; 4],
+    /// Demagnetized `Play-ADAA1` hysteretic blend ratio (`[0.0, 0.85]`, `(1 - eta) >= 0.15`).
+    pub hyst_eta: [f64; 4],
     /// Explicit per-lane rectifier sign bitmask (`bits 0..=3`: `1 => -1.0`, `0 => +1.0`).
     pub rect_sign_mask: u16,
 }
@@ -358,19 +363,30 @@ impl StripSStageF64 {
             g_even: [0.0; 4],
             wf_mix: [0.0; 4],
             lin_mix: [1.0; 4],
+            hyst_rho: [0.0; 4],
+            hyst_eta: [0.0; 4],
             rect_sign_mask: 0,
         }
     }
 
-    /// Clamps parameters onto admissible `dnam-vm` waveshaper bounds.
+    /// Clamps parameters onto admissible `dnam-vm` waveshaper and `Play-ADAA1` bounds.
     pub fn clamp_stability_bounds(&mut self) {
         let max_drv = f64::from(MAX_SHAPE_S_DRIVE);
         let max_even = f64::from(MAX_SHAPE_S_G_EVEN);
+        let min_rho = f64::from(MIN_SHAPE_S_ACTIVE_HYST_RHO);
+        let max_rho = f64::from(MAX_SHAPE_S_HYST_RHO);
+        let max_eta = f64::from(MAX_SHAPE_S_HYST_ETA);
         for l in 0..4 {
             self.drive[l] = clamp_finite(self.drive[l], 0.0, max_drv, 0.0);
             self.g_even[l] = clamp_finite(self.g_even[l], -max_even, max_even, 0.0);
             self.wf_mix[l] = clamp_finite(self.wf_mix[l], 0.0, 1.0, 0.0);
             self.lin_mix[l] = clamp_finite(self.lin_mix[l], 0.0, 1.0, 1.0);
+            self.hyst_rho[l] = if self.hyst_rho[l].is_finite() && self.hyst_rho[l] >= min_rho {
+                self.hyst_rho[l].min(max_rho)
+            } else {
+                0.0
+            };
+            self.hyst_eta[l] = clamp_finite(self.hyst_eta[l], 0.0, max_eta, 0.0);
         }
         self.rect_sign_mask &= STRIP_RECT_SIGN_MASK_VALID;
     }
@@ -386,11 +402,11 @@ impl StripSStageF64 {
             wf_mix_fp16: clamped.wf_mix.map(encode_fp16),
             lin_mix_fp16: clamped.lin_mix.map(encode_fp16),
             rect_sign_mask: U16::new(clamped.rect_sign_mask & STRIP_RECT_SIGN_MASK_VALID),
-            reserved: U16::new(0),
         }
     }
 
-    /// Unpacks a [`StripSStageWire`] into `f64` host precision.
+    /// Unpacks a [`StripSStageWire`] into `f64` host precision (`hyst_rho`/`hyst_eta` live in
+    /// the parent [`SonaV5AtomicStripWire`] and are populated by [`SonaV5StripF64::from_wire`]).
     #[must_use]
     pub fn from_wire(w: &StripSStageWire) -> Self {
         Self {
@@ -398,6 +414,8 @@ impl StripSStageF64 {
             g_even: w.g_even_fp16.map(decode_fp16),
             wf_mix: w.wf_mix_fp16.map(decode_fp16),
             lin_mix: w.lin_mix_fp16.map(decode_fp16),
+            hyst_rho: [0.0; 4],
+            hyst_eta: [0.0; 4],
             rect_sign_mask: w.rect_sign_mask.get() & STRIP_RECT_SIGN_MASK_VALID,
         }
     }
@@ -557,6 +575,8 @@ impl SonaV5StripF64 {
         wire.w_ro_lr_f32 = c.w_ro_lr.map(|row| row.map(|v| F32::new(v as f32)));
         // Legacy z_stage slots remain zero-filled reserved bytes under AFARS (`ADR-0030`).
         wire.w_ro_head_fp16 = c.w_ro_head.map(|mode| mode.map(|ch| ch.map(encode_fp16)));
+        wire.hyst_rho_fp16 = core::array::from_fn(|i| c.stages_s[i].hyst_rho.map(encode_fp16));
+        wire.hyst_eta_fp16 = core::array::from_fn(|i| c.stages_s[i].hyst_eta.map(encode_fp16));
         wire
     }
 
@@ -573,7 +593,12 @@ impl SonaV5StripF64 {
             stages_l: core::array::from_fn(|s| StripLStageF64::from_wire(&w.stages_l[s])),
             stages_m: core::array::from_fn(|i| StripMStageF64::from_wire(&w.stages_m[i])),
             stages_d: core::array::from_fn(|i| StripDStageF64::from_wire(&w.stages_d[i])),
-            stages_s: core::array::from_fn(|i| StripSStageF64::from_wire(&w.stages_s[i])),
+            stages_s: core::array::from_fn(|i| {
+                let mut st = StripSStageF64::from_wire(&w.stages_s[i]);
+                st.hyst_rho = w.hyst_rho_fp16[i].map(decode_fp16);
+                st.hyst_eta = w.hyst_eta_fp16[i].map(decode_fp16);
+                st
+            }),
             post_s3_b_modal: w.post_s3_b_modal_f32.map(|v| {
                 let raw = f64::from(v.get());
                 if !raw.is_finite() || raw == 0.0 {
@@ -607,6 +632,8 @@ mod tests {
         s.stages_d[0].vca_slope = [0.5, -0.25, 0.0, 1.0];
         s.stages_s[0].drive = [2.0, 4.0, 1.5, 0.5];
         s.stages_s[0].lin_mix = [0.0, 0.25, 0.5, 1.0];
+        s.stages_s[0].hyst_rho = [0.25, 0.5, 0.0, 1.25];
+        s.stages_s[0].hyst_eta = [0.45, 0.75, 0.0, 0.85];
         s.stages_s[0].rect_sign_mask = 0x000A;
         s.w_ro_lr[0][0] = 0.75;
         s.w_ro_lr[1][0] = -0.5;

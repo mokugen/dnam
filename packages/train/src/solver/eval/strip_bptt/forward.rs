@@ -5,7 +5,8 @@
 use dnam_kernels::{
     DYN_D_SAFETY_RAIL, MAX_ALG_R, MAX_DYN_D_B_DYN, MAX_DYN_D_BETA, MAX_DYN_D_CARRIER,
     MAX_DYN_D_W_P, MAX_LTV_OCT_WEIGHT, MAX_LTV_TPT_K_BASE, MAX_LTV_TPT_W_K, MAX_MIX_M_MS_COUPLE,
-    MAX_SHAPE_S_DRIVE, MAX_SHAPE_S_G_EVEN, SHAPE_S_SAFETY_RAIL, SONA_V5_CELLS_PER_STRIP,
+    MAX_SHAPE_S_DRIVE, MAX_SHAPE_S_G_EVEN, MAX_SHAPE_S_HYST_ETA, MAX_SHAPE_S_HYST_RHO,
+    MIN_SHAPE_S_ACTIVE_HYST_RHO, SHAPE_S_SAFETY_RAIL, SONA_V5_CELLS_PER_STRIP,
     SONA_V5_L4_READOUT_OFFSET, SONA_V5_L5_READOUT_OFFSET,
 };
 
@@ -13,22 +14,24 @@ use crate::solver::model::{SonaV5StripF64, StripMStageF64};
 
 use super::cell_math::{
     eval_alg_adaa1_f64_val_and_derivs, eval_c2_wf_odd_f64_val_and_derivs, eval_ltv_coeffs_f64,
-    eval_vca_f64, smooth_full_wave_f64,
+    eval_vca_f64, soft_rect_quartic_f64,
 };
+use super::simd_f64x4::SimdF64x4;
 use super::{
     StripFwdStepOutF64, StripHighwayInF64, StripMasterBox2F64, StripStateF64, StripStepTapeF64,
-    effective_w_ro_and_scale, hydrate_d_alpha_and_dtau, prewarp_g_and_dlog2,
+    demag_alpha_f64, effective_w_ro_and_scale, hydrate_d_asym_poles_and_derivs,
+    prewarp_g_and_dlog2,
 };
 
 #[inline]
 fn dot8_eff_f64(lp: [f64; 4], bp: [f64; 4], strip: &SonaV5StripF64, ch: usize, base: usize) -> f64 {
-    let mut sum = 0.0;
-    for l in 0..4 {
-        let wl = effective_w_ro_and_scale(strip, ch, base + l).0;
-        let wb = effective_w_ro_and_scale(strip, ch, base + 4 + l).0;
-        sum += lp[l] * wl + bp[l] * wb;
-    }
-    sum
+    let wl = SimdF64x4::from_array(core::array::from_fn(|l| {
+        effective_w_ro_and_scale(strip, ch, base + l).0
+    }));
+    let wb = SimdF64x4::from_array(core::array::from_fn(|l| {
+        effective_w_ro_and_scale(strip, ch, base + 4 + l).0
+    }));
+    (SimdF64x4::from_array(lp) * wl + SimdF64x4::from_array(bp) * wb).hsum()
 }
 
 #[inline]
@@ -40,14 +43,19 @@ fn dot12_eff_f64(
     ch: usize,
     base: usize,
 ) -> f64 {
-    let mut sum = 0.0;
-    for l in 0..4 {
-        let wl = effective_w_ro_and_scale(strip, ch, base + l).0;
-        let wb = effective_w_ro_and_scale(strip, ch, base + 4 + l).0;
-        let wh = effective_w_ro_and_scale(strip, ch, base + 8 + l).0;
-        sum += lp[l] * wl + bp[l] * wb + hp[l] * wh;
-    }
-    sum
+    let wl = SimdF64x4::from_array(core::array::from_fn(|l| {
+        effective_w_ro_and_scale(strip, ch, base + l).0
+    }));
+    let wb = SimdF64x4::from_array(core::array::from_fn(|l| {
+        effective_w_ro_and_scale(strip, ch, base + 4 + l).0
+    }));
+    let wh = SimdF64x4::from_array(core::array::from_fn(|l| {
+        effective_w_ro_and_scale(strip, ch, base + 8 + l).0
+    }));
+    (SimdF64x4::from_array(lp) * wl
+        + SimdF64x4::from_array(bp) * wb
+        + SimdF64x4::from_array(hp) * wh)
+        .hsum()
 }
 
 #[inline]
@@ -57,27 +65,22 @@ fn step_mix_m_f64(
     num_ch: usize,
     mono_4lane: bool,
 ) -> [[f64; 4]; 2] {
-    let mut ym_raw = [[0.0_f64; 4]; 2];
-    for ch in 0..num_ch {
-        for row in 0..4 {
-            ym_raw[ch][row] = ms.cols[0][row] * yl[ch][0]
-                + ms.cols[1][row] * yl[ch][1]
-                + ms.cols[2][row] * yl[ch][2]
-                + ms.cols[3][row] * yl[ch][3];
-        }
+    let ym_l = SimdF64x4::matvec4(&ms.cols, SimdF64x4::from_array(yl[0]));
+    if mono_4lane || num_ch == 1 {
+        return [ym_l.to_array(), [0.0; 4]];
     }
-    let mut ym = ym_raw;
-    if !mono_4lane {
-        let coup = ms.ms_couple.clamp(0.0, f64::from(MAX_MIX_M_MS_COUPLE));
-        if coup > 0.0 {
-            for l in 0..4 {
-                let mid = 0.5 * (ym_raw[0][l] + ym_raw[1][l]);
-                ym[0][l] = ym_raw[0][l] + coup * (mid - ym_raw[0][l]);
-                ym[1][l] = ym_raw[1][l] + coup * (mid - ym_raw[1][l]);
-            }
-        }
+    let ym_r = SimdF64x4::matvec4(&ms.cols, SimdF64x4::from_array(yl[1]));
+    let coup = ms.ms_couple.clamp(0.0, f64::from(MAX_MIX_M_MS_COUPLE));
+    if coup > 0.0 {
+        let mid = (ym_l + ym_r).scale(0.5);
+        let c = SimdF64x4::splat(coup);
+        [
+            (mid - ym_l).mul_add(c, ym_l).to_array(),
+            (mid - ym_r).mul_add(c, ym_r).to_array(),
+        ]
+    } else {
+        [ym_l.to_array(), ym_r.to_array()]
     }
-    ym
 }
 
 /// Steps one `SONA v5.0` Strip-Highway strip forward by one core subsample in `f64`, optionally
@@ -123,13 +126,11 @@ pub(crate) fn step_strip_forward_with_mode_f64(
     tape_out: Option<&mut StripStepTapeF64>,
 ) -> StripFwdStepOutF64 {
     let num_ch = if mono_4lane { 1 } else { 2 };
-    let mut x = [[0.0_f64; 4]; 2];
-    if mono_4lane {
-        for l in 0..4 {
-            x[0][l] = strip.w_in_mid[l] * hwy_in.u_in[0]
-                + strip.w_hwy_mid[l] * hwy_in.s_core_lt[0]
-                + strip.w_vt_mid[l] * hwy_in.v_t[0];
-        }
+    let mut x = if mono_4lane {
+        let x0 = SimdF64x4::from_array(strip.w_in_mid).scale(hwy_in.u_in[0])
+            + SimdF64x4::from_array(strip.w_hwy_mid).scale(hwy_in.s_core_lt[0])
+            + SimdF64x4::from_array(strip.w_vt_mid).scale(hwy_in.v_t[0]);
+        [x0.to_array(), [0.0; 4]]
     } else {
         let u_mid = 0.5 * (hwy_in.u_in[0] + hwy_in.u_in[1]);
         let u_side = 0.5 * (hwy_in.u_in[0] - hwy_in.u_in[1]);
@@ -137,16 +138,14 @@ pub(crate) fn step_strip_forward_with_mode_f64(
         let h_side = 0.5 * (hwy_in.s_core_lt[0] - hwy_in.s_core_lt[1]);
         let v_mid = 0.5 * (hwy_in.v_t[0] + hwy_in.v_t[1]);
         let v_side = 0.5 * (hwy_in.v_t[0] - hwy_in.v_t[1]);
-        for l in 0..4 {
-            let base =
-                strip.w_in_mid[l] * u_mid + strip.w_hwy_mid[l] * h_mid + strip.w_vt_mid[l] * v_mid;
-            let side = strip.w_in_side[l] * u_side
-                + strip.w_hwy_side[l] * h_side
-                + strip.w_vt_side[l] * v_side;
-            x[0][l] = base + side;
-            x[1][l] = base - side;
-        }
-    }
+        let base = SimdF64x4::from_array(strip.w_in_mid).scale(u_mid)
+            + SimdF64x4::from_array(strip.w_hwy_mid).scale(h_mid)
+            + SimdF64x4::from_array(strip.w_vt_mid).scale(v_mid);
+        let side = SimdF64x4::from_array(strip.w_in_side).scale(u_side)
+            + SimdF64x4::from_array(strip.w_hwy_side).scale(h_side)
+            + SimdF64x4::from_array(strip.w_vt_side).scale(v_side);
+        [(base + side).to_array(), (base - side).to_array()]
+    };
 
     let mut tape = StripStepTapeF64 {
         hwy_in,
@@ -218,21 +217,50 @@ pub(crate) fn step_strip_forward_with_mode_f64(
         tape.d_e_prev[c] = state.d_env[c];
         tape.s_r_prev[c] = state.s_r_prev[c];
         tape.s_d_prev[c] = state.s_d_prev[c];
+        tape.s_play_prev[c] = state.s_play_prev[c];
 
         let mut e_cur = [[0.0_f64; 4]; 2];
         let mut d_out = [[0.0_f64; 4]; 2];
         let mut ys = [[0.0_f64; 4]; 2];
+        let mut play_cur = [[0.0_f64; 4]; 2];
         let d_rail = f64::from(DYN_D_SAFETY_RAIL);
         let s_rail = f64::from(SHAPE_S_SAFETY_RAIL);
         let r_lim = f64::from(MAX_ALG_R);
+        let min_rho = f64::from(MIN_SHAPE_S_ACTIVE_HYST_RHO);
+        let max_rho = f64::from(MAX_SHAPE_S_HYST_RHO);
+        let max_eta = f64::from(MAX_SHAPE_S_HYST_ETA);
+        let alpha_demag = demag_alpha_f64(f_s_core_hz);
+
+        let d_rail_v = SimdF64x4::splat(d_rail);
+        let ul_v = SimdF64x4::from_array(ym[0]).clamp(-d_rail_v, d_rail_v);
+        let ur_v = if mono_4lane {
+            SimdF64x4::ZERO
+        } else {
+            SimdF64x4::from_array(ym[1]).clamp(-d_rail_v, d_rail_v)
+        };
+        let (rl_v, _) = ul_v.smooth_full_wave();
+        let (r_link_l_v, r_link_r_v) = if mono_4lane {
+            (rl_v, SimdF64x4::ZERO)
+        } else {
+            let (rr_v, _) = ur_v.smooth_full_wave();
+            let rm_v = (rl_v + rr_v).scale(0.5);
+            let link_v =
+                SimdF64x4::from_array(ds.stereo_link).clamp(SimdF64x4::ZERO, SimdF64x4::splat(1.0));
+            (
+                (rm_v - rl_v).mul_add(link_v, rl_v),
+                (rm_v - rr_v).mul_add(link_v, rr_v),
+            )
+        };
 
         for l in 0..4 {
-            let (alpha, _, _) =
-                hydrate_d_alpha_and_dtau(ds.tau_atk_inv_hz[l], ds.tau_rel_inv_hz[l], f_s_core_hz);
+            let poles = hydrate_d_asym_poles_and_derivs(
+                ds.tau_atk_inv_hz[l],
+                ds.tau_rel_inv_hz[l],
+                f_s_core_hz,
+            );
             let beta_s =
                 ds.beta_signed[l].clamp(-f64::from(MAX_DYN_D_BETA), f64::from(MAX_DYN_D_BETA));
             let beta_r = ds.beta_rect[l].clamp(0.0, f64::from(MAX_DYN_D_BETA));
-            let link = ds.stereo_link[l].clamp(0.0, 1.0);
             let wp = ds.w_p[l].clamp(-f64::from(MAX_DYN_D_W_P), f64::from(MAX_DYN_D_W_P));
             let b_dyn = ds.b_dyn[l].clamp(-f64::from(MAX_DYN_D_B_DYN), f64::from(MAX_DYN_D_B_DYN));
             let drv = ss.drive[l].clamp(0.0, f64::from(MAX_SHAPE_S_DRIVE));
@@ -242,27 +270,28 @@ pub(crate) fn step_strip_forward_with_mode_f64(
             );
             let wf_m = ss.wf_mix[l].clamp(0.0, 1.0);
             let lin_m = ss.lin_mix[l].clamp(0.0, 1.0);
-
-            let ul_c = ym[0][l].clamp(-d_rail, d_rail);
-            let ur_c = if mono_4lane {
+            let hyst_eta = ss.hyst_eta[l].clamp(0.0, max_eta);
+            let hyst_active = ss.hyst_rho[l] >= min_rho && hyst_eta > 0.0;
+            let hyst_rho = if hyst_active {
+                ss.hyst_rho[l].min(max_rho)
+            } else {
                 0.0
-            } else {
-                ym[1][l].clamp(-d_rail, d_rail)
             };
-            let (rl, _) = smooth_full_wave_f64(ul_c);
-            let r_link = if mono_4lane {
-                [rl, 0.0]
-            } else {
-                let (rr, _) = smooth_full_wave_f64(ur_c);
-                let rm = 0.5 * (rl + rr);
-                [rl + link * (rm - rl), rr + link * (rm - rr)]
-            };
-            let u_ch = [ul_c, ur_c];
+
+            let u_ch = [ul_v.0[l], ur_v.0[l]];
+            let r_link = [r_link_l_v.0[l], r_link_r_v.0[l]];
 
             for ch in 0..num_ch {
+                let e_prev_c = state.d_env[c][ch][l];
                 let drive_e = beta_s * u_ch[ch] + beta_r * r_link[ch];
-                let e_new = (alpha * state.d_env[c][ch][l] + (1.0 - alpha) * drive_e)
-                    .clamp(-d_rail, d_rail);
+                let e_lin = poles.alpha * e_prev_c + (1.0 - poles.alpha) * drive_e;
+                let e_raw = if poles.delta_alpha > 0.0 {
+                    let (phi, _) = soft_rect_quartic_f64(drive_e - e_prev_c);
+                    poles.delta_alpha * phi + e_lin
+                } else {
+                    e_lin
+                };
+                let e_new = e_raw.clamp(-d_rail, d_rail);
                 state.d_env[c][ch][l] = e_new;
                 e_cur[ch][l] = e_new;
 
@@ -282,7 +311,19 @@ pub(crate) fn step_strip_forward_with_mode_f64(
                 d_out[ch][l] = dv;
 
                 let dc = dv.clamp(-s_rail, s_rail);
-                let rc = (dc * drv).clamp(-r_lim, r_lim);
+                let r_raw = (dc * drv).clamp(-r_lim, r_lim);
+                let (p_new, rc) = if hyst_active {
+                    let p_prev = state.s_play_prev[c][ch][l];
+                    let diff = r_raw - alpha_demag * p_prev;
+                    let pn = r_raw - diff.clamp(-hyst_rho, hyst_rho);
+                    let r_eff = (r_raw + hyst_eta * (pn - r_raw)).clamp(-r_lim, r_lim);
+                    (pn, r_eff)
+                } else {
+                    (0.0, r_raw)
+                };
+                state.s_play_prev[c][ch][l] = p_new;
+                play_cur[ch][l] = p_new;
+
                 let rp = state.s_r_prev[c][ch][l];
                 let dp = state.s_d_prev[c][ch][l];
                 let (ao, ae, _, _, _, _) = eval_alg_adaa1_f64_val_and_derivs(rp, rc);
@@ -309,6 +350,7 @@ pub(crate) fn step_strip_forward_with_mode_f64(
         }
         tape.d_e_cur[c] = e_cur;
         tape.d_out[c] = d_out;
+        tape.s_play_cur[c] = play_cur;
         x = ys;
         e_prev = e_cur;
     }

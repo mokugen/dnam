@@ -39,8 +39,8 @@ pub use lower_cache::{
 };
 pub use pooled_p_bptt::{PooledPGradsF64, PooledPParamsF64, PooledPStateF64};
 pub use strip_bptt::{
-    SonaV5StripGradsF64, StripFwdStepOutF64, StripHighwayInF64, StripRevStepOutF64, StripStateF64,
-    StripStepTapeF64, step_strip_forward_f64, step_strip_reverse_f64,
+    SimdF64x4, SonaV5StripGradsF64, StripFwdStepOutF64, StripHighwayInF64, StripRevStepOutF64,
+    StripStateF64, StripStepTapeF64, step_strip_forward_f64, step_strip_reverse_f64,
 };
 pub use t_refl_bptt::{
     SparseErTapGradsF64, TReflStateF64, TransportReflectionTapGradsF64, Y_STRIPS_RING_CAP,

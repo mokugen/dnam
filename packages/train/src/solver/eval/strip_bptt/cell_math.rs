@@ -28,14 +28,6 @@ pub(super) fn soft_rect_quartic_f64(x: f64) -> (f64, f64) {
     (p, dp)
 }
 
-/// Even-symmetric $C^2$ full-wave soft rectification and exact derivative in `f64`.
-#[inline]
-pub(super) fn smooth_full_wave_f64(u: f64) -> (f64, f64) {
-    let (p, dp) = soft_rect_quartic_f64(u);
-    let (n, dn) = soft_rect_quartic_f64(-u);
-    (p + n, dp - dn)
-}
-
 /// Evaluated LTV `TPT-SVF` forward coefficients and clamp openness flags for one lane.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct LtvCoeffsF64 {
