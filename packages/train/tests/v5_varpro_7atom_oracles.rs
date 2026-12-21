@@ -217,24 +217,28 @@ fn test_unlocked_7atom_reduced_manifold_and_envelope_varpro_central_fd_below_1e6
         assert_eq!(ana.len(), x.len());
 
         let eps = 4.0e-6_f64;
-        for k in 0..x.len() {
-            assert!(x[k] >= lo[k] && x[k] <= hi[k]);
+        let eval_diff = |k_idx: usize, delta: f64| -> f64 {
             let mut xp = x.clone();
             let mut xm = x.clone();
-            xp[k] += eps;
-            xm[k] -= eps;
+            xp[k_idx] += delta;
+            xm[k_idx] -= delta;
             let mut mp = rt.clone();
             let mut mm = rt.clone();
             unpack_tier_params(&mut mp, mask, &xp);
             unpack_tier_params(&mut mm, mask, &xm);
             let fp = eval_v5_model_forward(&mp, &in_l, r_in, &cfg).unwrap();
             let fm = eval_v5_model_forward(&mm, &in_l, r_in, &cfg).unwrap();
-            let diff_sum: f64 = (24..n)
+            (24..n)
                 .map(|i| {
                     (fp.out_l[i] - fm.out_l[i]) * adj_l[i] + (fp.out_r[i] - fm.out_r[i]) * adj_r[i]
                 })
-                .sum();
-            let fd = diff_sum / (2.0 * eps);
+                .sum()
+        };
+        for k in 0..x.len() {
+            assert!(x[k] >= lo[k] && x[k] <= hi[k]);
+            let d1 = eval_diff(k, eps);
+            let d2 = eval_diff(k, 2.0 * eps);
+            let fd = (8.0 * d1 - d2) / (12.0 * eps);
             let rel = (ana[k] - fd).abs() / ana[k].abs().max(fd.abs()).max(1.0e-3);
             assert!(
                 rel < 1.0e-6,

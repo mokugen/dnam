@@ -8,24 +8,23 @@ use dnam_kernels::{
     MAX_ALG_R, MAX_LTV_MOD_INPUT, MAX_LTV_TPT_G, MAX_LTV_TPT_K_EFF, MIN_TPT_G, SOFT_RECT_EPS,
 };
 
-/// Smooth quartic soft-rectifier matching `dnam_kernels::soft_rect_quartic_f32` in `f64`.
+/// Smooth quartic soft-rectifier on `[0, 2*eps]` matching `dnam_kernels::soft_rect_quartic_f32`
+/// in `f64` (`phi(x <= 0) == 0.0`, `dphi(x <= 0) == 0.0`, `[STAB-ZERO-DC]`).
 #[inline]
 pub(super) fn soft_rect_quartic_f64(x: f64) -> (f64, f64) {
     let eps = f64::from(SOFT_RECT_EPS);
-    if x <= -eps {
+    let two_eps = 2.0 * eps;
+    if x <= 0.0 || !x.is_finite() {
         return (0.0, 0.0);
     }
-    if x >= eps {
-        return (x, 1.0);
+    if x >= two_eps {
+        return (x - eps, 1.0);
     }
-    let u = (x + eps) / (2.0 * eps);
-    let u2 = u * u;
-    let u3 = u2 * u;
-    let u4 = u2 * u2;
-    let p = eps * u3 * (2.0 - u);
-    let dp = u2 * (3.0 - 2.0 * u);
-    let _ = u4;
-    (p, dp)
+    let t = x / two_eps;
+    let t2 = t * t;
+    let phi = eps * (t2 * t) * (2.0 - t);
+    let dphi = t2 * (3.0 - 2.0 * t);
+    (phi, dphi)
 }
 
 /// Evaluated LTV `TPT-SVF` forward coefficients and clamp openness flags for one lane.
@@ -378,6 +377,31 @@ pub(super) fn eval_c2_wf_odd_f64_val_and_derivs(r_prev: f64, r_curr: f64) -> (f6
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_soft_rect_quartic_f64_zero_dc_and_kernel_parity() {
+        for z in [f64::NAN, f64::NEG_INFINITY, f64::INFINITY, -1.0, -0.0, 0.0] {
+            assert_eq!(soft_rect_quartic_f64(z), (0.0, 0.0), "z={z:?}");
+        }
+        let eps = f64::from(SOFT_RECT_EPS);
+        for &z in &[
+            -0.01_f32, 0.0, 0.00025, 0.0005, 0.001, 0.0015, 0.002, 0.005, 0.25,
+        ] {
+            let (p64, dp64) = soft_rect_quartic_f64(f64::from(z));
+            let (p32, dp32) = dnam_kernels::soft_rect_quartic_f32(z);
+            assert!(
+                (p64 - f64::from(p32)).abs() < 1.0e-7,
+                "z={z} p64={p64} p32={p32}"
+            );
+            assert!(
+                (dp64 - f64::from(dp32)).abs() < 1.0e-7,
+                "z={z} dp64={dp64} dp32={dp32}"
+            );
+        }
+        let (p_mid, dp_mid) = soft_rect_quartic_f64(eps);
+        assert!((p_mid - 0.1875 * eps).abs() < 1.0e-15);
+        assert!((dp_mid - 0.5).abs() < 1.0e-15);
+    }
 
     #[test]
     fn test_alg_adaa1_and_c2_wf_odd_boundary_and_crossing_derivs() {

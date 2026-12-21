@@ -206,15 +206,37 @@ fn test_legacy_0x0000_0ulp_parity_and_asymmetric_10ms_1_5s_step_oracle() {
         "1.5 s release mismatch: ratio={ratio} expected={}",
         (-0.25_f64 / 1.5).exp()
     );
-    // Verify SonaV5ModelF64 <-> SonaVm forward parity across the entire 16,000-frame trajectory!
+    // Verify tight SonaV5ModelF64 <-> SonaVm forward parity across both the active attack pulse
+    // (`< 1e-4`, proving exact `[0, 2*eps]` quartic rectifier parity) and the full `16,000`-frame
+    // (`32,000`-subsample) `1.5 s` release tail (`< 8e-4`, bounded by the `0.5 ULP` `binary32`
+    // `alpha_rel` quantization floor `27,200 * 2.93e-8 * e ~= 6.5e-4`).
+    let max_attack_diff = fwd.out_l[..pulse_len]
+        .iter()
+        .zip(&vm_l[..pulse_len])
+        .fold(0.0_f64, |m, (&a, &b)| m.max((a - f64::from(b)).abs()));
+    assert!(
+        max_attack_diff < 1.0e-4,
+        "asymmetric ParaLRU attack SonaV5ModelF64 <-> SonaVm mismatch={max_attack_diff}"
+    );
     let max_vm_diff = fwd
         .out_l
         .iter()
         .zip(&vm_l)
         .fold(0.0_f64, |m, (&a, &b)| m.max((a - f64::from(b)).abs()));
     assert!(
-        max_vm_diff < 5.0e-3,
+        max_vm_diff < 8.0e-4,
         "asymmetric ParaLRU SonaV5ModelF64 <-> SonaVm mismatch={max_vm_diff}"
+    );
+
+    // 3. [STAB-ZERO-DC] silence equilibrium on eval_v5_model_forward with active asymmetric ParaLRU:
+    // zero input must yield exact 0.0 on every sample with zero non-zero DC floor.
+    let zero_in = vec![0.0_f64; 1_024];
+    let fwd_zero = eval_v5_model_forward(&m_asym, &zero_in, &zero_in, &cfg).unwrap();
+    assert!(
+        fwd_zero.out_l.iter().all(|&v| v == 0.0) && fwd_zero.out_r.iter().all(|&v| v == 0.0),
+        "[STAB-ZERO-DC] active asymmetric ParaLRU leaked non-zero DC on silence: max_l={} max_r={}",
+        fwd_zero.out_l.iter().fold(0.0_f64, |m, &v| m.max(v.abs())),
+        fwd_zero.out_r.iter().fold(0.0_f64, |m, &v| m.max(v.abs())),
     );
 }
 

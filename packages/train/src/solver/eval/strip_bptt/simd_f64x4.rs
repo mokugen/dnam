@@ -110,8 +110,9 @@ impl SimdF64x4 {
         ])
     }
 
-    /// Evaluates the branchless $C^2$ quartic soft-rectifier `(phi, dphi)` across all four lanes,
-    /// matching `dnam_kernels::soft_rect_quartic_vec4` in `f64`.
+    /// Evaluates the $C^2$ quartic soft-rectifier `(phi, dphi)` on `[0, 2*eps]` across all four
+    /// lanes, matching `dnam_kernels::soft_rect_quartic_vec4` in `f64` (`phi(x <= 0) == 0.0`,
+    /// `dphi(x <= 0) == 0.0`, `[STAB-ZERO-DC]`).
     #[inline(always)]
     #[must_use]
     pub fn soft_rect_quartic(self) -> (Self, Self) {
@@ -121,17 +122,17 @@ impl SimdF64x4 {
         let mut dphi = [0.0_f64; 4];
         for l in 0..4 {
             let x = self.0[l];
-            if x <= -eps {
+            if x <= 0.0 || !x.is_finite() {
                 phi[l] = 0.0;
                 dphi[l] = 0.0;
-            } else if x >= eps {
-                phi[l] = x;
+            } else if x >= two_eps {
+                phi[l] = x - eps;
                 dphi[l] = 1.0;
             } else {
-                let u = (x + eps) / two_eps;
-                let u2 = u * u;
-                phi[l] = eps * (u2 * u) * (2.0 - u);
-                dphi[l] = u2 * (3.0 - 2.0 * u);
+                let t = x / two_eps;
+                let t2 = t * t;
+                phi[l] = eps * (t2 * t) * (2.0 - t);
+                dphi[l] = t2 * (3.0 - 2.0 * t);
             }
         }
         (Self(phi), Self(dphi))
@@ -230,20 +231,51 @@ mod tests {
         let xt = SimdF64x4::matvec4_transpose(&cols, b);
         assert!((y.dot(b) - a.dot(xt)).abs() < 1.0e-14);
 
-        let x = SimdF64x4::from_array([-0.05, -0.002, 0.003, 0.08]);
-        let (phi, dphi) = x.soft_rect_quartic();
-        let (fw, dfw) = x.smooth_full_wave();
-        let h = 1.0e-7;
-        let (pp, _) = (x + SimdF64x4::splat(h)).soft_rect_quartic();
-        let (pm, _) = (x - SimdF64x4::splat(h)).soft_rect_quartic();
-        let (fp, _) = (x + SimdF64x4::splat(h)).smooth_full_wave();
-        let (fm, _) = (x - SimdF64x4::splat(h)).smooth_full_wave();
-        for l in 0..4 {
-            assert!(phi.0[l] >= 0.0 && fw.0[l] >= 0.0);
-            let fd_p = (pp.0[l] - pm.0[l]) / (2.0 * h);
-            let fd_f = (fp.0[l] - fm.0[l]) / (2.0 * h);
-            assert!((dphi.0[l] - fd_p).abs() < 1.0e-8);
-            assert!((dfw.0[l] - fd_f).abs() < 1.0e-8);
+        // Exact [STAB-ZERO-DC] silence identity and non-finite scrubbing.
+        let z0 = SimdF64x4::from_array([0.0, -0.0, -0.001, f64::NAN]);
+        let (p0, dp0) = z0.soft_rect_quartic();
+        assert_eq!(p0.to_array(), [0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(dp0.to_array(), [0.0, 0.0, 0.0, 0.0]);
+        let (fw0, dfw0) = SimdF64x4::ZERO.smooth_full_wave();
+        assert_eq!(fw0.to_array(), [0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(dfw0.to_array(), [0.0, 0.0, 0.0, 0.0]);
+
+        // Probe negative, (0, 2*eps) interior points, and > 2*eps linear region against both
+        // central FD and canonical dnam_kernels::soft_rect_quartic_f32 (< 1e-7).
+        for sample in [
+            [-0.05_f64, 0.0004, 0.0013, 0.08],
+            [-0.0007_f64, 0.0001, 0.0019, 0.0025],
+        ] {
+            let x = SimdF64x4::from_array(sample);
+            let (phi, dphi) = x.soft_rect_quartic();
+            let (fw, dfw) = x.smooth_full_wave();
+            let h = 1.0e-7;
+            let (pp, _) = (x + SimdF64x4::splat(h)).soft_rect_quartic();
+            let (pm, _) = (x - SimdF64x4::splat(h)).soft_rect_quartic();
+            let (fp, _) = (x + SimdF64x4::splat(h)).smooth_full_wave();
+            let (fm, _) = (x - SimdF64x4::splat(h)).smooth_full_wave();
+            for l in 0..4 {
+                assert!(phi.0[l] >= 0.0 && fw.0[l] >= 0.0);
+                let fd_p = (pp.0[l] - pm.0[l]) / (2.0 * h);
+                let fd_f = (fp.0[l] - fm.0[l]) / (2.0 * h);
+                assert!((dphi.0[l] - fd_p).abs() < 1.0e-8);
+                assert!((dfw.0[l] - fd_f).abs() < 1.0e-8);
+                let (k_phi, k_dphi) = dnam_kernels::soft_rect_quartic_f32(sample[l] as f32);
+                assert!(
+                    (phi.0[l] - f64::from(k_phi)).abs() < 1.0e-7,
+                    "x={} phi={} k_phi={}",
+                    sample[l],
+                    phi.0[l],
+                    k_phi
+                );
+                assert!(
+                    (dphi.0[l] - f64::from(k_dphi)).abs() < 1.0e-7,
+                    "x={} dphi={} k_dphi={}",
+                    sample[l],
+                    dphi.0[l],
+                    k_dphi
+                );
+            }
         }
     }
 }
