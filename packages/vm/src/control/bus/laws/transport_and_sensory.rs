@@ -159,7 +159,7 @@ pub fn eval_transport_damp_pole(base_damp_pole_zoh: f32, stage_target_21: f32) -
 }
 
 /// Evaluates `slot 10` (`highway_intertier_gain_mod` in `[-1.5, +1.5]` octaves) linear scale
-/// modulating lower-tier `s_core_<t` Strip-Highway ingress (`1.0` at `+0.0` `StarCenter`).
+/// modulating lower-tier `s_core_<t` Strip-Highway ingress (`1.0` at `+0.0` `DefaultOrigin`).
 #[inline]
 #[must_use]
 pub fn eval_highway_intertier_gain_mod(stage_target_10: f32) -> f32 {
@@ -167,7 +167,7 @@ pub fn eval_highway_intertier_gain_mod(stage_target_10: f32) -> f32 {
 }
 
 /// Evaluates `slot 11` (`highway_vt_return_mod` in `[-1.5, +1.5]` octaves) linear scale
-/// modulating causal `v_T -> Strip` feedback ingress (`1.0` at `+0.0` `StarCenter`).
+/// modulating causal `v_T -> Strip` feedback ingress (`1.0` at `+0.0` `DefaultOrigin`).
 #[inline]
 #[must_use]
 pub fn eval_highway_vt_return_mod(stage_target_11: f32) -> f32 {
@@ -175,7 +175,7 @@ pub fn eval_highway_vt_return_mod(stage_target_11: f32) -> f32 {
 }
 
 /// Evaluates `slot 22` (`op_t_refl_gain_mod` in `[-1.0, +1.0]`) effective linear reflection gain
-/// `clamp(1.0 + clamp(t[22], -1.0, 1.0), 0.0, 2.0)` (`1.0` at `+0.0` `StarCenter`).
+/// `clamp(1.0 + clamp(t[22], -1.0, 1.0), 0.0, 2.0)` (`1.0` at `+0.0` `DefaultOrigin`).
 #[inline]
 #[must_use]
 pub fn eval_op_t_refl_gain_mod(stage_target_22: f32) -> f32 {
@@ -276,7 +276,7 @@ pub fn eval_op_t_freeze_mix_eff(
 }
 
 /// Converts `slot 31 L/R` stereo differential AM octave deltas (`[-4.0, +4.0]`) into positive
-/// linear gains (`[0.0625, 16.0]`, exact `1.0` at `+0.0` `StarCenter`).
+/// linear gains (`[0.0625, 16.0]`, exact `1.0` at `+0.0` `DefaultOrigin`).
 #[inline(always)]
 #[must_use]
 pub fn eval_slot31_stereo_am_gains(slot31_lr: [f32; 2]) -> [f32; 2] {

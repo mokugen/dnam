@@ -1,7 +1,7 @@
 //! End-to-end integration and `proptest!` verification suite for `dnam-vm` `.dnam-bin` (`"DNBN"`
 //! v5.0), zero-mutation `REQ-5.6` stripping, `!alloc` vs `alloc` unified Arena 0 `11,968 B`
 //! `ControlBusAfarsV5Wire`, `384 kHz` strides, `"TSYN"`, `SO(8)` / `SO(4)` `z_head` gauge
-//! invariance across `y_knots` + `s_knots`, switch micro-ramp, and `0-ULP` `StarCenter` equivalence (`ADR-0030`).
+//! invariance across `y_knots` + `s_knots`, switch micro-ramp, and `0-ULP` `DefaultOrigin` equivalence (`ADR-0030`).
 
 #![forbid(unsafe_code)]
 
@@ -363,7 +363,7 @@ fn test_ultra_roundtrip_strip_to_lite_bind_latency_and_fail_closed_corruption() 
 }
 
 #[test]
-fn test_starcenter_0ulp_sweeps_no_alloc_parity_and_so4_head_invariance() {
+fn test_default_origin_0ulp_sweeps_no_alloc_parity_and_so4_head_invariance() {
     let bytes = build_rich_ultra_fixture(None);
     let view = DnamBinView::parse(&bytes).unwrap();
 
@@ -402,7 +402,7 @@ fn test_starcenter_0ulp_sweeps_no_alloc_parity_and_so4_head_invariance() {
     assert_eq!(*bus_alloc.target_deltas(), [0.0; AFARS_MAX_TARGETS]);
     assert_eq!(bus_alloc.z_head_full(), [0.0; 8]);
 
-    // Sweep controls 200 times and return to StarCenter.
+    // Sweep controls 200 times and return to DefaultOrigin (default_pose (s_0, u_0)).
     for step in 0..200 {
         let v0 = 150.0 + ((step * 37) % 800) as f32;
         let v1 = -10.0 + ((step * 13) % 21) as f32;
@@ -460,7 +460,7 @@ fn test_starcenter_0ulp_sweeps_no_alloc_parity_and_so4_head_invariance() {
     assert_eq!(eval_d0_front_vca_log_bias_slot30(-8.0), -5.0);
     assert_eq!(eval_sensory_vca_bias_slot30(-2.5), -1.0);
 
-    // Return to StarCenter -> exact 0-ULP +0.0 targets immediately!
+    // Return to DefaultOrigin -> exact 0-ULP +0.0 targets immediately!
     bus_alloc
         .set_controls_batch(&[(0, 550.0), (1, 0.0), (2, 0.0)])
         .unwrap();

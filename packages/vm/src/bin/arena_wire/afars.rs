@@ -134,7 +134,7 @@ pub struct AfarsHeader128BWire {
     pub env_pade_den_fp16: [U16; 4],
     /// Bitmask of discrete switch control indices (`bit p == 1` => control `p` is a switch).
     pub switch_ctrl_mask: U16,
-    /// Default option index (`0..=15`) at `StarCenter` per control `0..16` (`0` for non-switches).
+    /// Default option index (`0..=15`) at `DefaultOrigin` (`default_pose` `(s_0, u_0)`) per control `0..16` (`0` for non-switches).
     pub default_switch_opts: [u8; 16],
     /// Base bilinear dynamic gate weights `w_dyn_base[0..12]` (`8` LFO + `4` Env, `fp16`).
     pub dyn_gate_base_fp16: [U16; AFARS_DYN_CHANNELS],
@@ -168,7 +168,7 @@ pub struct AfarsSpline1DHeaderWire {
     pub ctrl_idx: u8,
     /// Active knot count (`0` = inactive, or `2..=5`).
     pub num_knots: u8,
-    /// Zero-anchored `StarCenter` knot index (`< num_knots`; `y_knots[anchor_idx] === 0.0`).
+    /// Zero-anchored `DefaultOrigin` knot index (`< num_knots`; `y_knots[anchor_idx] === 0.0`).
     pub anchor_idx: u8,
     /// Optional conditioning switch control index (`0xFF` = unconditional, else `0..=15`).
     pub cond_sw_ctrl: u8,
@@ -232,7 +232,7 @@ pub struct AfarsCliqueHeaderWire {
     pub term_count: u8,
     /// Reserved alignment bytes (strictly `0`).
     pub reserved1: [u8; 2],
-    /// Declared `StarCenter` anchor coordinates `u_{p,0}` per axis (`[-1.0, +1.0]`).
+    /// Declared `DefaultOrigin` (`default_pose`) anchor coordinates `u_{p,0}` per axis (`[-1.0, +1.0]`).
     pub anchors: [F32; 3],
     /// Precomputed reciprocal negative half-spans `1 / (anchor - u_min)` (`>= 0.0`, `0` FDIV).
     pub inv_span_neg: [F32; 3],

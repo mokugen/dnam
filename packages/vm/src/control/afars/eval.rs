@@ -1,5 +1,5 @@
 //! SIMD-accelerated `3 kHz` `AFARS` static (Levels 1–3) and dynamic (Level 4) evaluator with
-//! `0` static MACs when `!is_dirty`, `0 FDIV`/`0 FSQRT`/`0 IDIV`/`0 libm`, `0-ULP` `StarCenter`
+//! `0` static MACs when `!is_dirty`, `0 FDIV`/`0 FSQRT`/`0 IDIV`/`0 libm`, `0-ULP` `DefaultOrigin`
 //! origin invariance, `0-ULP` `Scalar <-> SIMD` parity, and `REQ-5.6` `tier_target_end[active_tier]`
 //! prefix isolation (`#![no_std]`, `!alloc`, `#![forbid(unsafe_code)]`, `ADR-0030`,
 //! `ref[dsp.ctrl.afars.rational-and-cliques]`, `ref[dsp.ctrl.op-n.engine]`).
@@ -704,24 +704,24 @@ mod tests {
     /// verify[dsp.op-n.ctrl.fm-interaction]
     /// verify[dsp.op-n.ctrl.incremental-update]
     #[test]
-    fn test_afars_starcenter_0ulp_tiered_prefix_isolation_and_scalar_simd_parity() {
+    fn test_afars_default_origin_0ulp_tiered_prefix_isolation_and_scalar_simd_parity() {
         let w = make_rich_afars_fixture();
         let lookup = AfarsTargetLookup::from_wire(&w);
 
-        // 1. StarCenter exact +0.0 across all targets & z_head with zero dynamic input.
-        let mut cache_sc = AfarsStaticCache::new();
+        // 1. DefaultOrigin (s_0, u_0) exact +0.0 across all targets & z_head with zero dynamic input.
+        let mut cache_origin = AfarsStaticCache::new();
         eval_afars_static_into::<ScalarBackend>(
             &w,
             &lookup,
             3,
             &[0; 16],
             &[0.0; 16],
-            &mut cache_sc,
+            &mut cache_origin,
         );
-        for &v in &cache_sc.stat_targets {
+        for &v in &cache_origin.stat_targets {
             assert_eq!(v.to_bits(), 0);
         }
-        for &v in &cache_sc.stat_z_head {
+        for &v in &cache_origin.stat_z_head {
             assert_eq!(v.to_bits(), 0);
         }
 

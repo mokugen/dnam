@@ -190,7 +190,7 @@ impl Default for AfarsRampBank {
 }
 
 impl AfarsRampBank {
-    /// Returns a zero-initialized `136`-lane micro-ramp bank (`StarCenter` `+0.0`).
+    /// Returns a zero-initialized `136`-lane micro-ramp bank (`DefaultOrigin` `+0.0`).
     #[must_use]
     pub const fn zeroed() -> Self {
         Self {

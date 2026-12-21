@@ -27,7 +27,7 @@ pub use eval::{
 /// Upper clamp for `D_0` CIC-16 detector envelopes fed into `AFARS` Padé saturation (`4.0`).
 pub const AFARS_ENV_MAX_F32: f32 = 4.0;
 
-/// Canonicalizes IEEE-754 `-0.0` to `+0.0` for `0-ULP` `StarCenter` origin invariance.
+/// Canonicalizes IEEE-754 `-0.0` to `+0.0` for `0-ULP` `DefaultOrigin` origin invariance.
 #[inline(always)]
 #[must_use]
 pub fn afars_canonicalize_zero_f32(x: f32) -> f32 {
@@ -81,7 +81,7 @@ pub struct AfarsCurve1DEvalBasis {
     pub h10_scaled: f32,
     pub h01: f32,
     pub h11_scaled: f32,
-    /// `true` iff `u` equals the exact zero-anchored `StarCenter` knot (`0` MACs).
+    /// `true` iff `u` equals the exact zero-anchored `DefaultOrigin` knot (`0` MACs).
     pub is_at_anchor: bool,
 }
 

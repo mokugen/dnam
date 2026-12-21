@@ -55,7 +55,7 @@ pub struct StripColdMeta {
     pub base_d_tau_rel_inv_hz: [[f32; 4]; SONA_V5_CELLS_PER_STRIP],
     /// Immutable base `D_0..D_3` effective decay rates `tau_eff_inv_hz` (`rel` else `atk`).
     pub base_d_tau_inv_hz: [[f32; 4]; SONA_V5_CELLS_PER_STRIP],
-    /// Cached unmodulated ZOH poles at current `f_s_core` (`0-ULP` `StarCenter` identity).
+    /// Cached unmodulated ZOH poles at current `f_s_core` (`0-ULP` `DefaultOrigin` identity).
     pub base_d_alpha: [[f32; 4]; SONA_V5_CELLS_PER_STRIP],
     /// Immutable base `D_0..D_3` signed detector gain `beta_signed`.
     pub base_d_beta_signed: [[f32; 4]; SONA_V5_CELLS_PER_STRIP],

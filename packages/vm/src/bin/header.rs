@@ -213,7 +213,7 @@ pub struct ControlClampDescriptorWire {
     pub scale_norm: F32,
     /// Precomputed normalization offset.
     pub offset_norm: F32,
-    /// Normalized Lobatto anchors `[a1, a2, a3]` (`a1 = StarCenter`).
+    /// Normalized Lobatto anchors `[a1, a2, a3]` (`a1 = DefaultOrigin`).
     pub anchor_nodes_norm: [F32; 3],
     /// Reserved alignment field (`0`).
     pub _reserved: U32,

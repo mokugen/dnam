@@ -115,7 +115,7 @@ fn test_set_render_mode_and_offline_bounce_preserve_settled_l_cutoff_modulation(
         -0.28 * (t * 0.59).cos() + 0.22 * (t * 1.24).sin()
     });
 
-    // VM A: Move control off StarCenter in Live, let control ramp settle on silence, THEN switch to Master.
+    // VM A: Move control off DefaultOrigin in Live, let control ramp settle on silence, THEN switch to Master.
     let mut vm_live_then_master =
         SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin, Tier::Lite, 48_000.0).unwrap();
     vm_live_then_master.set_control_physical(0, 0.85).unwrap();
@@ -135,7 +135,7 @@ fn test_set_render_mode_and_offline_bounce_preserve_settled_l_cutoff_modulation(
         .unwrap();
     dyn_live_then_master.set_offline_bounce(true).unwrap();
 
-    // VM B (oracle): Switch to Master first, THEN move control off StarCenter and settle on silence.
+    // VM B (oracle): Switch to Master first, THEN move control off DefaultOrigin and settle on silence.
     let mut vm_master_direct =
         SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin, Tier::Lite, 48_000.0).unwrap();
     vm_master_direct
@@ -146,7 +146,7 @@ fn test_set_render_mode_and_offline_bounce_preserve_settled_l_cutoff_modulation(
         .process_block(&zeros, &zeros, &mut sink_l, &mut sink_r)
         .unwrap();
 
-    // Unmodulated StarCenter Master VM (must differ substantially from modulated Master VMs).
+    // Unmodulated DefaultOrigin Master VM (must differ substantially from modulated Master VMs).
     let mut vm_unmodulated =
         SonaVm::<DefaultMathBackend>::open_dnam_bin_owned(&bin, Tier::Lite, 48_000.0).unwrap();
     vm_unmodulated.set_render_mode(RenderMode::Master).unwrap();
@@ -203,7 +203,7 @@ fn test_set_render_mode_and_offline_bounce_preserve_settled_l_cutoff_modulation(
     }
     assert!(
         mod_vs_unmod_peak > 1.0e-2,
-        "expected strong cutoff modulation delta vs StarCenter, got {mod_vs_unmod_peak}"
+        "expected strong cutoff modulation delta vs DefaultOrigin, got {mod_vs_unmod_peak}"
     );
 }
 

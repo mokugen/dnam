@@ -24,7 +24,7 @@ fn all_u16_fp16_finite(vals: &[U16]) -> bool {
 
 impl ControlBusAfarsV5Wire {
     /// Validates all header invariants, reserved zero padding, tier-sorted unaliased `target_ids`,
-    /// `StarCenter` zero-anchor invariants, positive Möbius warp weights, acyclic `dyn_terms`,
+    /// `DefaultOrigin` zero-anchor invariants, positive Möbius warp weights, acyclic `dyn_terms`,
     /// and IEEE-754 binary16/binary32 finiteness across active and dense `z_head` sub-blocks.
     pub fn validate(&self) -> Result<(), VmError> {
         let h = &self.hdr;

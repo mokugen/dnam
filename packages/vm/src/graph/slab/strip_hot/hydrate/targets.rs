@@ -470,7 +470,7 @@ pub fn apply_strip_z_head_cached<B: MathBackend>(
 }
 
 /// Convenience helper applying a slice of decoded `AFARS` target deltas and `z_head[0..8]` to a
-/// single strip (`0 FDIV`, exact `StarCenter` identity when deltas and `z_head` are `+0.0`).
+/// single strip (`0 FDIV`, exact `DefaultOrigin` identity when deltas and `z_head` are `+0.0`).
 #[inline]
 pub fn apply_strip_ctrl_latch<B: MathBackend>(
     hot: &mut AtomicStripParamsHot,
