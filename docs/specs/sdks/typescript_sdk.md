@@ -62,7 +62,7 @@ flowchart LR
         Prov["provenance/: verify, sign, seal/unseal, dau2, preview, watermark"]
         Dsp["dsp/: SONA v5.0 Reference Kernels (transport, modal, tpt-svf, paralru, algadaa1, control-bus, mixing)"]
         Web["web-audio/: DnamAudioNode, AudioWorkletProcessor, SAB + Atomics"]
-        Gpu["trainer/: Desktop/Worker WebGPU .wgsl Driver (4,096 B L+M / 2,064 B D+S) + Async WASM Worker Pool"]
+        Gpu["trainer/: Desktop/Worker WebGPU .wgsl Driver (4,096 B L+M / <= 3,136 B Quasi-ELK D+S) + Async WASM Worker Pool"]
         Int["internal/native/: NativeDriver, NapiDriver, WasmDriver (Private)"]
     end
 
@@ -344,7 +344,7 @@ Raw Layer 0 `.dnam-bin` VM executables load directly via `inspectDnamBin(bytes)`
 
 Together with `Model.from(bytes)`, `Model.reference(options?)`, and `Model.build(header, arenaBytes)`, every factory validates 64 B-aligned v5.0 `.dnam-bin` and `.dnam` containers fail-fast (`ref[container.dnam.load-validation]`, `ref[sdk.rust.zerocopy-wire-structs]`, `REQ-8.8`).
 
-Cumulative SONA v5.0 tiers span `[1, 2, 4, 8]` seven-atom `[L -> M -> D -> S] × 4 + [L_4 -> M_4 -> L_5]` 28-feature strips (4,032 / 6,528 / 11,520 / 20,480 B hot L1D inside 4,608 / 8,192 / 16,384 / 32,768 B ceilings; 15,552 / 18,624 / 24,320 / 35,264 B cumulative `.dnam-bin` arenas).
+Cumulative SONA v5.0 tiers span `[1, 2, 4, 8]` seven-atom `[L -> M -> D -> S] × 4 + [L_4 -> M_4 -> L_5]` 28-feature strips (4,160 / 6,784 / 12,032 / 21,504 B hot L1D inside 4,608 / 8,192 / 16,384 / 32,768 B ceilings; 15,552 / 18,624 / 24,320 / 35,264 B cumulative `.dnam-bin` arenas).
 
 Arena 0 carries Lite weights calibrated at Live 2× `HB31_LIVE`/`DECIM47_LIVE` CoreOversampler (with Master 4× and 44.1..384 kHz parity) and the unified Arena 0 AFARS parametric control table (11,968 B, `tier_target_end[4]`, `cext_len == 0`), while Arena 1..3 carry strictly additive strip deltas; loaders reject invalid versions (`version_major != 5`) or non-"sona" / non-"DNBN" headers with `"ERR_DNAM_CONTAINER"`.
 
@@ -419,7 +419,7 @@ The `navigator.gpu` and async WASM SIMD128 Worker Pool trainer driver (`src/trai
 | :--- | :--- |
 | **Decoupled Worker Trainer Binary** | Compiles speed-optimized `dnam_capture_worker.wasm` (`opt-level = 3`, `+simd128`, LTO, `wasm-opt -O3 --enable-simd`) separately from lean runtime `dnam.wasm` (0 KB `.wgsl` in both binaries), instantiating exclusively off the main thread via async `WebAssembly.instantiateStreaming` or `WebAssembly.instantiate` (eliminating main-thread synchronous module-size ceilings). |
 | **Coordinator + Compute Worker Pool** | When `crossOriginIsolated === true`, a Coordinator Worker and compute workers share an external JS `SharedArrayBuffer` arena (planar stems, task descriptors, 256 B `DNPR` seqlock) synchronized via `Atomics.wait` and `Atomics.notify` with per-worker isolated 512 MiB (8,192-page) `WebAssembly.Memory`; when not isolated, execution falls back to a single background worker over `MessagePort` with 0-ULP equivalence. |
-| **Checked-In AOT `.wgsl` Pipelines** | Compiles the six AOT `naga`-validated `.wgsl` compute kernels (`prescreen_population.wgsl`, `fused_core_scan_256.wgsl` at 4,096 B `L+M` / 2,064 B `D+S` SRAM, `adjoint_scan_256.wgsl`, `tile_mix_fwd_adj.wgsl`, `ozaki_gram_rhs_i32.wgsl`, `inner_opt_step.wgsl`) via `device.createShaderModule` with 0 KB added to `dnam.wasm`. |
+| **Checked-In AOT `.wgsl` Pipelines** | Compiles the seven AOT `naga`-validated `.wgsl` compute kernels (`strip_lm_fwd_256.wgsl` and `strip_lm_adj_256.wgsl` at 4,096 B `L+M`, `strip_ds_fwd_256.wgsl` and `strip_ds_adj_256.wgsl` at <= 3,136 B 2-step `Quasi-ELK` `D+S` SRAM, `readout_downsample_256.wgsl`, `ozaki_gram_rhs_i32.wgsl`, `inner_opt_step.wgsl`) via `device.createShaderModule` with 0 KB added to `dnam.wasm`. |
 | **Pipelined `WorkerGlobalScope` `navigator.gpu`** | Runs < 1 ms startup WGSL numerics probes (`i32` Ozaki dot exactness, `pow2_ceil_fp32`, `>= 16 KiB` workgroup SRAM) and pipelines `queue.submit` plus `await buffer.mapAsync(...)` Ozaki readbacks with host WASM `f64` VarPro solves inside `WorkerGlobalScope` (`<= 128 MiB` binding, `<= 1.5 GiB` WebGPU ceiling), falling back to the async WASM SIMD128 CPU Worker Pool when `navigator.gpu` is absent or fails probes. |
 
 ### 4.6 Profiling Methodology & Real-Time FFI Overhead Budgets
@@ -442,7 +442,7 @@ Throughput suites also profile `ControlSpace.clampNumericInto` (alongside `Contr
 
 The WebAssembly SIMD128 and shared portable math backends defined in the [Rust Implementation Specification](rust_sdk.md) (`ref[sdk.rust.explicit-simd-and-coverage]`, `ref[sdk.rust.shared-nostd-kernels]`) implement 4-lane SIMD128 floating-point, `fp16` packing, subnormal-flushing, and Newton–Raphson reciprocal primitives.
 
-Floating-point and SIMD lane layouts follow `ref[arch.fp.callback-env]` and `ref[arch.simd.lane-packing]`, pairing interleaved 8-lane stereo SIMD cascade kernels (and 4-lane mono fast paths) across all four v5.0 SONA tiers (`[1, 2, 4, 8]` seven-atom strips; 4,032 / 6,528 / 11,520 / 20,480 B hot L1D inside 4,608 / 8,192 / 16,384 / 32,768 B L1D ceilings; 1–4 TransportQuad blocks) and the unified Arena 0 3 kHz AFARS control bus (11,968 B, K_ctrl = 16, 4-frame micro-ramp, deterministic per-setting P = 0 WASM worker sharding).
+Floating-point and SIMD lane layouts follow `ref[arch.fp.callback-env]` and `ref[arch.simd.lane-packing]`, pairing interleaved 8-lane stereo SIMD cascade kernels (and 4-lane mono fast paths) across all four v5.0 SONA tiers (`[1, 2, 4, 8]` seven-atom strips; 4,160 / 6,784 / 12,032 / 21,504 B hot L1D inside 4,608 / 8,192 / 16,384 / 32,768 B L1D ceilings; 1–4 TransportQuad blocks) and the unified Arena 0 3 kHz AFARS control bus (11,968 B, K_ctrl = 16, 4-frame micro-ramp, deterministic per-setting P = 0 WASM worker sharding).
 
 To preserve L1 instruction-cache locality and keep `dnam.wasm` compact (with 0 KB added for `.wgsl` shaders), the native audio-loop and JSON schema boundaries prevent cross-unit inlining and monomorphization bloat per the [Rust Implementation Specification](rust_sdk.md) (`ref[sdk.rust.c-abi-and-host-handle]`).
 

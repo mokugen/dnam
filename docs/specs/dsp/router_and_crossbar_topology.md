@@ -27,7 +27,7 @@ adrs:
 
 This specification defines the clean boundary between the outer Host-Shell 8-Port Patchbay (4CM, DirectDry WDW, host-rate parallel latency alignment tracking reported VM causal latency `PDC`, and M/S output width) and the SONA v5.0 pure 2-in / 2-out DSP virtual machine running unconditionally at host rate `f_{s,vm} == f_{s,host}`. Inside the VM, `D_0` front-end sensing (Unified Log-Knee VCA, Peak/RMS, 16-sample CIC, 4-frame block VCA) and optional pre-core pooled Q feed the Pure 2×2 Causal Strip-Highway (`Op-P` native `f_{s,core}` H1 + T1+ with decoupled gates, Q0.32 phasors, and top-of-frame `tau >= 4` `v_T` reads).
 
-`CoreOversampler` (Live 2× `HB31_LIVE` + `DECIM47_LIVE` with PDC = 20/20/3, Master 4× `HB63+23` + `DECIM63_MASTER` + `Box2` with PDC = 38/32/3, plus 1× `SHARP3` at 352.8..384 kHz) wraps pooled P and the seven-atom interleaved `[L -> M -> D -> S] × 4 + [L_4 -> M_4 -> L_5]` strip stack (1, 2, 4, or 8 strips = 24, 48, 96, or 192 coupled biquads/ch and 28 readout features/strip across Lite, Full, Pro, and Ultra) inside a cache-compact active-hot working set (<= 4,032 B <= 4,608 B Lite hot L1D, <= 63 CL, 16× <= 63.00 KiB <= 64 KiB, zero cold spills).
+`CoreOversampler` (Live 2× `HB31_LIVE` + `DECIM47_LIVE` with PDC = 20/20/3, Master 4× `HB63+23` + `DECIM63_MASTER` + `Box2` with PDC = 38/32/3, plus 1× `SHARP3` at 352.8..384 kHz) wraps pooled P and the seven-atom interleaved `[L -> M -> D -> S] × 4 + [L_4 -> M_4 -> L_5]` strip stack (1, 2, 4, or 8 strips = 24, 48, 96, or 192 coupled biquads/ch and 28 readout features/strip across Lite, Full, Pro, and Ultra) inside a cache-compact active-hot working set (4,160 B <= 4,608 B Lite hot L1D, 65 CL, 14× = 56.88 KiB <= 64 KiB, zero cold spills).
 
 It also specifies causal lower-triangular 3-source Strip-Highway ingress `(u_in, s_core_<t, v_T)` and the single unified 1× pooled temporal delay bus T: 16, 32, 48, or 64 continuous-lag damped reflection taps in `O(K)` MACs across 44.1..384 kHz, 1 to 4 modulated/feedback quads (convex `M_fb`, bipolar `g_loop`, `M_series`, ±64 Hz ramp, 3-phase B-spline, quadrature AM, unitary freeze), and 0, 8, 12, or 16 Schroeder FDN stages.
 
@@ -64,7 +64,7 @@ flowchart TD
 
     CtrlDispatch --> Sense & Core & Tank
 
-    Core & Tank --> DirectOut["1x Output y = y_strips + y_T + G_di * u_pdc (+ Opt. Post-Core Q)<br/>• Slot 31 L/R, 48-fr Crossfade, eff_trim & ±1e9 Clamp -> Host-Shell Patchbay"]
+    Core & Tank --> DirectOut["1x Output y = y_strips + y_T + G_di * u_pdc (+ Opt. Post-Core Q)<br/>• Slot 31 L/R, 64-fr Upper-Delta Upshift Ramp, eff_trim & ±1e9 Clamp -> Host-Shell Patchbay"]
     Tank -. "Top-of-Frame v_T (tau >= 4, Tier-Causal Quad q <= t(s), 0 Cycles if w_in_t == 0)" .-> Core
     DirectOut --> Out2["Port Out 2: Main L / WDW Wet L"]
     DirectOut --> Out3["Port Out 3: Main R / WDW Wet R"]
@@ -85,7 +85,7 @@ Rate ratios follow `rho_vm = 48_000.0 / f_{s,vm}` and 4-frame aligned `K_ctrl(f_
 | 7 | `CoreOversampler` Down (`f_{s,core} -> f_{s,vm}`) | Decimate summed strip output back to `f_{s,vm} == f_{s,host}` (`y_strips`) via rate-bracketed `DECIM47_LIVE` (`PDC = 20/20/3` Live), `HB23 + DECIM63_MASTER` (`PDC = 38/32/3` Master), or 3-tap `SHARP3` when `M_core == 1` |
 | 8 | Unified 1× `T` Reflections (`f_{s,vm}`) | Evaluate `[16, 32, 48, 64]` continuous-lag damped reflection taps (`tau >= 1` host frame = 0.02..85 ms, `O(K)` constant MACs across 44.1..384 kHz) over `y_strips` |
 | 9 | Unified 1× `T` Quads & FDN (`f_{s,vm}`) | Step `[1, 2, 3, 4]` modulated/feedback `TransportQuad` blocks (`M_fb`, bipolar `g_loop`, `M_series`, `alpha_sum_fb`, ±64 Hz ramp, 3-phase B-spline, quad AM, shimmer, unitary freeze) and `[0, 8, 12, 16]` Schroeder FDN stages -> `y_T` |
-| 10 | 1× Output Sum (`f_{s,vm}`) | Form `y = y_strips + y_T + G_di * u_pdc` (plus optional post-core `Q` delta), apply `slot 31 L/R` stereo diff gain, `mono_out`, 48-fr crossfade, `eff_trim`, and ±1.0e9 clamp |
+| 10 | 1× Output Sum (`f_{s,vm}`) | Form `y = y_strips + y_T + G_di * u_pdc` (plus optional post-core `Q` delta), apply `slot 31 L/R` stereo diff gain, `mono_out`, 64-frame upper-delta live upshift ramp (bounded downward switch crossfade), `eff_trim`, and ±1.0e9 clamp |
 
 ---
 
@@ -291,10 +291,10 @@ Runtime strip-major execution advances each active strip across all `4 * M_core`
 
 | Tier Profile | Active Strips (`[L -> M -> D -> S] × 4 + [L_4 -> M_4 -> L_5]`) | Coupled `L` Stages (`TPT-SVF`) | Core Rate | Active-Hot L1D / Ceiling |
 | :--- | :---: | :---: | :---: | :---: |
-| Lite | 1 strip (8 stereo / 4 mono lanes, 28 features) | 6 stages (24 biquads/ch, 8 post-`S_3`) | Live 2× / Master 4× | <= 4,032 B <= 4,608 B (<= 63 CL, 16× <= 63.00 KiB <= 64 KiB) |
-| Full | 2 strips (16 stereo lanes, reads tiers < 1, 56 features) | 12 stages (48 biquads/ch, 16 post-`S_3`) | Live 2× / Master 4× | <= 8,192 B (Core-only multirate to 384 kHz) |
-| Pro | 4 strips (32 stereo lanes, reads tiers < 2, 112 features) | 24 stages (96 biquads/ch, 32 post-`S_3`) | Live 2× / Master 4× | <= 16,384 B (Core-only multirate to 384 kHz) |
-| Ultra | 8 strips (64 stereo lanes, reads tiers < 3, 224 features) | 48 stages (192 biquads/ch, 64 post-`S_3`) | Live 2× / Master 4× | <= 32,768 B (Core-only multirate to 384 kHz) |
+| Lite | 1 strip (8 stereo / 4 mono lanes, 28 features) | 6 stages (24 biquads/ch, 8 post-`S_3`) | Live 2× / Master 4× | 4,160 B <= 4,608 B (65 CL, 14× = 56.88 KiB <= 64 KiB) |
+| Full | 2 strips (16 stereo lanes, reads tiers < 1, 56 features) | 12 stages (48 biquads/ch, 16 post-`S_3`) | Live 2× / Master 4× | 6,784 B <= 8,192 B (106 CL, Core-only multirate to 384 kHz) |
+| Pro | 4 strips (32 stereo lanes, reads tiers < 2, 112 features) | 24 stages (96 biquads/ch, 32 post-`S_3`) | Live 2× / Master 4× | 12,032 B <= 16,384 B (188 CL, Core-only multirate to 384 kHz) |
+| Ultra | 8 strips (64 stereo lanes, reads tiers < 3, 224 features) | 48 stages (192 biquads/ch, 64 post-`S_3`) | Live 2× / Master 4× | 21,504 B <= 32,768 B (336 CL, Core-only multirate to 384 kHz) |
 
 Cold init and reset clear deterministic dynamic modulator state (`lfo_phases_q192`, `rate_delta_state`, `env_states`) and any active Master `delta_D_up` ring with skewed unity cosine `q2`, evaluate static `AFARS` dispatch ahead of frame 0, and snap active targets directly to their initial values:
 
@@ -410,14 +410,14 @@ Whenever the slewed Givens angle stays stationary (`abs(target_psi - current_psi
 
 `r[dsp.head.direct-register-readout]`
 
-SONA v5.0 accumulates 28 strip readout features per strip directly in SIMD registers ([ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md)) via `f32` base `W_ro[28]` (224 B/strip) and `W_ro_head[8][2][28]` inside a strip-major active-hot L1D working set (<= 4,032 B <= 4,608 B Lite hot L1D, <= 63 CL, 16× <= 63.00 KiB <= 64 KiB, zero cold spills):
+SONA v5.0 accumulates 28 strip readout features per strip directly in SIMD registers ([ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md)) via `f32` base `W_ro[28]` (224 B/strip) and `W_ro_head[8][2][28]` inside a strip-major active-hot L1D working set (4,160 B <= 4,608 B Lite hot L1D, 65 CL, 14× = 56.88 KiB <= 64 KiB, zero cold spills):
 
 | Tier Profile | SONA Core (`[L -> M -> D -> S] × 4 + [L_4 -> M_4 -> L_5]`) | Unified 1× `T` Damped Reflections | Unified 1× `TransportQuad` (`Op-T`) | Active-Hot L1D / Ceiling |
 | :--- | :---: | :---: | :---: | :---: |
-| Lite | 1 strip (6 `L` stages / 24 biquads/ch, 28 features) | 16 continuous-lag taps (`O(K)`) | 1 quad (512 B inline, 0 Schroeder) | <= 4,032 B <= 4,608 B (<= 63 CL, 16× <= 63.00 KiB <= 64 KiB) |
-| Full | 2 strips (12 `L` stages / 48 biquads/ch, 56 features) | 32 continuous-lag taps (`O(K)`) | 2 quads + `M_fb`/`M_series` + 8 Schroeder | <= 8,192 B (Core-only Live/Master) |
-| Pro | 4 strips (24 `L` stages / 96 biquads/ch, 112 features) | 48 continuous-lag taps (`O(K)`) | 3 quads + `M_fb`/`M_series` + shimmer + 12 Schroeder | <= 16,384 B (Core-only Live/Master) |
-| Ultra | 8 strips (48 `L` stages / 192 biquads/ch, 224 features) | 64 continuous-lag taps (`O(K)`) | 4 quads (16 Schroeder stages + freeze) | <= 32,768 B (Core-only Live/Master) |
+| Lite | 1 strip (6 `L` stages / 24 biquads/ch, 28 features) | 16 continuous-lag taps (`O(K)`) | 1 quad (512 B inline, 0 Schroeder) | 4,160 B <= 4,608 B (65 CL, 14× = 56.88 KiB <= 64 KiB) |
+| Full | 2 strips (12 `L` stages / 48 biquads/ch, 56 features) | 32 continuous-lag taps (`O(K)`) | 2 quads + `M_fb`/`M_series` + 8 Schroeder | 6,784 B <= 8,192 B (106 CL, Core-only Live/Master) |
+| Pro | 4 strips (24 `L` stages / 96 biquads/ch, 112 features) | 48 continuous-lag taps (`O(K)`) | 3 quads + `M_fb`/`M_series` + shimmer + 12 Schroeder | 12,032 B <= 16,384 B (188 CL, Core-only Live/Master) |
+| Ultra | 8 strips (48 `L` stages / 192 biquads/ch, 224 features) | 64 continuous-lag taps (`O(K)`) | 4 quads (16 Schroeder stages + freeze) | 21,504 B <= 32,768 B (336 CL, Core-only Live/Master) |
 
 ### 8.1 Canonical Mid/Side Output Head Factorization
 
@@ -435,15 +435,17 @@ $$g_{\mathrm{refl,eff}} = \mathrm{clamp}\big(1.0 + \Delta_{\mathrm{refl}}, 0.0, 
 $$y_{\mathrm{vm},c}[n] = g_{\mathrm{stereo},c}\Big(y_{\mathrm{strips},c}[n] + y_{T,c}[n] + \big(\mathbf{G}_{\mathrm{di}}\mathbf{u}_{\mathrm{pdc}}[n]\big)_c + \Delta y_{Q,\mathrm{post},c}[n]\Big)$$
 
 ```text
-Tier Crossfade (init/reset: prev = (0.0, 0.0), xfade_rem = 0; tier switch sets xfade_rem = 48; unfused binary32 FP_CONTRACT OFF):
-  Per output frame:
-    if xfade_rem > 0:
-      a = f32(xfade_rem) * (1.0 / 48.0);  prev_mid = 0.5 * (prev_L + prev_R)
-      if mono_out: out_L = prev_mid * a + out_L * (1.0 - a);  out_R = out_L
-      else:        out_c = prev_c * a + out_c * (1.0 - a)
-      xfade_rem -= 1
-    if xfade_rem == 0:
-      prev = (out_L, out_R)   // O(1) sub-block equivalent: update prev = (out_L[len - 1], out_R[len - 1]) iff post-loop xfade_rem == 0 && len > 0
+Live Tier Transition (unfused binary32 FP_CONTRACT OFF; 0 FDIV; 0-ULP process(1) == process(16)):
+  Upward switch_tier (from_tier -> to_tier, REQ-5.4):
+    Ramp ONLY newly activated delta (Strips from_s..to_s + T banks from_b..to_b) linearly 0.0 -> 1.0
+    over 64 host frames (INV_64 = 0.015625, exact IEEE-754 power-of-2 reciprocal; lower-tier 0..from_s
+    audio passes through 0-ULP un-muffled):
+      g_delta = f32(64 - upshift_rem) * 0.015625;  upshift_rem -= 1
+  Downward switch_tier (to_tier < from_tier):
+    Bounded frozen-output linear crossfade over the last rendered frame prev (never overwriting prev
+    while downshift_rem > 0 so lower-tier audio is never IIR-muffled):
+      a = f32(downshift_rem) * INV_DOWNSHIFT;  out_c = prev_c * a + out_c * (1.0 - a);  downshift_rem -= 1
+    Update prev = (out_L, out_R) strictly when downshift_rem == 0.
 ```
 
 Right after `mono_out` and tier crossfade, the pure 2×2 VM multiplies by polarity-signed trim `eff_trim = (wet_polarity_inv ? -1.0 : +1.0) * clamp(tier_gain_trim[tier], 0.0625, 16.0)` controlled by `WET_POLARITY_INV` and applies ±1.0e9 safety clamping on `(y_L[n], y_R[n])`. Outer host-shell post-VM M/S width adjusts stereo spread on `(y_L[n], y_R[n])` after VM exit:
@@ -474,7 +476,7 @@ W_head = [ W_lite           0             0             0           ]
 
 `r[dsp.head.precollapse-and-zerocopy]`
 
-Hot weights and audio states pack contiguously inside the 64-byte-aligned active-hot working set (<= 4,032 B <= 4,608 B Lite hot L1D, <= 63 CL, with 1× T reflection descriptors, control definitions, the unified Arena 0 AFARS control table, `"TSYN"`, and compact `fp16` `W_ro_head[8][2][28]` at the cold tail; 0 B transient heap allocation and zero cold spills; [ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md)).
+Hot weights and audio states pack contiguously inside the 64-byte-aligned active-hot working set (4,160 B <= 4,608 B Lite hot L1D, 65 CL, with 1× T reflection descriptors, control definitions, the unified Arena 0 AFARS control table, `"TSYN"`, cold `active_strip_exec_mask`, and compact `fp16` `W_ro_head[8][2][28]` at the cold tail; 0 B transient heap allocation and zero cold spills; [ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md)).
 
 Strip-major subsample fusion advances each active `[L -> M -> D -> S] × 4 + [L_4 -> M_4 -> L_5]` strip (skipping linear stages via `quad_lin_bypass_mask` when `lin_mix == 1.0`) across all `4 * M_core` subsamples of a 4-frame micro-chunk while holding strip state, frozen lower-tier `s_core_<t`, `g_strip[0..8]`, and W_ro_head gains strictly in registers. Across 4-frame micro-ramps (0.25 step at 44.1/48 kHz), only `g_strip[0..8]` and W_ro_head scale, eliminating per-frame matrix tile rewrites.
 

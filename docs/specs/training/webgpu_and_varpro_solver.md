@@ -159,7 +159,7 @@ Unlocking contractive `M_0..M_4` synthesizes parallel clean blends (`Chain-03`),
 
 Each dynamic cell D_0..D_3 stagger-initializes its 4 lanes across asymmetric logarithmic ballistic timescales (1.5/40 ms, 5/150 ms, 12/400 ms, and 30/1500 ms attack/release) for non-collinear step-0 envelopes and unlocks `(log tau_atk, log tau_rel, beta_rect, beta_signed, stereo_link, vca_threshold, vca_slope, vca_knee, b_dyn, w_p)` across compression (`slope > 0`) and downward gating (`slope < 0`).
 
-**Analytical Periodic Steady-State (`PSS`) Boundary Jump & Implicit Wrap-Around Adjoint (< 0.05 ms):** On exact integer-period settled Regime-1 odd-random multisine slices with $N = k N_p$ and $N_p = 16{,}384$ whenever no incommensurate free-running pooled P LFO breaks period $N_p$ periodicity, forward evaluation replaces zero-state warmup transients with exact periodic fixed-point initialization paired with Implicit-Function-Theorem wrap-around BPTT:
+**Analytical Periodic Steady-State (`PSS`) Boundary Jump & Implicit Wrap-Around Adjoint (< 0.05 ms):** On exact integer-period settled Regime-1 odd-random multisine slices with $N = k N_p$ and $N_p = 16{,}384$ whenever no incommensurate free-running pooled P LFO breaks period $N_p$ periodicity, forward evaluation initializes recursive states directly at the exact periodic fixed point rather than zero state, paired with Implicit-Function-Theorem wrap-around BPTT:
 
 $$\mathbf{x}_{\text{PSS}}[0] = (\mathbf{I} - \mathbf{A}^{N_p})^{-1}\mathbf{x}_0[N_p], \qquad \bar{\mathbf{x}}_{\text{wrap}} = (\mathbf{I} - \Phi'^\top)^{-1}\bar{\mathbf{x}}[0]$$
 
@@ -236,7 +236,7 @@ The outer loop pulls back the weighted Envelope-Theorem gradient $0.55 \mathcal{
 
 Across inner 4-step pure VarPro readout refreshes that leave domain weights and `STE` mode unchanged, the outer optimizer preserves its `m = 7` `L-BFGS` secant history (`s_hist`, `y_hist`, `rho_hist`), re-evaluating the gradient at the projected readout and resetting history strictly on descent failure or at 12-step macro-epoch `AdaptiveDualWeights` / `STE` boundary transitions. Line search uses safeguarded quadratic Armijo interpolation $\alpha_{\text{next}} = \mathrm{clamp}(-g_0 \alpha^2 / (2(f(\alpha) - f_0 - \alpha g_0)),\ 0.15\alpha,\ 0.65\alpha)$ to reach local valleys in 1 to 2 evaluations.
 
-**Bi-Level Regime-Matched Outer Optimizer, Observable `Subspace-LM` & 4-Regime Warm-Carry Multiple-Shooting:** Above inner < 1 ms closed-form Block-Triangular VarPro Cholesky, the outer optimizer and window schedule match the capture regime inside compact 4,096 B `L+M` and 2,064 B `D+S` workgroup SRAM ([ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md)), decoding full 96,000–120,000-frame coresets for all enabled stationary stems without 4,096-frame (85 ms) off-pivot truncation.
+**Bi-Level Regime-Matched Outer Optimizer, Observable `Subspace-LM` & 4-Regime Warm-Carry Multiple-Shooting:** Above inner < 1 ms closed-form Block-Triangular VarPro Cholesky, the outer optimizer and window schedule match the capture regime inside compact 4,096 B `L+M` and <= 3,136 B `D+S` 2-step `Quasi-ELK` workgroup SRAM ([ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md)), decoding full 96,000–120,000-frame coresets for all enabled stationary stems without 4,096-frame (85 ms) off-pivot truncation.
 
 For single-snapshot captures where $P = 0$, the outer loop runs deterministic full-window (`N_macro = min(N_active, round(2.0 * fs))`, partitioned into 16,384-frame streaming chunks) Reduced-Manifold Preconditioned `L-BFGS` / `L-SSBroyden` and Gauss–Newton with exact inner Block-Triangular VarPro projection.
 
@@ -361,7 +361,7 @@ Static snapshots (`P = 0`, executed as `M = 1`) and parametric captures (`P >= 1
 
 $$\hat{y}_t = \mathrm{VM}_t\big(u, c; \mathrm{sg}(\Theta_{<t}^{\text{wire}}), \mathrm{STE}(\Theta_t)\big), \qquad \mathbf{W}_{\text{ro},t}^{(0)} = \mathbf{0}$$
 
-At each tier `t` in `0..=3`, the loop executes four ordered steps across the full multi-regime coreset without truncated 4,096-frame linear wipeouts:
+At each tier `t` in `0..=3`, the loop executes four ordered steps across the full multi-regime coreset:
 
 | Tier-`t` Loop Step | Unified Multi-Stem Progressive Contract (`t = 0..=3`, `P = 0` as `M = 1`) |
 | :--- | :--- |

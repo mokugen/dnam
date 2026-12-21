@@ -51,7 +51,7 @@ Op-T separates standalone arbitrary-length delay lines with block max-tree feedb
 +---------------------------------------------------------------------------------------------------+
 ```
 
-In compact `TransportQuad`s, Quad 0 places short lines (such as primes `[53]` and up to 56 samples) inline inside the 64-byte-aligned hot working set as 64 frame-major `fp16` vectors (512 B = 8 cache lines, fitting Lite 2× inside <= 4,032 B <= 4,608 B active-hot L1D), requiring zero heap allocations when `max_delay <= 56` and `req_frames[0] <= 64`.
+In compact `TransportQuad`s, Quad 0 places short lines (such as primes `[53]` and up to 56 samples) inline inside the 64-byte-aligned hot working set as 64 frame-major `fp16` vectors (512 B = 8 cache lines, fitting Lite 2× inside 4,160 B <= 4,608 B active-hot L1D), requiring zero heap allocations when `max_delay <= 56` and `req_frames[0] <= 64`.
 
 Longer lines (up to 240,000 reference samples, or 5.0 s at 48 kHz, executing unconditionally at `f_{s,vm} == f_{s,host}` across 44.1..384 kHz within up to 1,048,576 = 2^20 power-of-two capacity) allocate power-of-two cold external delay buffers during load (`cap >= 128`) and wrap via bitmask `& (cap - 1)` with zero division.
 
@@ -197,7 +197,7 @@ $$g_{\mathrm{refl,eff}} = \mathrm{clamp}\big(1.0 + \Delta_{\mathrm{refl}}, 0.0, 
 
 Unaliased Arena 0 AFARS `op_t_q[0..16]` targets specialize each quad independently (delay_oct, g_loop_delta, damp_delta, lfo_rate_delta, lfo_depth_scale, ramp_span_scale, freeze_mix, fb_psi, input_gain_oct, window_depth, allpass_g), while `op_t_refl_gain_mod` and per-tap reflection targets modulate unified 1× T reflections across all four tiers.
 
-The VM output stage sums `y = y_strips + y_T + G_di * u_pdc` (with optional post-core pooled `Q` delta) into `mono_out` folding, the 48-frame linear tier crossfade (`rem` counting down from 48 to 1 with `a = f32(rem) * (1.0 / 48.0)` per [router_and_crossbar_topology.md §8.1](router_and_crossbar_topology.md#81-canonical-midside-output-head-factorization)), polarity-signed `eff_trim` (`WET_POLARITY_INV`), and ±1.0e9 VM safety clamping ahead of host-shell M/S output width.
+The VM output stage sums `y = y_strips + y_T + G_di * u_pdc` (with optional post-core pooled `Q` delta) into `mono_out` folding, the 64-frame upper-delta live tier upshift ramp (retaining bounded frozen-output crossfade strictly on downward switches per [router_and_crossbar_topology.md §8.1](router_and_crossbar_topology.md#81-canonical-midside-output-head-factorization)), polarity-signed `eff_trim` (`WET_POLARITY_INV`), and ±1.0e9 VM safety clamping ahead of host-shell M/S output width.
 
 For Givens angle updates, 3 kHz ticks form `target_psi = clamp(base_psi + tank_psi_delta, -pi, +pi)`, strictly clamped and never wrapped modulo $2\pi$, slew `current_psi` by at most 0.25 rad/tick, and evaluate `(cos_psi, sin_psi)` via pure-32-bit `algebraic_unit_rotor_f32` ([op_m_modal_kautz.md §1.2.4](op_m_modal_kautz.md#124-q0192-control-lfo--4-lane-q032-crossbar-phasors)).
 

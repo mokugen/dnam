@@ -162,7 +162,7 @@ DNAM cleanly partitions mandatory physical/container safety enforcement from non
 
 Each compile-time fixed-capacity tier (Lite, Full, Pro, Ultra; 1, 2, 4, or 8 homogeneous `[L -> M -> D -> S] × 4 + [L_4 -> M_4 -> L_5]` strips carrying 8, 16, 32, or 64 stereo lanes and 28 readout features/strip; see [sona_architecture.md §2.1](sona_architecture.md#21-lower-block-triangular-arena-hierarchy)) executes natively in Live mode (2× 31-tap `HB31_LIVE` upsampler + 47-tap sinc-equalized `DECIM47_LIVE` downsampler, `<= 0.023 dB` at <= 20 kHz, `<= -51.7 dB` stopband, PDC = 20 / 20 / 3 across 44.1..96 / 176.4..192 / 352.8..384 kHz) and Master mode (4× 63/23-tap + `Box2` + 63-tap `DECIM63_MASTER`, PDC = 38 / 32 / 3) under host-rate perimeter parity (`f_{s,vm} == f_{s,host}`).
 
-Qualification is mode-matched: Lite and Full certify in Live 2× mode, Pro and Ultra certify in Master 4× mode, and single-weight Live ↔ Master ↔ 384 kHz linear/small-signal active-strip passband parity stays within < 0.06 dB across 0..20 kHz (`REQ-5.5`), keeping Lite hot L1D at 4,032 B (63 CL, 16× = 63.0 KiB ≤ 64 KiB, `REQ-6.1`) with zero-latency tier switching (`REQ-5.4`).
+Qualification is mode-matched: Lite and Full certify in Live 2× mode, Pro and Ultra certify in Master 4× mode, and single-weight Live ↔ Master ↔ 384 kHz linear/small-signal active-strip passband parity stays within < 0.06 dB across 0..20 kHz (`REQ-5.5`), keeping Lite hot L1D at 4,160 B (65 CL, 14× = 56.88 KiB ≤ 64 KiB, `REQ-6.1`) with zero-latency tier switching (`REQ-5.4`).
 
 Universal internal CI qualification trains a single canonical `.dnam-proj` container per archetype, parametric when $P > 0$ and fixed when $P = 0$, certifying all four runtime capacity tiers (Lite, Full, Pro, and Ultra) across an 18-archetype black-box matrix and multi-rate parity (44.1..384 kHz in Live 2× and Master 4×) with zero pretraining and zero archetype carve-outs (REQ-1.9, REQ-2.2, REQ-2.5, REQ-5.2, REQ-5.5, REQ-5.6).
 
@@ -198,7 +198,7 @@ Per-tier 8-Domain UATT ceilings across the generalization ladder are:
 
 `r[qual.tiers.stratification]`
 
-When an idealized standalone VM oracle proves that a complex rig's irreducible mathematical DOF ceiling exceeds a lower tier's global CI floor (for instance, > 5 simultaneous crossover bands or dense FDN tails exceeding Lite's 4,032 B hot footprint), internal CI stratifies acceptance via a fixture-level `min_certified_tier` rather than loosening global Lite ceilings (`REQ-1.9`, `REQ-5.2`).
+When an idealized standalone VM oracle proves that a complex rig's irreducible mathematical DOF ceiling exceeds a lower tier's global CI floor (for instance, > 5 simultaneous crossover bands or dense FDN tails exceeding Lite's 4,160 B hot footprint), internal CI stratifies acceptance via a fixture-level `min_certified_tier` rather than loosening global Lite ceilings (`REQ-1.9`, `REQ-5.2`).
 
 Waiving a lower tier purely from a failed blind capture run without a standalone oracle proof is prohibited. On every adjacent tier pair (`lo -> hi`), CI enforces three conjunctive monotonicity invariants over a ceiling-normalized, fail-closed composite `UattScore` (`NaN -> +inf`):
 
