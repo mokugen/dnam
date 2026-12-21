@@ -29,7 +29,7 @@ use super::super::pure_gain_gauge::{
 use super::super::subspace_lm::{
     ObservableSubspaceBasis, SubspaceLmSolveOptions, extract_wave1_curve_tangent,
 };
-use super::super::wave_dispatch::{HomotopyWaveCtx, StationaryBatchJob};
+use super::super::wave_dispatch::{HomotopyWaveCtx, StationaryConsensusJob};
 use super::super::z_head_varpro::{RADIAL_GATE_LOCK_DB, polish_strip_l_log2_fc_for_master4x};
 use super::super::{PerSettingSolveResult, expand_subset_result, routed_slots_for_moved};
 use super::solve_single_setting_with_options;
@@ -201,11 +201,13 @@ pub(super) fn pack_subspace_grad(
     out
 }
 
-/// Executes Wave-2 multi-control stationary stems deterministically in parallel while seeding each
-/// `Subspace-LM` basis `U_r` with solved Wave-1 1D sweep tangents (`ADR-0030`, `REQ-4.3`).
+/// Executes Wave-2/3 multi-control stationary stems deterministically in parallel while seeding
+/// each `Subspace-LM` basis `U_r` with solved Wave-1 1D sweep tangents and projecting each pose's
+/// provisional Level-1/2 Helmert-ANOVA prior strictly onto `(I - U_r U_r^T)` (`ADR-0030`,
+/// `REQ-4.3`).
 pub(in super::super) fn solve_stationary_batch_with_wave1_tangents(
     wctx: &HomotopyWaveCtx<'_>,
-    jobs: &[StationaryBatchJob],
+    jobs: &[StationaryConsensusJob],
     wave1_axis_curves: &[OneDimAxisCurve],
 ) -> Result<Vec<(usize, PerSettingSolveResult)>, TrainError> {
     let n_coords = wctx.routing.target_ids.len().min(AFARS_MAX_TARGETS);
@@ -214,7 +216,8 @@ pub(in super::super) fn solve_stationary_batch_with_wave1_tangents(
         .filter_map(|c| extract_wave1_curve_tangent(&c.pts, n_coords))
         .collect();
     deterministic_map_ordered(jobs.len(), wctx.cfg.pool_cfg, |pos| {
-        let (idx, _depth, is_sw, ref pred_th, pred_z) = jobs[pos];
+        let job = &jobs[pos];
+        let idx = job.stem_idx;
         let s = &wctx.stems[idx];
         let raw_moved = controls_differing_from_pose(
             &s.switch_opts,
@@ -230,13 +233,21 @@ pub(in super::super) fn solve_stationary_batch_with_wave1_tangents(
         } else {
             raw_moved
         };
-        let mut adj_pred = pred_th.clone();
+        let mut adj_pred = job.pred_th.clone();
+        let mut adj_prior = job.theta_prior.clone();
         if use_demod {
             subtract_slot31_offset_from_pred(
                 &mut adj_pred,
                 g_pure,
                 &wctx.routing.target_kinds[..n_coords],
             );
+            if let Some(ref mut pr) = adj_prior {
+                subtract_slot31_offset_from_pred(
+                    pr,
+                    g_pure,
+                    &wctx.routing.target_kinds[..n_coords],
+                );
+            }
         }
         let slots = routed_slots_for_moved(wctx.routing, &moved, &adj_pred, n_coords);
         let sub_ids: Vec<AfarsTargetId> =
@@ -246,12 +257,20 @@ pub(in super::super) fn solve_stationary_batch_with_wave1_tangents(
             .map(|&i| wctx.routing.target_kinds[i])
             .collect();
         let sub_pred: Vec<f64> = slots.iter().map(|&i| adj_pred[i]).collect();
+        let sub_prior: Option<Vec<f64>> = adj_prior.as_ref().map(|pr| {
+            slots
+                .iter()
+                .map(|&i| pr.get(i).copied().unwrap_or(0.0))
+                .collect()
+        });
         let sub_tangents: Vec<Vec<f64>> = wave1_tangents
             .iter()
             .map(|t| slots.iter().map(|&i| t[i]).collect())
             .collect();
         let lm_opts = SubspaceLmSolveOptions {
             sweep_tangents: &sub_tangents,
+            theta_prior: sub_prior.as_deref(),
+            lambda_nullspace: job.lambda_nullspace,
             num_controls_hint: Some(wctx.meta.num_controls),
             ..SubspaceLmSolveOptions::default()
         };
@@ -266,9 +285,9 @@ pub(in super::super) fn solve_stationary_batch_with_wave1_tangents(
                 &sub_ids,
                 &sub_kinds,
                 &sub_pred,
-                &pred_z,
+                &job.pred_z,
                 None,
-                is_sw,
+                job.is_sw,
                 wctx.cfg,
                 &lm_opts,
             )?
@@ -279,9 +298,9 @@ pub(in super::super) fn solve_stationary_batch_with_wave1_tangents(
                 &sub_ids,
                 &sub_kinds,
                 &sub_pred,
-                &pred_z,
+                &job.pred_z,
                 None,
-                is_sw,
+                job.is_sw,
                 wctx.cfg,
                 &lm_opts,
             )?

@@ -9,9 +9,13 @@ use crate::solver::model::SonaV5ModelF64;
 
 use super::super::router::AfarsRoutingPlan;
 use super::super::stem::{AfarsControlMeta, AfarsControlStem};
+use super::anova_consensus::{
+    ProvisionalHelmertAnova, assemble_provisional_wave1_anova, collect_canonical_wave1_records,
+};
 use super::companion_sweep::{CompanionSweepSolveOutput, solve_companion_shifted_1d_sweep};
 use super::mst::{
     compute_control_salience_weights, controls_differing_from_pose, nearest_solved_stationary_pred,
+    predict_anisotropic_entmax_warm_start,
 };
 use super::pure_gain_gauge::{
     OneDimAxisCurve, PureGainCurve1D, add_slot31_offset_to_result, demodulate_targets_by_slot31,
@@ -19,7 +23,9 @@ use super::pure_gain_gauge::{
     predict_additive_multi_control_warm_start, strip_factored_pure_controls,
     subtract_slot31_offset_from_pred, sweep_companion_matches_pivot,
 };
-use super::single_setting::solve_single_setting_with_carry;
+use super::single_setting::{
+    solve_single_setting_with_carry, solve_stationary_batch_with_wave1_tangents,
+};
 use super::sweep_rollout::{SweepDynamicSummary, solve_mode_a_sweep_stem_warm_state_with_anchor};
 use super::{
     AfarsHomotopyConfig, PerSettingSolveResult, expand_subset_result, routed_slots_for_moved,
@@ -41,6 +47,145 @@ pub(super) struct HomotopyWaveCtx<'a> {
 
 /// One stationary-stem homotopy work item `(stem_idx, depth, is_sw, pred_th, pred_z)`.
 pub(super) type StationaryBatchJob = (usize, usize, bool, Vec<f64>, [f64; AFARS_Z_HEAD_DIM]);
+
+/// One Wave-2/3 multi-control stationary homotopy work item carrying its warm-start plus optional
+/// `(I - U_r U_r^T)` nullspace-projected Level-1/2 Helmert-ANOVA consensus prior.
+pub(super) struct StationaryConsensusJob {
+    pub(super) stem_idx: usize,
+    pub(super) is_sw: bool,
+    pub(super) pred_th: Vec<f64>,
+    pub(super) pred_z: [f64; AFARS_Z_HEAD_DIM],
+    pub(super) theta_prior: Option<Vec<f64>>,
+    pub(super) lambda_nullspace: f64,
+}
+
+/// Dispatches Wave-2 (`2`-control) and Wave-3 (`>= 3`-control) stationary probes across the
+/// deterministic Wave-1 synchronization barrier: assembles `< 1 ms` provisional Level-1/2
+/// Helmert-ANOVA `(theta_ANOVA, z_ANOVA)` from canonical ascending `(stem_index, window_idx)`
+/// Wave-1 records and passes `(theta_prior, lambda_nullspace)` into `Subspace-LM` strictly
+/// projected onto `(I - U_r U_r^T)` (`0-ULP` `1`-vs-`N` determinism).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_wave2_and_wave3_with_anova_consensus(
+    wctx: &HomotopyWaveCtx<'_>,
+    root_idx: Option<usize>,
+    wave2_stat_idxs: &[usize],
+    ctrl_weights: &[f64; 16],
+    wave1_axis_curves: &[OneDimAxisCurve],
+    sweep_settings: &[PerSettingSolveResult],
+    solved_by_idx: &mut [Option<PerSettingSolveResult>],
+) -> Result<(), TrainError> {
+    if wave2_stat_idxs.is_empty() {
+        return Ok(());
+    }
+    let n_coords = wctx.routing.target_ids.len().min(AFARS_MAX_TARGETS);
+    let wave1_records = collect_canonical_wave1_records(solved_by_idx, sweep_settings);
+    let provisional_anova: ProvisionalHelmertAnova = assemble_provisional_wave1_anova(
+        &wave1_records,
+        wctx.meta,
+        Some(wctx.routing),
+        wctx.pivot_sw,
+        wctx.pivot_u,
+        n_coords,
+    );
+    let use_prior = provisional_anova.is_active()
+        && wctx.cfg.anova_nullspace_lambda.is_finite()
+        && wctx.cfg.anova_nullspace_lambda > 0.0;
+
+    let mut wave2_idxs = Vec::new();
+    let mut wave3_idxs = Vec::new();
+    for &idx in wave2_stat_idxs {
+        let s = &wctx.stems[idx];
+        let moved_n = controls_differing_from_pose(
+            &s.switch_opts,
+            &s.u_norm,
+            wctx.pivot_sw,
+            wctx.pivot_u,
+            wctx.meta,
+        )
+        .len();
+        if moved_n <= 2 {
+            wave2_idxs.push(idx);
+        } else {
+            wave3_idxs.push(idx);
+        }
+    }
+    wave2_idxs.sort_by_key(|&idx| (wctx.stems[idx].stem_index, idx));
+    wave3_idxs.sort_by_key(|&idx| (wctx.stems[idx].stem_index, idx));
+
+    for wave_group in [wave2_idxs, wave3_idxs] {
+        if wave_group.is_empty() {
+            continue;
+        }
+        let jobs: Vec<StationaryConsensusJob> = wave_group
+            .iter()
+            .map(|&idx| {
+                let s = &wctx.stems[idx];
+                let is_sw = (0..wctx.meta.num_controls.min(16)).any(|c| {
+                    wctx.meta.is_switch(c) && s.switch_opts[c] != wctx.meta.default_switch_opts[c]
+                });
+                let moved = controls_differing_from_pose(
+                    &s.switch_opts,
+                    &s.u_norm,
+                    wctx.pivot_sw,
+                    wctx.pivot_u,
+                    wctx.meta,
+                );
+                let (anova_th, anova_z) = if provisional_anova.is_active() {
+                    provisional_anova.predict(&s.switch_opts, &s.u_norm)
+                } else {
+                    (vec![0.0; n_coords], [0.0; AFARS_Z_HEAD_DIM])
+                };
+                let (pred_th, pred_z) = if !wave1_axis_curves.is_empty() {
+                    predict_additive_multi_control_warm_start(
+                        &s.switch_opts,
+                        &s.u_norm,
+                        wctx.pivot_sw,
+                        wctx.pivot_u,
+                        wctx.star_theta,
+                        wctx.star_z,
+                        wave1_axis_curves,
+                        wctx.stems,
+                        solved_by_idx,
+                        wctx.meta,
+                        n_coords,
+                    )
+                } else if provisional_anova.is_active() && provisional_anova.covers_controls(&moved)
+                {
+                    (anova_th.clone(), anova_z)
+                } else {
+                    predict_anisotropic_entmax_warm_start(
+                        &s.switch_opts,
+                        &s.u_norm,
+                        root_idx,
+                        wctx.stems,
+                        solved_by_idx,
+                        wctx.meta,
+                        ctrl_weights,
+                        n_coords,
+                    )
+                };
+                StationaryConsensusJob {
+                    stem_idx: idx,
+                    is_sw,
+                    pred_th,
+                    pred_z,
+                    theta_prior: use_prior.then_some(anova_th),
+                    lambda_nullspace: if use_prior {
+                        wctx.cfg.anova_nullspace_lambda
+                    } else {
+                        0.0
+                    },
+                }
+            })
+            .collect();
+        for (idx, res) in
+            solve_stationary_batch_with_wave1_tangents(wctx, &jobs, wave1_axis_curves)?
+        {
+            solved_by_idx[idx] = Some(res);
+        }
+    }
+    Ok(())
+}
 
 /// Executes a batch of stationary stems deterministically in parallel with `PureOutputGain`
 /// `Slot31` gauge factorization.

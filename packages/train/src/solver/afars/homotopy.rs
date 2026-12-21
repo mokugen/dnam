@@ -7,6 +7,7 @@
 //! `(\hat{\theta}^{(s)}, \hat{z}_{head}^{(s)}, d_s, B_s)` and `7,104 B` `"GRAS"` capsules with
 //! `0-ULP` `1`-worker == `N`-worker determinism.
 
+mod anova_consensus;
 mod companion_sweep;
 mod lbfgs;
 mod mst;
@@ -18,6 +19,11 @@ mod sweep_curve;
 pub mod sweep_rollout;
 mod wave_dispatch;
 mod z_head_varpro;
+
+pub use anova_consensus::{
+    DEFAULT_ANOVA_NULLSPACE_LAMBDA, ProvisionalHelmertAnova, Wave1BarrierRecord,
+    assemble_provisional_wave1_anova, collect_canonical_wave1_records,
+};
 
 pub use mst::{
     HOMOTOPY_ATTENTION_TAU, anisotropic_pose_dist_sq, compute_control_salience_weights,
@@ -60,10 +66,12 @@ use mst::{
     build_control_space_mst_waves_weighted, controls_differing_from_pose,
     predict_mst_child_warm_start, select_homotopy_root,
 };
-use pure_gain_gauge::{predict_additive_multi_control_warm_start, run_phase0_pure_gain_sweeps};
-use single_setting::solve_stationary_batch_with_wave1_tangents;
+use pure_gain_gauge::run_phase0_pure_gain_sweeps;
 use sweep_rollout::SweepDynamicSummary;
-use wave_dispatch::{HomotopyWaveCtx, run_wave1b_sweeps, solve_stationary_batch_parallel};
+use wave_dispatch::{
+    HomotopyWaveCtx, run_wave1b_sweeps, run_wave2_and_wave3_with_anova_consensus,
+    solve_stationary_batch_parallel,
+};
 
 /// Configuration for Stage 2B per-setting ray-homotopy natural-coordinate optimization.
 #[derive(Clone, Copy, Debug)]
@@ -82,6 +90,9 @@ pub struct AfarsHomotopyConfig {
     pub max_iters_per_setting: usize,
     /// Nullspace-projected proximal gauge anchoring weight `lambda >= 0`.
     pub proximal_lambda: f64,
+    /// Proximal weight pulling `(I - U_r U_r^T)` unobservable nullspace coordinates toward the
+    /// Wave-1 provisional Level-1/2 Helmert-ANOVA predictor on Wave-2/3 multi-control solves.
+    pub anova_nullspace_lambda: f64,
     /// `8-Domain UATT` perceptual weights (`w_mse` is forcibly cleared to `0.0`).
     pub uatt_weights: UattLossWeights,
     /// Deterministic multi-core sharding configuration (`0-ULP` `1`-thread == `N`-thread).
@@ -111,6 +122,7 @@ impl Default for AfarsHomotopyConfig {
             is_stereo: true,
             max_iters_per_setting: 14,
             proximal_lambda: 1.0e-3,
+            anova_nullspace_lambda: DEFAULT_ANOVA_NULLSPACE_LAMBDA,
             uatt_weights: w,
             pool_cfg: ParallelRunnerConfig::default(),
             max_eval_frames: 65_536,
@@ -458,75 +470,19 @@ pub fn solve_stems_two_wave_homotopy(
         &mut sweep_summaries,
     )?;
 
-    // Wave 2: Multi-control stationary probes (`dopt_probe_*`, multi-switch OA anchors), warm-
-    // started additively from Wave-1 1D sweep curves & 1-switch deltas in the exact same gauge!
-    if !wave2_stat_idxs.is_empty() {
-        let has_additive_1d = !wave1_axis_curves.is_empty();
-        if has_additive_1d {
-            let jobs: Vec<_> = wave2_stat_idxs
-                .iter()
-                .map(|&idx| {
-                    let s = &stems[idx];
-                    let is_sw = (0..meta.num_controls.min(16)).any(|c| {
-                        meta.is_switch(c) && s.switch_opts[c] != meta.default_switch_opts[c]
-                    });
-                    let (pred_th, pred_z) = predict_additive_multi_control_warm_start(
-                        &s.switch_opts,
-                        &s.u_norm,
-                        &pivot_sw,
-                        &pivot_u,
-                        &star_theta,
-                        &star_z,
-                        &wave1_axis_curves,
-                        stems,
-                        &solved_by_idx,
-                        meta,
-                        n_coords,
-                    );
-                    (idx, 2_usize, is_sw, pred_th, pred_z)
-                })
-                .collect();
-            for (idx, res) in
-                solve_stationary_batch_with_wave1_tangents(&wctx, &jobs, &wave1_axis_curves)?
-            {
-                solved_by_idx[idx] = Some(res);
-            }
-        } else if let Some(ridx) = root_idx {
-            let mut w2_all = Vec::with_capacity(1 + wave1_stat_idxs.len() + wave2_stat_idxs.len());
-            w2_all.push(ridx);
-            w2_all.extend_from_slice(&wave1_stat_idxs);
-            w2_all.extend_from_slice(&wave2_stat_idxs);
-            let waves =
-                build_control_space_mst_waves_weighted(stems, &w2_all, ridx, meta, &ctrl_weights);
-            for wave in waves.iter().skip(1) {
-                let jobs: Vec<_> = wave
-                    .iter()
-                    .filter(|n| solved_by_idx[n.stem_idx].is_none())
-                    .map(|&node| {
-                        let s = &stems[node.stem_idx];
-                        let is_sw = (0..meta.num_controls.min(16)).any(|c| {
-                            meta.is_switch(c) && s.switch_opts[c] != meta.default_switch_opts[c]
-                        });
-                        let (pred_th, pred_z) = predict_mst_child_warm_start(
-                            node,
-                            root_idx,
-                            stems,
-                            &solved_by_idx,
-                            meta,
-                            &ctrl_weights,
-                            n_coords,
-                        );
-                        (node.stem_idx, node.depth, is_sw, pred_th, pred_z)
-                    })
-                    .collect();
-                if !jobs.is_empty() {
-                    for (idx, res) in solve_stationary_batch_parallel(&wctx, &jobs)? {
-                        solved_by_idx[idx] = Some(res);
-                    }
-                }
-            }
-        }
-    }
+    // Wave-1 synchronization barrier -> Wave 2 (2-control) & Wave 3 (>= 3-control) stationary
+    // probes with `< 1 ms` provisional Level-1/2 Helmert-ANOVA consensus projected strictly onto
+    // `(I - U_r U_r^T)` inside `Subspace-LM` (`0` observable interaction suppression; `0-ULP`
+    // multi-thread determinism).
+    run_wave2_and_wave3_with_anova_consensus(
+        &wctx,
+        root_idx,
+        &wave2_stat_idxs,
+        &ctrl_weights,
+        &wave1_axis_curves,
+        &sweep_settings,
+        &mut solved_by_idx,
+    )?;
 
     let mut settings: Vec<PerSettingSolveResult> =
         solved_by_idx.iter().flatten().cloned().collect();
