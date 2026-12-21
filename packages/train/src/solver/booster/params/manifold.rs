@@ -94,7 +94,17 @@ pub fn pack_tier_params(
                 }
             }
         }
-        for i in 0..SONA_V5_STAGES_L {
+        let l_end = if mask.lock_post_clip_tail {
+            4
+        } else {
+            SONA_V5_STAGES_L
+        };
+        let m_end = if mask.lock_post_clip_tail {
+            4
+        } else {
+            SONA_V5_STAGES_M
+        };
+        for i in 0..l_end {
             for l in 0..4 {
                 p.push_tanh(st.stages_l[i].log2_fc_hz[l], MIN_LOG2_FC_HZ, MAX_LOG2_FC_HZ);
                 p.push_tanh(st.stages_l[i].k[l], min_k, max_k);
@@ -122,7 +132,7 @@ pub fn pack_tier_params(
                 }
             }
         }
-        for m in 0..SONA_V5_STAGES_M {
+        for m in 0..m_end {
             let u_m = encode_contractive_m4(&st.stages_m[m].cols);
             for (k, &uk) in u_m.iter().enumerate() {
                 if is_krein_cayley_chol_diag_slot(k) {
@@ -275,7 +285,17 @@ pub fn unpack_tier_params(model: &mut SonaV5ModelF64, mask: TierParamMask, x: &[
             st.w_vt_side = [0.0; 4];
         }
 
-        for i in 0..SONA_V5_STAGES_L {
+        let l_end = if mask.lock_post_clip_tail {
+            4
+        } else {
+            SONA_V5_STAGES_L
+        };
+        let m_end = if mask.lock_post_clip_tail {
+            4
+        } else {
+            SONA_V5_STAGES_M
+        };
+        for i in 0..l_end {
             for l in 0..4 {
                 st.stages_l[i].log2_fc_hz[l] =
                     decode_tanh_box_and_deriv(next(), MIN_LOG2_FC_HZ, MAX_LOG2_FC_HZ).0;
@@ -318,7 +338,7 @@ pub fn unpack_tier_params(model: &mut SonaV5ModelF64, mask: TierParamMask, x: &[
                 }
             }
         }
-        for m in 0..SONA_V5_STAGES_M {
+        for m in 0..m_end {
             let mut u_m = [0.0_f64; KREIN_CAYLEY_M4_DIM];
             for (k, slot) in u_m.iter_mut().enumerate() {
                 *slot = if is_krein_cayley_chol_diag_slot(k) {
@@ -463,7 +483,17 @@ pub fn pack_tier_grads(
                 }
             }
         }
-        for i in 0..SONA_V5_STAGES_L {
+        let l_end = if mask.lock_post_clip_tail {
+            4
+        } else {
+            SONA_V5_STAGES_L
+        };
+        let m_end = if mask.lock_post_clip_tail {
+            4
+        } else {
+            SONA_V5_STAGES_M
+        };
+        for i in 0..l_end {
             for l in 0..4 {
                 g.push(pull_tanh(
                     st.stages_l[i].log2_fc_hz[l],
@@ -531,7 +561,7 @@ pub fn pack_tier_grads(
                 }
             }
         }
-        for m in 0..SONA_V5_STAGES_M {
+        for m in 0..m_end {
             let u_m = encode_contractive_m4(&st.stages_m[m].cols);
             let gm_u = pullback_contractive_m4(&u_m, &sg.stages_m[m].cols);
             for (k, &gk) in gm_u.iter().enumerate() {
@@ -677,6 +707,7 @@ mod tests {
             opt_acoustic: false,
             opt_dynamics: true,
             min_svf_k: 0.05,
+            lock_post_clip_tail: false,
         };
         let (mut x, lo, hi) = pack_tier_params(&model, mask);
         // Locate M_0's 16 coordinates (right after w_in_mid[4] + w_in_side[4] + L_0..L_5):
@@ -792,6 +823,7 @@ mod tests {
             opt_acoustic: false,
             opt_dynamics: true,
             min_svf_k: 0.05,
+            lock_post_clip_tail: false,
         };
         let (x, _, _) = pack_tier_params(&model, mask);
         let mut unpacked = model.clone();

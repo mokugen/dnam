@@ -15,6 +15,48 @@ pub use cayley_m::{
 };
 pub use manifold::{pack_tier_grads, pack_tier_params, unpack_tier_params};
 
+/// Minimum backtracking step shrink factor in safeguarded quadratic Armijo interpolation (`0.15`).
+pub const ARMIJO_BACKTRACK_MIN_RATIO: f64 = 0.15;
+
+/// Maximum backtracking step shrink factor in safeguarded quadratic Armijo interpolation (`0.65`).
+pub const ARMIJO_BACKTRACK_MAX_RATIO: f64 = 0.65;
+
+/// Fallback geometric backtracking shrink factor when curvature is non-positive or non-finite (`0.40`).
+pub const ARMIJO_BACKTRACK_FALLBACK_RATIO: f64 = 0.40;
+
+const _: () = assert!(
+    ARMIJO_BACKTRACK_MIN_RATIO > 0.0
+        && ARMIJO_BACKTRACK_MIN_RATIO < ARMIJO_BACKTRACK_FALLBACK_RATIO
+        && ARMIJO_BACKTRACK_FALLBACK_RATIO < ARMIJO_BACKTRACK_MAX_RATIO
+        && ARMIJO_BACKTRACK_MAX_RATIO < 1.0
+);
+
+/// Computes the safeguarded quadratic Armijo backtracking step length from `(f0, f_trial, g0, alpha)`:
+/// `clamp(-g0 * alpha^2 / (2 * (f_trial - f0 - alpha * g0)), 0.15 * alpha, 0.65 * alpha)`,
+/// falling back to `0.40 * alpha` when inputs are non-finite or curvature is non-positive.
+#[must_use]
+pub fn safeguarded_quadratic_armijo_step(f0: f64, f_trial: f64, g0: f64, alpha: f64) -> f64 {
+    if !alpha.is_finite() || alpha <= 0.0 {
+        return 0.0;
+    }
+    let fallback = alpha * ARMIJO_BACKTRACK_FALLBACK_RATIO;
+    if !f0.is_finite() || !f_trial.is_finite() || !g0.is_finite() || g0 >= 0.0 {
+        return fallback;
+    }
+    let denom = 2.0 * (f_trial - f0 - alpha * g0);
+    if !denom.is_finite() || denom <= 1.0e-18 {
+        return fallback;
+    }
+    let alpha_q = (-g0 * alpha * alpha) / denom;
+    if !alpha_q.is_finite() {
+        return fallback;
+    }
+    alpha_q.clamp(
+        ARMIJO_BACKTRACK_MIN_RATIO * alpha,
+        ARMIJO_BACKTRACK_MAX_RATIO * alpha,
+    )
+}
+
 /// Active reduced-manifold parameter view for a single constructive boosting tier
 /// (`Lite`, `Full`, `Pro`, or `Ultra`).
 #[derive(Clone, Copy, Debug)]
@@ -32,6 +74,10 @@ pub struct TierParamMask {
     /// (`0.05` default for resonant/LTI targets; `0.35` on non-resonant parametric `Strip 0` to
     /// prevent `Q = 20` Froissart-doublet pole-zero cancellations).
     pub min_svf_k: f64,
+    /// When `true`, excludes post-clip modal stages (`stages_l[4..=5]` and `stages_m[4]`) from
+    /// the nonlinear reduced manifold so single-stem `ReferencePivot` refinement preserves
+    /// Pass-1 cross-stem-factored static cabinet poles while `VarPro` projects `W_ro`.
+    pub lock_post_clip_tail: bool,
 }
 
 impl Default for TierParamMask {
@@ -42,6 +88,7 @@ impl Default for TierParamMask {
             opt_acoustic: false,
             opt_dynamics: true,
             min_svf_k: 0.05,
+            lock_post_clip_tail: false,
         }
     }
 }
@@ -79,6 +126,12 @@ impl EmpiricalFisherLbfgs {
         self.s_hist.clear();
         self.y_hist.clear();
         self.rho_hist.clear();
+    }
+
+    /// Returns the number of currently stored `(s, y)` `L-BFGS` secant pairs (`0..=7`).
+    #[must_use]
+    pub fn history_len(&self) -> usize {
+        self.s_hist.len()
     }
 
     /// Computes a preconditioned `L-BFGS` descent direction `-H_k g_k` using two-loop recursion
@@ -147,6 +200,7 @@ impl EmpiricalFisherLbfgs {
         let mut dir: Vec<f64> = r.into_iter().map(|v| -v).collect();
         let gd: f64 = (0..d).map(|k| grad[k] * dir[k]).sum();
         if !gd.is_finite() || gd >= 0.0 {
+            self.reset_history();
             let g_inf = grad[..d].iter().fold(0.0_f64, |mx, &v| mx.max(v.abs()));
             let scale = if g_inf > 1.0e-12 { 0.15 / g_inf } else { 0.0 };
             for k in 0..d {
@@ -215,6 +269,7 @@ mod tests {
                 opt_acoustic: true,
                 opt_dynamics: true,
                 min_svf_k: 0.05,
+                lock_post_clip_tail: false,
             };
             let (mut x, lo, hi) = pack_tier_params(&model, mask);
             let g = pack_tier_grads(&model, &grads, mask);
@@ -255,12 +310,34 @@ mod tests {
             let d = opt.compute_direction(&[100.0, -80.0, 60.0, -40.0]);
             assert!(d.iter().all(|v| v.is_finite() && v.abs() <= 0.75 + 1e-12));
         }
+        opt.reset_history();
         opt.s_hist.push(vec![1.0; 4]);
-        opt.y_hist.push(vec![-10.0; 4]);
-        opt.rho_hist.push(-1.0);
+        opt.y_hist.push(vec![0.0; 4]);
+        opt.rho_hist.push(-10.0);
         let d_fb = opt.compute_direction(&[1.0, 1.0, 1.0, 1.0]);
         assert!(d_fb[0] < 0.0);
-        opt.reset_history();
-        assert!(opt.s_hist.is_empty());
+        // Non-descent curvature (`cur_grad . dir >= 0`) must clear corrupted history automatically.
+        assert_eq!(opt.history_len(), 0);
+
+        // Parabolic Armijo hits exact quadratic valley `f(a) = (a - 0.35)^2` in 1 interpolation step.
+        let f0 = 0.35_f64.powi(2);
+        let g0 = -2.0 * 0.35;
+        let f1 = (1.0 - 0.35_f64).powi(2);
+        let a_next = safeguarded_quadratic_armijo_step(f0, f1, g0, 1.0);
+        assert!(
+            (a_next - 0.35).abs() < 1.0e-12,
+            "expected exact quadratic minimizer 0.35, got {a_next}"
+        );
+        // Safeguard clamps steep overshoots to `[0.15, 0.65] * alpha` and falls back to `0.40 * alpha`.
+        assert!((safeguarded_quadratic_armijo_step(1.0, 1.0e6, -1.0, 1.0) - 0.15).abs() < 1.0e-12);
+        assert!(
+            (safeguarded_quadratic_armijo_step(1.0, 1.1, -1.0, 1.0) - 0.454_545_454_545).abs()
+                < 1.0e-9
+        );
+        assert!((safeguarded_quadratic_armijo_step(1.0, 0.1, -1.0, 1.0) - 0.65).abs() < 1.0e-12);
+        assert!(
+            (safeguarded_quadratic_armijo_step(1.0, f64::NAN, -1.0, 1.0) - 0.40).abs() < 1.0e-12
+        );
+        assert_eq!(safeguarded_quadratic_armijo_step(1.0, 2.0, -1.0, 0.0), 0.0);
     }
 }

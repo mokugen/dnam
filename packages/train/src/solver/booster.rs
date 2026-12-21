@@ -42,14 +42,19 @@ use cert_gate::{
 };
 
 pub use params::{
+    ARMIJO_BACKTRACK_FALLBACK_RATIO, ARMIJO_BACKTRACK_MAX_RATIO, ARMIJO_BACKTRACK_MIN_RATIO,
     EmpiricalFisherLbfgs, KREIN_CAYLEY_M4_DIM, TierParamMask, decode_contractive_m4,
     encode_contractive_m4, pack_tier_grads, pack_tier_params, pullback_contractive_m4,
-    spectral_norm_4x4, unpack_tier_params,
+    safeguarded_quadratic_armijo_step, spectral_norm_4x4, unpack_tier_params,
 };
 pub use seeding::{
     SEEDED_M_INTERIOR_DIAG, STAGGERED_D_DEFAULT_KNEE, STAGGERED_D_DEFAULT_L_SCALE,
     STAGGERED_D_DEFAULT_THETA_LIN, STAGGERED_D_TAU_INV_HZ, STAGGERED_D_TAU_SECONDS,
     find_top_erb_residual_peaks, seed_staggered_dynamic_stage, seed_strip_staggered_m_and_d,
+};
+pub use tier_stage::{
+    ReducedManifoldOptStats, build_uatt_dual_active_mask,
+    optimize_single_tier_reduced_manifold_with_stats,
 };
 pub use wire_snap::{
     enforce_lower_tier_lock, prepare_unfrozen_additive_t_reflections, set_strip_unity_passthrough,
@@ -338,6 +343,7 @@ pub fn run_constructive_strip_booster(
                 && !tpq_handoff.has_active_op_t,
             lock_g_di_zero: cfg.lock_g_di_zero,
             lock_dynamics_dormant: cfg.lock_dynamics_dormant,
+            lock_post_clip_tail: !cfg.anchor_bla_spectra.is_empty() && pass1_modal_valid,
             min_svf_k: lite_min_svf_k,
             lbfgs_steps: cfg.lite_lbfgs_steps,
             ste_polish_steps: cfg.ste_polish_steps,
@@ -452,6 +458,7 @@ pub fn run_constructive_strip_booster(
                 && !er_pool.is_empty(),
             lock_g_di_zero: cfg.lock_g_di_zero,
             lock_dynamics_dormant: cfg.lock_dynamics_dormant,
+            lock_post_clip_tail: false,
             min_svf_k: 0.05,
             lbfgs_steps: cfg.tier_lbfgs_steps,
             ste_polish_steps: cfg.ste_polish_steps,

@@ -26,7 +26,11 @@ use super::wire_snap::{
     enforce_lower_tier_lock, prepare_unfrozen_additive_t_reflections, snap_tier_to_exact_wire,
     tier_new_strip_range, zero_init_additive_tier,
 };
-use reduced_opt::{refresh_closed_form_readouts, run_reduced_manifold_candidate_opt};
+pub use reduced_opt::{ReducedManifoldOptStats, build_uatt_dual_active_mask};
+use reduced_opt::{
+    refresh_closed_form_readouts, run_reduced_manifold_candidate_opt,
+    run_reduced_manifold_candidate_opt_with_stats,
+};
 
 /// Context passed into single-candidate Empirical-Fisher `L-BFGS` + STE wire polish.
 #[derive(Clone, Copy)]
@@ -46,11 +50,80 @@ pub(super) struct TierCandidateCtx<'a> {
     pub opt_acoustic: bool,
     pub lock_g_di_zero: bool,
     pub lock_dynamics_dormant: bool,
+    pub lock_post_clip_tail: bool,
     pub min_svf_k: f64,
     pub lbfgs_steps: usize,
     pub ste_polish_steps: usize,
     pub ridge_rel: f64,
     pub mean_gamma_phase_sq: f64,
+}
+
+/// Runs single-tier reduced-manifold Envelope-Theorem `VarPro` + `UATT` `L-BFGS` + `STE` polish
+/// on `cand` against `pairs` and returns diagnostic curvature-persistence and outer-dual statistics.
+#[allow(clippy::too_many_arguments)]
+pub fn optimize_single_tier_reduced_manifold_with_stats(
+    cand: &mut SonaV5ModelF64,
+    locked_base: &SonaV5ModelF64,
+    pairs: StereoTrainingPairs<'_>,
+    eval_cfg: SonaV5EvalConfig,
+    mask: TierParamMask,
+    warmup: usize,
+    lbfgs_steps: usize,
+    ste_polish_steps: usize,
+    ridge_rel: f64,
+    mean_gamma_phase_sq: f64,
+) -> Result<ReducedManifoldOptStats, TrainError> {
+    let tier = eval_cfg.tier;
+    let unlock_col = match tier {
+        Tier::Lite => 0,
+        Tier::Full => tier_basis_dim(Tier::Lite),
+        Tier::Pro => tier_basis_dim(Tier::Full),
+        Tier::Ultra => tier_basis_dim(Tier::Pro),
+    };
+    let dry_guide =
+        crate::perceptual::loss::build_dry_guide_signal(pairs.in_l, pairs.in_r, !mask.is_stereo);
+    let vp_ctx = PreweightedVarProContext::build(
+        pairs,
+        eval_cfg.sample_rate_hz,
+        warmup,
+        ridge_rel.max(1.0e-6),
+        mean_gamma_phase_sq,
+        unlock_col,
+    )?;
+    let vp_cfg = VarProConfig {
+        warmup_frames: warmup,
+        ridge_rel: ridge_rel.max(1.0e-6),
+        mean_gamma_phase_sq,
+        alternating_rounds: 1,
+        gauss_seidel_polish: true,
+        unlock_from_col: unlock_col,
+        lock_g_di_zero: false,
+    };
+    let ctx = TierCandidateCtx {
+        locked_base,
+        lower_cache: None,
+        dry_guide: &dry_guide,
+        dry_l: pairs.in_l,
+        dry_r: pairs.in_r,
+        target_l: pairs.target_l,
+        target_r: pairs.target_r,
+        eval_cfg,
+        uatt_master: None,
+        er_pool: &[],
+        warmup,
+        is_stereo: mask.is_stereo,
+        opt_acoustic: mask.opt_acoustic,
+        lock_g_di_zero: false,
+        lock_dynamics_dormant: !mask.opt_dynamics,
+        lock_post_clip_tail: mask.lock_post_clip_tail,
+        min_svf_k: mask.min_svf_k,
+        lbfgs_steps,
+        ste_polish_steps,
+        ridge_rel,
+        mean_gamma_phase_sq,
+    };
+    refresh_closed_form_readouts(cand, &ctx, &vp_ctx, &vp_cfg)?;
+    run_reduced_manifold_candidate_opt_with_stats(cand, &ctx, &vp_ctx, &vp_cfg, mask)
 }
 
 /// Evaluates one candidate seed for `tier`, returning the wire-snapped model and its `UattTierSummary`.
@@ -163,6 +236,7 @@ pub(super) fn optimize_single_tier_candidate_scored(
         opt_acoustic: ctx.opt_acoustic,
         opt_dynamics: !ctx.lock_dynamics_dormant,
         min_svf_k: min_k,
+        lock_post_clip_tail: ctx.lock_post_clip_tail,
     };
     run_reduced_manifold_candidate_opt(&mut cand, ctx, &vp_ctx, &vp_cfg, mask)?;
 
@@ -576,6 +650,7 @@ mod tests {
                 opt_acoustic: false,
                 opt_dynamics: true,
                 min_svf_k: 0.05,
+                lock_post_clip_tail: false,
             };
             let (x, _, _) = pack_tier_params(&model, mask);
             let fwd = eval_v5_model_forward(&model, dl, dr, &eval_cfg).unwrap();

@@ -143,6 +143,7 @@ fn fit_reduced_varpro_strip(
         opt_acoustic: false,
         opt_dynamics: true,
         min_svf_k: 0.05,
+        ..TierParamMask::default()
     };
     let (mut x, lo, hi) = pack_tier_params(model, mask);
     let dim = x.len();

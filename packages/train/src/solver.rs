@@ -13,16 +13,20 @@ pub mod varpro;
 pub mod vector_fit;
 
 pub use booster::{
+    ARMIJO_BACKTRACK_FALLBACK_RATIO, ARMIJO_BACKTRACK_MAX_RATIO, ARMIJO_BACKTRACK_MIN_RATIO,
     ConstructiveBoosterConfig, ConstructiveBoosterResult, EmpiricalFisherLbfgs,
-    KREIN_CAYLEY_M4_DIM, MAX_LOCKED_PHI0_CACHE_BYTES, SEEDED_M_INTERIOR_DIAG,
-    STAGGERED_D_DEFAULT_KNEE, STAGGERED_D_DEFAULT_L_SCALE, STAGGERED_D_DEFAULT_THETA_LIN,
-    STAGGERED_D_TAU_INV_HZ, STAGGERED_D_TAU_SECONDS, TierParamMask, decode_contractive_m4,
-    encode_contractive_m4, enforce_lower_tier_lock, find_top_erb_residual_peaks, pack_tier_grads,
-    pack_tier_params, prepare_unfrozen_additive_t_reflections, pullback_contractive_m4,
-    run_constructive_strip_booster, seed_staggered_dynamic_stage, seed_strip_staggered_m_and_d,
-    set_strip_unity_passthrough, set_strip_unity_passthrough_with_gain, snap_tier_to_exact_wire,
-    spectral_norm_4x4, tier_new_er_range, tier_new_strip_range, tier_new_t_refl_range,
-    tier_new_transport_quad_range, unpack_tier_params, zero_init_additive_tier,
+    KREIN_CAYLEY_M4_DIM, MAX_LOCKED_PHI0_CACHE_BYTES, ReducedManifoldOptStats,
+    SEEDED_M_INTERIOR_DIAG, STAGGERED_D_DEFAULT_KNEE, STAGGERED_D_DEFAULT_L_SCALE,
+    STAGGERED_D_DEFAULT_THETA_LIN, STAGGERED_D_TAU_INV_HZ, STAGGERED_D_TAU_SECONDS, TierParamMask,
+    build_uatt_dual_active_mask, decode_contractive_m4, encode_contractive_m4,
+    enforce_lower_tier_lock, find_top_erb_residual_peaks,
+    optimize_single_tier_reduced_manifold_with_stats, pack_tier_grads, pack_tier_params,
+    prepare_unfrozen_additive_t_reflections, pullback_contractive_m4,
+    run_constructive_strip_booster, safeguarded_quadratic_armijo_step,
+    seed_staggered_dynamic_stage, seed_strip_staggered_m_and_d, set_strip_unity_passthrough,
+    set_strip_unity_passthrough_with_gain, snap_tier_to_exact_wire, spectral_norm_4x4,
+    tier_new_er_range, tier_new_strip_range, tier_new_t_refl_range, tier_new_transport_quad_range,
+    unpack_tier_params, zero_init_additive_tier,
 };
 pub use eval::{
     CORE_PDC_BYPASS_1X, CORE_PDC_LIVE_2X, D0FrontGradsF64, D0FrontParamsF64, D0FrontStateF64,

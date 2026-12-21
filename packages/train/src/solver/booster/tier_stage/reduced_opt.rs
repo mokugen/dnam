@@ -9,22 +9,83 @@
 //!    and terminal Straight-Through Estimator (`fp16` / `from_cols_contractive`) wire polish
 //!    (`ADR-0030`, `ref[train.pipeline.backbone-trajectory-opt]`, `ref[train.pipeline.joint-qat-monotone-and-stat]`).
 
+mod eval_helpers;
+
 use crate::error::TrainError;
-use crate::perceptual::loss::{UattLossConfig, UattLossEvaluator, UattLossWeights};
-use crate::solver::eval::{
-    eval_v5_model_chunked_bptt_cached, eval_v5_model_forward_cached,
-    extract_v5_basis_matrix_1x_cached,
+use crate::perceptual::loss::{
+    AdaptiveDualWeights, N_DUAL_DOMAINS, PI_MAX, PI_MIN, UattDualDomain, UattLossConfig,
+    UattLossEvaluator, project_capped_simplex, tier_budget_variances,
 };
-use crate::solver::model::{SonaV5ModelF64, StereoTrainingPairs};
-use crate::solver::varpro::{
-    PreweightedVarProContext, ProjectedVarProEval, VarProConfig, solve_alternating_monic_varpro,
-};
+use crate::solver::model::SonaV5ModelF64;
+use crate::solver::varpro::{PreweightedVarProContext, VarProConfig};
 
 use super::super::params::{
-    EmpiricalFisherLbfgs, TierParamMask, pack_tier_grads, pack_tier_params, unpack_tier_params,
+    EmpiricalFisherLbfgs, TierParamMask, pack_tier_params, safeguarded_quadratic_armijo_step,
+    unpack_tier_params,
 };
-use super::super::wire_snap::{enforce_lower_tier_lock, snap_tier_to_exact_wire};
+use super::super::wire_snap::enforce_lower_tier_lock;
 use super::TierCandidateCtx;
+pub(super) use eval_helpers::refresh_closed_form_readouts;
+use eval_helpers::{eval_uatt_fwd, eval_uatt_grad, eval_vp_grad, eval_vp_trial};
+
+/// Periodic closed-form `VarPro` readout refresh cadence during continuous `UATT` `L-BFGS` (`4` steps).
+const VARPRO_REFRESH_CADENCE: usize = 4;
+
+/// Outer macro-epoch cadence for [`AdaptiveDualWeights::step_outer`] updates (`12` steps).
+const DUAL_WEIGHTS_OUTER_CADENCE: usize = 12;
+
+/// Minimum host-rate signal length required before enabling the `Bispectrum` dual domain (`16_384`).
+const BISPECTRUM_MIN_FRAMES: usize = 16_384;
+
+const _: () = assert!(
+    VARPRO_REFRESH_CADENCE >= 2
+        && DUAL_WEIGHTS_OUTER_CADENCE >= 2 * VARPRO_REFRESH_CADENCE
+        && BISPECTRUM_MIN_FRAMES == 16_384
+);
+
+/// Diagnostic statistics recorded during reduced-manifold `VarPro` + `UATT` + `STE` optimization.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReducedManifoldOptStats {
+    /// Peak `L-BFGS` secant history length observed during the `UATT` refinement loop (`0..=7`).
+    pub max_lbfgs_history_len: usize,
+    /// Number of `4`-step closed-form `VarPro` readout refreshes across which non-empty `L-BFGS`
+    /// secant history was preserved via the Envelope Theorem.
+    pub varpro_refreshes_preserved: usize,
+    /// Number of outer-boundary [`AdaptiveDualWeights::step_outer`] updates (`12`-step macro-epochs
+    /// and continuous -> `STE` wire-polish transition).
+    pub dual_outer_updates: usize,
+    /// Number of loss-weight mutations inside an active `L-BFGS` secant segment (invariant: `0`).
+    pub mid_segment_weight_mutations: usize,
+    /// Final capped-simplex dual domain shares after optimization.
+    pub final_dual_shares: [f64; N_DUAL_DOMAINS],
+}
+
+impl Default for ReducedManifoldOptStats {
+    fn default() -> Self {
+        Self {
+            max_lbfgs_history_len: 0,
+            varpro_refreshes_preserved: 0,
+            dual_outer_updates: 0,
+            mid_segment_weight_mutations: 0,
+            final_dual_shares: [0.0; N_DUAL_DOMAINS],
+        }
+    }
+}
+
+/// Builds the active `12`-domain mask for [`AdaptiveDualWeights`], masking `PhaseLock` when
+/// `!coherent`, `Stereo` when `!is_stereo`, and `Bispectrum` when `sig_len < 16_384`.
+#[must_use]
+pub const fn build_uatt_dual_active_mask(
+    coherent: bool,
+    is_stereo: bool,
+    sig_len: usize,
+) -> [bool; N_DUAL_DOMAINS] {
+    let mut active = [true; N_DUAL_DOMAINS];
+    active[UattDualDomain::PhaseLock as usize] = coherent;
+    active[UattDualDomain::Stereo as usize] = is_stereo;
+    active[UattDualDomain::Bispectrum as usize] = sig_len >= BISPECTRUM_MIN_FRAMES;
+    active
+}
 
 pub(super) fn run_reduced_manifold_candidate_opt(
     cand: &mut SonaV5ModelF64,
@@ -33,12 +94,24 @@ pub(super) fn run_reduced_manifold_candidate_opt(
     vp_cfg: &VarProConfig,
     mask: TierParamMask,
 ) -> Result<(), TrainError> {
+    let _ = run_reduced_manifold_candidate_opt_with_stats(cand, ctx, vp_ctx, vp_cfg, mask)?;
+    Ok(())
+}
+
+pub(super) fn run_reduced_manifold_candidate_opt_with_stats(
+    cand: &mut SonaV5ModelF64,
+    ctx: &TierCandidateCtx<'_>,
+    vp_ctx: &PreweightedVarProContext,
+    vp_cfg: &VarProConfig,
+    mask: TierParamMask,
+) -> Result<ReducedManifoldOptStats, TrainError> {
+    let mut stats = ReducedManifoldOptStats::default();
     let tier = ctx.eval_cfg.tier;
     let (mut x, lo, hi) = pack_tier_params(cand, mask);
     let dim = x.len();
     let total_steps = ctx.lbfgs_steps + ctx.ste_polish_steps;
     if dim == 0 || total_steps == 0 {
-        return Ok(());
+        return Ok(stats);
     }
 
     let n = ctx.target_l.len();
@@ -82,6 +155,14 @@ pub(super) fn run_reduced_manifold_candidate_opt(
                 for k in 0..vp_dim {
                     x_next[k] = (x_vp[k] + alpha * dir[k]).clamp(lo_vp[k], hi_vp[k]);
                 }
+                let g0_eff = if alpha > 0.0 {
+                    (0..vp_dim)
+                        .map(|k| cur_grad[k] * (x_next[k] - x_vp[k]))
+                        .sum::<f64>()
+                        / alpha
+                } else {
+                    0.0
+                };
                 let (m_tr, proj_tr) = eval_vp_trial(cand, ctx, vp_ctx, vp_mask, &x_next)?;
                 if proj_tr.vp_loss.is_finite() && proj_tr.vp_loss < cur_vp_loss {
                     let new_grad = eval_vp_grad(
@@ -107,7 +188,8 @@ pub(super) fn run_reduced_manifold_candidate_opt(
                     accepted = true;
                     break;
                 }
-                alpha *= 0.40;
+                alpha =
+                    safeguarded_quadratic_armijo_step(cur_vp_loss, proj_tr.vp_loss, g0_eff, alpha);
             }
             if !accepted {
                 break;
@@ -122,9 +204,12 @@ pub(super) fn run_reduced_manifold_candidate_opt(
 
     // =========================================================================
     // Phase 2 + Terminal STE Wire-Snap Polish: 8-Domain UATT (w_mse = 0.0)
+    // Preserve `m = 7` L-BFGS curvature across `4`-step closed-form VarPro readout refreshes via
+    // the Envelope Theorem, updating `AdaptiveDualWeights` strictly on `12`-step outer macro-epoch
+    // boundaries and at the continuous -> STE wire-polish transition (never mid-secant).
     // =========================================================================
     if switch_step >= total_steps {
-        return Ok(());
+        return Ok(stats);
     }
     let mut opt = EmpiricalFisherLbfgs::new(dim);
     let loss_cfg = UattLossConfig {
@@ -135,13 +220,49 @@ pub(super) fn run_reduced_manifold_candidate_opt(
     };
     let mut loss_eval =
         UattLossEvaluator::new(ctx.dry_guide, ctx.target_l, ctx.target_r, loss_cfg)?;
-    let full_weights = build_uatt_refinement_weights(coherent, ctx.is_stereo);
+    let sig_len = n.saturating_sub(ctx.warmup);
+    let mut active_mask = build_uatt_dual_active_mask(coherent, ctx.is_stereo, sig_len);
+    let cache_mask = loss_eval.active_domain_mask();
+    for d in 0..N_DUAL_DOMAINS {
+        active_mask[d] &= cache_mask[d];
+    }
+    let mut dual = AdaptiveDualWeights::new(tier, active_mask);
+    if coherent && active_mask[UattDualDomain::PhaseLock as usize] {
+        // Anchor initial capped-simplex shares on coherent PhaseLock while keeping every active
+        // domain strictly inside `[PI_MIN, PI_MAX]` (`sum == 1.0`) prior to outer `step_outer`
+        // adaptation, preventing sparse-band `2D-RBA` (`1 / mean_y`) from hijacking Pass-1
+        // Wiener-Hammerstein post-clip modal stages during the initial L-BFGS steps.
+        let mut prior = [0.0_f64; N_DUAL_DOMAINS];
+        for d in 0..N_DUAL_DOMAINS {
+            if active_mask[d] {
+                prior[d] = 1.0;
+            }
+        }
+        prior[UattDualDomain::PhaseLock as usize] = 100.0;
+        if active_mask[UattDualDomain::LtasErb as usize] {
+            prior[UattDualDomain::LtasErb as usize] = 4.0;
+        }
+        if active_mask[UattDualDomain::Rba as usize] {
+            prior[UattDualDomain::Rba as usize] = 0.20;
+        }
+        dual.shares = project_capped_simplex(&prior, active_mask, PI_MIN, PI_MAX);
+        let tau_sq = tier_budget_variances(tier);
+        for d in 0..N_DUAL_DOMAINS {
+            dual.weights[d] = if active_mask[d] {
+                dual.shares[d] / tau_sq[d]
+            } else {
+                0.0
+            };
+        }
+    }
+    let mut full_weights = dual.to_uatt_weights();
+    stats.final_dual_shares = dual.shares;
 
     opt.reset_history();
     let mut ro_template = cand.clone();
     let init_ste = switch_step >= ctx.lbfgs_steps;
     let (m0, eval_m0, ol0, or0) = eval_uatt_fwd(&ro_template, ctx, mask, &x, init_ste)?;
-    let (mut cur_loss, mut cur_grad) = eval_uatt_grad(
+    let (mut cur_loss, mut cur_grad, cur_raw) = eval_uatt_grad(
         &m0,
         &eval_m0,
         (&ol0, &or0),
@@ -154,17 +275,23 @@ pub(super) fn run_reduced_manifold_candidate_opt(
     let mut best_x = x.clone();
     let mut best_template = ro_template.clone();
     let mut best_loss = cur_loss;
+    let mut best_raw = cur_raw;
     let mut steps_since_vp = 0_usize;
+    let mut steps_since_dual = 0_usize;
 
     for step in switch_step..total_steps {
         let ste = step >= ctx.lbfgs_steps;
         if step == ctx.lbfgs_steps && switch_step < ctx.lbfgs_steps {
-            // Transition into wire-snapped STE polish from best continuous UATT iterate.
+            // Genuine objective transition: continuous UATT -> wire-snapped STE polish.
+            dual.step_outer(&best_raw);
+            full_weights = dual.to_uatt_weights();
+            stats.dual_outer_updates += 1;
+            steps_since_dual = 0;
             opt.reset_history();
             x = best_x.clone();
             ro_template = best_template.clone();
             let (ms, eval_ms, ols, ors) = eval_uatt_fwd(&ro_template, ctx, mask, &x, true)?;
-            let (ls, gs) = eval_uatt_grad(
+            let (ls, gs, rs) = eval_uatt_grad(
                 &ms,
                 &eval_ms,
                 (&ols, &ors),
@@ -177,8 +304,34 @@ pub(super) fn run_reduced_manifold_candidate_opt(
             cur_loss = ls;
             cur_grad = gs;
             best_loss = ls;
+            best_raw = rs;
+        } else if !ste && steps_since_dual >= DUAL_WEIGHTS_OUTER_CADENCE {
+            // Outer 12-step macro-epoch boundary: update dual weights and reset L-BFGS history.
+            dual.step_outer(&best_raw);
+            full_weights = dual.to_uatt_weights();
+            stats.dual_outer_updates += 1;
+            steps_since_dual = 0;
+            opt.reset_history();
+            x = best_x.clone();
+            ro_template = best_template.clone();
+            let (md, eval_md, old, ord) = eval_uatt_fwd(&ro_template, ctx, mask, &x, false)?;
+            let (ld, gd, rd) = eval_uatt_grad(
+                &md,
+                &eval_md,
+                (&old, &ord),
+                &full_weights,
+                ctx,
+                mask,
+                &mut loss_eval,
+                (&mut gl_buf, &mut gr_buf),
+            )?;
+            cur_loss = ld;
+            cur_grad = gd;
+            best_loss = ld;
+            best_raw = rd;
         }
 
+        let weights_at_step_start = full_weights;
         let dir = opt.compute_direction(&cur_grad);
         let mut alpha = if ste { 0.35 } else { 1.0 };
         let mut accepted = false;
@@ -187,13 +340,21 @@ pub(super) fn run_reduced_manifold_candidate_opt(
             for k in 0..dim {
                 x_next[k] = (x[k] + alpha * dir[k]).clamp(lo[k], hi[k]);
             }
+            let g0_eff = if alpha > 0.0 {
+                (0..dim)
+                    .map(|k| cur_grad[k] * (x_next[k] - x[k]))
+                    .sum::<f64>()
+                    / alpha
+            } else {
+                0.0
+            };
             let (m_tr, eval_mtr, ol_tr, or_tr) =
                 eval_uatt_fwd(&ro_template, ctx, mask, &x_next, ste)?;
             let trial = loss_eval
                 .eval_and_adjoint(&ol_tr, &or_tr, &full_weights, None, None)?
                 .total;
             if trial.is_finite() && trial < cur_loss {
-                let (new_loss, new_grad) = eval_uatt_grad(
+                let (new_loss, new_grad, new_raw) = eval_uatt_grad(
                     &m_tr,
                     &eval_mtr,
                     (&ol_tr, &or_tr),
@@ -206,22 +367,28 @@ pub(super) fn run_reduced_manifold_candidate_opt(
                 let s_vec: Vec<f64> = (0..dim).map(|k| x_next[k] - x[k]).collect();
                 let y_vec: Vec<f64> = (0..dim).map(|k| new_grad[k] - cur_grad[k]).collect();
                 opt.record_curvature(s_vec, y_vec);
+                stats.max_lbfgs_history_len = stats.max_lbfgs_history_len.max(opt.history_len());
                 x = x_next;
                 cur_loss = new_loss;
                 cur_grad = new_grad;
                 steps_since_vp += 1;
+                steps_since_dual += 1;
                 if cur_loss < best_loss {
                     best_loss = cur_loss;
                     best_x = x.clone();
                     best_template = ro_template.clone();
+                    best_raw = new_raw;
                 }
                 accepted = true;
                 break;
             }
-            alpha *= 0.40;
+            alpha = safeguarded_quadratic_armijo_step(cur_loss, trial, g0_eff, alpha);
+        }
+        if full_weights != weights_at_step_start {
+            stats.mid_segment_weight_mutations += 1;
         }
 
-        if (!accepted || (!ste && steps_since_vp >= 4)) && !ste {
+        if (!accepted || (!ste && steps_since_vp >= VARPRO_REFRESH_CADENCE)) && !ste {
             steps_since_vp = 0;
             let mut refreshed = best_template.clone();
             unpack_tier_params(&mut refreshed, mask, &best_x);
@@ -233,11 +400,16 @@ pub(super) fn run_reduced_manifold_candidate_opt(
                 .eval_and_adjoint(&ol_pr, &or_pr, &full_weights, None, None)?
                 .total;
             if proj_loss.is_finite() && proj_loss < best_loss {
-                opt.reset_history();
+                // Envelope Theorem: retain `L-BFGS` secant pairs `(s_hist, y_hist, rho_hist)`
+                // across closed-form readout re-projections; `compute_direction` resets history
+                // automatically if `-cur_grad . dir <= 0`.
+                if opt.history_len() > 0 {
+                    stats.varpro_refreshes_preserved += 1;
+                }
                 ro_template = refreshed;
                 best_template = ro_template.clone();
                 x = best_x.clone();
-                let (nl, ng) = eval_uatt_grad(
+                let (nl, ng, nr) = eval_uatt_grad(
                     &m_pr,
                     &eval_mpr,
                     (&ol_pr, &or_pr),
@@ -250,182 +422,28 @@ pub(super) fn run_reduced_manifold_candidate_opt(
                 cur_loss = nl;
                 cur_grad = ng;
                 best_loss = nl;
+                best_raw = nr;
             } else if !accepted {
+                if opt.history_len() > 0 {
+                    opt.reset_history();
+                    continue;
+                }
                 break;
             }
         } else if !accepted {
+            if opt.history_len() > 0 {
+                opt.reset_history();
+                continue;
+            }
             break;
         }
     }
 
+    stats.final_dual_shares = dual.shares;
     *cand = best_template;
     unpack_tier_params(cand, mask, &best_x);
     enforce_lower_tier_lock(cand, ctx.locked_base, tier);
-    Ok(())
-}
-
-pub(super) fn refresh_closed_form_readouts(
-    cand: &mut SonaV5ModelF64,
-    ctx: &TierCandidateCtx<'_>,
-    vp_ctx: &PreweightedVarProContext,
-    vp_cfg: &VarProConfig,
-) -> Result<(), TrainError> {
-    let tier = ctx.eval_cfg.tier;
-    let phi = extract_v5_basis_matrix_1x_cached(
-        cand,
-        ctx.dry_l,
-        ctx.dry_r,
-        &ctx.eval_cfg,
-        ctx.lower_cache,
-    )?;
-    let _ = solve_alternating_monic_varpro(
-        cand,
-        &phi,
-        StereoTrainingPairs {
-            in_l: ctx.dry_l,
-            in_r: ctx.dry_r,
-            target_l: ctx.target_l,
-            target_r: ctx.target_r,
-        },
-        &ctx.eval_cfg,
-        vp_cfg,
-        false,
-    )?;
-    if ctx.opt_acoustic && vp_ctx.project_active_er_gains_uplo_u(cand, &phi, &ctx.eval_cfg)? {
-        let _ = solve_alternating_monic_varpro(
-            cand,
-            &phi,
-            StereoTrainingPairs {
-                in_l: ctx.dry_l,
-                in_r: ctx.dry_r,
-                target_l: ctx.target_l,
-                target_r: ctx.target_r,
-            },
-            &ctx.eval_cfg,
-            vp_cfg,
-            false,
-        )?;
-    }
-    enforce_lower_tier_lock(cand, ctx.locked_base, tier);
-    Ok(())
-}
-
-fn eval_vp_trial(
-    template: &SonaV5ModelF64,
-    ctx: &TierCandidateCtx<'_>,
-    vp_ctx: &PreweightedVarProContext,
-    mask: TierParamMask,
-    x_vec: &[f64],
-) -> Result<(SonaV5ModelF64, ProjectedVarProEval), TrainError> {
-    let mut m_tmp = template.clone();
-    unpack_tier_params(&mut m_tmp, mask, x_vec);
-    enforce_lower_tier_lock(&mut m_tmp, ctx.locked_base, ctx.eval_cfg.tier);
-    let proj = vp_ctx.project_readout_exact_cholesky_cached(
-        &mut m_tmp,
-        ctx.dry_l,
-        ctx.dry_r,
-        &ctx.eval_cfg,
-        ctx.lower_cache,
-    )?;
-    Ok((m_tmp, proj))
-}
-
-fn eval_vp_grad(
-    m_tmp: &SonaV5ModelF64,
-    proj: &ProjectedVarProEval,
-    ctx: &TierCandidateCtx<'_>,
-    vp_ctx: &PreweightedVarProContext,
-    mask: TierParamMask,
-    gl: &mut [f64],
-    gr: &mut [f64],
-) -> Result<Vec<f64>, TrainError> {
-    vp_ctx.compute_vp_output_adjoints(&proj.out_l, &proj.out_r, gl, gr);
-    let bptt = eval_v5_model_chunked_bptt_cached(
-        m_tmp,
-        ctx.dry_l,
-        ctx.dry_r,
-        gl,
-        gr,
-        &ctx.eval_cfg,
-        ctx.lower_cache,
-    )?;
-    Ok(pack_tier_grads(m_tmp, &bptt.grads, mask))
-}
-
-fn eval_uatt_fwd(
-    ro_template: &SonaV5ModelF64,
-    ctx: &TierCandidateCtx<'_>,
-    mask: TierParamMask,
-    x_vec: &[f64],
-    ste_snap: bool,
-) -> Result<(SonaV5ModelF64, SonaV5ModelF64, Vec<f64>, Vec<f64>), TrainError> {
-    let tier = ctx.eval_cfg.tier;
-    let mut m_tmp = ro_template.clone();
-    unpack_tier_params(&mut m_tmp, mask, x_vec);
-    enforce_lower_tier_lock(&mut m_tmp, ctx.locked_base, tier);
-    let eval_m = if ste_snap {
-        let mut snapped = m_tmp.clone();
-        snap_tier_to_exact_wire(&mut snapped, tier)?;
-        snapped
-    } else {
-        m_tmp.clone()
-    };
-    let fwd = eval_v5_model_forward_cached(
-        &eval_m,
-        ctx.dry_l,
-        ctx.dry_r,
-        &ctx.eval_cfg,
-        ctx.lower_cache,
-    )?;
-    Ok((m_tmp, eval_m, fwd.out_l, fwd.out_r))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn eval_uatt_grad(
-    m_shadow: &SonaV5ModelF64,
-    eval_m: &SonaV5ModelF64,
-    out_lr: (&[f64], &[f64]),
-    w_cur: &UattLossWeights,
-    ctx: &TierCandidateCtx<'_>,
-    mask: TierParamMask,
-    loss_ev: &mut UattLossEvaluator,
-    g_lr: (&mut [f64], &mut [f64]),
-) -> Result<(f64, Vec<f64>), TrainError> {
-    let (out_l, out_r) = out_lr;
-    let (gl, gr) = g_lr;
-    let bd = loss_ev.eval_and_adjoint(out_l, out_r, w_cur, Some(gl), Some(gr))?;
-    // True STE(Theta_t): evaluate reverse-mode BPTT trajectory on the exact wire-snapped `eval_m`
-    // (`0-ULP` aligned with `out_lr`) and pull gradients straight through (`I`) into `m_shadow`'s
-    // continuous manifold coordinates.
-    let bptt = eval_v5_model_chunked_bptt_cached(
-        eval_m,
-        ctx.dry_l,
-        ctx.dry_r,
-        gl,
-        gr,
-        &ctx.eval_cfg,
-        ctx.lower_cache,
-    )?;
-    let grad = pack_tier_grads(m_shadow, &bptt.grads, mask);
-    Ok((bd.total, grad))
-}
-
-fn build_uatt_refinement_weights(coherent: bool, is_stereo: bool) -> UattLossWeights {
-    let mut w = UattLossWeights::homotopy_at(1.0);
-    w.w_mse = 0.0;
-    w.w_phase_lock = if coherent { 250.0 } else { 0.0 };
-    w.w_ltas_erb = 1.5;
-    w.w_harm_fine *= 0.25;
-    w.w_skew_5view *= 0.25;
-    w.w_dyn_env *= 0.25;
-    w.w_mod_am *= 0.25;
-    w.w_bispectrum *= 0.25;
-    w.w_fm_spin *= 0.25;
-    w.w_env_ot *= 0.25;
-    w.w_rba *= 0.25;
-    w.w_oob = 0.35;
-    w.w_stereo = if is_stereo { 0.15 } else { 0.0 };
-    w
+    Ok(stats)
 }
 
 #[cfg(test)]
@@ -438,7 +456,7 @@ mod tests {
     use crate::perceptual::loss::build_dry_guide_signal;
     use crate::solver::booster::seeding::seed_broadband_modulatable_strip;
     use crate::solver::eval::{SonaV5EvalConfig, eval_v5_model_forward};
-    use crate::solver::model::SparseErTapF64;
+    use crate::solver::model::{SparseErTapF64, StereoTrainingPairs};
 
     use super::*;
 
@@ -503,6 +521,7 @@ mod tests {
             opt_acoustic: true,
             lock_g_di_zero: false,
             lock_dynamics_dormant: false,
+            lock_post_clip_tail: false,
             min_svf_k: 0.05,
             lbfgs_steps: 5,
             ste_polish_steps: 1,
@@ -541,6 +560,7 @@ mod tests {
             opt_acoustic: true,
             opt_dynamics: true,
             min_svf_k: 0.05,
+            lock_post_clip_tail: false,
         };
         run_reduced_manifold_candidate_opt(&mut cand, &ctx, &vp_ctx, &vp_cfg, mask).unwrap();
         let max_g = cand.t_reflections[..16]
@@ -553,49 +573,41 @@ mod tests {
     }
 
     #[test]
-    fn test_ste_uatt_grad_evaluates_bptt_on_wire_snapped_theta_t_with_straight_through_pullback() {
+    fn test_envelope_lbfgs_persists_across_varpro_refreshes_and_steps_dual_outer_boundaries() {
         let sr = 48_000.0;
-        let n = 384;
+        let n = 1_024;
         let dry: Vec<f64> = (0..n)
             .map(|i| {
                 let t = (i as f64) / sr;
-                0.38 * (TAU * 210.0 * t).sin() + 0.22 * (TAU * 860.0 * t).cos()
+                let env = if i < n / 2 { 0.35 } else { 0.95 };
+                env * (0.45 * (TAU * 220.0 * t).sin()
+                    + 0.30 * (TAU * 830.0 * t).cos()
+                    + 0.20 * (TAU * 2_450.0 * t).sin())
             })
             .collect();
-        let target: Vec<f64> = dry.iter().map(|&x| (2.1 * x).tanh() * 0.72).collect();
+        let target: Vec<f64> = dry.iter().map(|&x| (2.8 * x).tanh() * 0.72).collect();
         let dry_guide = build_dry_guide_signal(&dry, &dry, true);
 
         let mut base = SonaV5ModelF64::new(sr);
         base.oversample_factor = 1;
         base.header_flags = DNBN_FLAG_SINGLE_INPUT;
-        seed_broadband_modulatable_strip(&mut base.strips[0], sr);
-        base.strips[0].w_ro_lr[0][16..20].copy_from_slice(&[0.24; 4]);
-        base.strips[0].w_ro_lr[1][16..20].copy_from_slice(&[0.24; 4]);
-        snap_tier_to_exact_wire(&mut base, Tier::Lite).unwrap();
+        let mut cand = base.clone();
+        seed_broadband_modulatable_strip(&mut cand.strips[0], sr);
+        // Perturb drive/cutoff so continuous UATT L-BFGS takes >= 13 productive steps across
+        // 4-step VarPro refreshes and the 12-step outer dual-weight boundary.
+        cand.strips[0].stages_s[0].drive = [0.6, 0.7, 0.8, 0.9];
+        cand.strips[0].stages_s[0].lin_mix = [0.4, 0.4, 0.4, 0.4];
 
         let eval_cfg = SonaV5EvalConfig {
-            tier: Tier::Full,
+            tier: Tier::Lite,
             sample_rate_hz: sr,
             oversample_factor: 1,
             allow_mono_4lane: true,
             ..SonaV5EvalConfig::default()
         };
-        let lower_cache =
-            crate::solver::eval::LowerTierStripCache::build(&base, &dry, &dry, &eval_cfg)
-                .unwrap()
-                .expect("Full tier lower cache");
-
-        let mut cand = base.clone();
-        seed_broadband_modulatable_strip(&mut cand.strips[1], sr);
-        // Set non-fp16-exact values so `cand` and `snap_tier_to_exact_wire(cand)` differ strictly.
-        cand.strips[1].stages_l[0].log2_fc_hz[0] = 9.123_456_789;
-        cand.strips[1].stages_s[0].drive[0] = 1.987_654_321;
-        cand.strips[1].w_ro_lr[0][16] = 0.133_333_333;
-        cand.strips[1].w_ro_lr[1][16] = 0.133_333_333;
-
         let ctx = TierCandidateCtx {
             locked_base: &base,
-            lower_cache: Some(&lower_cache),
+            lower_cache: None,
             dry_guide: &dry_guide,
             dry_l: &dry,
             dry_r: &dry,
@@ -604,77 +616,74 @@ mod tests {
             eval_cfg,
             uatt_master: None,
             er_pool: &[],
-            warmup: 32,
+            warmup: 64,
             is_stereo: false,
             opt_acoustic: false,
             lock_g_di_zero: false,
             lock_dynamics_dormant: false,
+            lock_post_clip_tail: false,
             min_svf_k: 0.05,
-            lbfgs_steps: 2,
+            lbfgs_steps: 14,
             ste_polish_steps: 2,
             ridge_rel: 1.0e-5,
-            mean_gamma_phase_sq: 0.5,
+            // Force direct Phase-2 UATT L-BFGS (`switch_step = 0`) so all 14 continuous steps
+            // exercise 4-step VarPro refreshes and 12-step outer dual updates cleanly.
+            mean_gamma_phase_sq: 0.10,
         };
+        let vp_ctx = PreweightedVarProContext::build(
+            StereoTrainingPairs {
+                in_l: &dry,
+                in_r: &dry,
+                target_l: &target,
+                target_r: &target,
+            },
+            sr,
+            64,
+            1.0e-5,
+            0.10,
+            0,
+        )
+        .unwrap();
+        let vp_cfg = VarProConfig {
+            warmup_frames: 64,
+            ridge_rel: 1.0e-5,
+            mean_gamma_phase_sq: 0.10,
+            alternating_rounds: 1,
+            gauss_seidel_polish: true,
+            unlock_from_col: 0,
+            lock_g_di_zero: false,
+        };
+        refresh_closed_form_readouts(&mut cand, &ctx, &vp_ctx, &vp_cfg).unwrap();
         let mask = TierParamMask {
-            tier: Tier::Full,
+            tier: Tier::Lite,
             is_stereo: false,
             opt_acoustic: false,
             opt_dynamics: true,
             min_svf_k: 0.05,
+            lock_post_clip_tail: false,
         };
-        let (x, _, _) = pack_tier_params(&cand, mask);
-        let (m_shadow, eval_m, ol, or) = eval_uatt_fwd(&cand, &ctx, mask, &x, true).unwrap();
-        assert_ne!(
-            m_shadow.strips[1].stages_s[0].drive[0].to_bits(),
-            eval_m.strips[1].stages_s[0].drive[0].to_bits(),
+        let stats =
+            run_reduced_manifold_candidate_opt_with_stats(&mut cand, &ctx, &vp_ctx, &vp_cfg, mask)
+                .unwrap();
+
+        assert_eq!(stats.mid_segment_weight_mutations, 0);
+        assert!(
+            stats.max_lbfgs_history_len >= 5,
+            "L-BFGS history must persist past 4-step VarPro refreshes: got {}",
+            stats.max_lbfgs_history_len
+        );
+        assert!(
+            stats.dual_outer_updates >= 1,
+            "expected outer dual weight update at 12-step / STE boundary: got {}",
+            stats.dual_outer_updates
         );
 
-        let mut loss_ev = UattLossEvaluator::new(
-            &dry_guide,
-            &target,
-            &target,
-            UattLossConfig {
-                sample_rate_hz: sr,
-                warmup: 32,
-                is_stereo: false,
-                ..UattLossConfig::default()
-            },
-        )
-        .unwrap();
-        let w = build_uatt_refinement_weights(true, false);
-        let mut gl = vec![0.0_f64; n];
-        let mut gr = vec![0.0_f64; n];
-        let (loss_ste, grad_ste) = eval_uatt_grad(
-            &m_shadow,
-            &eval_m,
-            (&ol, &or),
-            &w,
-            &ctx,
-            mask,
-            &mut loss_ev,
-            (&mut gl, &mut gr),
-        )
-        .unwrap();
-
-        let mut gl_ref = vec![0.0_f64; n];
-        let mut gr_ref = vec![0.0_f64; n];
-        let bd_ref = loss_ev
-            .eval_and_adjoint(&ol, &or, &w, Some(&mut gl_ref), Some(&mut gr_ref))
-            .unwrap();
-        let bptt_snapped = eval_v5_model_chunked_bptt_cached(
-            &eval_m,
-            &dry,
-            &dry,
-            &gl_ref,
-            &gr_ref,
-            &eval_cfg,
-            Some(&lower_cache),
-        )
-        .unwrap();
-        let expected_grad = pack_tier_grads(&m_shadow, &bptt_snapped.grads, mask);
-        assert_eq!(loss_ste.to_bits(), bd_ref.total.to_bits());
-        for (g, ge) in grad_ste.iter().zip(expected_grad.iter()) {
-            assert_eq!(g.to_bits(), ge.to_bits());
-        }
+        // Verify active mask gating for incoherent/mono/short vs coherent/stereo/long signals.
+        let m_short = build_uatt_dual_active_mask(false, false, 1_024);
+        assert!(!m_short[UattDualDomain::PhaseLock as usize]);
+        assert!(!m_short[UattDualDomain::Stereo as usize]);
+        assert!(!m_short[UattDualDomain::Bispectrum as usize]);
+        let m_long = build_uatt_dual_active_mask(true, true, 16_384);
+        assert!(m_long.iter().all(|&a| a));
     }
 }

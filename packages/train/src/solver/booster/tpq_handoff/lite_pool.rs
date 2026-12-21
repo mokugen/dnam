@@ -94,6 +94,7 @@ pub(in crate::solver::booster) fn run_lite_candidate_pool(
             } else if add_unseeded_post && c_idx == idx_unseeded_post {
                 lite_seed.t_reflections.fill(Default::default());
                 cand_ctx.opt_acoustic = false;
+                cand_ctx.lock_post_clip_tail = false;
                 seed_strip_at_erb_peak(
                     &mut lite_seed.strips[0],
                     lite_peaks[1 % lite_peaks.len()],
@@ -449,6 +450,7 @@ mod tests {
             opt_acoustic: false,
             lock_g_di_zero: false,
             lock_dynamics_dormant: false,
+            lock_post_clip_tail: false,
             min_svf_k: 0.05,
             lbfgs_steps: 6,
             ste_polish_steps: 1,
@@ -539,6 +541,7 @@ mod tests {
             opt_acoustic: true,
             lock_g_di_zero: false,
             lock_dynamics_dormant: false,
+            lock_post_clip_tail: false,
             min_svf_k: 0.05,
             lbfgs_steps: 6,
             ste_polish_steps: 0,
