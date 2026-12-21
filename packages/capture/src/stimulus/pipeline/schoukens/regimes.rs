@@ -477,6 +477,12 @@ pub fn synthesize_regime2_staircase_and_gaps_with_knee(
                     let split = end - knee_burst_len;
                     synth_regime2_harmonic_burst(&mut out[start..split], sr, default_db);
                     synth_regime2_harmonic_burst(&mut out[split..end], sr, knee_db);
+                } else if dur >= 1_024 {
+                    // Preserve canonical -24/-12 dBFS dynamic-range anchor in leading half while
+                    // adding A* +/- 2.0 dB knee-straddling burst in trailing half.
+                    let split = start + dur / 2;
+                    synth_regime2_harmonic_burst(&mut out[start..split], sr, default_db);
+                    synth_regime2_harmonic_burst(&mut out[split..end], sr, knee_db);
                 } else {
                     synth_regime2_harmonic_burst(&mut out[start..end], sr, knee_db);
                 }
@@ -865,11 +871,19 @@ mod tests {
             (peak_db(&knee_spcm[2 * SCHOUKENS_SPCM_R2_BLOCK_LEN..b2_end - 7_200]) - (-12.0)).abs()
                 < 0.05
         );
-        // Direct coreset also straddles A* +/- 2.0 dB cleanly.
+        // Direct coreset preserves -24/-12 dBFS anchors in leading half and straddles A* +/- 2.0 dB in trailing half.
         let knee_core =
             synthesize_regime2_staircase_and_gaps_with_knee(SCHOUKENS_R2_25S_LEN, Some(a_star));
         let gaps = regime2_gap_ranges(SCHOUKENS_R2_25S_LEN);
-        assert!((peak_db(&knee_core[gaps[0].1..gaps[1].0]) - (-20.0)).abs() < 0.05);
-        assert!((peak_db(&knee_core[gaps[1].1..gaps[2].0]) - (-16.0)).abs() < 0.05);
+        let b1_s = gaps[0].1;
+        let b1_e = gaps[1].0;
+        let b1_mid = b1_s + (b1_e - b1_s) / 2;
+        assert!((peak_db(&knee_core[b1_s..b1_mid]) - (-24.0)).abs() < 0.05);
+        assert!((peak_db(&knee_core[b1_mid..b1_e]) - (-20.0)).abs() < 0.05);
+        let b2_s = gaps[1].1;
+        let b2_e = gaps[2].0;
+        let b2_mid = b2_s + (b2_e - b2_s) / 2;
+        assert!((peak_db(&knee_core[b2_s..b2_mid]) - (-12.0)).abs() < 0.05);
+        assert!((peak_db(&knee_core[b2_mid..b2_e]) - (-16.0)).abs() < 0.05);
     }
 }
