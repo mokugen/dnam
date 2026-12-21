@@ -22,11 +22,16 @@ pub use assemble::origin_shift::{
 pub use assemble::spline_1d::compute_fritsch_carlson_slopes;
 pub use assemble::{
     AfarsAssemblyConfig, AfarsAssemblyResult, BGS_MAX_PULLBACK_RANK, BGS_SWEEP_COUNT,
-    PADE_WARP_GRID_EXTENDED, PADE_WARP_MAX, PADE_WARP_MIN, assemble_afars_from_solved_settings,
-    enforce_warped_fritsch_carlson_slopes_f32, estimate_ray_curvature_density,
-    eval_clamped_cubic_bspline_and_deriv, eval_hermite_segment_warped_f32,
+    DEFAULT_KRONECKER_PCG_SWEEPS, KRONECKER_SWEEP_BLOCK_FRAMES, KroneckerAudioBlock,
+    KroneckerZHeadPolishConfig, KroneckerZHeadPolishReport, MAX_KRONECKER_BLOCK_STORAGE_BYTES,
+    MAX_KRONECKER_BLOCKS, PADE_WARP_GRID_EXTENDED, PADE_WARP_MAX, PADE_WARP_MIN,
+    assemble_afars_from_solved_settings, enforce_warped_fritsch_carlson_slopes_f32,
+    estimate_ray_curvature_density, eval_clamped_cubic_bspline_and_deriv,
+    eval_hermite_segment_warped_f32, eval_wire_z_head_block_loss, extract_kronecker_audio_blocks,
     fit_de_boor_cubic_bspline_to_hermite, inherit_clique_axis_pade_warps,
+    polish_afars_z_head_kronecker_from_blocks, polish_afars_z_head_kronecker_from_stems,
     resolve_afars_from_vault_gras_zero_wav, select_de_boor_free_knots,
+    writeback_afars_z_head_to_settings,
 };
 pub use attention::{
     BLA_ATTENTION_TAU, BlaStemInput, DELAY_WAKE_CLUSTER_TOL_OCT, DELAY_WAKE_MIN_STRENGTH,

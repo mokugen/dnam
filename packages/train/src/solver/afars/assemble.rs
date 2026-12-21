@@ -17,6 +17,7 @@ pub mod de_boor;
 mod joint_anova;
 pub mod origin_shift;
 pub mod spline_1d;
+pub mod z_head_kronecker;
 
 use dnam_vm::Tier;
 use dnam_vm::bin::{
@@ -54,6 +55,13 @@ use joint_anova::{
 };
 use origin_shift::shift_board_origin_to_default_pose;
 use spline_1d::assemble_level2_1d_splines;
+pub use z_head_kronecker::{
+    DEFAULT_KRONECKER_PCG_SWEEPS, KRONECKER_SWEEP_BLOCK_FRAMES, KroneckerAudioBlock,
+    KroneckerZHeadPolishConfig, KroneckerZHeadPolishReport, MAX_KRONECKER_BLOCK_STORAGE_BYTES,
+    MAX_KRONECKER_BLOCKS, eval_wire_z_head_block_loss, extract_kronecker_audio_blocks,
+    polish_afars_z_head_kronecker_from_blocks, polish_afars_z_head_kronecker_from_stems,
+    writeback_afars_z_head_to_settings,
+};
 
 /// Configuration for Stage 3 closed-form pullback-metric `AFARS` assembly.
 #[derive(Clone, Copy, Debug)]
