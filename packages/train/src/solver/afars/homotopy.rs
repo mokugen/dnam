@@ -19,6 +19,10 @@ mod wave_dispatch;
 mod z_head_varpro;
 
 pub use single_setting::{afars_target_trust_bounds, solve_single_setting_with_carry};
+pub use z_head_varpro::{
+    RADIAL_GATE_LOCK_DB, RADIAL_GATE_UNLOCK_DB, project_z_head_varpro_closed_form,
+    project_z_head_varpro_with_radial_gate,
+};
 
 use dnam_kernels::SONA_V5_MAX_STRIPS;
 use dnam_vm::Tier;

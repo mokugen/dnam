@@ -32,6 +32,10 @@ use crate::solver::vector_fit::{
     estimate_erb_bla_spectrum, fit_acoustic_erb_vector_fit, project_coupled_modal_into_strip_l45,
 };
 
+use super::attention::{
+    BlaStemInput, DelayWakeObservation, LfoWakeObservation, pool_delay_clusters_attention,
+    pool_lfo_wake_attention, pool_simo_bla_entmax_phasor,
+};
 use super::ro_head_svd::{
     RoHeadSvdSeedReport, seed_strip_w_ro_head_orthogonal_fallback,
     seed_strip0_w_ro_head_from_off_center_svd,
@@ -451,57 +455,6 @@ pub fn enforce_strict_lane_cutoff_ordering(model: &mut SonaV5ModelF64, tier: Tie
     }
 }
 
-fn pool_simo_bla_spectra(profiles: &[StemPhysicsProfile], sample_rate_hz: f64) -> ErbSpectrum2048 {
-    let freqs = build_erb_frequency_grid(sample_rate_hz, NUM_ERB_VF_BINS);
-    let mut h_l = vec![[0.0_f64; 2]; NUM_ERB_VF_BINS];
-    let mut h_r = vec![[0.0_f64; 2]; NUM_ERB_VF_BINS];
-    let mut w_sum = vec![0.0_f64; NUM_ERB_VF_BINS];
-    let mut ir_l_best: Vec<f64> = Vec::new();
-    let mut ir_r_best: Vec<f64> = Vec::new();
-    let mut best_coh = -1.0_f64;
-
-    for p in profiles {
-        let stem_w = p.linear_coherence.max(0.05);
-        if p.linear_coherence > best_coh && !p.bla_spec.ir_l.is_empty() {
-            best_coh = p.linear_coherence;
-            ir_l_best = p.bla_spec.ir_l.clone();
-            ir_r_best = p.bla_spec.ir_r.clone();
-        }
-        let n = p.bla_spec.h_l.len().min(NUM_ERB_VF_BINS);
-        for i in 0..n {
-            let wi = stem_w * p.bla_spec.weights.get(i).copied().unwrap_or(1.0).max(0.0);
-            h_l[i][0] += wi * p.bla_spec.h_l[i][0];
-            h_l[i][1] += wi * p.bla_spec.h_l[i][1];
-            h_r[i][0] += wi * p.bla_spec.h_r[i][0];
-            h_r[i][1] += wi * p.bla_spec.h_r[i][1];
-            w_sum[i] += wi;
-        }
-    }
-
-    let mut weights = vec![1.0_f64; NUM_ERB_VF_BINS];
-    for i in 0..NUM_ERB_VF_BINS {
-        if w_sum[i] > 1.0e-12 {
-            h_l[i][0] /= w_sum[i];
-            h_l[i][1] /= w_sum[i];
-            h_r[i][0] /= w_sum[i];
-            h_r[i][1] /= w_sum[i];
-            weights[i] = (w_sum[i] / (profiles.len().max(1) as f64)).clamp(0.1, 4.0);
-        } else {
-            h_l[i] = [1.0, 0.0];
-            h_r[i] = [1.0, 0.0];
-        }
-    }
-    ErbSpectrum2048 {
-        sample_rate_hz,
-        freqs_hz: freqs,
-        h_l,
-        h_r,
-        weights,
-        ir_l: ir_l_best,
-        ir_r: ir_r_best,
-    }
-}
-
 /// Builds the Stage 1 center-free SIMO Multi-Port Circuit-Union board `Theta_board` across all
 /// enabled control stems (`ADR-0030`, `REQ-1.6`, `REQ-1.9`).
 pub fn build_simo_circuit_union_board(
@@ -619,7 +572,16 @@ pub fn build_simo_circuit_union_board(
         }
         set_strip_unity_passthrough(&mut m.strips[0]);
         seed_strip_staggered_m_and_d(&mut m.strips[0]);
-        let pooled_spec = pool_simo_bla_spectra(&stem_profiles, sr);
+        let bla_inputs: Vec<BlaStemInput<'_>> = enabled_profiles
+            .iter()
+            .map(|p| BlaStemInput {
+                stem_index: p.stem_index,
+                linear_coherence: p.linear_coherence,
+                rms_gain_db: p.rms_gain_db,
+                bla_spec: &p.bla_spec,
+            })
+            .collect();
+        let pooled_spec = pool_simo_bla_entmax_phasor(&bla_inputs, sr);
         let vf_cfg = ErbVectorFitConfig {
             num_modal_biquads: 8,
             max_t_reflections: 16,
@@ -671,21 +633,21 @@ pub fn build_simo_circuit_union_board(
         }
     }
 
-    // Wake Op-T Quad 0 at pooled median active delay when any off-center stem exhibits transport delay.
+    // Wake Op-T Quad 0 across 1..=4 salience-attended delay clusters when transport delay is active.
     if has_active_transport && !is_op_t_quad_active(&board.transport_quads[0]) {
-        let mut delays: Vec<f64> = enabled_profiles
+        let delay_obs: Vec<DelayWakeObservation> = enabled_profiles
             .iter()
-            .filter(|p| p.delay_strength > 6.5 && p.peak_delay_48k >= 8.0)
-            .map(|p| p.peak_delay_48k)
+            .map(|p| DelayWakeObservation {
+                delay_samples_48k: p.peak_delay_48k,
+                delay_strength: p.delay_strength,
+            })
             .collect();
-        delays.sort_by(f64::total_cmp);
-        let med_d = delays
-            .get(delays.len() / 2)
-            .copied()
-            .unwrap_or(1_200.0)
-            .clamp(8.0, 96_000.0);
+        let quad_delays = pool_delay_clusters_attention(&delay_obs).map_or(
+            [1_200.0, 1_200.0 * 1.007, 1_200.0 * 0.993, 1_200.0 * 1.013],
+            |w| w.quad_delays_48k,
+        );
         let tq = &mut board.transport_quads[0];
-        tq.delay_samples = [med_d, med_d * 1.007, med_d * 0.993, med_d * 1.013];
+        tq.delay_samples = quad_delays;
         tq.input_gains = [0.25; 4];
         tq.g_loop = 0.25;
         tq.damp_pole = 0.25;
@@ -701,7 +663,7 @@ pub fn build_simo_circuit_union_board(
         board.pooled_q.beta_q = board.pooled_q.beta_q.max(4.0);
     }
 
-    // Wake Pooled P carrier phasor if any stem shows LFO/pitch/phaser carrier modulation.
+    // Wake Pooled P carrier phasor via salience-gated octave-space 1.5-Entmax attention.
     if has_active_pooled_p
         && board
             .pooled_p
@@ -709,14 +671,19 @@ pub fn build_simo_circuit_union_board(
             .iter()
             .all(|&f| f.abs() <= 1.0e-6)
     {
-        let med_hz = enabled_profiles
+        let lfo_obs: Vec<LfoWakeObservation> = enabled_profiles
             .iter()
-            .filter(|p| p.lfo_rate_hz > 0.05)
-            .map(|p| p.lfo_rate_hz)
-            .next()
-            .unwrap_or(2.0)
+            .map(|p| LfoWakeObservation {
+                rate_hz: p.lfo_rate_hz,
+                depth_score: p.lfo_depth_score,
+                alpha_up_q8: 0,
+                alpha_dn_q8: 0,
+            })
+            .collect();
+        let pooled_hz = pool_lfo_wake_attention(&lfo_obs)
+            .map_or(2.0, |w| w.rate_hz)
             .clamp(0.1, 20.0);
-        board.pooled_p.phasor_freq_hz[0] = med_hz;
+        board.pooled_p.phasor_freq_hz[0] = pooled_hz;
         board.pooled_p.carrier_basis_w[0] = [0.5, 0.5, 0.5, 0.5];
     }
 

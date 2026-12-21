@@ -1,18 +1,18 @@
 //! Dual-mode (`Live 2x` + `Master 4x`, `0.25 / 0.75`) closed-form `8 x 8` `VarPro` projection of
 //! `Strip 0` `SO(8)` `z_head[0..8]` readout coordinates (`ADR-0030`, `REQ-5.5`, `REQ-5.6`).
 
+mod master4x_polish;
+
 use dnam_kernels::{SONA_V5_FEATURES_PER_STRIP, SONA_V5_MASTER_4X_PDC};
-use dnam_vm::SonaVm;
-use dnam_vm::bin::{AFARS_Z_HEAD_DIM, AfarsTargetKind, DnamBinView, StripLParam};
+use dnam_vm::bin::{AFARS_Z_HEAD_DIM, AfarsTargetKind};
 
 use crate::linalg::cholesky::solve_uplo_u_cholesky;
-use crate::math::DefaultMathBackend;
 use crate::perceptual::loss::{UattLossEvaluator, UattLossWeights};
 use crate::solver::eval::{
     CORE_PDC_LIVE_2X, SonaV5CarryState, SonaV5EvalConfig, SonaV5ForwardOutput,
     eval_v5_model_forward_carrying_state,
 };
-use crate::solver::model::{SonaV5ModelF64, encode_v5_model_to_dnam_bin};
+use crate::solver::model::SonaV5ModelF64;
 use crate::solver::pooled::is_op_t_quad_active;
 use crate::solver::varpro::{
     DryGuideZoneWeights, Erb36WhiteningFilter, SonaV5BasisMatrix, extract_v5_basis_matrix_1x,
@@ -22,11 +22,72 @@ use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
 
 use super::super::ctrl_latch::{AppliedAfarsModelF64, apply_afars_targets_to_model_f64};
 
+pub(super) use master4x_polish::{
+    eval_applied_master4x_uatt_total, polish_strip_l_log2_fc_for_master4x,
+};
+
 const MAX_Z_HEAD_ABS_F64: f64 = 15.5;
 const DUAL_LIVE_WEIGHT: f64 = 0.15;
 const DUAL_MASTER_WEIGHT: f64 = 0.85;
+/// Relative target RMS threshold (`-12 dB` vs `ReferencePivot`) above which `PiSSA-DoRA` Head `0`
+/// is hard-locked to `z_head_pred[0]` when `Slot31` or `StripLog2Gain` is routed.
+pub const RADIAL_GATE_LOCK_DB: f64 = -12.0;
+/// Relative target RMS threshold (`-18 dB` vs `ReferencePivot`) at or below which Head `0` is
+/// fully unlocked so `z_head[0] = -1.0` linear-mute cancellation remains exact.
+pub const RADIAL_GATE_UNLOCK_DB: f64 = -18.0;
 
 const _: () = assert!((DUAL_LIVE_WEIGHT + DUAL_MASTER_WEIGHT) == 1.0);
+const _: () = assert!(RADIAL_GATE_UNLOCK_DB < RADIAL_GATE_LOCK_DB && RADIAL_GATE_LOCK_DB < 0.0);
+
+fn has_scalar_gain_target(target_kinds: &[AfarsTargetKind]) -> bool {
+    target_kinds.iter().any(|k| {
+        matches!(
+            k,
+            AfarsTargetKind::Slot31 { .. } | AfarsTargetKind::StripLog2Gain { strip: 0 }
+        )
+    })
+}
+
+fn is_head0_aligned_with_base(model: &SonaV5ModelF64) -> bool {
+    let strip0 = &model.strips[0];
+    let mut dot = 0.0_f64;
+    let mut nb = 0.0_f64;
+    let mut nh = 0.0_f64;
+    for ch in 0..2 {
+        for f in 0..SONA_V5_FEATURES_PER_STRIP {
+            let b = strip0.w_ro_lr[ch][f];
+            let h = strip0.w_ro_head[0][ch][f];
+            dot += b * h;
+            nb += b * b;
+            nh += h * h;
+        }
+    }
+    if nb <= 1.0e-12 || nh <= 1.0e-12 {
+        return false;
+    }
+    let cos = dot / (nb * nh).sqrt();
+    cos >= 0.99
+}
+
+fn stereo_slice_rms(l: &[f64], r: &[f64], is_stereo: bool) -> f64 {
+    let n = l.len().min(r.len());
+    if n == 0 {
+        return 0.0;
+    }
+    let mut e = 0.0_f64;
+    for i in 0..n {
+        e += l[i] * l[i];
+        if is_stereo {
+            e += r[i] * r[i];
+        }
+    }
+    let denom = if is_stereo {
+        2.0 * (n as f64)
+    } else {
+        n as f64
+    };
+    (e / denom).sqrt()
+}
 
 #[inline]
 fn has_active_post_nl_for_m4_stack(model: &SonaV5ModelF64, cfg: &SonaV5EvalConfig) -> bool {
@@ -150,8 +211,10 @@ fn accumulate_mode_z_head_normal_eq(
 /// `w_ro_head` basis anchored to `z_head_pred`. When `oversample_factor >= 2` and `sr <= 100 kHz`,
 /// stacks `0.25 * Live 2x + 0.75 * Master 4x` normal equations so `Pro@Master4x` stays strictly
 /// monotone against `Full@Live2x` (`REQ-5.5`).
+/// Closed-form proximal `z_head` `VarPro` projection across `Live 2x` + `Master 4x` without
+/// radial-gate locking (`ADR-0030`, `REQ-5.5`).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn project_z_head_varpro_closed_form(
+pub fn project_z_head_varpro_closed_form(
     applied_zero_z: &AppliedAfarsModelF64,
     dry_l: &[f64],
     dry_r: &[f64],
@@ -159,6 +222,36 @@ pub(super) fn project_z_head_varpro_closed_form(
     target_r: &[f64],
     warmup: usize,
     z_head_pred: &[f64; AFARS_Z_HEAD_DIM],
+) -> ([f64; AFARS_Z_HEAD_DIM], [f32; AFARS_Z_HEAD_DIM]) {
+    project_z_head_varpro_with_radial_gate(
+        applied_zero_z,
+        dry_l,
+        dry_r,
+        target_l,
+        target_r,
+        warmup,
+        z_head_pred,
+        None,
+        false,
+    )
+}
+
+/// Closed-form proximal `z_head` `VarPro` projection with optional `-12 dB` `PiSSA-DoRA` radial
+/// gate on Head `0`: when `enable_radial_gate` is `true` and target RMS sits within `-12 dB` of
+/// `pivot_rms_opt`, Head `0` is locked exactly to `z_head_pred[0]` while solving the `7 x 7`
+/// directional timbre Cholesky over `z_head[1..8]`, smoothly unlocking over `[-12, -18 dB]` for
+/// exact linear-mute cancellation (`ADR-0030`, `ref[train.pipeline.control-projection-fit]`).
+#[allow(clippy::too_many_arguments)]
+pub fn project_z_head_varpro_with_radial_gate(
+    applied_zero_z: &AppliedAfarsModelF64,
+    dry_l: &[f64],
+    dry_r: &[f64],
+    target_l: &[f64],
+    target_r: &[f64],
+    warmup: usize,
+    z_head_pred: &[f64; AFARS_Z_HEAD_DIM],
+    pivot_rms_opt: Option<f64>,
+    enable_radial_gate: bool,
 ) -> ([f64; AFARS_Z_HEAD_DIM], [f32; AFARS_Z_HEAD_DIM]) {
     let n = dry_l
         .len()
@@ -297,6 +390,7 @@ pub(super) fn project_z_head_varpro_closed_form(
 
     // Scale-invariant per-head diagonal ridge anchored to whitened `target_energy`, keeping
     // well-excited perceptual heads sharp (`1e-4`) while anchoring genuinely unexcited modes.
+    let d0_raw = gram[uplo_u_index(0, 0)];
     let mut prec = [1.0_f32; AFARS_Z_HEAD_DIM];
     for c in 0..AFARS_Z_HEAD_DIM {
         let d = gram[uplo_u_index(c, c)];
@@ -312,6 +406,59 @@ pub(super) fn project_z_head_varpro_closed_form(
     }
 
     let mut z = *z_head_pred;
+    let is_stereo_out =
+        (applied_zero_z.model.header_flags & dnam_vm::bin::DNBN_FLAG_STEREO_OUT) != 0;
+    let gate_db_rel = if enable_radial_gate
+        && let Some(pivot_rms) = pivot_rms_opt
+        && pivot_rms.is_finite()
+        && pivot_rms > 1.0e-9
+    {
+        let tgt_rms = stereo_slice_rms(&target_l[w_start..n], &target_r[w_start..n], is_stereo_out);
+        Some(if tgt_rms > 1.0e-12 {
+            20.0 * (tgt_rms / pivot_rms).log10()
+        } else {
+            -120.0
+        })
+    } else {
+        None
+    };
+
+    if let Some(db_rel) = gate_db_rel
+        && db_rel >= RADIAL_GATE_LOCK_DB
+    {
+        // Hard-lock `z_head[0] = z_head_pred[0]` and solve the 7x7 directional timbre Cholesky.
+        let z0_lock = z_head_pred[0].clamp(-MAX_Z_HEAD_ABS_F64, MAX_Z_HEAD_ABS_F64);
+        z[0] = z0_lock;
+        let dim7 = AFARS_Z_HEAD_DIM - 1;
+        let mut g7 = vec![0.0_f64; uplo_u_packed_len(dim7)];
+        let mut rhs7 = [0.0_f64; AFARS_Z_HEAD_DIM - 1];
+        for c in 1..AFARS_Z_HEAD_DIM {
+            rhs7[c - 1] = rhs[c] - gram[uplo_u_index(0, c)] * z0_lock;
+            for r in 1..=c {
+                g7[uplo_u_index(r - 1, c - 1)] = gram[uplo_u_index(r, c)];
+            }
+        }
+        if let Ok(sol7) = solve_uplo_u_cholesky(&g7, &rhs7, 1.0e-12) {
+            for k in 0..dim7 {
+                if sol7[k].is_finite() {
+                    z[1 + k] = sol7[k].clamp(-MAX_Z_HEAD_ABS_F64, MAX_Z_HEAD_ABS_F64);
+                }
+            }
+        }
+        return (z, prec);
+    }
+
+    if let Some(db_rel) = gate_db_rel
+        && db_rel > RADIAL_GATE_UNLOCK_DB
+    {
+        // Smooth unlock transition over `(-18 dB, -12 dB)`: proximal lock `((1 - t) / t)^2 * d0`.
+        let span = RADIAL_GATE_LOCK_DB - RADIAL_GATE_UNLOCK_DB;
+        let t = ((RADIAL_GATE_LOCK_DB - db_rel) / span).clamp(1.0e-3, 1.0);
+        let lock_pen = ((1.0 - t) / t).powi(2) * d0_raw.max(target_energy * 1.0e-6);
+        gram[uplo_u_index(0, 0)] += lock_pen;
+        rhs[0] += lock_pen * z_head_pred[0];
+    }
+
     if let Ok(sol) = solve_uplo_u_cholesky(&gram, &rhs, 1.0e-12) {
         for k in 0..AFARS_Z_HEAD_DIM {
             if sol[k].is_finite() {
@@ -320,200 +467,6 @@ pub(super) fn project_z_head_varpro_closed_form(
         }
     }
     (z, prec)
-}
-
-/// Evaluates exact `SonaVm` `Master 4x` (`PDC = 38`, `delta_pdc`-aligned onto `Live 2x` `PDC = 20`)
-/// `8-Domain UATT` loss for an [`AppliedAfarsModelF64`] so terminal `z_head` `VarPro` selection
-/// optimizes `0.25 * Live 2x + 0.75 * Master 4x` directly (`REQ-5.5`).
-pub(super) fn eval_applied_master4x_uatt_total(
-    applied: &AppliedAfarsModelF64,
-    dry_l: &[f64],
-    dry_r: &[f64],
-    uatt_eval: &mut UattLossEvaluator,
-    uatt_weights: &UattLossWeights,
-) -> Option<f64> {
-    let cfg = &applied.eval_cfg;
-    if cfg.oversample_factor < 2 || cfg.sample_rate_hz > 100_000.0 {
-        return None;
-    }
-    let n = dry_l.len().min(dry_r.len());
-    if n <= SONA_V5_MASTER_4X_PDC + 64 {
-        return None;
-    }
-    let mut m = applied.model.clone();
-    let active_strips = SonaV5ModelF64::tier_strip_count(cfg.tier);
-    for s in 0..active_strips {
-        let gs = cfg.g_strip[s];
-        for ch in 0..2 {
-            let sc = gs * cfg.slot31_lr[ch];
-            if (sc - 1.0).abs() > 1.0e-12 {
-                for w in &mut m.strips[s].w_ro_lr[ch] {
-                    *w = (*w * sc).clamp(-64.0, 64.0);
-                }
-            }
-        }
-    }
-    for ch in 0..2 {
-        m.g_di_lr[ch] = (m.g_di_lr[ch] * cfg.slot31_lr[ch]).clamp(-16.0, 16.0);
-    }
-    let n_refl = SonaV5ModelF64::tier_t_refl_count(cfg.tier);
-    for tap in &mut m.t_reflections[..n_refl] {
-        tap.gain_l *= cfg.t_refl_gain * cfg.slot31_lr[0];
-        tap.gain_r *= cfg.t_refl_gain * cfg.slot31_lr[1];
-    }
-    let bin = encode_v5_model_to_dnam_bin(&m, cfg.tier).ok()?;
-    let view = DnamBinView::parse(&bin).ok()?;
-    let mut vm = SonaVm::<DefaultMathBackend>::from_view_owned(
-        &view,
-        cfg.tier,
-        cfg.sample_rate_hz as f32,
-        true,
-    )
-    .ok()?;
-    let pdc_m = vm.get_latency_samples();
-    if pdc_m < CORE_PDC_LIVE_2X {
-        return None;
-    }
-    let delta_pdc = pdc_m - CORE_PDC_LIVE_2X;
-    let n_pad = n + delta_pdc;
-    let mut in_l = Vec::with_capacity(n_pad);
-    let mut in_r = Vec::with_capacity(n_pad);
-    in_l.extend(dry_l[..n].iter().map(|&v| v as f32));
-    in_r.extend(dry_r[..n].iter().map(|&v| v as f32));
-    in_l.resize(n_pad, 0.0);
-    in_r.resize(n_pad, 0.0);
-    let mut ol = vec![0.0_f32; n_pad];
-    let mut or = vec![0.0_f32; n_pad];
-    vm.process_block(&in_l, &in_r, &mut ol, &mut or).ok()?;
-    let yl: Vec<f64> = ol[delta_pdc..delta_pdc + n]
-        .iter()
-        .map(|&v| f64::from(v))
-        .collect();
-    let yr: Vec<f64> = or[delta_pdc..delta_pdc + n]
-        .iter()
-        .map(|&v| f64::from(v))
-        .collect();
-    let bd = uatt_eval
-        .eval_and_adjoint(&yl, &yr, uatt_weights, None, None)
-        .ok()?;
-    bd.total.is_finite().then_some(bd.total)
-}
-
-/// Compensates `Live 2x` (`96 kHz`) -> `Master 4x` (`192 kHz`) bilinear tangent pre-warping on
-/// multi-kHz `StripL::Log2Fc` deltas after `Live 2x` L-BFGS converges, testing four small positive
-/// octave shifts against exact `SonaVm Master 4x` `8-Domain UATT` whenever `Master 4x` lags
-/// `Live 2x` (`REQ-5.5`).
-#[allow(clippy::too_many_arguments)]
-pub(super) fn polish_strip_l_log2_fc_for_master4x(
-    board_model: &SonaV5ModelF64,
-    base_eval_cfg: &SonaV5EvalConfig,
-    target_kinds: &[AfarsTargetKind],
-    bounds: &[(f64, f64)],
-    theta: &mut [f64],
-    z_head: &[f64; AFARS_Z_HEAD_DIM],
-    dry_l: &[f64],
-    dry_r: &[f64],
-    carry_in: Option<&crate::solver::eval::SonaV5CarryState>,
-    uatt_eval: &mut UattLossEvaluator,
-    uatt_weights: &UattLossWeights,
-) -> Option<(AppliedAfarsModelF64, f64)> {
-    if base_eval_cfg.oversample_factor < 2 || base_eval_cfg.sample_rate_hz > 100_000.0 {
-        return None;
-    }
-    let has_log2_fc = target_kinds.iter().any(|k| {
-        matches!(
-            k,
-            AfarsTargetKind::StripL {
-                param: StripLParam::Log2Fc,
-                ..
-            }
-        )
-    });
-    if !has_log2_fc {
-        return None;
-    }
-    let cur_app =
-        apply_afars_targets_to_model_f64(board_model, base_eval_cfg, target_kinds, theta, z_head);
-    let (cur_fwd, _) = eval_v5_model_forward_carrying_state(
-        &cur_app.model,
-        dry_l,
-        dry_r,
-        &cur_app.eval_cfg,
-        carry_in,
-    )
-    .ok()?;
-    let cur_live = uatt_eval
-        .eval_and_adjoint(&cur_fwd.out_l, &cur_fwd.out_r, uatt_weights, None, None)
-        .ok()?
-        .total;
-    let cur_m4 = eval_applied_master4x_uatt_total(&cur_app, dry_l, dry_r, uatt_eval, uatt_weights)?;
-    if !cur_live.is_finite() || !cur_m4.is_finite() || cur_m4 <= cur_live {
-        return None;
-    }
-    let score_pair = |l_live: f64, l_m4: f64| -> f64 {
-        0.20 * l_live + 0.80 * l_m4 + 0.50 * (l_m4 - l_live).max(0.0)
-    };
-    let mut best_obj = score_pair(cur_live, cur_m4);
-    let mut best_choice: Option<(Vec<f64>, AppliedAfarsModelF64, f64)> = None;
-    for shift_oct in [0.008_f64, 0.015, 0.024, 0.036] {
-        let mut cand_th = theta.to_vec();
-        let mut changed = false;
-        for (i, &k) in target_kinds.iter().enumerate() {
-            if matches!(
-                k,
-                AfarsTargetKind::StripL {
-                    param: StripLParam::Log2Fc,
-                    ..
-                }
-            ) && cand_th[i].abs() > 1.0e-4
-            {
-                cand_th[i] = (cand_th[i] + shift_oct).clamp(bounds[i].0, bounds[i].1);
-                changed = true;
-            }
-        }
-        if !changed {
-            continue;
-        }
-        let cand_app = apply_afars_targets_to_model_f64(
-            board_model,
-            base_eval_cfg,
-            target_kinds,
-            &cand_th,
-            z_head,
-        );
-        let Ok((cand_fwd, _)) = eval_v5_model_forward_carrying_state(
-            &cand_app.model,
-            dry_l,
-            dry_r,
-            &cand_app.eval_cfg,
-            carry_in,
-        ) else {
-            continue;
-        };
-        let Ok(cand_bd) =
-            uatt_eval.eval_and_adjoint(&cand_fwd.out_l, &cand_fwd.out_r, uatt_weights, None, None)
-        else {
-            continue;
-        };
-        let Some(cand_m4) =
-            eval_applied_master4x_uatt_total(&cand_app, dry_l, dry_r, uatt_eval, uatt_weights)
-        else {
-            continue;
-        };
-        if cand_bd.total.is_finite() && cand_m4.is_finite() {
-            let obj = score_pair(cand_bd.total, cand_m4);
-            if obj < best_obj {
-                best_obj = obj;
-                best_choice = Some((cand_th, cand_app, cand_bd.total));
-            }
-        }
-    }
-    if let Some((best_th, best_app, best_live)) = best_choice {
-        theta.copy_from_slice(&best_th);
-        Some((best_app, best_live))
-    } else {
-        None
-    }
 }
 
 pub(super) struct DampedZHeadResult {
@@ -553,8 +506,41 @@ pub(super) fn try_damped_z_head_varpro_update(
         theta,
         &[0.0; AFARS_Z_HEAD_DIM],
     );
-    let (z_vp, prec_vp) =
-        project_z_head_varpro_closed_form(&app_z0, dry_l, dry_r, tgt_l, tgt_r, warmup, cur_z_head);
+    let enable_gate =
+        has_scalar_gain_target(target_kinds) && is_head0_aligned_with_base(board_model);
+    let pivot_rms_opt = if enable_gate {
+        let is_stereo_out = (board_model.header_flags & dnam_vm::bin::DNBN_FLAG_STEREO_OUT) != 0;
+        let n_eval = dry_l.len().min(dry_r.len());
+        let w_eval = warmup.min(n_eval.saturating_sub(64));
+        eval_v5_model_forward_carrying_state(
+            board_model,
+            &dry_l[..n_eval],
+            &dry_r[..n_eval],
+            base_eval_cfg,
+            None,
+        )
+        .ok()
+        .map(|(fp, _)| {
+            stereo_slice_rms(
+                &fp.out_l[w_eval..n_eval],
+                &fp.out_r[w_eval..n_eval],
+                is_stereo_out,
+            )
+        })
+    } else {
+        None
+    };
+    let (z_vp, prec_vp) = project_z_head_varpro_with_radial_gate(
+        &app_z0,
+        dry_l,
+        dry_r,
+        tgt_l,
+        tgt_r,
+        warmup,
+        cur_z_head,
+        pivot_rms_opt,
+        enable_gate,
+    );
     let base_dual_m4 = if allow_dual_mode_slack && carry_in.is_none() {
         let cur_app = apply_afars_targets_to_model_f64(
             board_model,
@@ -712,6 +698,149 @@ mod tests {
         assert!(
             pl_db < -28.0,
             "dual-mode z_head VarPro recovery expected < -28 dB, got {pl_db:.2} dB"
+        );
+    }
+
+    #[test]
+    fn test_pissa_dora_radial_gate_locks_normal_levels_and_unlocks_mute() {
+        let sr = 48_000.0;
+        let n = 1_536;
+        let dry: Vec<f64> = (0..n)
+            .map(|i| {
+                let t = (i as f64) / sr;
+                0.35 * (TAU * 240.0 * t).sin()
+                    + 0.25 * (TAU * 1_150.0 * t).cos()
+                    + 0.18 * (TAU * 3_400.0 * t).sin()
+            })
+            .collect();
+
+        let mut board = SonaV5ModelF64::new(sr);
+        board.oversample_factor = 2;
+        board.header_flags = DNBN_FLAG_SINGLE_INPUT;
+        set_strip_unity_passthrough(&mut board.strips[0]);
+        board.strips[0].stages_l[4].log2_fc_hz = [
+            300.0_f64.log2(),
+            900.0_f64.log2(),
+            2_500.0_f64.log2(),
+            6_500.0_f64.log2(),
+        ];
+        board.strips[0].stages_l[5].log2_fc_hz = [
+            420.0_f64.log2(),
+            1_200.0_f64.log2(),
+            3_400.0_f64.log2(),
+            8_200.0_f64.log2(),
+        ];
+
+        let eval_cfg = SonaV5EvalConfig {
+            tier: Tier::Lite,
+            sample_rate_hz: sr,
+            oversample_factor: 2,
+            ..SonaV5EvalConfig::default()
+        };
+        let y_pivot = eval_v5_model_forward(&board, &dry, &dry, &eval_cfg).unwrap();
+        let mut off_m = board.clone();
+        off_m.strips[0].w_ro_lr[0][20] = 0.4;
+        off_m.strips[0].w_ro_lr[1][20] = 0.4;
+        let y_off = eval_v5_model_forward(&off_m, &dry, &dry, &eval_cfg).unwrap();
+        let stems = [
+            crate::solver::afars::stem::AfarsControlStem {
+                stem_index: 0,
+                is_reference_pivot: true,
+                is_sweep: false,
+                enabled: true,
+                stem_weight: 1.0,
+                switch_opts: [0; 16],
+                u_norm: [0.0; 16],
+                dry_l: &dry,
+                dry_r: &dry,
+                target_l: &y_pivot.out_l,
+                target_r: &y_pivot.out_r,
+                sweep_windows: &[],
+                freeze_hold_window: None,
+            },
+            crate::solver::afars::stem::AfarsControlStem {
+                stem_index: 1,
+                is_reference_pivot: false,
+                is_sweep: false,
+                enabled: true,
+                stem_weight: 1.0,
+                switch_opts: [0; 16],
+                u_norm: [1.0; 16],
+                dry_l: &dry,
+                dry_r: &dry,
+                target_l: &y_off.out_l,
+                target_r: &y_off.out_r,
+                sweep_windows: &[],
+                freeze_hold_window: None,
+            },
+        ];
+        // Build true G_0-whitened PiSSA-DoRA heads: Head 0 = w_base, Heads 1..8 perp_{G_0} w_base.
+        crate::solver::afars::ro_head_svd::seed_strip0_w_ro_head_from_off_center_svd(
+            &mut board, &stems, 0, &eval_cfg, 128, false, 1.0e-6,
+        )
+        .unwrap();
+        assert_eq!(board.strips[0].w_ro_head[0], board.strips[0].w_ro_lr);
+
+        let app_zero =
+            apply_afars_targets_to_model_f64(&board, &eval_cfg, &[], &[], &[0.0; AFARS_Z_HEAD_DIM]);
+        let pivot_rms = stereo_slice_rms(&y_pivot.out_l[128..n], &y_pivot.out_r[128..n], false);
+
+        // At -6 dB (above -12 dB lock), Head 0 must remain locked to z_head_pred[0] = 0.0
+        // even though target amplitude is half of pivot, preventing radial-gain collinearity.
+        let y_half: Vec<f64> = y_pivot.out_l.iter().map(|&v| 0.5 * v).collect();
+        let (z_locked, _) = project_z_head_varpro_with_radial_gate(
+            &app_zero,
+            &dry,
+            &dry,
+            &y_half,
+            &y_half,
+            128,
+            &[0.0; AFARS_Z_HEAD_DIM],
+            Some(pivot_rms),
+            true,
+        );
+        assert_eq!(
+            z_locked[0], 0.0,
+            "Head 0 must hard-lock to z_head_pred[0] at -6 dB (>= -12 dB)"
+        );
+
+        // At -15 dB (inside (-18 dB, -12 dB) transition), Head 0 smoothly unlocks partially.
+        let g_mid = 10.0_f64.powf(-15.0 / 20.0);
+        let y_mid: Vec<f64> = y_pivot.out_l.iter().map(|&v| g_mid * v).collect();
+        let (z_mid, _) = project_z_head_varpro_with_radial_gate(
+            &app_zero,
+            &dry,
+            &dry,
+            &y_mid,
+            &y_mid,
+            128,
+            &[0.0; AFARS_Z_HEAD_DIM],
+            Some(pivot_rms),
+            true,
+        );
+        assert!(
+            z_mid[0] < -0.10 && z_mid[0] > -0.90,
+            "Head 0 should partially unlock at -15 dB, got {}",
+            z_mid[0]
+        );
+
+        // At digital silence (<= -18 dB), Head 0 unlocks completely to exact linear mute z[0] ~ -1.
+        let y_mute = vec![0.0_f64; n];
+        let (z_mute, _) = project_z_head_varpro_with_radial_gate(
+            &app_zero,
+            &dry,
+            &dry,
+            &y_mute,
+            &y_mute,
+            128,
+            &[0.0; AFARS_Z_HEAD_DIM],
+            Some(pivot_rms),
+            true,
+        );
+        assert!(
+            (z_mute[0] + 1.0).abs() < 1.0e-3,
+            "Head 0 must unlock to exact linear mute z[0] ~ -1.0, got {}",
+            z_mute[0]
         );
     }
 }

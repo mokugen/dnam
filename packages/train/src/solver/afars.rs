@@ -57,11 +57,14 @@ pub use homotopy::sweep_rollout::{
     quantize_tau_sec_to_inertia_q8, solve_mode_a_sweep_stem_warm_state,
 };
 pub use homotopy::{
-    AfarsHomotopyConfig, PerSettingSolveResult, TwoWaveHomotopyResult, afars_target_trust_bounds,
-    solve_single_setting_with_carry, solve_stems_two_wave_homotopy,
+    AfarsHomotopyConfig, PerSettingSolveResult, RADIAL_GATE_LOCK_DB, RADIAL_GATE_UNLOCK_DB,
+    TwoWaveHomotopyResult, afars_target_trust_bounds, project_z_head_varpro_closed_form,
+    project_z_head_varpro_with_radial_gate, solve_single_setting_with_carry,
+    solve_stems_two_wave_homotopy,
 };
 pub use ro_head_svd::{
-    RoHeadSvdSeedReport, SVD_MIN_EXPLAINED_R2, canonical_tap_mode_head_pattern_28,
+    METRIC_GRAM_REL_RIDGE, PISSA_DORA_MAX_HEAD_ABS, RoHeadSvdSeedReport, SVD_MIN_EXPLAINED_R2,
+    canonical_tap_mode_head_pattern_28, compute_strip0_regularized_metric_gram,
     seed_strip_w_ro_head_orthogonal_fallback, seed_strip0_w_ro_head_from_off_center_svd,
 };
 pub use router::{AfarsRoutingPlan, ControlEffectMask, route_controls_from_audio_observables};

@@ -32,6 +32,7 @@ use crate::control::afars_bibo::{
 use crate::error::TrainError;
 use crate::solver::model::SonaV5ModelF64;
 
+use super::attention::{LfoWakeObservation, pool_lfo_wake_attention};
 use super::gras_capsule::{
     AfarsGrasCapsuleWire, GRAS_FLAG_ENABLED, GRAS_FLAG_MODE_A_SWEEP, GRAS_FLAG_REFERENCE_PIVOT,
 };
@@ -257,18 +258,34 @@ fn assemble_from_owned_settings(
         0
     };
 
-    // Level 4: Dynamic Quad-LFO inertia & base rates from sweep summaries / absorbed offsets.
+    // Level 4: Dynamic Quad-LFO inertia & base rates via salience-gated `1.5-Entmax` pooling.
+    let lfo_obs: Vec<LfoWakeObservation> = sweep_summaries
+        .iter()
+        .map(|s| LfoWakeObservation {
+            rate_hz: s.dominant_lfo_rate_hz,
+            depth_score: if s.dominant_lfo_rate_hz > 0.15 {
+                if s.tau_up_sec > 1.0e-3 || s.tau_dn_sec > 1.0e-3 {
+                    1.0
+                } else {
+                    0.5
+                }
+            } else {
+                0.0
+            },
+            alpha_up_q8: s.lfo_alpha_up_q8,
+            alpha_dn_q8: s.lfo_alpha_dn_q8,
+        })
+        .collect();
+    let pooled_lfo = pool_lfo_wake_attention(&lfo_obs);
     let mut lfo_mask = 0_u8;
     for j in 0..4 {
         let mut hz = shift.lfo_rate_offset_hz[j].clamp(0.0, 16.0);
         if j == 0
-            && let Some(sw) = sweep_summaries
-                .iter()
-                .find(|s| s.dominant_lfo_rate_hz > 0.15)
+            && let Some(pooled) = pooled_lfo
         {
-            hz = sw.dominant_lfo_rate_hz.clamp(0.0, 16.0) as f32;
-            wire.hdr.lfo_alpha_up_q8[0] = sw.lfo_alpha_up_q8;
-            wire.hdr.lfo_alpha_dn_q8[0] = sw.lfo_alpha_dn_q8;
+            hz = pooled.rate_hz.clamp(0.0, 16.0) as f32;
+            wire.hdr.lfo_alpha_up_q8[0] = pooled.alpha_up_q8;
+            wire.hdr.lfo_alpha_dn_q8[0] = pooled.alpha_dn_q8;
         }
         wire.hdr.lfo_base_hz[j] = F32::new(hz);
         wire.hdr.lfo_skew_fp16[j] = U16::new(f32_to_fp16(shift.lfo_skew_offset[j]));
