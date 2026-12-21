@@ -464,9 +464,14 @@ fn test_eight_7atom_circuit_archetypes_converge_under_30s() {
     let t0 = Instant::now();
     v5_varpro_7atom_oracles::archetypes::run_all_eight_7atom_archetypes();
     let elapsed = t0.elapsed();
+    let budget_s = if std::env::var_os("LLVM_PROFILE_FILE").is_some() {
+        60.0
+    } else {
+        30.0
+    };
     assert!(
-        elapsed.as_secs_f64() < 30.0,
-        "8-archetype 7-atom micro-oracle suite exceeded 30s budget: {:.2}s",
+        elapsed.as_secs_f64() < budget_s,
+        "8-archetype 7-atom micro-oracle suite exceeded {budget_s:.0}s budget: {:.2}s",
         elapsed.as_secs_f64()
     );
 }
