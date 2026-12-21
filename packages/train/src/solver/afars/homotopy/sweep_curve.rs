@@ -505,7 +505,7 @@ pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
             .any(|c| meta.is_switch(c) && axis.switch_opts[c] != meta.default_switch_opts[c]);
         results.push(PerSettingSolveResult {
             stem_index: stem.stem_index,
-            is_star_center: false,
+            is_reference_pivot: false,
             is_sweep: true,
             is_switch_flip,
             enabled: stem.enabled,
@@ -683,7 +683,7 @@ mod tests {
         ];
         let meta = AfarsControlMeta::from_descriptors(&descs);
 
-        // Converged StarCenter seed (exact linear direct dry `0.5525` + staggered Strip 0).
+        // Converged ReferencePivot seed (exact linear direct dry `0.5525` + staggered Strip 0).
         let mut seed = SonaV5ModelF64::new(sr);
         seed.oversample_factor = 1;
         seed.header_flags &= !DNBN_FLAG_STEREO_OUT;
@@ -695,7 +695,7 @@ mod tests {
         let stems = [
             AfarsControlStem {
                 stem_index: 0,
-                is_star_center: true,
+                is_reference_pivot: true,
                 is_sweep: false,
                 enabled: true,
                 stem_weight: 1.0,
@@ -710,7 +710,7 @@ mod tests {
             },
             AfarsControlStem {
                 stem_index: 1,
-                is_star_center: false,
+                is_reference_pivot: false,
                 is_sweep: false,
                 enabled: true,
                 stem_weight: 1.0,
@@ -729,7 +729,7 @@ mod tests {
             },
             AfarsControlStem {
                 stem_index: 2,
-                is_star_center: false,
+                is_reference_pivot: false,
                 is_sweep: true,
                 enabled: true,
                 stem_weight: 1.0,
@@ -744,7 +744,7 @@ mod tests {
             },
             AfarsControlStem {
                 stem_index: 3,
-                is_star_center: false,
+                is_reference_pivot: false,
                 is_sweep: true,
                 enabled: true,
                 stem_weight: 1.0,
@@ -787,7 +787,7 @@ mod tests {
             solve_stems_two_wave_homotopy(&board.board_model, &stems, &meta, &routing, &h_cfg)
                 .unwrap();
         for s in &mut h_res.settings {
-            if s.is_star_center {
+            if s.is_reference_pivot {
                 s.theta_hat_delta.fill(0.0);
                 s.z_head_hat_per_strip = [[0.0; AFARS_Z_HEAD_DIM]; SONA_V5_MAX_STRIPS];
             }

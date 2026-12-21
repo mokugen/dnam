@@ -206,7 +206,7 @@ fn median_routed(vals: &[f64]) -> f64 {
 }
 
 /// Level-2 additive main-effect multiplier per setting: keeps `1.0` on single-axis sweeps,
-/// `StarCenter`, declared default, and 1-control stops/switches, while down-weighting multi-knob
+/// `ReferencePivot`, declared default, and 1-control stops/switches, while down-weighting multi-knob
 /// continuous interaction probes (`>= 2` continuous knobs off pivot) to `0.25` during additive
 /// Level-2 fitting (leaving them at full `1.0` weight in Level-3 `cliques.rs`).
 fn level2_additive_setting_scale(
@@ -214,7 +214,7 @@ fn level2_additive_setting_scale(
     pivot_u: &[f32; 16],
     meta: &AfarsControlMeta,
 ) -> f64 {
-    if s.is_sweep || s.is_star_center {
+    if s.is_sweep || s.is_reference_pivot {
         return 1.0;
     }
     if meta
@@ -268,7 +268,7 @@ fn collect_1d_axis_observations(
     }
     // 2. Include 1-control stationary settings differing from pivot strictly in `c`.
     for (idx, s) in settings.iter().enumerate() {
-        if s.is_sweep || s.is_star_center {
+        if s.is_sweep || s.is_reference_pivot {
             continue;
         }
         let mut diff_c = None;
@@ -370,7 +370,7 @@ pub(super) fn solve_joint_helmert_anova(
     let w_cnt = settings.len();
     let (pivot_sw, pivot_u) = settings
         .iter()
-        .find(|s| s.is_star_center)
+        .find(|s| s.is_reference_pivot)
         .map_or((meta.default_switch_opts, meta.default_u_norm), |s| {
             (s.switch_opts, s.u_norm)
         });
@@ -642,7 +642,7 @@ mod tests {
                 s[2] = sw;
                 let v = ground_truth(sw, u0, u1);
                 OwnedSettingInput {
-                    is_star_center: idx == 0,
+                    is_reference_pivot: idx == 0,
                     is_sweep: idx >= 3,
                     enabled: true,
                     stem_weight: 1.0,
@@ -688,7 +688,7 @@ mod tests {
                 let mut z = o.z_head;
                 z[0] -= sol.default_z_head[0];
                 OwnedSettingInput {
-                    is_star_center: o.is_star_center,
+                    is_reference_pivot: o.is_reference_pivot,
                     is_sweep: o.is_sweep,
                     enabled: o.enabled,
                     stem_weight: o.stem_weight,

@@ -170,7 +170,7 @@ pub(super) fn solve_companion_shifted_1d_sweep(
             anc_u[axis_c] = anchor_u;
             let anc_stem = AfarsControlStem {
                 stem_index: stem.stem_index,
-                is_star_center: false,
+                is_reference_pivot: false,
                 is_sweep: false,
                 enabled: true,
                 stem_weight: stem.stem_weight,
@@ -327,7 +327,7 @@ mod tests {
                 *dst += 0.045 * (TAU * f * (i as f64) / sr + phi).sin();
             }
         }
-        // 3-range-knob rig: u0 = Drive (cubic), u1 = Tone (shelf/LP tilt, flat at StarCenter u1=0),
+        // 3-range-knob rig: u0 = Drive (cubic), u1 = Tone (shelf/LP tilt, flat at ReferencePivot u1=0),
         // u2 = Master Trim (`k=2`, PureOutputGain with nonzero Halton companions u0=-0.275, u1=+0.183).
         let synth = |x_buf: &[f64],
                      u0_fn: &dyn Fn(usize) -> f64,
@@ -434,7 +434,7 @@ mod tests {
         let stems = [
             AfarsControlStem {
                 stem_index: 0,
-                is_star_center: true,
+                is_reference_pivot: true,
                 is_sweep: false,
                 enabled: true,
                 stem_weight: 1.0,
@@ -449,7 +449,7 @@ mod tests {
             },
             AfarsControlStem {
                 stem_index: 1,
-                is_star_center: false,
+                is_reference_pivot: false,
                 is_sweep: true,
                 enabled: true,
                 stem_weight: 1.0,
@@ -464,7 +464,7 @@ mod tests {
             },
             AfarsControlStem {
                 stem_index: 2,
-                is_star_center: false,
+                is_reference_pivot: false,
                 is_sweep: true,
                 enabled: true,
                 stem_weight: 1.0,
@@ -479,7 +479,7 @@ mod tests {
             },
             AfarsControlStem {
                 stem_index: 3,
-                is_star_center: false,
+                is_reference_pivot: false,
                 is_sweep: true,
                 enabled: true,
                 stem_weight: 1.0,
@@ -494,7 +494,7 @@ mod tests {
             },
             AfarsControlStem {
                 stem_index: 4,
-                is_star_center: false,
+                is_reference_pivot: false,
                 is_sweep: false,
                 enabled: true,
                 stem_weight: 1.0,
@@ -515,7 +515,7 @@ mod tests {
             },
             AfarsControlStem {
                 stem_index: 5,
-                is_star_center: false,
+                is_reference_pivot: false,
                 is_sweep: false,
                 enabled: true,
                 stem_weight: 1.0,
@@ -582,7 +582,7 @@ mod tests {
             solve_stems_two_wave_homotopy(&board.board_model, &stems, &meta, &routing, &h_cfg)
                 .unwrap();
         for s in &mut h_res.settings {
-            if s.is_star_center {
+            if s.is_reference_pivot {
                 s.theta_hat_delta.fill(0.0);
                 s.z_head_hat_per_strip = [[0.0; AFARS_Z_HEAD_DIM]; SONA_V5_MAX_STRIPS];
             }

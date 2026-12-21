@@ -44,7 +44,7 @@ fn stem_rms_energy(s: &AfarsControlStem<'_>) -> f64 {
 }
 
 /// Selects the Stage 2B homotopy root: the declared enabled stationary Reference Pivot
-/// (`is_star_center`), or the highest-RMS enabled stationary stem if no star flag is present.
+/// (`is_reference_pivot`), or the highest-RMS enabled stationary stem if no star flag is present.
 #[must_use]
 pub(super) fn select_homotopy_root(
     stems: &[AfarsControlStem<'_>],
@@ -52,7 +52,7 @@ pub(super) fn select_homotopy_root(
 ) -> Option<usize> {
     if let Some(&idx) = stationary_idxs
         .iter()
-        .find(|&&i| stems[i].is_star_center && stems[i].enabled)
+        .find(|&&i| stems[i].is_reference_pivot && stems[i].enabled)
     {
         return Some(idx);
     }
@@ -332,7 +332,7 @@ mod tests {
         let stems = [
             AfarsControlStem {
                 stem_index: 0,
-                is_star_center: false,
+                is_reference_pivot: false,
                 is_sweep: false,
                 enabled: true,
                 stem_weight: 1.0,
@@ -347,7 +347,7 @@ mod tests {
             },
             AfarsControlStem {
                 stem_index: 1,
-                is_star_center: false,
+                is_reference_pivot: false,
                 is_sweep: false,
                 enabled: true,
                 stem_weight: 1.0,
@@ -362,7 +362,7 @@ mod tests {
             },
             AfarsControlStem {
                 stem_index: 2,
-                is_star_center: false,
+                is_reference_pivot: false,
                 is_sweep: false,
                 enabled: true,
                 stem_weight: 1.0,
@@ -377,7 +377,7 @@ mod tests {
             },
             AfarsControlStem {
                 stem_index: 3,
-                is_star_center: false,
+                is_reference_pivot: false,
                 is_sweep: false,
                 enabled: true,
                 stem_weight: 1.0,

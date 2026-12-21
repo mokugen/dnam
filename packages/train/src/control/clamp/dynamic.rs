@@ -350,7 +350,7 @@ pub fn check_corner_dynamic_stability(
 }
 
 /// Verifies zero-DC equilibrium (`|y[n]| <= ZERO_DC_CORNER_MAX_ABS` across `256` silent frames)
-/// at `StarCenter` and extreme control corners on `SonaVm`.
+/// at `DefaultOrigin` and extreme control corners on `SonaVm`.
 pub fn verify_extreme_corners_zero_dc_256(
     dnam_bin: &[u8],
     tier: Tier,

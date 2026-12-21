@@ -419,7 +419,7 @@ fn all_companions_covered_by_wave1(
             let has_sw_anchor = wctx.stems.iter().enumerate().any(|(idx, s)| {
                 solved_by_idx.get(idx).and_then(Option::as_ref).is_some()
                     && !s.is_sweep
-                    && !s.is_star_center
+                    && !s.is_reference_pivot
                     && s.switch_opts[q] == sw[q]
                     && (0..p).all(|k| {
                         if k == q {
@@ -504,7 +504,7 @@ mod tests {
         sw_on[2] = 1;
         let stems = [AfarsControlStem {
             stem_index: 0,
-            is_star_center: false,
+            is_reference_pivot: false,
             is_sweep: false,
             enabled: true,
             stem_weight: 1.0,
@@ -519,7 +519,7 @@ mod tests {
         }];
         let solved = [Some(PerSettingSolveResult {
             stem_index: 0,
-            is_star_center: false,
+            is_reference_pivot: false,
             is_sweep: false,
             is_switch_flip: true,
             enabled: true,
@@ -615,7 +615,7 @@ mod tests {
         let stems = [
             AfarsControlStem {
                 stem_index: 0,
-                is_star_center: false,
+                is_reference_pivot: false,
                 is_sweep: true,
                 enabled: true,
                 stem_weight: 1.0,
@@ -630,7 +630,7 @@ mod tests {
             },
             AfarsControlStem {
                 stem_index: 1,
-                is_star_center: false,
+                is_reference_pivot: false,
                 is_sweep: true,
                 enabled: true,
                 stem_weight: 1.0,

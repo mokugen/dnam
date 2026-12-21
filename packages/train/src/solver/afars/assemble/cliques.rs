@@ -168,7 +168,7 @@ pub(super) fn assemble_level1_switch_anova(
 
 /// Assembles Level 3 vanishing-boundary `2D`/`3D` coupled octant cliques (`<= 4` cliques, `<= 32`
 /// terms) from coupled multi-knob residuals exceeding [`CLIQUE_RESIDUAL_NOISE_FLOOR`], leaving
-/// `L1` (`StarCenter`) and all 1-knob `L3`/`L4` trajectories 100% invariant at `0-ULP`.
+/// `L1` (`ReferencePivot`) and all 1-knob `L3`/`L4` trajectories 100% invariant at `0-ULP`.
 struct EvaluatedCandidateClique {
     ctrl_indices: Vec<u8>,
     slot_coeffs: Vec<(u8, [f32; 8])>,

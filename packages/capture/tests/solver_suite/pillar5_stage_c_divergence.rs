@@ -111,7 +111,7 @@ fn test_pillar5_audio_only_8domain_divergence_weights_and_incoherent_rotary_mask
     let stems = [
         AfarsControlStem {
             stem_index: 0,
-            is_star_center: true,
+            is_reference_pivot: true,
             is_sweep: false,
             enabled: true,
             stem_weight: 1.0,
@@ -126,7 +126,7 @@ fn test_pillar5_audio_only_8domain_divergence_weights_and_incoherent_rotary_mask
         },
         AfarsControlStem {
             stem_index: 1,
-            is_star_center: false,
+            is_reference_pivot: false,
             is_sweep: false,
             enabled: true,
             stem_weight: 1.0,
@@ -141,7 +141,7 @@ fn test_pillar5_audio_only_8domain_divergence_weights_and_incoherent_rotary_mask
         },
         AfarsControlStem {
             stem_index: 2,
-            is_star_center: false,
+            is_reference_pivot: false,
             is_sweep: false,
             enabled: true,
             stem_weight: 1.0,
@@ -215,7 +215,7 @@ fn test_pillar5_contrastive_film_control_leverage_anchor_preservation() {
     let stems = [
         AfarsControlStem {
             stem_index: 0,
-            is_star_center: true,
+            is_reference_pivot: true,
             is_sweep: false,
             enabled: true,
             stem_weight: 1.0,
@@ -230,7 +230,7 @@ fn test_pillar5_contrastive_film_control_leverage_anchor_preservation() {
         },
         AfarsControlStem {
             stem_index: 1,
-            is_star_center: false,
+            is_reference_pivot: false,
             is_sweep: false,
             enabled: true,
             stem_weight: 1.0,
@@ -338,7 +338,7 @@ fn test_pillar5_stage_c_multi_control_row_sensitivity_and_bibo() {
     let stems = [
         AfarsControlStem {
             stem_index: 0,
-            is_star_center: true,
+            is_reference_pivot: true,
             is_sweep: false,
             enabled: true,
             stem_weight: 1.0,
@@ -353,7 +353,7 @@ fn test_pillar5_stage_c_multi_control_row_sensitivity_and_bibo() {
         },
         AfarsControlStem {
             stem_index: 1,
-            is_star_center: false,
+            is_reference_pivot: false,
             is_sweep: false,
             enabled: true,
             stem_weight: 1.0,
@@ -368,7 +368,7 @@ fn test_pillar5_stage_c_multi_control_row_sensitivity_and_bibo() {
         },
         AfarsControlStem {
             stem_index: 2,
-            is_star_center: false,
+            is_reference_pivot: false,
             is_sweep: false,
             enabled: true,
             stem_weight: 1.0,

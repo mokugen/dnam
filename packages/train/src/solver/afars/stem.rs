@@ -29,8 +29,8 @@ pub struct SweepWindowSlice {
 pub struct AfarsControlStem<'a> {
     /// Deterministic stem index matching `.dnam-proj` `stems_registry[*].chunk_id`.
     pub stem_index: u16,
-    /// Whether this stem is the declared `StarCenter` reference setting.
-    pub is_star_center: bool,
+    /// Whether this stem is the declared `ReferencePivot` reference setting.
+    pub is_reference_pivot: bool,
     /// Whether this stem is a synchronous `MODE_A_SWEEP` trajectory stem.
     pub is_sweep: bool,
     /// Whether this stem is enabled in Studio vault assembly.
@@ -75,9 +75,9 @@ pub struct AfarsControlMeta {
     pub num_controls: usize,
     /// Bitmask of discrete switch control indices (`bit i == 1` => switch).
     pub switch_ctrl_mask: u16,
-    /// Declared default (`StarCenter`) discrete switch option indices.
+    /// Declared `DefaultOrigin` (`(s_0, u_0)`) discrete switch option indices.
     pub default_switch_opts: [u8; 16],
-    /// Declared default (`StarCenter`) normalized continuous knob coordinates in `[-1, +1]`.
+    /// Declared `DefaultOrigin` (`(s_0, u_0)`) normalized continuous knob coordinates in `[-1, +1]`.
     pub default_u_norm: [f32; 16],
     /// Phase-1 audited `64 B` wire control descriptors.
     pub descriptors: Vec<ControlClampDescriptorWire>,

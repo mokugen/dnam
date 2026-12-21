@@ -325,7 +325,7 @@ pub(crate) fn solve_stage_c_knobs_with_options(
                 let n = s.target_l.len().min(decode_dry_len);
                 AfarsControlStem {
                     stem_index: s.chunk_id as u16,
-                    is_star_center: s.is_star_center,
+                    is_reference_pivot: s.is_star_center,
                     is_sweep: s.is_sweep,
                     enabled: true,
                     stem_weight: 1.0,
@@ -362,15 +362,14 @@ pub(crate) fn solve_stage_c_knobs_with_options(
         )
         .map_err(map_stage_err)?;
 
-        let star_departs_from_default =
-            afars_stems
-                .iter()
-                .find(|s| s.is_star_center)
-                .is_some_and(|s| {
-                    !meta
-                        .moved_controls_from_default(&s.switch_opts, &s.u_norm)
-                        .is_empty()
-                });
+        let star_departs_from_default = afars_stems
+            .iter()
+            .find(|s| s.is_reference_pivot)
+            .is_some_and(|s| {
+                !meta
+                    .moved_controls_from_default(&s.switch_opts, &s.u_norm)
+                    .is_empty()
+            });
         let (board_for_homotopy, board_needs_shift) = if options.preserve_backbone_0ulp {
             // Path 1 edit: physical backbone (`meta_and_pooled_pq`, strips `L/M/D/S/w_ro_lr`,
             // `t_reflections`, `transport_quads`) MUST stay 0-ULP bit-identical; adopt only
@@ -413,7 +412,7 @@ pub(crate) fn solve_stage_c_knobs_with_options(
 
         if !board_needs_shift {
             for s in &mut homotopy_res.settings {
-                if s.is_star_center {
+                if s.is_reference_pivot {
                     s.theta_hat_delta.fill(0.0);
                     s.z_head_hat_per_strip = [[0.0; AFARS_Z_HEAD_DIM]; SONA_V5_MAX_STRIPS];
                 }
@@ -490,7 +489,7 @@ mod tests {
 
     use dnam_engine::schema::ControlSchemaDef;
     use dnam_train::{
-        AfarsAssemblyConfig, GRAS_FLAG_ENABLED, GRAS_FLAG_MODE_A_SWEEP, GRAS_FLAG_STAR_CENTER,
+        AfarsAssemblyConfig, GRAS_FLAG_ENABLED, GRAS_FLAG_MODE_A_SWEEP, GRAS_FLAG_REFERENCE_PIVOT,
         GRAS_WIRE_BYTES, SonaV5ModelF64, set_strip_unity_passthrough,
     };
     use dnam_vm::SonaVm;
@@ -755,7 +754,7 @@ mod tests {
         let star_gras = verify_proj_gras_chunk(star_gras_raw).expect("valid star GRAS");
         let sweep_gras_slice =
             verify_proj_gras_slice(sweep_gras_raw).expect("valid sweep GRAS slice");
-        assert_ne!(star_gras.flags.get() & GRAS_FLAG_STAR_CENTER, 0);
+        assert_ne!(star_gras.flags.get() & GRAS_FLAG_REFERENCE_PIVOT, 0);
         let max_th_energy = sweep_gras_slice
             .iter()
             .map(|sweep_gras| {

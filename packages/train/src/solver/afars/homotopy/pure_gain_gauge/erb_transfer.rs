@@ -402,7 +402,7 @@ mod tests {
         }
         let stem = AfarsControlStem {
             stem_index: 0,
-            is_star_center: false,
+            is_reference_pivot: false,
             is_sweep: true,
             enabled: true,
             stem_weight: 1.0,
@@ -501,7 +501,7 @@ mod tests {
         let dry = [0.0_f64; 16];
         let sw_stem = AfarsControlStem {
             stem_index: 0,
-            is_star_center: false,
+            is_reference_pivot: false,
             is_sweep: false,
             enabled: true,
             stem_weight: 1.0,
@@ -516,7 +516,7 @@ mod tests {
         };
         let mut sw_res = PerSettingSolveResult {
             stem_index: 0,
-            is_star_center: false,
+            is_reference_pivot: false,
             is_sweep: false,
             is_switch_flip: true,
             enabled: true,

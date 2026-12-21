@@ -149,7 +149,7 @@ pub(super) fn try_solve_muted_setting_closed_form(
     Some((
         PerSettingSolveResult {
             stem_index: stem.stem_index,
-            is_star_center: stem.is_star_center,
+            is_reference_pivot: stem.is_reference_pivot,
             is_sweep: stem.is_sweep,
             is_switch_flip,
             enabled: stem.enabled,
@@ -222,7 +222,7 @@ mod tests {
             .collect();
         let stem = AfarsControlStem {
             stem_index: 1,
-            is_star_center: false,
+            is_reference_pivot: false,
             is_sweep: false,
             enabled: true,
             stem_weight: 1.0,

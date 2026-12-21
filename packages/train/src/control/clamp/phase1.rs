@@ -701,7 +701,7 @@ mod tests {
         let p1 = audit_phase1_controls(&specs, &constraint).unwrap();
         // `ctrl[2]` has `unique_values == 1` -> `lobatto_degree == 0`.
         assert_eq!(p1.wire_descriptors[2].lobatto_degree, 0);
-        // `ctrl[0]` pins `anchor_nodes_norm[0]` to StarCenter -> 0-ULP zero Lobatto basis at StarCenter.
+        // `ctrl[0]` pins `anchor_nodes_norm[0]` to DefaultOrigin -> 0-ULP zero Lobatto basis at DefaultOrigin.
         let desc0 = ControlClampDescriptor::from_wire(&p1.wire_descriptors[0]);
         let (_, u_star, _) = desc0.clamp_and_normalize(desc0.default_val, &[]);
         assert_eq!(desc0.eval_lobatto_basis(u_star), [0.0; 3]);

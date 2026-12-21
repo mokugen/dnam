@@ -843,7 +843,7 @@ mod tests {
         let stems = [
             AfarsControlStem {
                 stem_index: 0,
-                is_star_center: true,
+                is_reference_pivot: true,
                 is_sweep: false,
                 enabled: true,
                 stem_weight: 1.0,
@@ -858,7 +858,7 @@ mod tests {
             },
             AfarsControlStem {
                 stem_index: 1,
-                is_star_center: false,
+                is_reference_pivot: false,
                 is_sweep: false,
                 enabled: true,
                 stem_weight: 1.0,

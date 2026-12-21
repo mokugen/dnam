@@ -117,7 +117,7 @@ pub struct ConstructiveBoosterConfig {
     /// `transport_quads`) handed off for coordinate refinement and boosting.
     pub initial_physics_seed: Option<Box<SonaV5ModelF64>>,
     /// Compiled `ControlClampDescriptorWire` descriptors (`P` parametric controls).
-    /// When non-empty (`P > 0`), `StarCenter`-only pure-LTI strip-lock shortcuts are disabled
+    /// When non-empty (`P > 0`), `ReferencePivot`-only pure-LTI strip-lock shortcuts are disabled
     /// so `Arena 0..3` preserve active nonlinear/SVF strip basis capacity for `Stage C` `GRA(u)`.
     pub controls: Vec<ControlClampDescriptorWire>,
     /// Optional full-coreset `[dry_l, dry_r, target_l_pdc, target_r_pdc]` evaluation audio
@@ -763,7 +763,7 @@ mod tests {
     }
 
     #[test]
-    fn test_parametric_mild_star_center_preserves_nonlinear_strip_and_monotone_scores() {
+    fn test_parametric_mild_reference_pivot_preserves_nonlinear_strip_and_monotone_scores() {
         let sr = 48_000.0;
         let n = 2_048;
         let pdc = crate::solver::eval::CORE_PDC_LIVE_2X;
@@ -776,7 +776,7 @@ mod tests {
                     + 0.14 * (TAU * 2_150.0 * t).sin())
             })
             .collect();
-        // Mild StarCenter cubic saturation (`<= -40 dB` nonlinear residual) shifted by Live-2x PDC.
+        // Mild ReferencePivot cubic saturation (`<= -40 dB` nonlinear residual) shifted by Live-2x PDC.
         let mut target = vec![0.0_f64; n];
         for i in pdc..n {
             let x = dry[i - pdc];

@@ -114,7 +114,7 @@ pub(super) fn all_stems_monotone_and_non_regressing(
     true
 }
 
-/// Unified `StarCenter` acceptance predicate shared across Stage-B existing upper-tier deltas and
+/// Unified `ReferencePivot` acceptance predicate shared across Stage-B existing upper-tier deltas and
 /// freshly boosted `tier_boost` candidates: accepts whenever a stem-monotone candidate either
 /// unlocks the target tier's reference profile, resolves a `Full@Live2x -> Pro@Master4x`
 /// cross-mode margin deficit, or reduces the mode-matched composite score by at least a

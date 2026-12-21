@@ -402,7 +402,7 @@ mod tests {
 
     fn mk_setting(sw: [u8; 16], u: [f32; 16]) -> OwnedSettingInput {
         OwnedSettingInput {
-            is_star_center: false,
+            is_reference_pivot: false,
             is_sweep: false,
             enabled: true,
             stem_weight: 1.0,

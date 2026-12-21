@@ -1,4 +1,4 @@
-//! Cross-stem common LTI transfer invariance (`{StarCenter} U K_anchor`, `P >= 1`) and
+//! Cross-stem common LTI transfer invariance (`{ReferencePivot} U K_anchor`, `P >= 1`) and
 //! telescoping pre-clip log-magnitude fusion for [`super::factorize_wiener_hammerstein_spectra`]
 //! (`ADR-0030`, `REQ-1.6`, `REQ-1.9`, `ref[train.pipeline.physics-probe]`).
 
@@ -11,7 +11,7 @@ use super::{
 };
 
 /// Wide ERB moving-baseline bandwidth (`5.5` ERB, `~1.5` octaves) used to detect localized
-/// movable/closable EQ notches across `{StarCenter} U K_anchor` without altering broad tilt shelves.
+/// movable/closable EQ notches across `{ReferencePivot} U K_anchor` without altering broad tilt shelves.
 const CROSS_STEM_DIP_BASELINE_SIGMA_ERB: f64 = 5.5;
 
 pub(super) fn extract_cross_stem_common_ln_mag(
@@ -215,7 +215,7 @@ mod tests {
         let star_680_db = 20.0 * complex_ln_mag(star.h_l[i_680]) / core::f64::consts::LN_10;
         assert!(
             (post_680_db - cab_680_db).abs() < 2.0 && post_680_db > star_680_db + 10.0,
-            "expected cross-stem post_spec at 680 Hz ({post_680_db:.2} dB) to match true 4x12 cab ({cab_680_db:.2} dB) without StarCenter's -14 dB FMV notch ({star_680_db:.2} dB)"
+            "expected cross-stem post_spec at 680 Hz ({post_680_db:.2} dB) to match true 4x12 cab ({cab_680_db:.2} dB) without ReferencePivot's -14 dB FMV notch ({star_680_db:.2} dB)"
         );
     }
 }

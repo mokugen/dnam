@@ -330,7 +330,7 @@ mod tests {
         ];
         let stem = AfarsControlStem {
             stem_index: 1,
-            is_star_center: false,
+            is_reference_pivot: false,
             is_sweep: true,
             enabled: true,
             stem_weight: 1.0,

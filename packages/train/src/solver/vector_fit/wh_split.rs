@@ -1,6 +1,6 @@
 //! Unfrozen Wiener–Hammerstein pre- vs. post-clip spectral factorization combining Schoukens
 //! odd-random multisine unexcited distortion bins (`|Y(w_unexc)|`) with cross-stem common LTI
-//! transfer invariance (`{StarCenter} U K_anchor`), causal cepstral/Hilbert minimum-phase
+//! transfer invariance (`{ReferencePivot} U K_anchor`), causal cepstral/Hilbert minimum-phase
 //! recovery, and ZDF `TPT-SVF` `Strip 0` `L_0` / `L_0 -> L_1` warm-start fitting while feeding
 //! `H_post` into `Strip 0` post-clip `[L_4 -> M_4 -> L_5]` + `[16..64]` `1x` `T` reflections
 //! (`ADR-0030`, `REQ-1.6`, `REQ-1.9`, `ref[train.pipeline.physics-probe]`,
@@ -56,9 +56,9 @@ const _: () = {
 /// Input bundle for [`factorize_wiener_hammerstein_spectra`].
 #[derive(Clone, Copy, Debug)]
 pub struct WienerHammersteinSplitInput<'a> {
-    /// `StarCenter` excited-bin (or Welch) `2,048`-bin ERB `H_BLA` spectrum.
+    /// `ReferencePivot` excited-bin (or Welch) `2,048`-bin ERB `H_BLA` spectrum.
     pub star_bla_spec: &'a ErbSpectrum2048,
-    /// Optional PDC-aligned `StarCenter` dry/wet audio for unexcited multisine bin extraction.
+    /// Optional PDC-aligned `ReferencePivot` dry/wet audio for unexcited multisine bin extraction.
     pub aligned_audio: Option<StereoTrainingPairs<'a>>,
     /// Optional explicit Schoukens periodic multisine framing (`period_fft_len`, `excited_bins`).
     pub bla_framing: Option<&'a BlaStimulusFraming>,
@@ -77,7 +77,7 @@ pub struct WienerHammersteinSplitResult {
     pub pre_spec: ErbSpectrum2048,
     /// Smooth confidence `[0.0, 1.0]` of unexcited-bin nonlinear intermodulation (`0.0` on pure LTI).
     pub unexcited_distortion_confidence: f64,
-    /// Maximum inter-stem spectral spread in dB across `{StarCenter} U K_anchor` (`0.0` when `P == 0`).
+    /// Maximum inter-stem spectral spread in dB across `{ReferencePivot} U K_anchor` (`0.0` when `P == 0`).
     pub cross_stem_spread_db: f64,
     /// `true` when `pre_spec` carries `>= 0.75 dB` spectral shaping distinct from flat identity.
     pub split_active: bool,
@@ -109,7 +109,7 @@ pub fn factorize_wiener_hammerstein_spectra(
     let ell_bla_l: Vec<f64> = spec.h_l[..m].iter().map(|&c| complex_ln_mag(c)).collect();
     let ell_bla_r: Vec<f64> = spec.h_r[..m].iter().map(|&c| complex_ln_mag(c)).collect();
 
-    // 1. Cross-stem common LTI transfer invariance across `{StarCenter} U K_anchor` (`P >= 1`).
+    // 1. Cross-stem common LTI transfer invariance across `{ReferencePivot} U K_anchor` (`P >= 1`).
     let (ell_common_l, spread_l_db) =
         extract_cross_stem_common_ln_mag(freqs, &erbs, &ell_bla_l, inp.anchor_bla_spectra, false);
     let (ell_common_r, spread_r_db) =

@@ -798,7 +798,7 @@ pub fn solve_single_setting_with_carry(
     Ok((
         PerSettingSolveResult {
             stem_index: stem.stem_index,
-            is_star_center: stem.is_star_center,
+            is_reference_pivot: stem.is_reference_pivot,
             is_sweep: stem.is_sweep,
             is_switch_flip,
             enabled: stem.enabled,

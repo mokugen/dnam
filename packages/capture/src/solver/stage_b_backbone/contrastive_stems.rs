@@ -221,7 +221,7 @@ pub(crate) fn collect_series_board_constraints(
             let n = tl.len().min(dry_len);
             AfarsControlStem {
                 stem_index: idx as u16,
-                is_star_center: *is_star,
+                is_reference_pivot: *is_star,
                 is_sweep: *is_sweep,
                 enabled: true,
                 stem_weight: 1.0,

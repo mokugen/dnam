@@ -21,7 +21,7 @@ const PURE_GAIN_MAX_AMP_DRIFT_REL: f64 = 2.0e-3;
 /// Minimum observed scalar gain excursion in dB required to confirm an active gain control.
 const PURE_GAIN_MIN_DELTA_DB: f64 = 0.15;
 /// Host frames skipped from stem onset (`frame 0`) during sweep scalar proportionality checks so
-/// warm-state `StarCenter` prefixes vs. cold-reset `MODE_A_SWEEP` filter transients cannot mask a
+/// warm-state `ReferencePivot` prefixes vs. cold-reset `MODE_A_SWEEP` filter transients cannot mask a
 /// pure post-circuit output gain control (`REQ-1.6`).
 const SWEEP_ONSET_WARMUP_FRAMES: usize = 256;
 
@@ -560,7 +560,7 @@ mod tests {
         let stems = [
             AfarsControlStem {
                 stem_index: 0,
-                is_star_center: true,
+                is_reference_pivot: true,
                 is_sweep: false,
                 enabled: true,
                 stem_weight: 1.0,
@@ -575,7 +575,7 @@ mod tests {
             },
             AfarsControlStem {
                 stem_index: 1,
-                is_star_center: false,
+                is_reference_pivot: false,
                 is_sweep: true,
                 enabled: true,
                 stem_weight: 1.0,
@@ -590,7 +590,7 @@ mod tests {
             },
             AfarsControlStem {
                 stem_index: 2,
-                is_star_center: false,
+                is_reference_pivot: false,
                 is_sweep: true,
                 enabled: true,
                 stem_weight: 1.0,
@@ -614,7 +614,7 @@ mod tests {
             "exact multiplicative output trim sweep MUST route as pure scalar output gain"
         );
 
-        // Warm-state StarCenter onset (first 64 samples differ from cold-reset sweep) must still
+        // Warm-state ReferencePivot onset (first 64 samples differ from cold-reset sweep) must still
         // classify exact output trim as pure scalar gain while rejecting cubic drive.
         let mut y_star_warm = y_star.clone();
         for (i, dst) in y_star_warm.iter_mut().take(64).enumerate() {

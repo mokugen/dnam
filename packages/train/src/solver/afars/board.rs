@@ -5,8 +5,8 @@
 //! Pools excited `BLA` spectra, unexcited harmonic distortion ratios, GCC-PHAT delays (`1..=6`
 //! short-lag `1x` ER + room reflections + echo/comb delays), crest/compression dynamics,
 //! `SSM-LFO` rates, `Op-P` probes, and `Pooled Q` staircase indicators across ALL captured stems
-//! and sweep windows (degenerating cleanly to `{StarCenter}` when `P == 0`). Enforces strict
-//! intra-stage lane cutoff ordering, wakes off-center `S_c`/`D_c`/`Op-T`/`Q`/`P` when `StarCenter`
+//! and sweep windows (degenerating cleanly to `{ReferencePivot}` when `P == 0`). Enforces strict
+//! intra-stage lane cutoff ordering, wakes off-center `S_c`/`D_c`/`Op-T`/`Q`/`P` when `ReferencePivot`
 //! is clean or dry, enforces the orthogonal `G_di` vs `Strip 0` dry-correlation lock, and seeds
 //! `Strip 0` `w_ro_head[0..8]` via `R_s^2`-weighted SVD + tap-mode-orthogonal complement.
 
@@ -125,7 +125,7 @@ pub struct CircuitUnionBoardResult {
     pub board_digest: [u8; 32],
     /// Per-stem measured audio physics profiles (1-to-1 with input `stems`).
     pub stem_profiles: Vec<StemPhysicsProfile>,
-    /// Index of the declared (or fallback) `StarCenter` stem.
+    /// Index of the declared (or fallback) `ReferencePivot` stem.
     pub star_idx: usize,
     /// `true` when orthogonal dry-correlation lock authorized a parallel `G_di` dry blend bus.
     pub needs_parallel_gdi: bool,
@@ -519,7 +519,7 @@ pub fn build_simo_circuit_union_board(
     let sr = cfg.sample_rate_hz.clamp(44_100.0, 192_000.0);
     let star_idx = stems
         .iter()
-        .position(|s| s.is_star_center && s.enabled)
+        .position(|s| s.is_reference_pivot && s.enabled)
         .or_else(|| stems.iter().position(|s| s.enabled))
         .unwrap_or(0);
 
@@ -638,7 +638,7 @@ pub fn build_simo_circuit_union_board(
 
     // Wake S_c whenever off-center stems are nonlinear (preventing `0 * 2^delta == 0` dead-zone).
     // On a converged Stage-B `base_seed`, wake only pure-linear bypass lanes (`drive <= 1e-6 &&
-    // lin_mix >= 0.999`) so `StarCenter` stays 0-ULP bit-identical for `ro_head_svd` and `L1`.
+    // lin_mix >= 0.999`) so `ReferencePivot` stays 0-ULP bit-identical for `ro_head_svd` and `L1`.
     if has_active_nonlinear {
         for c in 0..SONA_V5_CELLS_PER_STRIP {
             for l in 0..4 {
@@ -721,15 +721,15 @@ pub fn build_simo_circuit_union_board(
     }
 
     // Apply orthogonal G_di dry-correlation lock only when cold-building a board from scratch;
-    // when a converged Stage-B StarCenter seed is supplied, keep its `g_di_lr` intact so
-    // `ro_head_svd` residuals match the exact StarCenter baseline (and `AFARS` modulates `GDi`).
+    // when a converged Stage-B ReferencePivot seed is supplied, keep its `g_di_lr` intact so
+    // `ro_head_svd` residuals match the exact ReferencePivot baseline (and `AFARS` modulates `GDi`).
     if base_seed.is_none() && meta.num_controls >= 1 && !needs_parallel_gdi {
         board.g_di_lr = [0.0, 0.0];
     }
 
     // Enforce strict intra-stage lane cutoff ordering on cold-built boards; preserve converged
     // Stage-B `base_seed` cutoffs untouched so `ro_head_svd` extracts residuals against the exact
-    // 0-ULP StarCenter backbone.
+    // 0-ULP ReferencePivot backbone.
     if base_seed.is_none() {
         enforce_strict_lane_cutoff_ordering(&mut board, cfg.tier);
     }
@@ -795,14 +795,14 @@ mod tests {
                 0.35 * (TAU * 220.0 * t).sin() + 0.25 * (TAU * 587.0 * t).sin()
             })
             .collect();
-        // Clean StarCenter (`Drive = 0`) vs strongly clipped off-center stem (`Drive = 10`).
+        // Clean ReferencePivot (`Drive = 0`) vs strongly clipped off-center stem (`Drive = 10`).
         let wet_clean = dry.clone();
         let wet_clip: Vec<f64> = dry.iter().map(|&x| (6.0 * x).tanh()).collect();
 
         let stems = [
             AfarsControlStem {
                 stem_index: 0,
-                is_star_center: true,
+                is_reference_pivot: true,
                 is_sweep: false,
                 enabled: true,
                 stem_weight: 1.0,
@@ -817,7 +817,7 @@ mod tests {
             },
             AfarsControlStem {
                 stem_index: 1,
-                is_star_center: false,
+                is_reference_pivot: false,
                 is_sweep: false,
                 enabled: true,
                 stem_weight: 1.0,

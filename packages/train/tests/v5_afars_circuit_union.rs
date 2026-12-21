@@ -46,16 +46,16 @@ fn synth_multitone(n: usize, sr: f64) -> Vec<f64> {
         .collect()
 }
 
-/// Criterion (a): Clean `Drive = 0` and dry `Mix = 0` `StarCenter` stems still wake off-center
+/// Criterion (a): Clean `Drive = 0` and dry `Mix = 0` `ReferencePivot` stems still wake off-center
 /// nonlinear `S_c` and parallel `G_di` paths on `Theta_board`, enforce strict intra-stage lane
 /// cutoff ordering, and keep `AFARS(s_0, u_0) === 0` after origin shift.
 #[test]
-fn test_circuit_union_wakes_off_center_drive_and_dry_blend_from_clean_star_center() {
+fn test_circuit_union_wakes_off_center_drive_and_dry_blend_from_clean_reference_pivot() {
     let sr = 48_000.0;
     let n = 4_096;
     let dry = synth_multitone(n, sr);
 
-    // StarCenter is 100% clean dry unity (`Drive = 0`, `Mix = 0`).
+    // ReferencePivot is 100% clean dry unity (`Drive = 0`, `Mix = 0`).
     let wet_star = dry.clone();
     // Off-center stem 1: hard nonlinear overdrive (`Drive = +1.0`).
     let wet_drive: Vec<f64> = dry.iter().map(|&x| (7.5 * x).tanh()).collect();
@@ -74,7 +74,7 @@ fn test_circuit_union_wakes_off_center_drive_and_dry_blend_from_clean_star_cente
     let stems = [
         AfarsControlStem {
             stem_index: 0,
-            is_star_center: true,
+            is_reference_pivot: true,
             is_sweep: false,
             enabled: true,
             stem_weight: 1.0,
@@ -89,7 +89,7 @@ fn test_circuit_union_wakes_off_center_drive_and_dry_blend_from_clean_star_cente
         },
         AfarsControlStem {
             stem_index: 1,
-            is_star_center: false,
+            is_reference_pivot: false,
             is_sweep: false,
             enabled: true,
             stem_weight: 1.0,
@@ -104,7 +104,7 @@ fn test_circuit_union_wakes_off_center_drive_and_dry_blend_from_clean_star_cente
         },
         AfarsControlStem {
             stem_index: 2,
-            is_star_center: false,
+            is_reference_pivot: false,
             is_sweep: false,
             enabled: true,
             stem_weight: 1.0,
@@ -219,7 +219,7 @@ fn test_afars_separability_0ulp_interpolation_zero_wav_gras_and_determinism() {
     let stems = [
         AfarsControlStem {
             stem_index: 0,
-            is_star_center: true,
+            is_reference_pivot: true,
             is_sweep: false,
             enabled: true,
             stem_weight: 1.0,
@@ -234,7 +234,7 @@ fn test_afars_separability_0ulp_interpolation_zero_wav_gras_and_determinism() {
         },
         AfarsControlStem {
             stem_index: 1,
-            is_star_center: false,
+            is_reference_pivot: false,
             is_sweep: false,
             enabled: true,
             stem_weight: 1.0,
@@ -249,7 +249,7 @@ fn test_afars_separability_0ulp_interpolation_zero_wav_gras_and_determinism() {
         },
         AfarsControlStem {
             stem_index: 2,
-            is_star_center: false,
+            is_reference_pivot: false,
             is_sweep: false,
             enabled: true,
             stem_weight: 1.0,
@@ -264,7 +264,7 @@ fn test_afars_separability_0ulp_interpolation_zero_wav_gras_and_determinism() {
         },
         AfarsControlStem {
             stem_index: 3,
-            is_star_center: false,
+            is_reference_pivot: false,
             is_sweep: false,
             enabled: true,
             stem_weight: 1.0,
@@ -279,7 +279,7 @@ fn test_afars_separability_0ulp_interpolation_zero_wav_gras_and_determinism() {
         },
         AfarsControlStem {
             stem_index: 4,
-            is_star_center: false,
+            is_reference_pivot: false,
             is_sweep: false,
             enabled: true,
             stem_weight: 1.0,
@@ -519,7 +519,7 @@ fn test_stage_b_and_c_dual_mode_parametric_drive_micro_oracle() {
     let phys_stems = [
         AfarsControlStem {
             stem_index: 0,
-            is_star_center: true,
+            is_reference_pivot: true,
             is_sweep: false,
             enabled: true,
             stem_weight: 1.0,
@@ -534,7 +534,7 @@ fn test_stage_b_and_c_dual_mode_parametric_drive_micro_oracle() {
         },
         AfarsControlStem {
             stem_index: 1,
-            is_star_center: false,
+            is_reference_pivot: false,
             is_sweep: false,
             enabled: true,
             stem_weight: 1.0,
@@ -549,7 +549,7 @@ fn test_stage_b_and_c_dual_mode_parametric_drive_micro_oracle() {
         },
         AfarsControlStem {
             stem_index: 2,
-            is_star_center: false,
+            is_reference_pivot: false,
             is_sweep: true,
             enabled: true,
             stem_weight: 1.0,
@@ -564,7 +564,7 @@ fn test_stage_b_and_c_dual_mode_parametric_drive_micro_oracle() {
         },
         AfarsControlStem {
             stem_index: 3,
-            is_star_center: false,
+            is_reference_pivot: false,
             is_sweep: true,
             enabled: true,
             stem_weight: 1.0,
@@ -687,7 +687,7 @@ fn test_stage_b_and_c_dual_mode_parametric_drive_micro_oracle() {
     )
     .expect("homotopy");
     for s in &mut hom.settings {
-        if s.is_star_center {
+        if s.is_reference_pivot {
             s.theta_hat_delta.fill(0.0);
             s.z_head_hat_per_strip = [[0.0; 8]; 8];
         }
@@ -726,7 +726,7 @@ fn test_stage_b_and_c_dual_mode_parametric_drive_micro_oracle() {
     let eval_dry = synth_broadband_holdout_dry(16_384, sr);
     let eval_dry_guide = build_dry_guide_signal(&eval_dry, &eval_dry, true);
 
-    // 4. Verify REQ-5.5 Live 2x <-> Master 4x RMS parity (< 0.06 dB) at StarCenter.
+    // 4. Verify REQ-5.5 Live 2x <-> Master 4x RMS parity (< 0.06 dB) at ReferencePivot.
     let y_live = render_sona_vm_at_pose(&bin, Tier::Ultra, sr, false, &eval_dry, &[0.0, 0.0, 0.0]);
     let y_m4 = render_sona_vm_at_pose(&bin, Tier::Ultra, sr, true, &eval_dry, &[0.0, 0.0, 0.0]);
     let rms_parity = (rms_db_mono(&y_live[128..]) - rms_db_mono(&y_m4[128..])).abs();

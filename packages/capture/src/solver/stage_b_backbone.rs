@@ -479,7 +479,7 @@ pub fn solve_stage_b_backbone_with_pass1(
                 let mut stems = Vec::with_capacity(1 + contrastive_stems.len());
                 stems.push(AfarsControlStem {
                     stem_index: 0,
-                    is_star_center: true,
+                    is_reference_pivot: true,
                     is_sweep: false,
                     enabled: true,
                     stem_weight: 1.0,
@@ -502,7 +502,7 @@ pub fn solve_stage_b_backbone_with_pass1(
                     let nb = b.len.min(in_l.len());
                     stems.push(AfarsControlStem {
                         stem_index: (i + 1) as u16,
-                        is_star_center: false,
+                        is_reference_pivot: false,
                         is_sweep: false,
                         enabled: true,
                         stem_weight: 1.0,
@@ -618,7 +618,7 @@ pub fn solve_stage_b_backbone_with_pass1(
                 let mut stems = Vec::with_capacity(1 + off_bufs.len());
                 stems.push(AfarsControlStem {
                     stem_index: 0,
-                    is_star_center: true,
+                    is_reference_pivot: true,
                     is_sweep: false,
                     enabled: true,
                     stem_weight: 1.0,
@@ -636,7 +636,7 @@ pub fn solve_stage_b_backbone_with_pass1(
                     let (sw, u) = to_norm_and_sw(&buf.phys_controls);
                     stems.push(AfarsControlStem {
                         stem_index: (idx + 1) as u16,
-                        is_star_center: false,
+                        is_reference_pivot: false,
                         is_sweep: false,
                         enabled: true,
                         stem_weight: 1.0,

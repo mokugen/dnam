@@ -256,7 +256,7 @@ pub(super) fn seed_strip_at_erb_peak(
 }
 
 /// Initializes a broadband modulatable `Strip 0` (`c_u = 1.0, c_lp = 0.0, c_bp = 0.0` flat
-/// pass-through at `StarCenter` with octave-spaced `L_0..L_5` SVF basis poles and active
+/// pass-through at `ReferencePivot` with octave-spaced `L_0..L_5` SVF basis poles and active
 /// `lin_mix = 0.0` multi-regime `PolyADAA1` `S_0` drives `[0.15, 0.45, 1.15, 2.60]`).
 ///
 /// Paired with Pass-1 `[L_4 -> M_4 -> L_5]` decoupled low-mid / mid-high Butterworth or modal

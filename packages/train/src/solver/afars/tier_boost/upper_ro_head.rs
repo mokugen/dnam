@@ -131,7 +131,7 @@ pub(super) fn solve_modulated_upper_strip_candidate(
     let mut selected: Vec<&AfarsControlStem<'_>> = Vec::with_capacity(MAX_MODULATED_STEMS);
     if let Some(star) = stems
         .iter()
-        .find(|s| s.enabled && !s.is_sweep && s.is_star_center)
+        .find(|s| s.enabled && !s.is_sweep && s.is_reference_pivot)
     {
         selected.push(star);
     }
@@ -299,7 +299,7 @@ pub(super) fn solve_modulated_upper_strip_candidate(
         }
         let weight = if is_def && is_muted {
             4.0
-        } else if stem.is_star_center {
+        } else if stem.is_reference_pivot {
             2.0
         } else {
             stem.stem_weight.clamp(0.25, 2.0)
@@ -569,7 +569,7 @@ mod tests {
         let stems = [
             AfarsControlStem {
                 stem_index: 0,
-                is_star_center: true,
+                is_reference_pivot: true,
                 is_sweep: false,
                 enabled: true,
                 stem_weight: 1.0,
@@ -584,7 +584,7 @@ mod tests {
             },
             AfarsControlStem {
                 stem_index: 1,
-                is_star_center: false,
+                is_reference_pivot: false,
                 is_sweep: false,
                 enabled: true,
                 stem_weight: 1.0,
@@ -784,7 +784,7 @@ mod tests {
         let stems = [
             AfarsControlStem {
                 stem_index: 0,
-                is_star_center: true,
+                is_reference_pivot: true,
                 is_sweep: false,
                 enabled: true,
                 stem_weight: 1.0,
@@ -799,7 +799,7 @@ mod tests {
             },
             AfarsControlStem {
                 stem_index: 1,
-                is_star_center: false,
+                is_reference_pivot: false,
                 is_sweep: false,
                 enabled: true,
                 stem_weight: 1.0,

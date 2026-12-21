@@ -186,7 +186,7 @@ pub fn eval_afars_setting_shard_core(inp: &AfarsSettingShardInput<'_>) -> Result
 
     let stem = AfarsControlStem {
         stem_index: inp.stem_index,
-        is_star_center,
+        is_reference_pivot: is_star_center,
         is_sweep,
         enabled: true,
         stem_weight: 1.0,

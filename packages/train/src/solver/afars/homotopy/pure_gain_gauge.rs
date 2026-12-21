@@ -184,7 +184,7 @@ pub(super) fn predict_additive_multi_control_warm_start(
         }
         if let Some(sw_res) = stems.iter().enumerate().find_map(|(idx, s)| {
             let res = solved_by_idx.get(idx)?.as_ref()?;
-            if s.is_sweep || s.is_star_center || s.switch_opts[c] != target_sw[c] {
+            if s.is_sweep || s.is_reference_pivot || s.switch_opts[c] != target_sw[c] {
                 return None;
             }
             let only_c = (0..p).all(|q| {
@@ -677,7 +677,7 @@ mod tests {
         let stems = [
             AfarsControlStem {
                 stem_index: 0,
-                is_star_center: true,
+                is_reference_pivot: true,
                 is_sweep: false,
                 enabled: true,
                 stem_weight: 1.0,
@@ -692,7 +692,7 @@ mod tests {
             },
             AfarsControlStem {
                 stem_index: 1,
-                is_star_center: false,
+                is_reference_pivot: false,
                 is_sweep: false,
                 enabled: true,
                 stem_weight: 1.0,
@@ -711,7 +711,7 @@ mod tests {
             },
             AfarsControlStem {
                 stem_index: 2,
-                is_star_center: false,
+                is_reference_pivot: false,
                 is_sweep: true,
                 enabled: true,
                 stem_weight: 1.0,
@@ -726,7 +726,7 @@ mod tests {
             },
             AfarsControlStem {
                 stem_index: 3,
-                is_star_center: false,
+                is_reference_pivot: false,
                 is_sweep: true,
                 enabled: true,
                 stem_weight: 1.0,
@@ -741,7 +741,7 @@ mod tests {
             },
             AfarsControlStem {
                 stem_index: 4,
-                is_star_center: false,
+                is_reference_pivot: false,
                 is_sweep: false,
                 enabled: true,
                 stem_weight: 1.0,
@@ -790,7 +790,7 @@ mod tests {
             solve_stems_two_wave_homotopy(&board.board_model, &stems, &meta, &routing, &h_cfg)
                 .unwrap();
         for s in &mut h_res.settings {
-            if s.is_star_center {
+            if s.is_reference_pivot {
                 s.theta_hat_delta.fill(0.0);
                 s.z_head_hat_per_strip = [[0.0; AFARS_Z_HEAD_DIM]; SONA_V5_MAX_STRIPS];
             }

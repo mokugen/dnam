@@ -32,15 +32,15 @@ pub const GRAS_MAX_RANK: usize = 8;
 
 /// Bit 0: stem is enabled in Studio vault assembly.
 pub const GRAS_FLAG_ENABLED: u32 = 1 << 0;
-/// Bit 1: stem corresponds to the declared `StarCenter` setting.
-pub const GRAS_FLAG_STAR_CENTER: u32 = 1 << 1;
+/// Bit 1: stem corresponds to the declared `ReferencePivot` setting.
+pub const GRAS_FLAG_REFERENCE_PIVOT: u32 = 1 << 1;
 /// Bit 2: stem originated from a synchronous `MODE_A_SWEEP` trajectory window.
 pub const GRAS_FLAG_MODE_A_SWEEP: u32 = 1 << 2;
 /// Bit 3: stem represents a discrete switch-flip branch relative to default switches.
 pub const GRAS_FLAG_SWITCH_FLIP: u32 = 1 << 3;
 /// Mask of all recognized `"GRAS"` header flag bits (`0x000F`).
 pub const GRAS_KNOWN_FLAGS_MASK: u32 =
-    GRAS_FLAG_ENABLED | GRAS_FLAG_STAR_CENTER | GRAS_FLAG_MODE_A_SWEEP | GRAS_FLAG_SWITCH_FLIP;
+    GRAS_FLAG_ENABLED | GRAS_FLAG_REFERENCE_PIVOT | GRAS_FLAG_MODE_A_SWEEP | GRAS_FLAG_SWITCH_FLIP;
 
 /// Header byte length (`192 B == 3 x 64 B`).
 pub const GRAS_HEADER_BYTES: usize =
@@ -449,11 +449,11 @@ impl AfarsGrasCapsuleWire {
         (self.flags.get() & GRAS_FLAG_ENABLED) != 0
     }
 
-    /// Returns `true` when `GRAS_FLAG_STAR_CENTER` is set.
+    /// Returns `true` when `GRAS_FLAG_REFERENCE_PIVOT` is set.
     #[inline]
     #[must_use]
-    pub fn is_star_center(&self) -> bool {
-        (self.flags.get() & GRAS_FLAG_STAR_CENTER) != 0
+    pub fn is_reference_pivot(&self) -> bool {
+        (self.flags.get() & GRAS_FLAG_REFERENCE_PIVOT) != 0
     }
 
     /// Evaluates the local pullback quadratic energy `0.5 * delta^T (diag(d) + B^T B) delta`
@@ -547,7 +547,7 @@ mod tests {
         let parsed = AfarsGrasCapsuleWire::parse_and_validate(&bytes).unwrap();
         assert_eq!(*parsed, *wire);
         assert!(parsed.is_enabled());
-        assert!(!parsed.is_star_center());
+        assert!(!parsed.is_reference_pivot());
         assert_eq!(parsed.board_digest, digest);
         assert_eq!(parsed.stem_index.get(), 3);
 
@@ -571,7 +571,7 @@ mod tests {
         // Dimension, non-finite, unsorted-tier, and non-zero tail rejections.
         let mk_valid_inp = || AfarsGrasBuildInput {
             stem_index: 0,
-            flags: GRAS_FLAG_ENABLED | GRAS_FLAG_STAR_CENTER,
+            flags: GRAS_FLAG_ENABLED | GRAS_FLAG_REFERENCE_PIVOT,
             num_controls: 1,
             active_tier: 0,
             switch_opts: [0; GRAS_MAX_CONTROLS],

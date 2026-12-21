@@ -534,7 +534,7 @@ mod tests {
                 u[2] = p[2] as f32;
                 AfarsControlStem {
                     stem_index: idx as u16,
-                    is_star_center: idx == 1,
+                    is_reference_pivot: idx == 1,
                     is_sweep: false,
                     enabled: true,
                     stem_weight: 1.0,
@@ -679,7 +679,7 @@ mod tests {
         let stems = [
             AfarsControlStem {
                 stem_index: 0,
-                is_star_center: true,
+                is_reference_pivot: true,
                 is_sweep: false,
                 enabled: true,
                 stem_weight: 1.0,
@@ -694,7 +694,7 @@ mod tests {
             },
             AfarsControlStem {
                 stem_index: 1,
-                is_star_center: false,
+                is_reference_pivot: false,
                 is_sweep: true,
                 enabled: true,
                 stem_weight: 1.0,
@@ -709,7 +709,7 @@ mod tests {
             },
             AfarsControlStem {
                 stem_index: 2,
-                is_star_center: false,
+                is_reference_pivot: false,
                 is_sweep: true,
                 enabled: true,
                 stem_weight: 1.0,

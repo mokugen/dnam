@@ -1,7 +1,7 @@
 //! Mode-matched `Live 2x` (`Full`) and `Master 4x` (`Pro`, `Ultra` at `sr <= 96 kHz`, aligning
 //! `PDC = 38` vs `20`) progressive strip boosting for parametric `AFARS` models with strict
 //! cross-stem JND non-regression (`is_uatt_pair_monotone` + `cross_mode_full_to_pro`) across BOTH
-//! `StarCenter` and off-center stems (`ADR-0030`, `REQ-5.3`, `REQ-5.5`, `REQ-5.6`).
+//! `ReferencePivot` and off-center stems (`ADR-0030`, `REQ-5.3`, `REQ-5.5`, `REQ-5.6`).
 //!
 //! Falls back to exact `0-ULP` `W_ro,t = 0` pass-through (`zero_init_additive_tier`) whenever a
 //! tier is already converged or adding new strips/reflections regresses any observed stem.
@@ -51,7 +51,7 @@ pub struct AfarsTierBoostConfig {
     pub ridge_rel: f64,
     /// Optional host-frame cap per off-center stem for fast monotonicity gating (`0` = full clip).
     pub max_eval_frames: usize,
-    /// Optional host-frame cap for `StarCenter` (`0` = full `R1..R4` coreset clip so `tier_boost`
+    /// Optional host-frame cap for `ReferencePivot` (`0` = full `R1..R4` coreset clip so `tier_boost`
     /// never falsely trips `already_converged` on a short `R1`-only prefix).
     pub star_max_eval_frames: usize,
     /// Composite score threshold (dB) below which a tier is considered already converged (`-42.0 dB`).
@@ -287,7 +287,7 @@ fn evaluate_all_stems_for_tier(
 }
 
 /// Progressively boosts upper tiers (`Full` in `Live 2x`, `Pro` & `Ultra` in `Master 4x` when
-/// `sr <= 96 kHz`) with frozen lower tiers and strict JND non-regression across BOTH `StarCenter`
+/// `sr <= 96 kHz`) with frozen lower tiers and strict JND non-regression across BOTH `ReferencePivot`
 /// and all enabled stationary off-center stems, falling back to `0-ULP` `W_ro,t = 0` pass-through
 /// whenever a tier is already converged or adding strips regresses any stem.
 pub fn boost_afars_upper_tiers_monotone(
@@ -350,11 +350,11 @@ pub fn boost_afars_upper_tiers_monotone(
             }
             continue;
         }
-        if s.is_star_center && star_stem_opt.is_none() {
+        if s.is_reference_pivot && star_stem_opt.is_none() {
             star_stem_opt = Some(s);
         }
         let n_full = s.aligned_len();
-        let cap = if s.is_star_center {
+        let cap = if s.is_reference_pivot {
             cfg.star_max_eval_frames
         } else {
             cfg.max_eval_frames
@@ -387,7 +387,7 @@ pub fn boost_afars_upper_tiers_monotone(
         )?;
         let eval_master = use_master4x && n > SONA_V5_MASTER_4X_PDC + w + 256;
         packs.push(StemEvalPack {
-            is_star: s.is_star_center,
+            is_star: s.is_reference_pivot,
             switch_opts: s.switch_opts,
             u_norm: s.u_norm,
             dry_l: dl,
@@ -436,7 +436,7 @@ pub fn boost_afars_upper_tiers_monotone(
         };
         let locked_snapshot = model.clone();
 
-        // If Stage B already populated this tier, verify it across StarCenter + all off-center
+        // If Stage B already populated this tier, verify it across ReferencePivot + all off-center
         // stems first; keep it only when strictly monotone + LUFS-matched on every stem.
         if tier_has_active_delta(model, tier)
             && let Some(existing_sc) = evaluate_all_stems_for_tier(model, tier, meta, &packs, cfg)
@@ -466,7 +466,7 @@ pub fn boost_afars_upper_tiers_monotone(
             }
         }
 
-        // Check if StarCenter already satisfies target-tier reference ceilings -> 0-ULP W_ro,t = 0.
+        // Check if ReferencePivot already satisfies target-tier reference ceilings -> 0-ULP W_ro,t = 0.
         let already_converged = packs.iter().enumerate().any(|(idx, pk)| {
             if !pk.is_star {
                 return false;
@@ -523,7 +523,7 @@ pub fn boost_afars_upper_tiers_monotone(
         let w = cfg.warmup_frames.min(n_star / 4);
 
         // Compute exact previous-tier residual on Reference Pivot `w*` via VM evaluation (handles
-        // both default-centered `StarCenter` and active interior hub-free pivots `w* != (s_0, u_0)`).
+        // both default-centered `ReferencePivot` and active interior hub-free pivots `w* != (s_0, u_0)`).
         let (prev_l, prev_r) = if let Ok(pbin) =
             encode_v5_model_to_dnam_bin(&locked_snapshot, prev_tier)
             && let Ok(pview) = DnamBinView::parse(&pbin)
@@ -602,7 +602,7 @@ pub fn boost_afars_upper_tiers_monotone(
             ..SonaV5EvalConfig::default()
         };
 
-        // Evaluate both single-stem VarPro (when StarCenter sits at default) and multi-stem
+        // Evaluate both single-stem VarPro (when ReferencePivot sits at default) and multi-stem
         // prefix-safe modulated `w_ro_head[1..7]` boost, accepting the strongest strictly
         // stem-monotone improvement (`Full@Live2x -> Pro@Master4x`).
         let mut best_cand: Option<(SonaV5ModelF64, Vec<StemModeScores>, f64)> = None;
@@ -790,7 +790,7 @@ mod tests {
 
         let stems = [AfarsControlStem {
             stem_index: 0,
-            is_star_center: true,
+            is_reference_pivot: true,
             is_sweep: false,
             enabled: true,
             stem_weight: 1.0,

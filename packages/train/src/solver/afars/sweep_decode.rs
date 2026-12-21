@@ -108,7 +108,7 @@ pub fn decode_sweep_knots_to_3khz_ticks(
 }
 
 /// Computes strictly audio-only (zero control-label heuristic) stem divergence weights from
-/// per-stem `StarCenter`-residual UATT loss ratios (`w_s = 1 + kappa * sqrt(d_s / mean_d)`).
+/// per-stem `ReferencePivot`-residual UATT loss ratios (`w_s = 1 + kappa * sqrt(d_s / mean_d)`).
 #[must_use]
 pub fn compute_audio_only_stem_uatt_weights(stem_divergences: &[f64]) -> Vec<f64> {
     if stem_divergences.is_empty() {

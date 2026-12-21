@@ -24,7 +24,7 @@ use crate::solver::model::{MAX_LOG2_FC_HZ, MIN_LOG2_FC_HZ, SonaV5ModelF64};
 use linear_mute::{LINEAR_MUTE_NORM_RATIO_THRESHOLD, propagate_linear_mute_to_upper_strips};
 
 /// Minimum strictly positive `S_c.drive` retained after origin shift whenever `Log2Drive` is active
-/// (prevents `0 * 2^delta == 0` multiplicative dead-zone at clean `StarCenter`).
+/// (prevents `0 * 2^delta == 0` multiplicative dead-zone at clean `ReferencePivot`).
 pub const ORIGIN_SHIFT_MIN_POSITIVE_DRIVE: f64 = 0.25;
 /// Minimum strictly positive `D_c.tau_{atk,rel}_inv_hz` retained after origin shift when modulated.
 pub const ORIGIN_SHIFT_MIN_POSITIVE_TAU_INV_HZ: f64 = 0.5;

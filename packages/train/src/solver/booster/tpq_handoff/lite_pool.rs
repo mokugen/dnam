@@ -642,7 +642,7 @@ mod tests {
         let post_1200 = eval_post_modal_only_gain_db(&res.model, Tier::Lite, 1_200.0);
         assert!(
             (post_680 - post_1200).abs() < 3.0,
-            "Static Strip 0 [L_4 -> M_4 -> L_5] must not bake in StarCenter's -14 dB 680 Hz FMV notch: 680Hz={post_680:.2} dB vs 1200Hz={post_1200:.2} dB"
+            "Static Strip 0 [L_4 -> M_4 -> L_5] must not bake in ReferencePivot's -14 dB 680 Hz FMV notch: 680Hz={post_680:.2} dB vs 1200Hz={post_1200:.2} dB"
         );
     }
 }

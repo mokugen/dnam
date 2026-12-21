@@ -33,7 +33,7 @@ use crate::error::TrainError;
 use crate::solver::model::SonaV5ModelF64;
 
 use super::gras_capsule::{
-    AfarsGrasCapsuleWire, GRAS_FLAG_ENABLED, GRAS_FLAG_MODE_A_SWEEP, GRAS_FLAG_STAR_CENTER,
+    AfarsGrasCapsuleWire, GRAS_FLAG_ENABLED, GRAS_FLAG_MODE_A_SWEEP, GRAS_FLAG_REFERENCE_PIVOT,
 };
 use super::homotopy::PerSettingSolveResult;
 use super::homotopy::sweep_rollout::SweepDynamicSummary;
@@ -114,7 +114,7 @@ impl ShiftedSettingView<'_> {
 }
 
 struct OwnedSettingInput {
-    is_star_center: bool,
+    is_reference_pivot: bool,
     is_sweep: bool,
     enabled: bool,
     stem_weight: f64,
@@ -172,7 +172,11 @@ fn assemble_from_owned_settings(
                 *slot = jsol.default_theta.get(i).copied().unwrap_or(0.0);
             }
             z_head_0 = jsol.default_z_head;
-        } else if let Some(star) = enabled_settings.iter().copied().find(|s| s.is_star_center) {
+        } else if let Some(star) = enabled_settings
+            .iter()
+            .copied()
+            .find(|s| s.is_reference_pivot)
+        {
             for (i, slot) in delta_0.iter_mut().enumerate().take(n_coords) {
                 *slot = star.theta.get(i).copied().unwrap_or(0.0);
             }
@@ -350,7 +354,7 @@ pub fn assemble_afars_from_solved_settings(
                 z_head[m] = f64::from(s.z_head_hat_per_strip[0][m]);
             }
             OwnedSettingInput {
-                is_star_center: s.is_star_center,
+                is_reference_pivot: s.is_reference_pivot,
                 is_sweep: s.is_sweep,
                 enabled: s.enabled,
                 stem_weight: s.stem_weight,
@@ -417,7 +421,7 @@ pub fn resolve_afars_from_vault_gras_zero_wav(
             enabled = ov_en;
             stem_weight = ov_w;
         }
-        let is_star_center = (cap.flags.get() & GRAS_FLAG_STAR_CENTER) != 0;
+        let is_reference_pivot = (cap.flags.get() & GRAS_FLAG_REFERENCE_PIVOT) != 0;
         let is_sweep = (cap.flags.get() & GRAS_FLAG_MODE_A_SWEEP) != 0;
         let mut u_norm = [0.0_f32; 16];
         for c in 0..16 {
@@ -442,7 +446,7 @@ pub fn resolve_afars_from_vault_gras_zero_wav(
             z_prec[m] = cap.z_head_prec[0][m].get().max(1.0e-4);
         }
         owned.push(OwnedSettingInput {
-            is_star_center,
+            is_reference_pivot,
             is_sweep,
             enabled,
             stem_weight,
@@ -482,7 +486,7 @@ mod tests {
         zp[0] = [10.0; AFARS_Z_HEAD_DIM];
         PerSettingSolveResult {
             stem_index: idx,
-            is_star_center: is_star,
+            is_reference_pivot: is_star,
             is_sweep: false,
             is_switch_flip: sw != [0; 16],
             enabled: true,

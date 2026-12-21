@@ -31,7 +31,7 @@ use crate::solver::model::SonaV5ModelF64;
 
 use super::gras_capsule::{
     AfarsGrasBuildInput, AfarsGrasCapsuleWire, GRAS_FLAG_ENABLED, GRAS_FLAG_MODE_A_SWEEP,
-    GRAS_FLAG_STAR_CENTER, GRAS_FLAG_SWITCH_FLIP, GRAS_MAX_RANK,
+    GRAS_FLAG_REFERENCE_PIVOT, GRAS_FLAG_SWITCH_FLIP, GRAS_MAX_RANK,
 };
 use super::router::AfarsRoutingPlan;
 use super::stem::{AfarsControlMeta, AfarsControlStem};
@@ -92,8 +92,8 @@ impl Default for AfarsHomotopyConfig {
 pub struct PerSettingSolveResult {
     /// Deterministic stem index matching `.dnam-proj` `stems_registry[*].chunk_id`.
     pub stem_index: u16,
-    /// `true` if this setting is the declared `StarCenter`.
-    pub is_star_center: bool,
+    /// `true` if this setting is the declared `ReferencePivot`.
+    pub is_reference_pivot: bool,
     /// `true` if this setting came from a `MODE_A_SWEEP` window.
     pub is_sweep: bool,
     /// `true` if discrete switch options differ from declared defaults.
@@ -135,8 +135,8 @@ impl PerSettingSolveResult {
         if self.enabled {
             flags |= GRAS_FLAG_ENABLED;
         }
-        if self.is_star_center {
-            flags |= GRAS_FLAG_STAR_CENTER;
+        if self.is_reference_pivot {
+            flags |= GRAS_FLAG_REFERENCE_PIVOT;
         }
         if self.is_sweep {
             flags |= GRAS_FLAG_MODE_A_SWEEP;
@@ -252,7 +252,7 @@ fn expand_subset_result(
 }
 
 /// Solves all observed control settings via control-space MST tree-depth homotopy waves rooted at
-/// the max-observability Reference Pivot `w*` (`is_star_center`, or loudest stationary fallback)
+/// the max-observability Reference Pivot `w*` (`is_reference_pivot`, or loudest stationary fallback)
 /// plus coupled V-fold `MODE_A_SWEEP` curve fitting with `0-ULP` `1`-worker == `N`-worker
 /// determinism (`REQ-4.3`, `ADR-0030`).
 pub fn solve_stems_two_wave_homotopy(
@@ -535,7 +535,7 @@ mod tests {
         let stems = [
             AfarsControlStem {
                 stem_index: 0,
-                is_star_center: true,
+                is_reference_pivot: true,
                 is_sweep: false,
                 enabled: true,
                 stem_weight: 1.0,
@@ -550,7 +550,7 @@ mod tests {
             },
             AfarsControlStem {
                 stem_index: 1,
-                is_star_center: false,
+                is_reference_pivot: false,
                 is_sweep: false,
                 enabled: true,
                 stem_weight: 1.0,
@@ -565,7 +565,7 @@ mod tests {
             },
             AfarsControlStem {
                 stem_index: 2,
-                is_star_center: false,
+                is_reference_pivot: false,
                 is_sweep: false,
                 enabled: true,
                 stem_weight: 1.0,
@@ -683,7 +683,7 @@ mod tests {
         let stems = [
             AfarsControlStem {
                 stem_index: 0,
-                is_star_center: true,
+                is_reference_pivot: true,
                 is_sweep: false,
                 enabled: true,
                 stem_weight: 1.0,
@@ -698,7 +698,7 @@ mod tests {
             },
             AfarsControlStem {
                 stem_index: 1,
-                is_star_center: false,
+                is_reference_pivot: false,
                 is_sweep: false,
                 enabled: true,
                 stem_weight: 1.0,

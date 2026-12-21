@@ -659,7 +659,7 @@ pub(super) fn solve_mode_a_sweep_stem_warm_state_with_anchor(
 
         let win_stem = AfarsControlStem {
             stem_index: stem.stem_index,
-            is_star_center: false,
+            is_reference_pivot: false,
             is_sweep: true,
             enabled: stem.enabled,
             stem_weight: (stem.stem_weight * win.weight).max(1.0e-4),
@@ -842,7 +842,7 @@ mod tests {
         ];
         let stem = AfarsControlStem {
             stem_index: 1,
-            is_star_center: false,
+            is_reference_pivot: false,
             is_sweep: true,
             enabled: true,
             stem_weight: 1.0,
