@@ -356,4 +356,160 @@ mod tests {
             res.complex_fit_err_db
         );
     }
+
+    #[test]
+    fn test_simo_short_lag_pure_itd_audio_pass1_and_lite_booster() {
+        use crate::solver::booster::{ConstructiveBoosterConfig, run_constructive_strip_booster};
+        use crate::solver::eval::CORE_PDC_LIVE_2X;
+        use crate::solver::vector_fit::{
+            NUM_ERB_VF_BINS, estimate_erb_bla_spectrum, fit_acoustic_erb_vector_fit_with_audio,
+        };
+
+        let sr = 48_000.0;
+        let n = 4_096_usize;
+        // Sparse 33-tone log-spaced + quiet burst excitation mirroring `build_unseen_holdout_excitation_48k`.
+        let mut dry = vec![0.0_f64; n];
+        let centers: Vec<f64> = (0..33)
+            .map(|k| 20.0 * 2.0_f64.powf((k as f64) / 3.0))
+            .filter(|&fc| fc < 0.45 * sr)
+            .collect();
+        for (i, slot) in dry.iter_mut().enumerate() {
+            let t = (i as f64) / sr;
+            let amp = if i < 1_600 {
+                0.35 * (0.25 + 0.75 * (-3.2 * (i as f64) / 1_600.0).exp())
+            } else if i < 3_000 {
+                0.45 * (0.25 + 0.75 * (-3.2 * ((i - 1_600) as f64) / 6_144.0).exp())
+            } else {
+                0.04
+            };
+            let mut sum = 0.0_f64;
+            for (k, &fc) in centers.iter().enumerate() {
+                let ph = ((k + 1) as f64) * core::f64::consts::GOLDEN_RATIO;
+                sum += (TAU * fc * t + ph).sin();
+            }
+            *slot = amp * sum / 18.0;
+        }
+        let mut y_l = vec![0.0_f64; n];
+        let mut y_r = vec![0.0_f64; n];
+        for i in 0..n {
+            let x0 = dry[i];
+            let x1 = if i >= 1 { dry[i - 1] } else { 0.0 };
+            let x2 = if i >= 2 { dry[i - 2] } else { 0.0 };
+            let x3 = if i >= 3 { dry[i - 3] } else { 0.0 };
+            y_l[i] = 0.72 * x0 + 0.14 * x2;
+            y_r[i] = 0.68 * x1 - 0.11 * x3;
+        }
+        let spec = estimate_erb_bla_spectrum(&dry, &dry, &y_l, &y_r, sr, NUM_ERB_VF_BINS).unwrap();
+        let vf_cfg = ErbVectorFitConfig {
+            core_oversample_factor: 2,
+            ..ErbVectorFitConfig::default()
+        };
+        let vf =
+            fit_acoustic_erb_vector_fit_with_audio(&spec, Some(&dry), Some(&y_l), &vf_cfg).unwrap();
+        let active_taps: Vec<_> = vf
+            .t_reflections
+            .iter()
+            .filter(|t| t.delay_samples_48k > 0.0)
+            .copied()
+            .collect();
+        let mut tgt_l_pdc = vec![0.0_f64; n];
+        let mut tgt_r_pdc = vec![0.0_f64; n];
+        tgt_l_pdc[CORE_PDC_LIVE_2X..].copy_from_slice(&y_l[..n - CORE_PDC_LIVE_2X]);
+        tgt_r_pdc[CORE_PDC_LIVE_2X..].copy_from_slice(&y_r[..n - CORE_PDC_LIVE_2X]);
+        let b_cfg = ConstructiveBoosterConfig {
+            sample_rate_hz: sr,
+            oversample_factor: 2,
+            warmup_frames: (256 + CORE_PDC_LIVE_2X).min(n - 1),
+            is_stereo: true,
+            lite_lbfgs_steps: 4,
+            tier_lbfgs_steps: 2,
+            ste_polish_steps: 1,
+            candidates_per_tier: 1,
+            mean_gamma_phase_sq: 1.0,
+            ..ConstructiveBoosterConfig::default()
+        };
+        let fitted =
+            run_constructive_strip_booster(&dry, &dry, &tgt_l_pdc, &tgt_r_pdc, &b_cfg, None)
+                .unwrap();
+        let model_taps: Vec<_> = fitted
+            .model
+            .t_reflections
+            .iter()
+            .filter(|t| t.delay_samples_48k > 0.0 && (t.gain_l != 0.0 || t.gain_r != 0.0))
+            .copied()
+            .collect();
+        let l4_fc: Vec<f64> = fitted.model.strips[0].stages_l[4]
+            .log2_fc_hz
+            .iter()
+            .map(|&x| 2.0_f64.powf(x))
+            .collect();
+        let l4_k = fitted.model.strips[0].stages_l[4].k;
+        let l5_fc: Vec<f64> = fitted.model.strips[0].stages_l[5]
+            .log2_fc_hz
+            .iter()
+            .map(|&x| 2.0_f64.powf(x))
+            .collect();
+        let l5_k = fitted.model.strips[0].stages_l[5].k;
+        let eval_m4 = |tier: dnam_vm::Tier| -> (f64, f64, f64, bool) {
+            let view = dnam_vm::bin::DnamBinView::parse(&fitted.dnam_bin).unwrap();
+            let mut vm = dnam_vm::SonaVm::<crate::math::DefaultMathBackend>::from_view_owned(
+                &view, tier, sr as f32, true,
+            )
+            .unwrap();
+            let lat = vm.get_latency_samples();
+            let mut pad = dry.iter().map(|&v| v as f32).collect::<Vec<_>>();
+            pad.resize(n + lat, 0.0);
+            let mut ol = vec![0.0_f32; n + lat];
+            let mut or_ = vec![0.0_f32; n + lat];
+            vm.process_block(&pad, &pad, &mut ol, &mut or_).unwrap();
+            let ml: Vec<f64> = ol[lat..lat + n].iter().map(|&v| f64::from(v)).collect();
+            let mr: Vec<f64> = or_[lat..lat + n].iter().map(|&v| f64::from(v)).collect();
+            let ev = crate::perceptual::uatt::UattEvaluator::new(
+                &dry[256..],
+                &y_l[256..],
+                &y_r[256..],
+                sr,
+                0.0,
+                true,
+            )
+            .unwrap();
+            let s = ev.evaluate(tier, &ml[256..], &mr[256..], false).unwrap();
+            (
+                s.domains.phase_lock_db,
+                s.domains.tone_ltas_db,
+                s.domains.worst_erb_hz,
+                s.meets_reference_profile,
+            )
+        };
+        let m4_pro = eval_m4(dnam_vm::Tier::Pro);
+        let m4_ultra = eval_m4(dnam_vm::Tier::Ultra);
+        let lite = &fitted.tier_summaries[0];
+        let full = &fitted.tier_summaries[1];
+        assert!(
+            vf.complex_fit_err_db <= -35.0
+                && lite.meets_reference_profile
+                && full.meets_reference_profile
+                && m4_pro.3
+                && m4_ultra.3,
+            "raw_vf={:.2} dB n_taps={} | model_taps({}): {:?} | l4_fc={:?} l4_k={:?} l5_fc={:?} l5_k={:?} | Lite(live)={:.2}dB ltas={:.3}@{:.0}Hz ok={} | Full(live)={:.2}dB ltas={:.3}@{:.0}Hz ok={} | Pro(m4)={:?} | Ultra(m4)={:?}",
+            vf.complex_fit_err_db,
+            active_taps.len(),
+            model_taps.len(),
+            &model_taps[..model_taps.len().min(6)],
+            l4_fc,
+            l4_k,
+            l5_fc,
+            l5_k,
+            lite.domains.phase_lock_db,
+            lite.domains.tone_ltas_db,
+            lite.domains.worst_erb_hz,
+            lite.meets_reference_profile,
+            full.domains.phase_lock_db,
+            full.domains.tone_ltas_db,
+            full.domains.worst_erb_hz,
+            full.meets_reference_profile,
+            m4_pro,
+            m4_ultra,
+        );
+    }
 }

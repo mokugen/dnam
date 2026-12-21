@@ -22,7 +22,7 @@ use crate::solver::seeders::{
 pub(crate) use deconv::prune_and_sort_er_taps;
 use deconv::{
     PostModalFit, clamp_modal_poles_to_grid_floor_and_refit, deconvolve_er_per_channel,
-    eval_post_modal_only, extract_er_via_sfw_with_audio_fallback,
+    dual_rate_fit_metrics, eval_post_modal_only, extract_er_via_sfw_with_audio_fallback,
     finalize_expanded_er_and_modal_fit, fit_post_modal_and_g0, fit_refined_post_modal,
     identify_unbiased_er_with_aux_cabinet, inject_short_lag_er_candidates,
     refine_sparse_er_damping_gains_and_lags,
@@ -231,10 +231,10 @@ pub(crate) fn fit_acoustic_erb_vector_fit_with_audio(
         )?;
         let (hc_0_l, hc_0_r) =
             eval_post_modal_only(cur_cab.g0_lr, &cur_cab.biquads, freqs, core_sr);
-        inject_short_lag_er_candidates(
+        let short_lags_converged = inject_short_lag_er_candidates(
+            &mut cur_cab,
             &mut cur_er,
             &poles0,
-            &cur_cab,
             &hc_0_l,
             &hc_0_r,
             &kautz_map::SparseErErbCtx {
@@ -250,25 +250,27 @@ pub(crate) fn fit_acoustic_erb_vector_fit_with_audio(
             core_sr,
             max_er,
         );
-        let init_stereo = kautz_map::solve_joint_modal_and_er_gains_dual_erb(
-            &poles0,
-            cur_cab.g0_lr,
-            &cur_cab.biquads,
-            freqs,
-            &hc_0_l,
-            &hc_0_r,
-            h_l,
-            h_r,
-            &mut cur_er,
-            weights,
-            sr,
-            core_sr,
-            cfg.ridge_rel,
-        )?;
-        cur_cab = PostModalFit {
-            g0_lr: init_stereo.g0_lr,
-            biquads: init_stereo.biquads,
-        };
+        if !short_lags_converged {
+            let init_stereo = kautz_map::solve_joint_modal_and_er_gains_dual_erb(
+                &poles0,
+                cur_cab.g0_lr,
+                &cur_cab.biquads,
+                freqs,
+                &hc_0_l,
+                &hc_0_r,
+                h_l,
+                h_r,
+                &mut cur_er,
+                weights,
+                sr,
+                core_sr,
+                cfg.ridge_rel,
+            )?;
+            cur_cab = PostModalFit {
+                g0_lr: init_stereo.g0_lr,
+                biquads: init_stereo.biquads,
+            };
+        }
         let (hc_er_l, hc_er_r) =
             eval_post_modal_only(cur_cab.g0_lr, &cur_cab.biquads, freqs, core_sr);
         refine_sparse_er_damping_gains_and_lags(
@@ -331,18 +333,8 @@ pub(crate) fn fit_acoustic_erb_vector_fit_with_audio(
 
         let mut best_cab = cur_cab.clone();
         let mut best_er = cur_er.clone();
-        let mut best_err = complex_fit_metrics(
-            best_cab.g0_lr,
-            &best_cab.biquads,
-            &best_er,
-            freqs,
-            h_l,
-            h_r,
-            weights,
-            sr,
-            core_sr,
-        )
-        .0;
+        let mut best_err =
+            dual_rate_fit_metrics(&best_cab, &best_er, freqs, h_l, h_r, weights, sr, core_sr).0;
 
         for _sweep in 0..6 {
             let (hc_cur_l, hc_cur_r) =
@@ -428,23 +420,13 @@ pub(crate) fn fit_acoustic_erb_vector_fit_with_audio(
             cur_cab.g0_lr = joint_lock.g0_lr;
             cur_cab.biquads = joint_lock.biquads;
 
-            let err_cur = complex_fit_metrics(
-                cur_cab.g0_lr,
-                &cur_cab.biquads,
-                &cur_er,
-                freqs,
-                h_l,
-                h_r,
-                weights,
-                sr,
-                core_sr,
-            )
-            .0;
+            let err_cur =
+                dual_rate_fit_metrics(&cur_cab, &cur_er, freqs, h_l, h_r, weights, sr, core_sr).0;
             if err_cur <= best_err {
                 best_err = err_cur;
                 best_cab = cur_cab.clone();
                 best_er = cur_er.clone();
-            } else if err_cur > best_err + 1.0 {
+            } else if err_cur > best_err + 1.0 && !short_lags_converged {
                 break;
             }
             if best_err <= -65.0 {
@@ -468,8 +450,12 @@ pub(crate) fn fit_acoustic_erb_vector_fit_with_audio(
 
     let mut cab_fit = cab_fit;
     let mut used_aux_er = false;
+    let scale_48k = 48_000.0 / sr;
+    let has_room_er = er_taps
+        .iter()
+        .any(|t| (t.delay_samples_48k / scale_48k) >= 8.0);
     if max_er > 0
-        && !er_taps.is_empty()
+        && has_room_er
         && best_8bq_err > -58.0
         && let Ok((aux_er, aux_err_db)) = identify_unbiased_er_with_aux_cabinet(
             &er_taps,

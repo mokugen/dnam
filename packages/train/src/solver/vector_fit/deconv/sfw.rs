@@ -307,10 +307,31 @@ fn scan_dual_certificate(
                 continue;
             }
             let e = (cl_buf[lag] * cl_buf[lag] + cr_buf[lag] * cr_buf[lag]) * inv_n2;
-            if e > best_e {
-                best_e = e;
-                best_lag = lag;
+            if e <= best_e {
+                continue;
             }
+            // Reject broad finite-window FFT leakage sidelobe clusters while leaving isolated
+            // clean IR echoes (`bg_mean ~ 0`) and damped room arrivals untouched.
+            let lo = lag.saturating_sub(24).max(min_lag);
+            let hi = (lag + 24).min(max_lag);
+            let mut bg_sum = 0.0_f64;
+            let mut bg_cnt = 0_usize;
+            for k in lo..=hi {
+                if k.abs_diff(lag) >= 6 {
+                    bg_sum += (cl_buf[k] * cl_buf[k] + cr_buf[k] * cr_buf[k]) * inv_n2;
+                    bg_cnt += 1;
+                }
+            }
+            let bg_mean = if bg_cnt > 0 {
+                bg_sum / (bg_cnt as f64)
+            } else {
+                0.0
+            };
+            if bg_mean > 1.0e-6 && e < bg_mean * 6.0 {
+                continue;
+            }
+            best_e = e;
+            best_lag = lag;
         }
     }
 
