@@ -755,4 +755,93 @@ mod tests {
         }];
         assert!(build_varying_axes(None, &empty_sw).is_err());
     }
+
+    #[test]
+    fn test_switch_axis_helpers_cholesky_singular_and_dim_cap() {
+        assert_eq!(round_half_away_i64(-2.6), -3);
+        assert_eq!(phys_to_u_norm(0.5, 0.5, 0.5), 0.0);
+        let sw_one = VaryingAxis {
+            orig_idx: 0,
+            wire_ctrl_idx: 0,
+            control_id: "sw1".into(),
+            pivot_val: 2.0,
+            kind: AxisKind::Switch {
+                sorted_active_opts: vec![2],
+                pivot_opt: 2,
+            },
+        };
+        assert_eq!(normalize_axis_01(&sw_one, 2.0), 0.0);
+        let sw_multi = VaryingAxis {
+            orig_idx: 0,
+            wire_ctrl_idx: 0,
+            control_id: "swm".into(),
+            pivot_val: 0.0,
+            kind: AxisKind::Switch {
+                sorted_active_opts: vec![0, 1, 2],
+                pivot_opt: 0,
+            },
+        };
+        assert!((normalize_axis_01(&sw_multi, 1.0) - 0.5).abs() < 1.0e-12);
+        assert_eq!(delta_axis(&sw_multi, 1.0, 1.0), 0.0);
+        assert_eq!(delta_axis(&sw_multi, 0.0, 2.0), 1.0);
+        assert_eq!(eval_half_axis(&sw_multi, 0.5, true), 0.0);
+        assert!(build_orthonormal_helmert(0).is_empty());
+
+        let ctrls_sw = vec![PafaControlDesc {
+            control_id: "mode".into(),
+            wire_ctrl_idx: 0,
+            kind: PafaControlKind::Switch {
+                active_options: vec![0, 1, 2],
+                declared_option_names: vec!["a".into(), "b".into(), "c".into()],
+                default_option: 0,
+                pivot_option: 0,
+            },
+        }];
+        let axes_sw = build_varying_axes(None, &ctrls_sw).unwrap().axes;
+        let prim_sw = PrimaryDesign::build(&axes_sw, &[]).unwrap();
+        let mut delta = Vec::new();
+        prim_sw.eval_sparse_delta_into(&axes_sw, &[(0, 2.0)], &mut delta);
+        assert!(!delta.is_empty());
+
+        // Singular Cholesky upper matrix must return SingularMatrix error.
+        let mut singular = vec![0.0_f64; 3];
+        singular[0] = 1.0;
+        assert!(invert_from_uplo_u_cholesky(2, &singular).is_err());
+
+        // 10 switches with 11 options each gracefully caps columns within PAFA_MAX_PRIMARY_DIM.
+        let many_sw: Vec<PafaControlDesc> = (0..10)
+            .map(|i| PafaControlDesc {
+                control_id: format!("s{i}"),
+                wire_ctrl_idx: i,
+                kind: PafaControlKind::Switch {
+                    active_options: (0..11_u8).collect(),
+                    declared_option_names: (0..11).map(|o| format!("o{o}")).collect(),
+                    default_option: 0,
+                    pivot_option: 0,
+                },
+            })
+            .collect();
+        let axes_many = build_varying_axes(None, &many_sw).unwrap().axes;
+        let prim_many = PrimaryDesign::build(&axes_many, &[]).unwrap();
+        assert!(prim_many.total_cols <= PAFA_MAX_PRIMARY_DIM);
+
+        // Passing > 21 synthetic range axes exceeds PAFA_MAX_PRIMARY_DIM (85) -> InvalidDimensions.
+        let overflow_axes: Vec<VaryingAxis> = (0..22)
+            .map(|i| VaryingAxis {
+                orig_idx: i,
+                wire_ctrl_idx: i % 16,
+                control_id: format!("r{i:02}"),
+                pivot_val: 0.5,
+                kind: AxisKind::Range {
+                    safe_min: 0.0,
+                    safe_max: 1.0,
+                    inv_span: 1.0,
+                    u_pivot_norm: 0.0,
+                    span_neg: 1.0,
+                    span_pos: 1.0,
+                },
+            })
+            .collect();
+        assert!(PrimaryDesign::build(&overflow_axes, &[]).is_err());
+    }
 }

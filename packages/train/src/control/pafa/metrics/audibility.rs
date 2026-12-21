@@ -4,10 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use super::super::design::{
-    AxisKind, VaryingAxis, decode_switch_opt, delta_axis, normalize_axis_01, phys_to_u_norm,
-    u_norm_to_phys,
-};
+use super::super::design::{AxisKind, VaryingAxis, decode_switch_opt, phys_to_u_norm};
 use super::super::{
     PAFA_KERNEL_GAMMA_S, PAFA_KERNEL_LU, PAFA_RAIL_MATCH_DIST, PAFA_RAIL_MUTE_RATIO,
 };
@@ -514,299 +511,117 @@ impl FastAudibilityTables {
     }
 }
 
-/// SoA-transposed exact O(k <= 3) sparse Chebyshev distance index against observed poses relative
-/// to `ReferencePivot`.
-///
-/// Stores columns `col_norm01[ax_idx][w]` contiguously in L1D along with bitmask-encoded top-4
-/// unmoved deltas so `min_d_inf_moved` executes stride-1 vectorizable loops with zero gather loads.
-#[derive(Clone, Debug)]
-pub(in super::super) struct SparseDInfIndex {
-    w_len: usize,
-    col_norm01: Vec<Vec<f64>>,
-    col_sw: Vec<Vec<u8>>,
-    is_range_axis: [bool; 16],
-    top0_bit: Vec<u16>,
-    top0_delta: Vec<f64>,
-    top1_bit: Vec<u16>,
-    top1_delta: Vec<f64>,
-    top2_bit: Vec<u16>,
-    top2_delta: Vec<f64>,
-    top3_bit: Vec<u16>,
-    top3_delta: Vec<f64>,
-}
-
-impl SparseDInfIndex {
-    pub(in super::super) fn build(axes: &[VaryingAxis], obs_phys: &[Vec<f64>]) -> Self {
-        let p_var = axes.len();
-        let w_len = obs_phys.len();
-        let top4_len = p_var.min(4);
-        let mut col_norm01 = vec![vec![0.0_f64; w_len]; p_var];
-        let mut col_sw = vec![vec![0_u8; w_len]; p_var];
-        let mut is_range_axis = [false; 16];
-        for (ax_idx, ax) in axes.iter().enumerate() {
-            is_range_axis[ax_idx] = matches!(ax.kind, AxisKind::Range { .. });
-        }
-
-        let mut top0_bit = vec![0_u16; w_len];
-        let mut top0_delta = vec![0.0_f64; w_len];
-        let mut top1_bit = vec![0_u16; w_len];
-        let mut top1_delta = vec![0.0_f64; w_len];
-        let mut top2_bit = vec![0_u16; w_len];
-        let mut top2_delta = vec![0.0_f64; w_len];
-        let mut top3_bit = vec![0_u16; w_len];
-        let mut top3_delta = vec![0.0_f64; w_len];
-
-        for (w, row) in obs_phys.iter().enumerate() {
-            let mut deltas = [(0.0_f64, 0_usize); 16];
-            for (ax_idx, ax) in axes.iter().enumerate() {
-                col_norm01[ax_idx][w] = normalize_axis_01(ax, row[ax_idx]);
-                col_sw[ax_idx][w] = decode_switch_opt(row[ax_idx]);
-                deltas[ax_idx] = (delta_axis(ax, ax.pivot_val, row[ax_idx]), ax_idx);
-            }
-            deltas[..p_var].sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            if top4_len > 0 {
-                top0_bit[w] = 1_u16 << deltas[0].1;
-                top0_delta[w] = deltas[0].0;
-            }
-            if top4_len > 1 {
-                top1_bit[w] = 1_u16 << deltas[1].1;
-                top1_delta[w] = deltas[1].0;
-            }
-            if top4_len > 2 {
-                top2_bit[w] = 1_u16 << deltas[2].1;
-                top2_delta[w] = deltas[2].0;
-            }
-            if top4_len > 3 {
-                top3_bit[w] = 1_u16 << deltas[3].1;
-                top3_delta[w] = deltas[3].0;
-            }
-        }
-
-        Self {
-            w_len,
-            col_norm01,
-            col_sw,
-            is_range_axis,
-            top0_bit,
-            top0_delta,
-            top1_bit,
-            top1_delta,
-            top2_bit,
-            top2_delta,
-            top3_bit,
-            top3_delta,
-        }
-    }
-
-    #[inline(always)]
-    fn unmoved_base(&self, w: usize, moved_mask: u16) -> f64 {
-        if (moved_mask & self.top0_bit[w]) == 0 {
-            self.top0_delta[w]
-        } else if (moved_mask & self.top1_bit[w]) == 0 {
-            self.top1_delta[w]
-        } else if (moved_mask & self.top2_bit[w]) == 0 {
-            self.top2_delta[w]
-        } else if (moved_mask & self.top3_bit[w]) == 0 {
-            self.top3_delta[w]
-        } else {
-            0.0
-        }
-    }
-
-    /// Exact minimum Chebyshev distance `d_inf` in `[0, 1]` from a candidate with displaced axes
-    /// `moved_phys = &[(ax_idx, phys_val)]` and bitmask `moved_mask` to all indexed poses.
-    pub(in super::super) fn min_d_inf_moved(
-        &self,
-        axes: &[VaryingAxis],
-        cand_norm01: &[f64; 16],
-        cand_sw_var: &[u8; 16],
-        moved_phys: &[(usize, f64)],
-        moved_mask: u16,
-    ) -> f64 {
-        let w_len = self.w_len;
-        if w_len == 0 {
-            return 1.0;
-        }
-        let k = moved_phys.len();
-
-        // Fast stride-1 SoA specializations for all-range k = 1, 2, 3 (covers >99% of candidates).
-        if k == 1 && self.is_range_axis[moved_phys[0].0] {
-            let a0 = moved_phys[0].0;
-            let v0 = cand_norm01[a0];
-            let c0 = &self.col_norm01[a0];
-            let mut best = f64::INFINITY;
-            for w in 0..w_len {
-                let d = self.unmoved_base(w, moved_mask).max((v0 - c0[w]).abs());
-                if d < best {
-                    best = d;
-                }
-            }
-            return best;
-        }
-        if k == 2 && self.is_range_axis[moved_phys[0].0] && self.is_range_axis[moved_phys[1].0] {
-            let (a0, a1) = (moved_phys[0].0, moved_phys[1].0);
-            let (v0, v1) = (cand_norm01[a0], cand_norm01[a1]);
-            let (c0, c1) = (&self.col_norm01[a0], &self.col_norm01[a1]);
-            let mut best = f64::INFINITY;
-            for w in 0..w_len {
-                let d = self
-                    .unmoved_base(w, moved_mask)
-                    .max((v0 - c0[w]).abs())
-                    .max((v1 - c1[w]).abs());
-                if d < best {
-                    best = d;
-                }
-            }
-            return best;
-        }
-        if k == 3
-            && self.is_range_axis[moved_phys[0].0]
-            && self.is_range_axis[moved_phys[1].0]
-            && self.is_range_axis[moved_phys[2].0]
-        {
-            let (a0, a1, a2) = (moved_phys[0].0, moved_phys[1].0, moved_phys[2].0);
-            let (v0, v1, v2) = (cand_norm01[a0], cand_norm01[a1], cand_norm01[a2]);
-            let (c0, c1, c2) = (
-                &self.col_norm01[a0],
-                &self.col_norm01[a1],
-                &self.col_norm01[a2],
-            );
-            let mut best = f64::INFINITY;
-            for w in 0..w_len {
-                let d = self
-                    .unmoved_base(w, moved_mask)
-                    .max((v0 - c0[w]).abs())
-                    .max((v1 - c1[w]).abs())
-                    .max((v2 - c2[w]).abs());
-                if d < best {
-                    best = d;
-                }
-            }
-            return best;
-        }
-
-        let mut best = f64::INFINITY;
-        if k <= 3 {
-            for w in 0..w_len {
-                let mut d = self.unmoved_base(w, moved_mask);
-                if d >= best {
-                    continue;
-                }
-                for &(ax_idx, _) in moved_phys {
-                    let da = if self.is_range_axis[ax_idx] {
-                        (cand_norm01[ax_idx] - self.col_norm01[ax_idx][w]).abs()
-                    } else if cand_sw_var[ax_idx] == self.col_sw[ax_idx][w] {
-                        0.0
-                    } else {
-                        1.0
-                    };
-                    if da > d {
-                        d = da;
-                        if d >= best {
-                            break;
-                        }
-                    }
-                }
-                if d < best {
-                    best = d;
-                }
-            }
-        } else {
-            for w in 0..w_len {
-                let mut d = 0.0_f64;
-                for (ax_idx, _) in axes.iter().enumerate() {
-                    let da = if self.is_range_axis[ax_idx] {
-                        (cand_norm01[ax_idx] - self.col_norm01[ax_idx][w]).abs()
-                    } else if cand_sw_var[ax_idx] == self.col_sw[ax_idx][w] {
-                        0.0
-                    } else {
-                        1.0
-                    };
-                    if da > d {
-                        d = da;
-                        if d >= best {
-                            break;
-                        }
-                    }
-                }
-                if d < best {
-                    best = d;
-                }
-            }
-        }
-        if best.is_finite() { best } else { 1.0 }
-    }
-}
-
-/// Converts normalized `(sw, u_norm)` observation poses into physical varying-axis coordinates.
-pub(in super::super) fn obs_poses_to_var_phys(
-    axes: &[VaryingAxis],
-    obs_poses: &[([u8; 16], [f64; 16], f64)],
-) -> Vec<Vec<f64>> {
-    obs_poses
-        .iter()
-        .map(|(sw, u, _)| {
-            axes.iter()
-                .map(|ax| match ax.kind {
-                    AxisKind::Range {
-                        safe_min, safe_max, ..
-                    } => u_norm_to_phys(u[ax.wire_ctrl_idx], safe_min, safe_max),
-                    AxisKind::Switch { .. } => f64::from(sw[ax.wire_ctrl_idx]),
-                })
-                .collect()
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
-    use super::super::super::design::build_varying_axes;
+    use super::super::super::design::{PrimaryDesign, build_varying_axes};
     use super::super::super::{PafaControlDesc, PafaControlKind};
+    use super::super::build_gras_metrics_bundle;
     use super::*;
+    use crate::solver::afars::gras_capsule::{
+        AfarsGrasBuildInput, AfarsGrasCapsuleWire, GRAS_FLAG_ENABLED,
+    };
+    use dnam_kernels::SONA_V5_MAX_STRIPS;
+    use dnam_vm::bin::{AFARS_Z_HEAD_DIM, AfarsTargetId, AfarsTargetKind, StripSParam};
 
     #[test]
-    fn test_sparse_d_inf_index_matches_exhaustive_chebyshev_exact() {
-        let ctrls: Vec<PafaControlDesc> = (0..8)
+    fn test_audibility_switch_strata_and_multi_axis_fallback() {
+        let mut ctrls: Vec<PafaControlDesc> = (0..5)
             .map(|i| PafaControlDesc {
-                control_id: format!("k{i:02}"),
+                control_id: format!("k{i}"),
                 wire_ctrl_idx: i,
                 kind: PafaControlKind::Range {
                     safe_min: 0.0,
                     safe_max: 1.0,
-                    default_val: 0.0,
+                    default_val: 0.5,
                     pivot_val: 0.5,
                 },
             })
             .collect();
+        ctrls.push(PafaControlDesc {
+            control_id: "sw".into(),
+            wire_ctrl_idx: 5,
+            kind: PafaControlKind::Switch {
+                active_options: vec![0, 1],
+                declared_option_names: vec!["lo".into(), "hi".into()],
+                default_option: 0,
+                pivot_option: 0,
+            },
+        });
         let axes = build_varying_axes(None, &ctrls).unwrap().axes;
-        let obs = vec![
-            vec![0.5; 8],
-            vec![0.0, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
-            vec![0.5, 0.9, 0.1, 0.5, 0.5, 0.5, 0.5, 0.5],
-            vec![0.2, 0.8, 0.7, 0.6, 0.4, 0.5, 0.5, 0.5],
-        ];
-        let idx = SparseDInfIndex::build(&axes, &obs);
-        let moved = [(1, 0.875), (2, 0.125), (3, 0.55)];
-        let moved_mask = (1_u16 << 1) | (1_u16 << 2) | (1_u16 << 3);
-        let mut cand = [0.5; 8];
-        for &(ax, v) in &moved {
-            cand[ax] = v;
+        let tid = AfarsTargetId::encode(AfarsTargetKind::StripS {
+            strip: 0,
+            cell: 0,
+            lane: 0,
+            param: StripSParam::Log2Drive,
+        })
+        .unwrap();
+        let b0 = [2.0_f32];
+        let mut caps = Vec::new();
+        for &(idx, sw_opt, u0) in &[(0_u16, 0_u8, 0.0_f32), (1, 1, 0.5), (2, 0, -1.0)] {
+            let mut sw = [0_u8; 16];
+            sw[5] = sw_opt;
+            let mut u = [0.0_f32; 16];
+            u[0] = u0;
+            caps.push(
+                AfarsGrasCapsuleWire::from_components(&AfarsGrasBuildInput {
+                    stem_index: idx,
+                    flags: GRAS_FLAG_ENABLED,
+                    num_controls: 6,
+                    active_tier: 0,
+                    switch_opts: sw,
+                    u_norm: u,
+                    stem_weight: 1.0,
+                    uatt_loss: 0.01,
+                    board_digest: [0; 32],
+                    target_ids: &[tid],
+                    theta_hat_delta: &[0.2],
+                    z_head_hat_per_strip: [[0.0; AFARS_Z_HEAD_DIM]; SONA_V5_MAX_STRIPS],
+                    z_head_prec: [[0.0; AFARS_Z_HEAD_DIM]; SONA_V5_MAX_STRIPS],
+                    hess_diag: &[4.0],
+                    pullback_b_rows: &[&b0],
+                })
+                .unwrap(),
+            );
         }
-        let mut cand_norm = [0.0_f64; 16];
-        let cand_sw = [0_u8; 16];
-        for (i, &v) in cand.iter().enumerate() {
-            cand_norm[i] = normalize_axis_01(&axes[i], v);
-        }
-        let fast = idx.min_d_inf_moved(&axes, &cand_norm, &cand_sw, &moved, moved_mask);
-        let brute = obs
+        let refs: Vec<&AfarsGrasCapsuleWire> = caps.iter().map(Box::as_ref).collect();
+        let obs_poses: Vec<([u8; 16], [f64; 16], f64)> = refs
             .iter()
-            .map(|r| {
-                axes.iter()
-                    .enumerate()
-                    .map(|(i, ax)| delta_axis(ax, cand[i], r[i]))
-                    .fold(0.0_f64, f64::max)
+            .map(|c| {
+                let mut u = [0.0_f64; 16];
+                for i in 0..16 {
+                    u[i] = f64::from(c.u_norm[i].get());
+                }
+                (c.switch_opts, u, c.stem_weight.get())
             })
-            .fold(f64::INFINITY, f64::min);
-        assert!((fast - brute).abs() < 1.0e-15);
+            .collect();
+        let prim = PrimaryDesign::build(&axes, &obs_poses).unwrap();
+        let bundle = build_gras_metrics_bundle(&axes, None, &refs, &prim);
+        let grids = vec![vec![0.0, 0.5, 1.0]; 5]
+            .into_iter()
+            .chain(core::iter::once(vec![0.0, 1.0]))
+            .collect::<Vec<_>>();
+        let tables = FastAudibilityTables::build(&axes, &grids, &bundle);
+        // 0 moved axes (pivot fast path)
+        let (st0, _, _) = tables.eval_candidate_static(&axes, &bundle, &[], &[0; 16]);
+        assert!(st0 > 0.0);
+        // 6 moved axes with off-grid range + switch -> exercises extra_slices + fallback_ratios
+        let moved6 = [
+            (0, 0.33),
+            (1, 0.77),
+            (2, 0.22),
+            (3, 0.88),
+            (4, 0.11),
+            (5, 1.0),
+        ];
+        let mut sw1 = [0_u8; 16];
+        sw1[5] = 1;
+        let (st6, _, _) = tables.eval_candidate_static(&axes, &bundle, &moved6, &sw1);
+        assert!(st6 > 0.0);
+        // Unobserved switch stratum triggers live fallback rail gate lookup.
+        let mut sw2 = [0_u8; 16];
+        sw2[5] = 2;
+        let (st_unobs, _, _) =
+            tables.eval_candidate_static(&axes, &bundle, &[(0, 0.0), (5, 2.0)], &sw2);
+        assert!(st_unobs >= 0.0);
     }
 }

@@ -4,6 +4,7 @@
 //! (`ref[train.audit.report.prescription]`).
 
 pub(super) mod audibility;
+pub(super) mod d_inf_index;
 
 use std::collections::BTreeMap;
 
@@ -23,7 +24,8 @@ use super::{
 };
 use audibility::gauss_hamming_kernel;
 
-pub(super) use audibility::{FastAudibilityTables, SparseDInfIndex, obs_poses_to_var_phys};
+pub(super) use audibility::FastAudibilityTables;
+pub(super) use d_inf_index::{SparseDInfIndex, obs_poses_to_var_phys};
 
 /// Returns the nonlinear causal SONA subunit index `0..22` for `kind`, or `None` for post-core
 /// linear scaling (`G_di`, `Slot31`, `StripLog2Gain`, `1x T` linear reflections) (`REQ-1.6`).
@@ -777,5 +779,66 @@ mod tests {
         let prim = PrimaryDesign::build(&axes, &obs_poses).unwrap();
         let bundle = build_gras_metrics_bundle(&axes, None, &cap_refs, &prim);
         assert!(bundle.pair_tau_sq[0][1] > 4.0 * bundle.pair_tau_sq[0][2]);
+    }
+
+    #[test]
+    fn test_target_subunit_classification_and_tier_strip_counts() {
+        assert_eq!(strips_for_tier(0), 1);
+        assert_eq!(strips_for_tier(1), 2);
+        assert_eq!(strips_for_tier(2), 4);
+        assert_eq!(strips_for_tier(3), SONA_V5_MAX_STRIPS);
+
+        assert_eq!(
+            nonlinear_subunit_of(AfarsTargetKind::StripL {
+                strip: 1,
+                stage: 4,
+                lane: 0,
+                param: dnam_vm::bin::StripLParam::K,
+            }),
+            Some(9)
+        );
+        assert_eq!(
+            nonlinear_subunit_of(AfarsTargetKind::OpTQuad {
+                quad: 2,
+                param: dnam_vm::bin::OpTQuadParam::DelayOct,
+            }),
+            Some(18)
+        );
+        assert_eq!(
+            nonlinear_subunit_of(AfarsTargetKind::PooledQ {
+                param: dnam_vm::bin::PooledQParam::GammaBc,
+            }),
+            Some(20)
+        );
+        assert_eq!(
+            nonlinear_subunit_of(AfarsTargetKind::PooledPPhasorRateOct),
+            Some(21)
+        );
+        assert_eq!(nonlinear_subunit_of(AfarsTargetKind::GDi { ch: 0 }), None);
+        assert_eq!(
+            nonlinear_subunit_of(AfarsTargetKind::StripL {
+                strip: 9,
+                stage: 0,
+                lane: 0,
+                param: dnam_vm::bin::StripLParam::K,
+            }),
+            None
+        );
+        assert_eq!(
+            nonlinear_subunit_of(AfarsTargetKind::StripS {
+                strip: 9,
+                cell: 0,
+                lane: 0,
+                param: StripSParam::Log2Drive,
+            }),
+            None
+        );
+        assert_eq!(
+            nonlinear_subunit_of(AfarsTargetKind::OpTQuad {
+                quad: 5,
+                param: dnam_vm::bin::OpTQuadParam::DelayOct,
+            }),
+            None
+        );
     }
 }
