@@ -22,8 +22,8 @@ export const AFARS_MAX_CONTROLS = 16;
 /** Maximum tier-sorted `AFARS` natural target coordinates (`128`). */
 export const AFARS_MAX_TARGETS = 128;
 
-/** Bit 0 of `AFARS` shard flags: setting is the active Reference Pivot (`StarCenter`). */
-export const AFARS_SHARD_FLAG_STAR_CENTER = 1 << 0;
+/** Bit 0 of `AFARS` shard flags: setting is the active Reference Pivot. */
+export const AFARS_SHARD_FLAG_REFERENCE_PIVOT = 1 << 0;
 
 /** Bit 1 of `AFARS` shard flags: setting originated from a `MODE_A_SWEEP` trajectory. */
 export const AFARS_SHARD_FLAG_SWEEP = 1 << 1;
@@ -65,7 +65,7 @@ export interface BoosterShardStepResult {
 /** One independent per-setting `P = 0` `AFARS` homotopy shard (`>= 128` aligned frames). */
 export interface AfarsSettingShardItem {
   readonly stemIndex: number;
-  readonly isStarCenter?: boolean | undefined;
+  readonly isReferencePivot?: boolean | undefined;
   readonly isSweep?: boolean | undefined;
   readonly isSwitchFlip?: boolean | undefined;
   readonly uNorm: Float32Array;
@@ -113,13 +113,13 @@ export function isValidPackedGrasBytes(bytes: Uint8Array): boolean {
  * Encodes `AFARS` per-setting boolean flags into the canonical `AFARS_SHARD_FLAG_*` bitmask.
  */
 export function encodeAfarsShardFlags(item: {
-  readonly isStarCenter?: boolean | undefined;
+  readonly isReferencePivot?: boolean | undefined;
   readonly isSweep?: boolean | undefined;
   readonly isSwitchFlip?: boolean | undefined;
 }): number {
   let flags = 0;
-  if (item.isStarCenter === true) {
-    flags |= AFARS_SHARD_FLAG_STAR_CENTER;
+  if (item.isReferencePivot === true) {
+    flags |= AFARS_SHARD_FLAG_REFERENCE_PIVOT;
   }
   if (item.isSweep === true) {
     flags |= AFARS_SHARD_FLAG_SWEEP;

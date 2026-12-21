@@ -95,7 +95,7 @@ export interface ComputeWorkerEvalAfarsShardsMessage {
   readonly targetIds?: Uint16Array | undefined;
   readonly items: readonly {
     readonly stemIndex: number;
-    readonly isStarCenter?: boolean | undefined;
+    readonly isReferencePivot?: boolean | undefined;
     readonly isSweep?: boolean | undefined;
     readonly isSwitchFlip?: boolean | undefined;
     readonly uNorm: Float32Array;

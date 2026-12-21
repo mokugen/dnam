@@ -25,6 +25,7 @@ import { createTrainerSession } from "./session.js";
 import {
   AFARS_GRAS_WIRE_BYTES,
   AFARS_MAX_CONTROLS,
+  AFARS_SHARD_FLAG_REFERENCE_PIVOT,
   type AfarsSettingShardItem,
   BOOSTER_SHARD_CHUNK_FRAMES,
   type BoosterShardItem,
@@ -140,9 +141,10 @@ describe("trainer/sharded-solver deterministic 0-ULP parity", () => {
     expect(isValidPackedGrasBytes(new Uint8Array(AFARS_GRAS_WIRE_BYTES * 5))).toBe(true);
     expect(isValidPackedGrasBytes(new Uint8Array(AFARS_GRAS_WIRE_BYTES + 64))).toBe(false);
     expect(Number.isNaN(readGrasCapsuleUattLoss(new Uint8Array(64)))).toBe(true);
-    expect(encodeAfarsShardFlags({ isStarCenter: true, isSweep: true, isSwitchFlip: true })).toBe(
-      7,
-    );
+    expect(AFARS_SHARD_FLAG_REFERENCE_PIVOT).toBe(1);
+    expect(
+      encodeAfarsShardFlags({ isReferencePivot: true, isSweep: true, isSwitchFlip: true }),
+    ).toBe(7);
 
     const hashA = await sha256HexAsync(new Uint8Array([0x44, 0x4e, 0x41, 0x4d]));
     const hashB = await sha256HexAsync(new Uint8Array([0x44, 0x4e, 0x41, 0x4d]));
@@ -275,7 +277,7 @@ describe("trainer/sharded-solver deterministic 0-ULP parity", () => {
       const uGrid = [0.0, -1.0, -0.5, 0.5, 1.0, 0.25];
       const afarsItems: AfarsSettingShardItem[] = uGrid.map((uVal, idx) => ({
         stemIndex: idx,
-        isStarCenter: idx === 0,
+        isReferencePivot: idx === 0,
         uNorm: new Float32Array([uVal]),
         ...makeSyntheticStem(256, idx + 10),
       }));
@@ -411,7 +413,7 @@ describe("trainer/sharded-solver deterministic 0-ULP parity", () => {
         sampleRateHz: 48_000,
         numControls: 1,
         maxIters: 2,
-        items: [{ stemIndex: 0, isStarCenter: true, uNorm: new Float32Array([0.0]), ...stem }],
+        items: [{ stemIndex: 0, isReferencePivot: true, uNorm: new Float32Array([0.0]), ...stem }],
       });
     });
     expect(afarsResp.type).toBe("eval-afars-shards-done");
@@ -552,7 +554,7 @@ describe("trainer/sharded-solver deterministic 0-ULP parity", () => {
         isStereo: true,
         sampleRateHz: 48_000,
         stemIndex: 0,
-        shardFlags: encodeAfarsShardFlags({ isStarCenter: true }),
+        shardFlags: encodeAfarsShardFlags({ isReferencePivot: true }),
         numControls: 1,
         maxIters: 1,
         uNorm: new Float32Array([0.0]),
@@ -604,7 +606,7 @@ describe("trainer/sharded-solver deterministic 0-ULP parity", () => {
           items: [
             {
               stemIndex: 0,
-              isStarCenter: true,
+              isReferencePivot: true,
               uNorm: new Float32Array([0.0]),
               switchOpts: new Uint8Array([0]),
               ...stem0,
@@ -648,7 +650,9 @@ describe("trainer/sharded-solver deterministic 0-ULP parity", () => {
             sampleRateHz: 48_000,
             numControls: 1,
             maxIters: 1,
-            items: [{ stemIndex: 0, isStarCenter: true, uNorm: new Float32Array([0.0]), ...stem0 }],
+            items: [
+              { stemIndex: 0, isReferencePivot: true, uNorm: new Float32Array([0.0]), ...stem0 },
+            ],
           },
         ),
       ).rejects.toThrow(/failed task/);
@@ -664,7 +668,7 @@ describe("trainer/sharded-solver deterministic 0-ULP parity", () => {
       loopViews.dryR.set(stem0.dryR, 0);
       loopViews.wetL.set(stem0.wetL, 0);
       loopViews.wetR.set(stem0.wetR, 0);
-      loopViews.shardStemMeta[0] = encodeAfarsShardFlags({ isStarCenter: true }) << 16;
+      loopViews.shardStemMeta[0] = encodeAfarsShardFlags({ isReferencePivot: true }) << 16;
       loopViews.shardUNorm.set([0.0], 0);
       Atomics.store(loopViews.ctrl, POOL_CTRL_ABORT_FLAG, 0);
       Atomics.store(loopViews.ctrl, POOL_CTRL_SAMPLE_RATE_HZ, 48_000);

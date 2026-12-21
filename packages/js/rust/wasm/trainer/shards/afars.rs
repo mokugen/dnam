@@ -23,8 +23,8 @@ use crate::error::validation_err;
 
 use super::{BOOSTER_SHARD_CHUNK_FRAMES, tier_from_u8_checked};
 
-/// Bit 0 of `shard_flags`: setting is the declared `StarCenter` reference pivot.
-pub const AFARS_SHARD_FLAG_STAR_CENTER: u32 = 1 << 0;
+/// Bit 0 of `shard_flags`: setting is the declared Reference Pivot.
+pub const AFARS_SHARD_FLAG_REFERENCE_PIVOT: u32 = 1 << 0;
 /// Bit 1 of `shard_flags`: setting originated from a synchronous `MODE_A_SWEEP` trajectory.
 pub const AFARS_SHARD_FLAG_SWEEP: u32 = 1 << 1;
 /// Bit 2 of `shard_flags`: discrete switch option differs from declared default.
@@ -180,13 +180,13 @@ pub fn eval_afars_setting_shard_core(inp: &AfarsSettingShardInput<'_>) -> Result
         switch_opts[i] = opt.min(15);
     }
 
-    let is_star_center = (inp.shard_flags & AFARS_SHARD_FLAG_STAR_CENTER) != 0;
+    let is_reference_pivot = (inp.shard_flags & AFARS_SHARD_FLAG_REFERENCE_PIVOT) != 0;
     let is_sweep = (inp.shard_flags & AFARS_SHARD_FLAG_SWEEP) != 0;
     let is_switch_flip = (inp.shard_flags & AFARS_SHARD_FLAG_SWITCH_FLIP) != 0;
 
     let stem = AfarsControlStem {
         stem_index: inp.stem_index,
-        is_reference_pivot: is_star_center,
+        is_reference_pivot,
         is_sweep,
         enabled: true,
         stem_weight: 1.0,
@@ -360,7 +360,7 @@ mod tests {
         let mut seq_gras = Vec::with_capacity(stems.len() * GRAS_WIRE_BYTES);
         for (idx, (dry, wet)) in stems.iter().enumerate() {
             let flags = if idx == 0 {
-                AFARS_SHARD_FLAG_STAR_CENTER
+                AFARS_SHARD_FLAG_REFERENCE_PIVOT
             } else {
                 0
             };
@@ -396,7 +396,7 @@ mod tests {
         for &idx in &rev_order {
             let (dry, wet) = &stems[idx];
             let flags = if idx == 0 {
-                AFARS_SHARD_FLAG_STAR_CENTER
+                AFARS_SHARD_FLAG_REFERENCE_PIVOT
             } else {
                 0
             };

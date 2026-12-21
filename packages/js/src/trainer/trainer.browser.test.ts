@@ -135,7 +135,7 @@ describe("Chromium Browser WASM Worker Trainer Pool (Atomics.wait + Fallback)", 
       const start = idx * 256;
       return {
         stemIndex: idx,
-        isStarCenter: idx === 0,
+        isReferencePivot: idx === 0,
         uNorm: new Float32Array([uVal]),
         dryL: longDryL.subarray(start, start + 256),
         dryR: longDryR.subarray(start, start + 256),
@@ -260,7 +260,7 @@ describe("Chromium Browser WASM Worker Trainer Pool (Atomics.wait + Fallback)", 
         targetSlackMilliDb: 500,
         stems: [
           {
-            stemId: "star_center",
+            stemId: "reference_pivot",
             numFrames,
             isStereo: false,
             controlValues: [],

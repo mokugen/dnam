@@ -12,7 +12,7 @@
 mod afars;
 
 pub use afars::{
-    AFARS_SHARD_FLAG_STAR_CENTER, AFARS_SHARD_FLAG_SWEEP, AFARS_SHARD_FLAG_SWITCH_FLIP,
+    AFARS_SHARD_FLAG_REFERENCE_PIVOT, AFARS_SHARD_FLAG_SWEEP, AFARS_SHARD_FLAG_SWITCH_FLIP,
     AfarsSettingShardInput, assemble_afars_from_gras_core, eval_afars_setting_shard_core,
 };
 
