@@ -167,3 +167,102 @@ pub(super) fn try_solve_muted_setting_closed_form(
         carry_out,
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use core::f64::consts::TAU;
+
+    use dnam_vm::Tier;
+    use dnam_vm::bin::{AfarsTargetId, AfarsTargetKind, ReflTapParam};
+
+    use super::*;
+    use crate::solver::afars::assemble::origin_shift::ensure_strip_linear_mute_head_span;
+    use crate::solver::booster::set_strip_unity_passthrough;
+
+    #[test]
+    fn test_try_solve_muted_setting_closed_form_cancels_all_paths_and_rejects_unspanned() {
+        let sr = 48_000.0;
+        let n = 512;
+        let dry: Vec<f64> = (0..n)
+            .map(|i| 0.25 * (TAU * 440.0 * (i as f64) / sr).sin())
+            .collect();
+        let zero = vec![0.0_f64; n];
+
+        let mut board = SonaV5ModelF64::new(sr);
+        board.oversample_factor = 1;
+        set_strip_unity_passthrough(&mut board.strips[0]);
+        board.strips[0].w_ro_lr[0][16] = 0.6;
+        board.strips[0].w_ro_lr[1][16] = 0.6;
+        ensure_strip_linear_mute_head_span(&mut board.strips[0]);
+        board.g_di_lr = [0.35, -0.25];
+        board.t_reflections[0].delay_samples_48k = 16.0;
+        board.t_reflections[0].gain_l = 0.15;
+        board.t_reflections[0].gain_r = 0.12;
+
+        let kinds = [
+            AfarsTargetKind::GDi { ch: 0 },
+            AfarsTargetKind::GDi { ch: 1 },
+            AfarsTargetKind::GlobalReflGainMod,
+            AfarsTargetKind::ReflTap {
+                bank: 0,
+                tap: 0,
+                param: ReflTapParam::GainL,
+            },
+            AfarsTargetKind::ReflTap {
+                bank: 0,
+                tap: 0,
+                param: ReflTapParam::GainR,
+            },
+            AfarsTargetKind::StripLog2Gain { strip: 0 },
+            AfarsTargetKind::Slot31 { ch: 0 },
+        ];
+        let ids: Vec<AfarsTargetId> = kinds
+            .iter()
+            .map(|&k| AfarsTargetId::encode(k).expect("valid target id"))
+            .collect();
+        let stem = AfarsControlStem {
+            stem_index: 1,
+            is_star_center: false,
+            is_sweep: false,
+            enabled: true,
+            stem_weight: 1.0,
+            switch_opts: [0; 16],
+            u_norm: [-1.0; 16],
+            dry_l: &dry,
+            dry_r: &dry,
+            target_l: &zero,
+            target_r: &zero,
+            sweep_windows: &[],
+            freeze_hold_window: None,
+        };
+        let eval_cfg = SonaV5EvalConfig {
+            tier: Tier::Lite,
+            sample_rate_hz: sr,
+            oversample_factor: 1,
+            ..SonaV5EvalConfig::default()
+        };
+
+        let (res, _carry) = try_solve_muted_setting_closed_form(
+            &board, &eval_cfg, &stem, &ids, &kinds, &dry, &dry, 64, None, false,
+        )
+        .expect("closed-form mute must cancel GDi, reflections, and Strip 0 readout");
+        assert!((res.theta_hat_delta[0] + 0.35).abs() < 1.0e-9);
+        assert!((res.theta_hat_delta[1] - 0.25).abs() < 1.0e-9);
+        assert!((res.theta_hat_delta[2] + 1.0).abs() < 1.0e-9);
+        assert!((res.theta_hat_delta[3] + 0.15).abs() < 1.0e-9);
+        assert!((res.theta_hat_delta[4] + 0.12).abs() < 1.0e-9);
+        assert_eq!(res.theta_hat_delta[5], 0.0);
+        assert!((res.z_head_hat_per_strip[0][0] + 1.0).abs() < 1.0e-4);
+        assert_eq!(res.z_head_prec[0][0], 4.0);
+
+        // Without head span (`w_ro_head = 0`), Strip 0 cannot mute -> returns `None`.
+        let mut unspanned = board;
+        unspanned.strips[0].w_ro_head = [[[0.0; 28]; 2]; 8];
+        assert!(
+            try_solve_muted_setting_closed_form(
+                &unspanned, &eval_cfg, &stem, &ids, &kinds, &dry, &dry, 64, None, true,
+            )
+            .is_none()
+        );
+    }
+}

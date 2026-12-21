@@ -442,3 +442,245 @@ fn all_companions_covered_by_wave1(
     }
     true
 }
+
+#[cfg(test)]
+mod tests {
+    use core::f64::consts::TAU;
+
+    use dnam_kernels::SONA_V5_MAX_STRIPS;
+    use dnam_vm::bin::{AfarsTargetId, AfarsTargetKind, ControlClampDescriptorWire};
+    use zerocopy::FromZeros;
+    use zerocopy::byteorder::little_endian::{F32, U16};
+
+    use super::*;
+    use crate::solver::afars::router::{AfarsRoutingPlan, ControlEffectMask};
+    use crate::solver::afars::stem::SweepWindowSlice;
+
+    fn mk_dummy_model_and_routing() -> (SonaV5ModelF64, AfarsControlMeta, AfarsRoutingPlan) {
+        let sr = 48_000.0;
+        let mut model = SonaV5ModelF64::new(sr);
+        model.strips[0].w_in_mid = [0.5, 0.3, 0.2, 0.1];
+        model.strips[0].w_ro_lr[0][16] = 0.6;
+        model.strips[0].w_ro_lr[1][16] = 0.6;
+        let mut c0 = ControlClampDescriptorWire::new_zeroed();
+        c0.default_val = F32::new(0.5);
+        let mut c1 = ControlClampDescriptorWire::new_zeroed();
+        c1.default_val = F32::new(0.5);
+        let mut sw2 = ControlClampDescriptorWire::new_zeroed();
+        sw2.ctrl_kind = 1;
+        sw2.active_options_mask = U16::new(0b11);
+        model.controls = vec![c0, c1, sw2];
+        let meta = AfarsControlMeta::from_descriptors(&model.controls);
+        let id0 = AfarsTargetId::encode(AfarsTargetKind::Slot31 { ch: 0 }).unwrap();
+        let id1 = AfarsTargetId::encode(AfarsTargetKind::Slot31 { ch: 1 }).unwrap();
+        let pure_mask = ControlEffectMask {
+            pure_output_gain: true,
+            ..Default::default()
+        };
+        let active_mask = ControlEffectMask {
+            post_nonlinear: true,
+            ..Default::default()
+        };
+        let routing = AfarsRoutingPlan {
+            target_ids: vec![id0, id1],
+            target_kinds: vec![
+                AfarsTargetKind::Slot31 { ch: 0 },
+                AfarsTargetKind::Slot31 { ch: 1 },
+            ],
+            per_ctrl_slots: vec![vec![0, 1], vec![0, 1], vec![0, 1]],
+            per_ctrl_effects: vec![active_mask, pure_mask, active_mask],
+            enable_gdi: false,
+            enable_lfo_dyn: false,
+            enable_freeze_mix: false,
+        };
+        (model, meta, routing)
+    }
+
+    #[test]
+    fn test_all_companions_covered_by_wave1_switch_and_continuous_branches() {
+        let (model, meta, routing) = mk_dummy_model_and_routing();
+        let dry = [0.0_f64; 32];
+        let mut sw_on = [0_u8; 16];
+        sw_on[2] = 1;
+        let stems = [AfarsControlStem {
+            stem_index: 0,
+            is_star_center: false,
+            is_sweep: false,
+            enabled: true,
+            stem_weight: 1.0,
+            switch_opts: sw_on,
+            u_norm: [0.0; 16],
+            dry_l: &dry,
+            dry_r: &dry,
+            target_l: &dry,
+            target_r: &dry,
+            sweep_windows: &[],
+            freeze_hold_window: None,
+        }];
+        let solved = [Some(PerSettingSolveResult {
+            stem_index: 0,
+            is_star_center: false,
+            is_sweep: false,
+            is_switch_flip: true,
+            enabled: true,
+            stem_weight: 1.0,
+            switch_opts: sw_on,
+            u_norm: [0.0; 16],
+            uatt_loss: 0.0,
+            target_ids: routing.target_ids.clone(),
+            theta_hat_delta: vec![0.1, 0.1],
+            z_head_hat_per_strip: [[0.0; AFARS_Z_HEAD_DIM]; SONA_V5_MAX_STRIPS],
+            z_head_prec: [[1.0; AFARS_Z_HEAD_DIM]; SONA_V5_MAX_STRIPS],
+            hess_diag: vec![1.0, 1.0],
+            pullback_b_rows: Vec::new(),
+        })];
+        let cfg = AfarsHomotopyConfig::default();
+        let wctx = HomotopyWaveCtx {
+            board_model: &model,
+            stems: &stems,
+            pivot_sw: &[0; 16],
+            pivot_u: &[0.0; 16],
+            star_theta: &[0.0, 0.0],
+            star_z: &[0.0; AFARS_Z_HEAD_DIM],
+            pure_gain_curves: &[],
+            meta: &meta,
+            routing: &routing,
+            cfg: &cfg,
+        };
+        let c1_curve = OneDimAxisCurve::from_pure_deltas(1, 0.0, &[], 2);
+        let mut u_comp = [0.0_f32; 16];
+        u_comp[1] = 0.4;
+
+        // Covered when c1 curve + sw2 solved anchor both exist.
+        assert!(all_companions_covered_by_wave1(
+            &sw_on,
+            &u_comp,
+            0,
+            &wctx,
+            std::slice::from_ref(&c1_curve),
+            &solved,
+        ));
+        // Uncovered when continuous companion lacks Wave-1 curve.
+        assert!(!all_companions_covered_by_wave1(
+            &sw_on,
+            &u_comp,
+            0,
+            &wctx,
+            &[],
+            &solved,
+        ));
+        // Uncovered when switch companion lacks Wave-1 solved anchor.
+        assert!(!all_companions_covered_by_wave1(
+            &sw_on,
+            &u_comp,
+            0,
+            &wctx,
+            &[c1_curve],
+            &[None],
+        ));
+    }
+
+    #[test]
+    fn test_run_wave1b_sweeps_demodulated_pivot_and_deferred_companion_fallback() {
+        let (model, meta, routing) = mk_dummy_model_and_routing();
+        let sr = 48_000.0;
+        let win_len = 512;
+        let n = win_len * 3;
+        let dry: Vec<f64> = (0..n)
+            .map(|i| 0.25 * (TAU * 310.0 * (i as f64) / sr).sin())
+            .collect();
+        let mut wins_demod = Vec::new();
+        let mut wins_uncov = Vec::new();
+        for (idx, &u0) in [-0.5_f32, 0.0, 0.5].iter().enumerate() {
+            let mut u_d = [0.0_f32; 16];
+            u_d[0] = u0;
+            u_d[1] = 0.5; // factored into pure_gain_curves -> companion matches pivot!
+            wins_demod.push(SweepWindowSlice {
+                start_frame: idx * win_len,
+                end_frame: (idx + 1) * win_len,
+                switch_opts: [0; 16],
+                u_norm: u_d,
+                weight: 1.0,
+            });
+            let mut sw_u = [0_u8; 16];
+            sw_u[2] = 1; // uncovered switch companion -> deferred fallback path!
+            wins_uncov.push(SweepWindowSlice {
+                start_frame: idx * win_len,
+                end_frame: (idx + 1) * win_len,
+                switch_opts: sw_u,
+                u_norm: u_d,
+                weight: 1.0,
+            });
+        }
+        let stems = [
+            AfarsControlStem {
+                stem_index: 0,
+                is_star_center: false,
+                is_sweep: true,
+                enabled: true,
+                stem_weight: 1.0,
+                switch_opts: [0; 16],
+                u_norm: [0.0; 16],
+                dry_l: &dry,
+                dry_r: &dry,
+                target_l: &dry,
+                target_r: &dry,
+                sweep_windows: &wins_demod,
+                freeze_hold_window: None,
+            },
+            AfarsControlStem {
+                stem_index: 1,
+                is_star_center: false,
+                is_sweep: true,
+                enabled: true,
+                stem_weight: 1.0,
+                switch_opts: [0; 16],
+                u_norm: [0.0; 16],
+                dry_l: &dry,
+                dry_r: &dry,
+                target_l: &dry,
+                target_r: &dry,
+                sweep_windows: &wins_uncov,
+                freeze_hold_window: None,
+            },
+        ];
+        let pure_curve = PureGainCurve1D {
+            ctrl_idx: 1,
+            pts: vec![(0.0, [0.0, 0.0]), (0.5, [0.5, 0.5])],
+        };
+        let cfg = AfarsHomotopyConfig {
+            max_iters_per_setting: 2,
+            max_eval_frames: n,
+            warmup_frames: 32,
+            ..AfarsHomotopyConfig::default()
+        };
+        let wctx = HomotopyWaveCtx {
+            board_model: &model,
+            stems: &stems,
+            pivot_sw: &[0; 16],
+            pivot_u: &[0.0; 16],
+            star_theta: &[0.0, 0.0],
+            star_z: &[0.0; AFARS_Z_HEAD_DIM],
+            pure_gain_curves: &[pure_curve],
+            meta: &meta,
+            routing: &routing,
+            cfg: &cfg,
+        };
+        let mut wave1_curves = Vec::new();
+        let mut sweep_settings = Vec::new();
+        let mut sweep_summaries = Vec::new();
+        run_wave1b_sweeps(
+            &wctx,
+            &[0, 1],
+            &[false, false],
+            &[None, None],
+            &mut wave1_curves,
+            &mut sweep_settings,
+            &mut sweep_summaries,
+        )
+        .unwrap();
+        assert_eq!(wave1_curves.len(), 1);
+        assert_eq!(sweep_summaries.len(), 2);
+        assert!(sweep_settings.len() >= 6);
+    }
+}

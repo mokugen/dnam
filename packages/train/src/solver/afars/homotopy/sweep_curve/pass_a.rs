@@ -256,3 +256,138 @@ pub(super) fn solve_sweep_pass_a_tangent(
         c1: x[per_knot_dim..total_dim].to_vec(),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use core::f64::consts::TAU;
+
+    use dnam_vm::Tier;
+
+    use super::super::axis::{SweepAxis1D, build_canonical_knots, prepare_sweep_windows};
+    use super::*;
+    use crate::solver::afars::homotopy::AfarsHomotopyConfig;
+    use crate::solver::afars::stem::{AfarsControlStem, SweepWindowSlice};
+    use crate::solver::booster::set_strip_unity_passthrough;
+
+    #[test]
+    fn test_solve_sweep_pass_a_affine_companion_offset_and_slope() {
+        let sr = 48_000.0;
+        let n = 2_048;
+        let dry: Vec<f64> = (0..n)
+            .map(|i| {
+                let t = (i as f64) / sr;
+                0.20 * (TAU * 260.0 * t).sin() + 0.16 * (TAU * 1_120.0 * t + 0.4).cos()
+            })
+            .collect();
+        let mut board = SonaV5ModelF64::new(sr);
+        board.oversample_factor = 1;
+        set_strip_unity_passthrough(&mut board.strips[0]);
+        board.strips[0].w_ro_lr = [[0.0; 28]; 2];
+        board.g_di_lr = [0.6, 0.6];
+
+        let eval_cfg = SonaV5EvalConfig {
+            tier: Tier::Lite,
+            sample_rate_hz: sr,
+            oversample_factor: 1,
+            ..SonaV5EvalConfig::default()
+        };
+        let (base_fwd, _) =
+            eval_v5_model_forward_carrying_state(&board, &dry, &dry, &eval_cfg, None).unwrap();
+        let tgt: Vec<f64> = base_fwd
+            .out_l
+            .iter()
+            .enumerate()
+            .map(|(i, &y)| {
+                let u = if i < 1_024 { -0.5_f64 } else { 0.5_f64 };
+                (0.25 + 0.30 * u).exp2() * y
+            })
+            .collect();
+        let wins = [
+            SweepWindowSlice {
+                start_frame: 0,
+                end_frame: 1_024,
+                switch_opts: [0; 16],
+                u_norm: {
+                    let mut u = [0.0_f32; 16];
+                    u[0] = -0.5;
+                    u[1] = 0.3;
+                    u
+                },
+                weight: 1.0,
+            },
+            SweepWindowSlice {
+                start_frame: 1_024,
+                end_frame: 2_048,
+                switch_opts: [0; 16],
+                u_norm: {
+                    let mut u = [0.0_f32; 16];
+                    u[0] = 0.5;
+                    u[1] = 0.3;
+                    u
+                },
+                weight: 1.0,
+            },
+        ];
+        let stem = AfarsControlStem {
+            stem_index: 1,
+            is_star_center: false,
+            is_sweep: true,
+            enabled: true,
+            stem_weight: 1.0,
+            switch_opts: [0; 16],
+            u_norm: wins[0].u_norm,
+            dry_l: &dry,
+            dry_r: &dry,
+            target_l: &tgt,
+            target_r: &tgt,
+            sweep_windows: &wins,
+            freeze_hold_window: None,
+        };
+        let axis = SweepAxis1D {
+            ctrl_idx: 0,
+            switch_opts: [0; 16],
+            base_u_norm: wins[0].u_norm,
+            u_lo: -1.0,
+            anchor_u: 0.0,
+            u_hi: 1.0,
+        };
+        let (knots, _) = build_canonical_knots(-1.0, 0.0, 1.0);
+        let cfg = AfarsHomotopyConfig {
+            tier: Tier::Lite,
+            sample_rate_hz: sr,
+            oversample_factor: 1,
+            is_stereo: false,
+            ..AfarsHomotopyConfig::default()
+        };
+        let mut pws = prepare_sweep_windows(
+            &board,
+            &stem,
+            &wins,
+            &axis,
+            &knots,
+            &eval_cfg,
+            &UattLossWeights::default(),
+            &cfg,
+        )
+        .unwrap();
+        let kinds = [AfarsTargetKind::Slot31 { ch: 0 }];
+        let bounds = [(-3.0, 3.0)];
+        let init_c0 = vec![0.0; 1 + AFARS_Z_HEAD_DIM];
+        let init_c1 = vec![0.0; 1 + AFARS_Z_HEAD_DIM];
+        let res = solve_sweep_pass_a_tangent(
+            &board,
+            &mut pws,
+            &eval_cfg,
+            &kinds,
+            &bounds,
+            &UattLossWeights::default(),
+            AFARS_Z_HEAD_DIM,
+            false,
+            &init_c0,
+            &init_c1,
+            4,
+        )
+        .expect("affine Pass A");
+        assert!(res.c0[0].is_finite() && res.c1[0] > 0.10);
+    }
+}

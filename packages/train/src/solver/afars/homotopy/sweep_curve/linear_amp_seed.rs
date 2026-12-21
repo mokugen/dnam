@@ -254,4 +254,153 @@ mod tests {
             assert!(zk.abs() < 1.0e-6);
         }
     }
+
+    #[test]
+    fn test_seed_linear_amplitude_pass_a_pinned_affine_stereo_and_rejection() {
+        use core::f64::consts::TAU;
+
+        use dnam_vm::Tier;
+        use dnam_vm::bin::AfarsTargetKind;
+
+        use crate::perceptual::loss::UattLossWeights;
+        use crate::solver::afars::homotopy::AfarsHomotopyConfig;
+        use crate::solver::afars::homotopy::sweep_curve::axis::{
+            SweepAxis1D, build_canonical_knots, prepare_sweep_windows,
+        };
+        use crate::solver::afars::stem::{AfarsControlStem, SweepWindowSlice};
+        use crate::solver::booster::set_strip_unity_passthrough;
+
+        let sr = 48_000.0;
+        let n = 4_096;
+        let dry: Vec<f64> = (0..n)
+            .map(|i| {
+                let t = (i as f64) / sr;
+                0.22 * (TAU * 220.0 * t).sin()
+                    + 0.18 * (TAU * 880.0 * t + 0.5).cos()
+                    + 0.14 * (TAU * 3_100.0 * t + 1.1).sin()
+            })
+            .collect();
+        let mut board = SonaV5ModelF64::new(sr);
+        board.oversample_factor = 1;
+        set_strip_unity_passthrough(&mut board.strips[0]);
+        board.strips[0].w_ro_lr[0][16] = 0.6;
+        board.strips[0].w_ro_lr[1][16] = 0.6;
+        ensure_strip_linear_mute_head_span(&mut board.strips[0]);
+        board.g_di_lr = [0.2, 0.2];
+
+        let eval_cfg = SonaV5EvalConfig {
+            tier: Tier::Lite,
+            sample_rate_hz: sr,
+            oversample_factor: 1,
+            ..SonaV5EvalConfig::default()
+        };
+        let (base_fwd, _) =
+            eval_v5_model_forward_carrying_state(&board, &dry, &dry, &eval_cfg, None).unwrap();
+        // Linear amplitude taper `alpha(u) = 0.5 * (u + 1.0)` (muted at u=-1, unity at u=0, 1.5 at u=+1).
+        let u_of = |i: usize| -1.0 + 2.0 * (i as f64) / ((n - 1) as f64);
+        let tgt: Vec<f64> = base_fwd
+            .out_l
+            .iter()
+            .enumerate()
+            .map(|(i, &y)| {
+                let u = u_of(i);
+                let a = if u < -0.75 {
+                    0.0
+                } else {
+                    (1.0 + 0.5 * u).max(0.0)
+                };
+                a * y
+            })
+            .collect();
+        let wins: Vec<SweepWindowSlice> = (0..4)
+            .map(|k| {
+                let s = k * 1_024;
+                let e = s + 1_024;
+                let mut u = [0.0_f32; 16];
+                u[0] = u_of(s + 512) as f32;
+                SweepWindowSlice {
+                    start_frame: s,
+                    end_frame: e,
+                    switch_opts: [0; 16],
+                    u_norm: u,
+                    weight: 1.0,
+                }
+            })
+            .collect();
+        let stem = AfarsControlStem {
+            stem_index: 1,
+            is_star_center: false,
+            is_sweep: true,
+            enabled: true,
+            stem_weight: 1.0,
+            switch_opts: [0; 16],
+            u_norm: [0.0; 16],
+            dry_l: &dry,
+            dry_r: &dry,
+            target_l: &tgt,
+            target_r: &tgt,
+            sweep_windows: &wins,
+            freeze_hold_window: None,
+        };
+        let axis = SweepAxis1D {
+            ctrl_idx: 0,
+            switch_opts: [0; 16],
+            base_u_norm: [0.0; 16],
+            u_lo: -1.0,
+            anchor_u: 0.0,
+            u_hi: 1.0,
+        };
+        let (knots, _) = build_canonical_knots(-1.0, 0.0, 1.0);
+        let cfg = AfarsHomotopyConfig {
+            tier: Tier::Lite,
+            sample_rate_hz: sr,
+            oversample_factor: 1,
+            is_stereo: true,
+            ..AfarsHomotopyConfig::default()
+        };
+        let pws = prepare_sweep_windows(
+            &board,
+            &stem,
+            &wins,
+            &axis,
+            &knots,
+            &eval_cfg,
+            &UattLossWeights::default(),
+            &cfg,
+        )
+        .unwrap();
+        let kinds = [
+            AfarsTargetKind::GDi { ch: 0 },
+            AfarsTargetKind::GDi { ch: 1 },
+        ];
+        let bounds = [(-2.0, 2.0), (-2.0, 2.0)];
+        let mut c0 = vec![0.0; 2 + AFARS_Z_HEAD_DIM];
+        let mut c1 = vec![0.0; 2 + AFARS_Z_HEAD_DIM];
+        assert!(seed_linear_amplitude_pass_a(
+            &board, &pws, &eval_cfg, &kinds, &bounds, true, true, &mut c0, &mut c1,
+        ));
+        assert!(c1[2] > 0.25 && c1[0] > 0.05);
+
+        let mut c0_aff = vec![0.0; 2 + AFARS_Z_HEAD_DIM];
+        let mut c1_aff = vec![0.0; 2 + AFARS_Z_HEAD_DIM];
+        assert!(seed_linear_amplitude_pass_a(
+            &board,
+            &pws,
+            &eval_cfg,
+            &kinds,
+            &bounds,
+            false,
+            false,
+            &mut c0_aff,
+            &mut c1_aff,
+        ));
+        assert!(c1_aff[2] > 0.25);
+
+        // Unspanned board (`w_ro_head = 0`) cleanly declines seeding.
+        let mut zero_head = board;
+        zero_head.strips[0].w_ro_head = [[[0.0; 28]; 2]; 8];
+        assert!(!seed_linear_amplitude_pass_a(
+            &zero_head, &pws, &eval_cfg, &kinds, &bounds, true, false, &mut c0, &mut c1,
+        ));
+    }
 }

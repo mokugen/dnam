@@ -334,3 +334,250 @@ pub(in super::super) fn extract_pure_gain_curve_from_erb_transfer(
         pts,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use core::f64::consts::TAU;
+
+    use dnam_vm::bin::{AFARS_Z_HEAD_DIM, ControlClampDescriptorWire};
+    use zerocopy::FromZeros;
+    use zerocopy::byteorder::little_endian::{F32, U16};
+
+    use super::super::super::PerSettingSolveResult;
+    use super::super::{
+        OneDimAxisCurve, detect_sweep_varying_axis, predict_additive_multi_control_warm_start,
+        sweep_companion_matches_pivot,
+    };
+    use super::*;
+    use crate::solver::afars::stem::{AfarsControlMeta, SweepWindowSlice};
+
+    fn broadband_signal(n: usize, sr: f64, seed_shift: f64) -> Vec<f64> {
+        let mut out = vec![0.0_f64; n];
+        for (i, dst) in out.iter_mut().enumerate() {
+            let t = (i as f64) / sr;
+            let mut v = 0.0;
+            for k in 0..24 {
+                let f = 80.0 * 1.24_f64.powi(k);
+                v += (TAU * f * t + seed_shift + (k as f64) * 0.7).sin();
+            }
+            *dst = 0.04 * v;
+        }
+        out
+    }
+
+    #[test]
+    fn test_extract_pure_gain_curve_from_erb_transfer_stereo_and_fallbacks() {
+        let sr = 48_000.0;
+        let win_len = 2_048;
+        let u_vals = [-1.0_f32, -0.5, 0.0, 0.5, 1.0, 0.5, 0.0];
+        let n = win_len * u_vals.len();
+        let dry_l = broadband_signal(n, sr, 0.0);
+        let dry_r = broadband_signal(n, sr, 1.3);
+        let mut wet_l = vec![0.0_f64; n];
+        let mut wet_r = vec![0.0_f64; n];
+        let mut wins = Vec::new();
+        for (idx, &u) in u_vals.iter().enumerate() {
+            let st = idx * win_len;
+            let en = st + win_len;
+            // First window muted (`< -70 dBFS`); remaining windows carry distinct L (linear taper)
+            // and R (exponential octave taper) pure gains.
+            let (gl, gr) = if idx == 0 {
+                (0.0, 0.0)
+            } else {
+                (1.0 + 0.5 * f64::from(u), (0.6 * f64::from(u)).exp2())
+            };
+            for i in st..en {
+                wet_l[i] = gl * dry_l[i];
+                wet_r[i] = gr * dry_r[i];
+            }
+            let mut u_norm = [0.0_f32; 16];
+            u_norm[0] = u;
+            wins.push(SweepWindowSlice {
+                start_frame: st,
+                end_frame: en,
+                switch_opts: [0; 16],
+                u_norm,
+                weight: 1.0,
+            });
+        }
+        let stem = AfarsControlStem {
+            stem_index: 0,
+            is_star_center: false,
+            is_sweep: true,
+            enabled: true,
+            stem_weight: 1.0,
+            switch_opts: [0; 16],
+            u_norm: [0.0; 16],
+            dry_l: &dry_l,
+            dry_r: &dry_r,
+            target_l: &wet_l,
+            target_r: &wet_r,
+            sweep_windows: &wins,
+            freeze_hold_window: None,
+        };
+        let curve = extract_pure_gain_curve_from_erb_transfer(&stem, 0, 0.15, sr, true).unwrap();
+        assert_eq!(curve.ctrl_idx, 0);
+        // Anchor is pinned to exact 0.0 octaves; u = +1.0 exceeds u = 0.0 on both L and R.
+        let g_anc = curve.eval(0.15);
+        assert!(g_anc[0].abs() < 1.0e-6 && g_anc[1].abs() < 1.0e-6);
+        let g_hi = curve.eval(1.0);
+        assert!(g_hi[0] > 0.3 && g_hi[1] > 0.3);
+
+        // Short/empty fallbacks return None.
+        let mut short_stem = stem;
+        short_stem.sweep_windows = &wins[..1];
+        assert!(
+            extract_pure_gain_curve_from_erb_transfer(&short_stem, 0, 0.0, sr, false).is_none()
+        );
+        assert_eq!(normalized_collinearity_rmse(&[(0.0, 1.0), (1.0, 2.0)]), 0.0);
+        assert_eq!(
+            normalized_collinearity_rmse(&[(0.5, 1.0), (0.5, 1.0), (0.5, 1.0)]),
+            0.0
+        );
+    }
+
+    #[test]
+    fn test_pure_gain_curve_eval_axis_curve_and_additive_warm_start() {
+        // PureGainCurve1D edge cases: empty, 1-point, left/right extrapolation, interior.
+        let empty = PureGainCurve1D {
+            ctrl_idx: 0,
+            pts: vec![],
+        };
+        assert_eq!(empty.eval(0.0), [0.0, 0.0]);
+        let single = PureGainCurve1D {
+            ctrl_idx: 0,
+            pts: vec![(0.0, [0.5, -0.5])],
+        };
+        assert_eq!(single.eval(-1.0), [0.5, -0.5]);
+        let two = PureGainCurve1D {
+            ctrl_idx: 0,
+            pts: vec![(-0.5, [-0.5, -0.25]), (0.5, [0.5, 0.25])],
+        };
+        assert!((two.eval(-1.0)[0] - (-1.0)).abs() < 1.0e-9);
+        assert!((two.eval(1.0)[0] - 1.0).abs() < 1.0e-9);
+        assert!(two.eval(0.0)[0].abs() < 1.0e-9);
+
+        // OneDimAxisCurve edge cases + additive multi-control warm start with 1-switch anchor.
+        let empty_axis = OneDimAxisCurve {
+            ctrl_idx: 0,
+            pts: vec![],
+        };
+        let mut th = vec![0.0_f64; 2];
+        let mut zh = [0.0_f64; AFARS_Z_HEAD_DIM];
+        empty_axis.add_eval(0.0, &mut th, &mut zh);
+        assert_eq!(th, vec![0.0, 0.0]);
+
+        let curve = OneDimAxisCurve::from_pure_deltas(
+            0,
+            0.0,
+            &[
+                (
+                    -0.5,
+                    vec![-0.4, 0.2],
+                    [0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                ),
+                (
+                    0.5,
+                    vec![0.4, -0.2],
+                    [-0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                ),
+            ],
+            2,
+        );
+        curve.add_eval(-1.0, &mut th, &mut zh);
+        assert!((th[0] - (-0.4)).abs() < 1.0e-9);
+        curve.add_eval(1.0, &mut th, &mut zh);
+        assert!(th[0].abs() < 1.0e-9);
+
+        let mut c0 = ControlClampDescriptorWire::new_zeroed();
+        c0.default_val = F32::new(0.5);
+        let mut sw1 = ControlClampDescriptorWire::new_zeroed();
+        sw1.ctrl_kind = 1;
+        sw1.active_options_mask = U16::new(0b11);
+        let meta = AfarsControlMeta::from_descriptors(&[c0, sw1]);
+
+        let mut sw_on = [0_u8; 16];
+        sw_on[1] = 1;
+        let dry = [0.0_f64; 16];
+        let sw_stem = AfarsControlStem {
+            stem_index: 0,
+            is_star_center: false,
+            is_sweep: false,
+            enabled: true,
+            stem_weight: 1.0,
+            switch_opts: sw_on,
+            u_norm: [0.0; 16],
+            dry_l: &dry,
+            dry_r: &dry,
+            target_l: &dry,
+            target_r: &dry,
+            sweep_windows: &[],
+            freeze_hold_window: None,
+        };
+        let mut sw_res = PerSettingSolveResult {
+            stem_index: 0,
+            is_star_center: false,
+            is_sweep: false,
+            is_switch_flip: true,
+            enabled: true,
+            stem_weight: 1.0,
+            switch_opts: sw_on,
+            u_norm: [0.0; 16],
+            uatt_loss: 0.0,
+            target_ids: Vec::new(),
+            theta_hat_delta: vec![0.3, -0.1],
+            z_head_hat_per_strip: [[0.0; AFARS_Z_HEAD_DIM]; dnam_kernels::SONA_V5_MAX_STRIPS],
+            z_head_prec: [[1.0; AFARS_Z_HEAD_DIM]; dnam_kernels::SONA_V5_MAX_STRIPS],
+            hess_diag: vec![1.0, 1.0],
+            pullback_b_rows: Vec::new(),
+        };
+        sw_res.z_head_hat_per_strip[0][1] = 0.5;
+        let mut target_u = [0.0_f32; 16];
+        target_u[0] = 0.25;
+        let (pred_th, pred_z) = predict_additive_multi_control_warm_start(
+            &sw_on,
+            &target_u,
+            &[0; 16],
+            &[0.0; 16],
+            &[0.0, 0.0],
+            &[0.0; AFARS_Z_HEAD_DIM],
+            &[curve],
+            &[sw_stem],
+            &[Some(sw_res)],
+            &meta,
+            2,
+        );
+        assert!((pred_th[0] - 0.5).abs() < 1.0e-9);
+        assert!((pred_z[1] - 0.5).abs() < 1.0e-6);
+
+        // detect_sweep_varying_axis & sweep_companion_matches_pivot edge cases.
+        assert_eq!(detect_sweep_varying_axis(&sw_stem, &meta), None);
+        assert!(!sweep_companion_matches_pivot(
+            &sw_stem,
+            0,
+            &[0; 16],
+            &[0.0; 16],
+            &meta,
+            &[two],
+        ));
+        let wins_sw = [
+            SweepWindowSlice {
+                start_frame: 0,
+                end_frame: 8,
+                switch_opts: [0; 16],
+                u_norm: [0.0; 16],
+                weight: 1.0,
+            },
+            SweepWindowSlice {
+                start_frame: 8,
+                end_frame: 16,
+                switch_opts: sw_on,
+                u_norm: [0.0; 16],
+                weight: 1.0,
+            },
+        ];
+        let mut sw_var_stem = sw_stem;
+        sw_var_stem.sweep_windows = &wins_sw;
+        assert_eq!(detect_sweep_varying_axis(&sw_var_stem, &meta), None);
+    }
+}
