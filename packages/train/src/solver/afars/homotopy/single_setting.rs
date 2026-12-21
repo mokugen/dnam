@@ -7,10 +7,19 @@
 
 mod bounds;
 mod pullback;
+mod shooting;
+mod shooting_exec;
 
 pub use bounds::afars_target_trust_bounds;
 pub(super) use bounds::solve_stationary_batch_with_wave1_tangents;
 pub(super) use pullback::build_uatt_pullback_factors;
+pub use shooting::{
+    MACRO_POLISH_MAX_FRAMES, MACRO_POLISH_MIN_FRAMES, MACRO_POLISH_STEPS,
+    MULTIPLE_SHOOTING_NUM_SHOTS, MULTIPLE_SHOOTING_TOTAL_FRAMES, MultipleShootingPlan, SHOT_LEN_R1,
+    SHOT_LEN_R2, SHOT_LEN_R3, SHOT_LEN_R4, ShootingWindow, build_four_regime_shooting_plan,
+    latch_multiple_shooting_carries, latch_prefix_carry, requires_macro_horizon_polish,
+};
+use shooting_exec::solve_single_setting_multiple_shooting;
 
 use dnam_kernels::SONA_V5_MAX_STRIPS;
 use dnam_vm::Tier;
@@ -107,6 +116,32 @@ pub fn solve_single_setting_with_options(
             expected: 128,
             actual: n,
         });
+    }
+
+    if !stem.is_sweep
+        && carry_in.is_none()
+        && cfg.enable_multiple_shooting
+        && n > MULTIPLE_SHOOTING_TOTAL_FRAMES
+        && let Some(plan) = build_four_regime_shooting_plan(
+            &stem.dry_l[..n],
+            &stem.dry_r[..n],
+            n,
+            cfg.coreset_regime_offsets,
+        )
+    {
+        return solve_single_setting_multiple_shooting(
+            board_model,
+            stem,
+            n,
+            &plan,
+            &target_ids[..n_coords],
+            &target_kinds[..n_coords],
+            theta_pred,
+            z_head_pred,
+            is_switch_flip,
+            cfg,
+            opts,
+        );
     }
 
     let dry_l = &stem.dry_l[..n];

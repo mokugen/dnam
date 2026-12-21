@@ -57,14 +57,19 @@ pub use homotopy::sweep_rollout::{
     quantize_tau_sec_to_inertia_q8, solve_mode_a_sweep_stem_warm_state,
 };
 pub use homotopy::{
-    AfarsHomotopyConfig, HOMOTOPY_ATTENTION_TAU, ObservableSubspaceBasis, PerSettingSolveResult,
-    RADIAL_GATE_LOCK_DB, RADIAL_GATE_UNLOCK_DB, SUBSPACE_LM_GROUP_COUNT, SUBSPACE_LM_MAX_RANK,
-    SUBSPACE_LM_MIN_RANK, SubspaceLmSolveOptions, TwoWaveHomotopyResult, afars_target_trust_bounds,
-    anisotropic_pose_dist_sq, compute_control_salience_weights, group_weights_active,
+    AfarsHomotopyConfig, HOMOTOPY_ATTENTION_TAU, MACRO_POLISH_MAX_FRAMES, MACRO_POLISH_MIN_FRAMES,
+    MACRO_POLISH_STEPS, MULTIPLE_SHOOTING_NUM_SHOTS, MULTIPLE_SHOOTING_TOTAL_FRAMES,
+    MultipleShootingPlan, ObservableSubspaceBasis, PerSettingSolveResult, RADIAL_GATE_LOCK_DB,
+    RADIAL_GATE_UNLOCK_DB, SHOT_LEN_R1, SHOT_LEN_R2, SHOT_LEN_R3, SHOT_LEN_R4,
+    SUBSPACE_LM_GROUP_COUNT, SUBSPACE_LM_MAX_RANK, SUBSPACE_LM_MIN_RANK, ShootingWindow,
+    SubspaceLmSolveOptions, TwoWaveHomotopyResult, afars_target_trust_bounds,
+    anisotropic_pose_dist_sq, build_four_regime_shooting_plan, compute_control_salience_weights,
+    group_weights_active, latch_multiple_shooting_carries, latch_prefix_carry,
     observable_subspace_rank_cap, predict_anisotropic_entmax_warm_start,
     project_z_head_varpro_closed_form, project_z_head_varpro_with_radial_gate,
-    solve_single_setting_with_carry, solve_single_setting_with_options,
-    solve_stems_two_wave_homotopy, split_uatt_four_domain_groups, uatt_four_group_root_residuals,
+    requires_macro_horizon_polish, solve_single_setting_with_carry,
+    solve_single_setting_with_options, solve_stems_two_wave_homotopy,
+    split_uatt_four_domain_groups, uatt_four_group_root_residuals,
 };
 pub use ro_head_svd::{
     METRIC_GRAM_REL_RIDGE, PISSA_DORA_MAX_HEAD_ABS, RoHeadSvdSeedReport, SVD_MIN_EXPLAINED_R2,

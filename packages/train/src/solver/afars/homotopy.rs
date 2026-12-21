@@ -24,7 +24,12 @@ pub use mst::{
     predict_anisotropic_entmax_warm_start,
 };
 pub use single_setting::{
-    afars_target_trust_bounds, solve_single_setting_with_carry, solve_single_setting_with_options,
+    MACRO_POLISH_MAX_FRAMES, MACRO_POLISH_MIN_FRAMES, MACRO_POLISH_STEPS,
+    MULTIPLE_SHOOTING_NUM_SHOTS, MULTIPLE_SHOOTING_TOTAL_FRAMES, MultipleShootingPlan, SHOT_LEN_R1,
+    SHOT_LEN_R2, SHOT_LEN_R3, SHOT_LEN_R4, ShootingWindow, afars_target_trust_bounds,
+    build_four_regime_shooting_plan, latch_multiple_shooting_carries, latch_prefix_carry,
+    requires_macro_horizon_polish, solve_single_setting_with_carry,
+    solve_single_setting_with_options,
 };
 pub use subspace_lm::{
     ObservableSubspaceBasis, SUBSPACE_LM_GROUP_COUNT, SUBSPACE_LM_MAX_RANK, SUBSPACE_LM_MIN_RANK,
@@ -85,6 +90,13 @@ pub struct AfarsHomotopyConfig {
     pub max_eval_frames: usize,
     /// Control count `P` hint used by `Subspace-LM` to compute `r = min(D, max(12, 2P + 6)) <= 24`.
     pub num_controls_hint: usize,
+    /// Optional monotonic coreset regime boundaries `[0, r2_start, r3_start, r4_start, total_frames]`.
+    pub coreset_regime_offsets: Option<[u32; 5]>,
+    /// Enables stratified 4-regime `16,384`-frame warm-carried multiple-shooting when `n > 16,384`.
+    pub enable_multiple_shooting: bool,
+    /// Enables `4` contiguous `>= 32,768`-frame macro-horizon polish steps for temporal, dynamic,
+    /// and carrier-LFO routed controls.
+    pub enable_macro_polish: bool,
 }
 
 impl Default for AfarsHomotopyConfig {
@@ -103,6 +115,9 @@ impl Default for AfarsHomotopyConfig {
             pool_cfg: ParallelRunnerConfig::default(),
             max_eval_frames: 65_536,
             num_controls_hint: 0,
+            coreset_regime_offsets: None,
+            enable_multiple_shooting: true,
+            enable_macro_polish: true,
         }
     }
 }
