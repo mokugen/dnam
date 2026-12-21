@@ -15,18 +15,19 @@ use zerocopy::IntoBytes;
 use zerocopy::byteorder::little_endian::F32;
 
 pub use regimes::{
-    ACOUSTIC_NULL_HOMING_MAX_DB, AlignmentRegime, CALB_STIMULUS_SAMPLES_48K, DecayTailDecision,
-    DifferentialPadCalibration, HYBRID_SUBSAMPLE_MAX_DELTA, LIVE_DECAY_TAIL_MARGIN_DB,
-    LoopbackCalibrationReport, MIC_PAD_PROBE_SAMPLES_48K, MultiRegimeAlignment, NullHomingReport,
-    PARABOLIC_PLATEAU_EPS, PPM_DEADBAND_MIN, PPM_MAX_ABS, PPM_MIN_SAMPLES,
-    PPM_QUARTER_MIN_COHERENCE, PpmDriftEstimate, THERMAL_RECOVERY_MAX_DB, ThermalRecoveryReport,
-    calibrate_loopback_calb, constrain_subsample_around_coarse,
+    ACOUSTIC_NULL_HOMING_MAX_DB, AlignmentRegime, CALB_STIMULUS_SAMPLES_48K, CALB_WIENER_FLOOR_DB,
+    DecayTailDecision, DifferentialPadCalibration, HYBRID_SUBSAMPLE_MAX_DELTA,
+    LIVE_DECAY_TAIL_MARGIN_DB, LoopbackCalibrationReport, MIC_PAD_PROBE_SAMPLES_48K,
+    MultiRegimeAlignment, NullHomingReport, PARABOLIC_PLATEAU_EPS, PPM_DEADBAND_MIN, PPM_MAX_ABS,
+    PPM_MIN_SAMPLES, PPM_QUARTER_MIN_COHERENCE, PpmDriftEstimate, THERMAL_RECOVERY_MAX_DB,
+    ThermalRecoveryReport, calibrate_loopback_calb, constrain_subsample_around_coarse,
     estimate_hybrid_multiregime_alignment, estimate_multiregime_alignment,
     estimate_ppm_clock_drift, evaluate_acoustic_null_homing,
     evaluate_acoustic_null_homing_with_coherence, evaluate_live_decay_tail,
     evaluate_thermal_recovery_gate, evaluate_thermal_recovery_gate_with_coherence,
-    generate_calb_loopback_stimulus, generate_mic_pad_probe_400ms, measure_differential_pad_ratio,
-    parabolic_peak_offset, realign_fractional_kaiser64, rescale_padded_stem,
+    fit_loopback_inverse_filter, generate_calb_loopback_stimulus, generate_mic_pad_probe_400ms,
+    measure_differential_pad_ratio, measure_loopback_null_db, parabolic_peak_offset,
+    realign_fractional_kaiser64, rescale_padded_stem,
 };
 pub use wav_codec::{
     decode_wav_bytes, encode_wav_12bit, encode_wav_16bit, encode_wav_24bit, encode_wav_32bit_float,

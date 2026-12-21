@@ -31,6 +31,10 @@ fn default_bit_depth_tag() -> String {
     "int24".to_string()
 }
 
+mod loopback_filter;
+
+pub use loopback_filter::{CalibrationBiquad, LoopbackInverseFilter};
+
 const fn default_one_u8() -> u8 {
     1
 }
@@ -101,6 +105,10 @@ pub struct CalibrationSummary {
     pub input_reference_dbfs: f32,
     /// Measured quiescent hardware noise floor in dBFS.
     pub noise_floor_dbfs: f32,
+    /// Optional complex interface loopback inverse filter $H_{\mathrm{CALB}}^{-1}(e^{j\omega})$
+    /// (`4` minimum-phase + `2` allpass biquads, `-24 dB` Wiener floor, zero new container FourCCs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loopback_inverse: Option<LoopbackInverseFilter>,
 }
 
 /// SHA-256 content provenance of a captured stem's dry and wet PCM streams.
@@ -359,15 +367,19 @@ impl DnamProjManifest {
             ));
         }
 
-        if let Some(ref cal) = self.calibration_summary
-            && (!cal.loopback_lag_samples.is_finite()
+        if let Some(ref cal) = self.calibration_summary {
+            if !cal.loopback_lag_samples.is_finite()
                 || !cal.signed_gain.is_finite()
                 || !cal.input_reference_dbfs.is_finite()
-                || !cal.noise_floor_dbfs.is_finite())
-        {
-            return Err(DnamError::SchemaValidationError(
-                "calibration_summary contains non-finite value".to_string(),
-            ));
+                || !cal.noise_floor_dbfs.is_finite()
+            {
+                return Err(DnamError::SchemaValidationError(
+                    "calibration_summary contains non-finite value".to_string(),
+                ));
+            }
+            if let Some(ref inv) = cal.loopback_inverse {
+                inv.validate()?;
+            }
         }
 
         let mut seen_ids = std::collections::BTreeSet::new();
@@ -649,5 +661,37 @@ mod tests {
         let v2 = parse_strict_json_object_bytes(p1.as_bytes()).unwrap();
         let p2 = serialize_jcs_value(&v2, false).unwrap();
         assert_eq!(p1, p2, "stabilized float must converge: p1={p1}, p2={p2}");
+    }
+
+    #[test]
+    fn test_calibration_summary_legacy_json_compat_and_loopback_inverse_validation() {
+        // Legacy CalibrationSummary JSON without `loopback_inverse` parses cleanly and omits it when None.
+        let legacy_json = r#"{"loopback_lag_samples":42.5,"signed_gain":0.95,"polarity_inverted":false,"input_reference_dbfs":-20.5,"noise_floor_dbfs":-96.0}"#;
+        let legacy: CalibrationSummary = serde_json::from_str(legacy_json).unwrap();
+        assert!(legacy.loopback_inverse.is_none());
+        let re_ser = serde_json::to_string(&legacy).unwrap();
+        assert!(!re_ser.contains("loopback_inverse"));
+
+        let mut manifest = DnamProjManifest::default_reference();
+        let mut inv = LoopbackInverseFilter::identity(48_000);
+        inv.gain = 1.15;
+        manifest.calibration_summary = Some(CalibrationSummary {
+            loopback_inverse: Some(inv),
+            ..legacy
+        });
+        assert!(manifest.validate().is_ok());
+        let jcs = manifest.to_jcs_bytes().unwrap();
+        let parsed: DnamProjManifest = serde_json::from_slice(&jcs).unwrap();
+        assert_eq!(parsed.calibration_summary, manifest.calibration_summary);
+
+        // Unstable loopback_inverse pole inside calibration_summary is rejected by manifest.validate().
+        let mut bad_inv = inv;
+        bad_inv.min_phase_biquads[0].a2 = 1.05;
+        manifest
+            .calibration_summary
+            .as_mut()
+            .unwrap()
+            .loopback_inverse = Some(bad_inv);
+        assert!(manifest.validate().is_err());
     }
 }

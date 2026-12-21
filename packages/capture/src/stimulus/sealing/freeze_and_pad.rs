@@ -511,6 +511,7 @@ mod tests {
                 windows: win.clone(),
                 controls_meta: meta.clone(),
                 user_metadata: BTreeMap::new(),
+                loopback_inverse: None,
             },
             Some((0.0, false)),
         )
@@ -567,6 +568,7 @@ mod tests {
                 windows: win,
                 controls_meta: meta,
                 user_metadata: BTreeMap::new(),
+                loopback_inverse: None,
             },
             Some((0.0, false)),
         )

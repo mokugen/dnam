@@ -72,6 +72,7 @@ impl AdaptiveStimulusController {
                 windows,
                 controls_meta,
                 user_metadata: BTreeMap::new(),
+                loopback_inverse: None,
             },
             shared_align,
         )

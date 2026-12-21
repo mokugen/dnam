@@ -290,6 +290,10 @@ pub fn solve_from_responses_with_options_and_progress(
     let sched =
         build_disjoint_comb_schedule(48_000, false, Some(PEDESTAL_BIN_MONO), &empty_mask, &[]);
     let base_ctrls = default_control_vector(&manifest);
+    let loopback_inverse = manifest
+        .calibration_summary
+        .as_ref()
+        .and_then(|c| c.loopback_inverse);
     let mut inpc_built: Option<Vec<u8>> = None;
     let mut warnings = Vec::new();
     let mut specs = Vec::new();
@@ -398,6 +402,7 @@ pub fn solve_from_responses_with_options_and_progress(
                     windows,
                     controls_meta: meta,
                     user_metadata: BTreeMap::new(),
+                    loopback_inverse: loopback_inverse.as_ref(),
                 },
                 if is_star || is_freeze {
                     None

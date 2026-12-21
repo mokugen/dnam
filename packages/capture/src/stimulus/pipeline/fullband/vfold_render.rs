@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use dnam_engine::schema::DnamError;
 
 use crate::proj::directory::StmcTrajectoryWindow;
+use crate::proj::schema::LoopbackInverseFilter;
 use crate::proj::vault::VaultCaptureSpec;
 use crate::resampler::resampled_frame_len;
 use crate::stimulus::laws::TopologyProbeMode;
@@ -36,6 +37,7 @@ pub(in crate::stimulus::pipeline) struct FullbandVFoldStemRequest<'a> {
     pub windows: Vec<StmcTrajectoryWindow>,
     pub controls_meta: BTreeMap<String, serde_json::Value>,
     pub shared_align: SharedStemAlignment,
+    pub loopback_inverse: Option<&'a LoopbackInverseFilter>,
 }
 
 /// Builds sample-accurate piecewise-linear control trajectories across `K >= 2` uniformly spaced
@@ -179,6 +181,7 @@ pub(in crate::stimulus::pipeline) fn render_and_seal_fullband_vfold_stem(
             windows: req.windows,
             controls_meta: req.controls_meta,
             user_metadata: BTreeMap::new(),
+            loopback_inverse: req.loopback_inverse,
         },
         Some(req.shared_align),
     )?;

@@ -43,8 +43,9 @@ pub use directory::{
 };
 pub use dnam_train::{AfarsGrasCapsuleWire, GRAS_CHUNK_MAGIC, GRAS_WIRE_BYTES};
 pub use schema::{
-    AuditReport, CalibrationSummary, DnamProjManifest, ExtractedPhysics, ProjectMeta,
-    RigRoutingConfig, SolverTelemetrySummary, StemProvenance, StemRegistryEntry,
+    AuditReport, CalibrationBiquad, CalibrationSummary, DnamProjManifest, ExtractedPhysics,
+    LoopbackInverseFilter, ProjectMeta, RigRoutingConfig, SolverTelemetrySummary, StemProvenance,
+    StemRegistryEntry,
 };
 pub use vault::{
     VaultCaptureSpec, add_capture, add_capture_with_options, add_capture_with_progress,

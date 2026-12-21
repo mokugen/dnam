@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use dnam_engine::schema::DnamError;
 
 use crate::proj::directory::StmcTrajectoryWindow;
-use crate::proj::schema::DnamProjManifest;
+use crate::proj::schema::{DnamProjManifest, LoopbackInverseFilter};
 use crate::proj::vault::VaultCaptureSpec;
 use crate::targets::DistillationTarget;
 
@@ -46,6 +46,7 @@ pub(super) struct SweepCaptureContext<'a> {
     pub shared_align: Option<(f64, bool)>,
     pub star_tilt: f64,
     pub noise_floor_dbfs: f32,
+    pub loopback_inverse: Option<&'a LoopbackInverseFilter>,
 }
 
 /// Captured 1D sweep/stop, switch OA, and default-boundary outputs returned to Mode-1 pipeline.
@@ -97,6 +98,7 @@ fn capture_stationary_planned_stem(
                 optional_spcm: None,
                 pre_extracted_physics: None,
                 pre_rendered_aligned_wet: None,
+                loopback_inverse: ctx.loopback_inverse,
             },
         )?;
         Ok((fb_spec, Vec::new()))
@@ -187,6 +189,7 @@ fn capture_vfold_range_sweep(
                     windows: vfold_windows,
                     controls_meta: meta,
                     shared_align: ctx.shared_align_stereo,
+                    loopback_inverse: ctx.loopback_inverse,
                 },
             )?;
             let fb_tilt = spectral_tilt_from_stmc_4096(&fb_spec.spectral_summary_4096);
@@ -284,6 +287,7 @@ fn capture_vfold_range_sweep(
                     optional_spcm: None,
                     pre_extracted_physics: None,
                     pre_rendered_aligned_wet: None,
+                    loopback_inverse: ctx.loopback_inverse,
                 },
             )?;
             let fb_tilt = spectral_tilt_from_stmc_4096(&fb_spec.spectral_summary_4096);
@@ -581,6 +585,7 @@ mod tests {
             shared_align: Some((0.0, false)),
             star_tilt: 0.0,
             noise_floor_dbfs: -100.0,
+            loopback_inverse: None,
         };
         let sw_a = capture_range_and_switch_stems(&mut target, &ctx_a).unwrap();
         // 2 V-fold sweeps + 1 default-boundary supervision stem (||u_0 - u_pivot||_inf = 0.96 > 0.75)
@@ -696,6 +701,7 @@ mod tests {
             shared_align: Some((0.0, false)),
             star_tilt: 0.0,
             noise_floor_dbfs: -100.0,
+            loopback_inverse: None,
         };
         let sw_cl = capture_range_and_switch_stems(&mut target, &ctx_cl).unwrap();
         assert_eq!(sw_cl.specs.len(), 2);

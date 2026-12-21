@@ -16,6 +16,7 @@ use zerocopy::byteorder::little_endian::U32;
 use crate::align::{compute_pcm_sha256, realign_fractional_kaiser64};
 use crate::proj::capsules::build_proj_inpc_capsule;
 use crate::proj::directory::StmcTrajectoryWindow;
+use crate::proj::schema::LoopbackInverseFilter;
 use crate::proj::vault::VaultCaptureSpec;
 use crate::{
     CORESET_FP32_FRAMES_PER_STEM, CORESET_FP32_MAX_FRAMES_PER_STEM,
@@ -60,6 +61,7 @@ pub(crate) struct StemSealRequest<'a> {
     pub windows: Vec<StmcTrajectoryWindow>,
     pub controls_meta: BTreeMap<String, serde_json::Value>,
     pub user_metadata: BTreeMap<String, serde_json::Value>,
+    pub loopback_inverse: Option<&'a LoopbackInverseFilter>,
 }
 
 /// Shared sub-sample, clock-drift (`ppm`), and independent L/R polarity alignment parameters.
@@ -166,15 +168,21 @@ pub(crate) fn seal_coresets_to_inpc_and_vault_with_full_align(
         }
     });
 
-    let aligned_wet_l = realign_fractional_kaiser64(
+    let mut aligned_wet_l = realign_fractional_kaiser64(
         req.wet_48k_l,
         align.lag_samples,
         align.clock_drift_ppm,
         align.invert_l,
     );
-    let aligned_wet_r = req.wet_48k_r.filter(|r| !r.is_empty()).map(|r| {
+    let mut aligned_wet_r = req.wet_48k_r.filter(|r| !r.is_empty()).map(|r| {
         realign_fractional_kaiser64(r, align.lag_samples, align.clock_drift_ppm, align.invert_r)
     });
+    if let Some(inv) = req.loopback_inverse
+        && !inv.is_identity()
+    {
+        aligned_wet_l = inv.deconvolve_aligned_at_rate(&aligned_wet_l, 48_000);
+        aligned_wet_r = aligned_wet_r.map(|r| inv.deconvolve_aligned_at_rate(&r, 48_000));
+    }
 
     let wet_take_l = aligned_wet_l.len().min(take_frames);
     let slices = AlignedCoresetSlices {
@@ -278,11 +286,17 @@ pub(crate) fn align_full_stem_and_seal_vault_with_override(
         (lag, pol)
     });
 
-    let full_aligned_l = realign_fractional_kaiser64(req.wet_48k_l, lag_samples, 0.0, inv_pol);
-    let full_aligned_r = req
+    let mut full_aligned_l = realign_fractional_kaiser64(req.wet_48k_l, lag_samples, 0.0, inv_pol);
+    let mut full_aligned_r = req
         .wet_48k_r
         .filter(|r| !r.is_empty())
         .map(|r| realign_fractional_kaiser64(r, lag_samples, 0.0, inv_pol));
+    if let Some(inv) = req.loopback_inverse
+        && !inv.is_identity()
+    {
+        full_aligned_l = inv.deconvolve_aligned_at_rate(&full_aligned_l, 48_000);
+        full_aligned_r = full_aligned_r.map(|r| inv.deconvolve_aligned_at_rate(&r, 48_000));
+    }
 
     let dry_end = (core_start + coreset_frames).min(req.dry_48k_l.len());
     let dry_l = &req.dry_48k_l[core_start..dry_end];
@@ -346,6 +360,7 @@ mod tests {
                 windows: win.clone(),
                 controls_meta: meta.clone(),
                 user_metadata: BTreeMap::new(),
+                loopback_inverse: None,
             },
             None,
         )
@@ -367,14 +382,122 @@ mod tests {
                 dry_48k_r: Some(&dry_r),
                 wet_48k_l: &lead_dry,
                 wet_48k_r: Some(&lead_dry),
-                windows: win,
-                controls_meta: meta,
+                windows: win.clone(),
+                controls_meta: meta.clone(),
                 user_metadata: BTreeMap::new(),
+                loopback_inverse: None,
             },
             None,
         )
         .unwrap();
         assert!(!inpc_lead.is_empty());
         assert_eq!(spec_lead.stem_id, "seal_lead");
+
+        // Deconvolution during sealing scales/equalizes wet stem before coreset packing.
+        let (_, spec_ref0, _, _) = seal_coresets_to_inpc_and_vault_with_override(
+            StemSealRequest {
+                stem_id: "seal_ref0",
+                is_reference_pivot: false,
+                seed_256: &seed,
+                carrier_bins: &[6, 12],
+                valid_frames: 2,
+                dry_48k_l: &dry_core,
+                dry_48k_r: Some(&dry_r),
+                wet_48k_l: &dry_core,
+                wet_48k_r: Some(&dry_core),
+                windows: win.clone(),
+                controls_meta: meta.clone(),
+                user_metadata: BTreeMap::new(),
+                loopback_inverse: None,
+            },
+            Some((0.0, false)),
+        )
+        .unwrap();
+        let mut inv = LoopbackInverseFilter::identity(48_000);
+        inv.gain = 2.0;
+        let half_wet: Vec<f32> = dry_core.iter().map(|&x| 0.5 * x).collect();
+        let (_, spec_deconv, _, _) = seal_coresets_to_inpc_and_vault_with_override(
+            StemSealRequest {
+                stem_id: "seal_deconv",
+                is_reference_pivot: false,
+                seed_256: &seed,
+                carrier_bins: &[6, 12],
+                valid_frames: 2,
+                dry_48k_l: &dry_core,
+                dry_48k_r: Some(&dry_r),
+                wet_48k_l: &half_wet,
+                wet_48k_r: Some(&half_wet),
+                windows: win.clone(),
+                controls_meta: meta.clone(),
+                user_metadata: BTreeMap::new(),
+                loopback_inverse: Some(&inv),
+            },
+            Some((0.0, false)),
+        )
+        .unwrap();
+        let decode_f32_le = |bytes: &[u8]| -> Vec<f32> {
+            use zerocopy::FromBytes;
+            use zerocopy::byteorder::little_endian::F32;
+            <[F32]>::ref_from_bytes(bytes)
+                .unwrap()
+                .iter()
+                .map(|w| w.get())
+                .collect()
+        };
+        let ref0_pcm = decode_f32_le(&spec_ref0.wet_coreset_fp32);
+        let deconv_pcm = decode_f32_le(&spec_deconv.wet_coreset_fp32);
+        assert_eq!(ref0_pcm.len(), deconv_pcm.len());
+        let max_diff_a = ref0_pcm
+            .iter()
+            .zip(&deconv_pcm)
+            .fold(0.0_f32, |m, (&a, &b)| m.max((a - b).abs()));
+        assert!(max_diff_a < 1.0e-5, "max_diff_a={max_diff_a}");
+
+        let (_, spec_lead_ref0, _, _) = align_full_stem_and_seal_vault_with_override(
+            StemSealRequest {
+                stem_id: "seal_lead_ref0",
+                is_reference_pivot: false,
+                seed_256: &seed,
+                carrier_bins: &[6, 12],
+                valid_frames: 3,
+                dry_48k_l: &lead_dry,
+                dry_48k_r: Some(&dry_r),
+                wet_48k_l: &lead_dry,
+                wet_48k_r: Some(&lead_dry),
+                windows: win.clone(),
+                controls_meta: meta.clone(),
+                user_metadata: BTreeMap::new(),
+                loopback_inverse: None,
+            },
+            Some((0.0, false)),
+        )
+        .unwrap();
+        let half_lead: Vec<f32> = lead_dry.iter().map(|&x| 0.5 * x).collect();
+        let (_, spec_lead_deconv, _, _) = align_full_stem_and_seal_vault_with_override(
+            StemSealRequest {
+                stem_id: "seal_lead_deconv",
+                is_reference_pivot: false,
+                seed_256: &seed,
+                carrier_bins: &[6, 12],
+                valid_frames: 3,
+                dry_48k_l: &lead_dry,
+                dry_48k_r: Some(&dry_r),
+                wet_48k_l: &half_lead,
+                wet_48k_r: Some(&half_lead),
+                windows: win,
+                controls_meta: meta,
+                user_metadata: BTreeMap::new(),
+                loopback_inverse: Some(&inv),
+            },
+            Some((0.0, false)),
+        )
+        .unwrap();
+        let lead_ref0_pcm = decode_f32_le(&spec_lead_ref0.wet_coreset_fp32);
+        let lead_deconv_pcm = decode_f32_le(&spec_lead_deconv.wet_coreset_fp32);
+        let max_diff_b = lead_ref0_pcm
+            .iter()
+            .zip(&lead_deconv_pcm)
+            .fold(0.0_f32, |m, (&a, &b)| m.max((a - b).abs()));
+        assert!(max_diff_b < 1.0e-5, "max_diff_b={max_diff_b}");
     }
 }

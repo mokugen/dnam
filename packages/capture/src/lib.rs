@@ -21,16 +21,17 @@ pub(crate) mod test_utils;
 pub mod whitebox;
 
 pub use align::{
-    AlignmentRegime, DifferentialPadCalibration, LoopbackCalibrationReport, MultiRegimeAlignment,
-    NullHomingReport, PpmDriftEstimate, ThermalRecoveryReport, WavData, calibrate_loopback_calb,
-    compute_pcm_sha256, decode_wav_bytes, encode_wav_12bit, encode_wav_16bit, encode_wav_24bit,
-    encode_wav_32bit_float, encode_wav_32bit_int, encode_wav_with_bit_depth,
-    estimate_hybrid_multiregime_alignment, estimate_multiregime_alignment,
-    estimate_ppm_clock_drift, estimate_subsample_lag_and_gain, evaluate_acoustic_null_homing,
-    evaluate_acoustic_null_homing_with_coherence, evaluate_live_decay_tail,
-    evaluate_thermal_recovery_gate, evaluate_thermal_recovery_gate_with_coherence,
+    AlignmentRegime, CALB_WIENER_FLOOR_DB, DifferentialPadCalibration, LoopbackCalibrationReport,
+    MultiRegimeAlignment, NullHomingReport, PpmDriftEstimate, ThermalRecoveryReport, WavData,
+    calibrate_loopback_calb, compute_pcm_sha256, decode_wav_bytes, encode_wav_12bit,
+    encode_wav_16bit, encode_wav_24bit, encode_wav_32bit_float, encode_wav_32bit_int,
+    encode_wav_with_bit_depth, estimate_hybrid_multiregime_alignment,
+    estimate_multiregime_alignment, estimate_ppm_clock_drift, estimate_subsample_lag_and_gain,
+    evaluate_acoustic_null_homing, evaluate_acoustic_null_homing_with_coherence,
+    evaluate_live_decay_tail, evaluate_thermal_recovery_gate,
+    evaluate_thermal_recovery_gate_with_coherence, fit_loopback_inverse_filter,
     generate_calb_loopback_stimulus, generate_mic_pad_probe_400ms, measure_differential_pad_ratio,
-    realign_fractional_kaiser64, rescale_padded_stem,
+    measure_loopback_null_db, realign_fractional_kaiser64, rescale_padded_stem,
 };
 pub use resampler::{
     CANONICAL_TRAINER_SAMPLE_RATE_HZ, resample_48k_to_arbitrary_rate, resample_arbitrary_rate,

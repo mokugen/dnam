@@ -31,7 +31,7 @@ use crate::proj::bundle::{
 };
 use crate::proj::capsules::CalbChunk64B;
 use crate::proj::directory::ProjChunkKind;
-use crate::proj::schema::DnamProjManifest;
+use crate::proj::schema::{CalibrationSummary, DnamProjManifest};
 use crate::proj::vault::{
     initialize_backbone_dnam_bin_if_needed, solve_captures_batch_with_progress,
 };
@@ -153,12 +153,26 @@ pub fn train_adaptive_target_with_progress(
     }
     manifest.stems_registry.clear();
     let mut init_chunks = Vec::new();
+    let loopback_inverse = manifest
+        .calibration_summary
+        .as_ref()
+        .and_then(|c| c.loopback_inverse);
     if let Some(calb) = options.calb {
         init_chunks.push(ProjChunkInput {
             kind: ProjChunkKind::Calb,
             chunk_id: 0,
             payload: calb.to_bytes().to_vec(),
         });
+        if manifest.calibration_summary.is_none() {
+            manifest.calibration_summary = Some(CalibrationSummary {
+                loopback_lag_samples: calb.loopback_lag_samples,
+                signed_gain: calb.signed_gain,
+                polarity_inverted: calb.polarity_inverted,
+                input_reference_dbfs: calb.input_reference_dbfs,
+                noise_floor_dbfs: calb.noise_floor_dbfs,
+                loopback_inverse: None,
+            });
+        }
     }
     let seeded_dbin = initialize_backbone_dnam_bin_if_needed(None)?;
     let mut proj_bytes =
@@ -235,6 +249,7 @@ pub fn train_adaptive_target_with_progress(
                 use_spcm_tier1: options.use_spcm_tier1,
                 coreset_frames_48k: hub_plan.recommended_coreset_frames_48k,
                 calb_noise_floor_dbfs: noise_floor_dbfs,
+                loopback_inverse: loopback_inverse.as_ref(),
             },
         )?;
         let sa = star_cap.shared_align_stereo;
@@ -310,6 +325,7 @@ pub fn train_adaptive_target_with_progress(
         shared_align,
         star_tilt,
         noise_floor_dbfs,
+        loopback_inverse: loopback_inverse.as_ref(),
     };
     let sweep_out = capture_range_and_switch_stems(target, &sweep_ctx)?;
     all_warnings.extend(sweep_out.warnings);

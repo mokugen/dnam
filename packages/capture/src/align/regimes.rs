@@ -15,14 +15,15 @@ mod ppm_drift;
 use std::f64::consts::PI;
 
 pub use super::calibration::{
-    ACOUSTIC_NULL_HOMING_MAX_DB, CALB_STIMULUS_SAMPLES_48K, DecayTailDecision,
-    DifferentialPadCalibration, LIVE_DECAY_TAIL_MARGIN_DB, LoopbackCalibrationReport,
-    MIC_PAD_PROBE_SAMPLES_48K, NullHomingReport, THERMAL_RECOVERY_MAX_DB, ThermalRecoveryReport,
-    calibrate_loopback_calb, evaluate_acoustic_null_homing,
-    evaluate_acoustic_null_homing_with_coherence, evaluate_live_decay_tail,
-    evaluate_thermal_recovery_gate, evaluate_thermal_recovery_gate_with_coherence,
+    ACOUSTIC_NULL_HOMING_MAX_DB, CALB_STIMULUS_SAMPLES_48K, CALB_WIENER_FLOOR_DB,
+    DecayTailDecision, DifferentialPadCalibration, LIVE_DECAY_TAIL_MARGIN_DB,
+    LoopbackCalibrationReport, MIC_PAD_PROBE_SAMPLES_48K, NullHomingReport,
+    THERMAL_RECOVERY_MAX_DB, ThermalRecoveryReport, calibrate_loopback_calb,
+    evaluate_acoustic_null_homing, evaluate_acoustic_null_homing_with_coherence,
+    evaluate_live_decay_tail, evaluate_thermal_recovery_gate,
+    evaluate_thermal_recovery_gate_with_coherence, fit_loopback_inverse_filter,
     generate_calb_loopback_stimulus, generate_mic_pad_probe_400ms, measure_differential_pad_ratio,
-    rescale_padded_stem,
+    measure_loopback_null_db, rescale_padded_stem,
 };
 pub use hybrid_parabolic::{
     HYBRID_SUBSAMPLE_MAX_DELTA, PARABOLIC_PLATEAU_EPS, constrain_subsample_around_coarse,

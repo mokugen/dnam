@@ -10,7 +10,7 @@ use dnam_engine::schema::DnamError;
 use crate::align::realign_fractional_kaiser64;
 use crate::metrics::{TargetRepeatabilityProfile, build_r3_repeatability_probe_stream};
 use crate::proj::directory::StmcTrajectoryWindow;
-use crate::proj::schema::ExtractedPhysics;
+use crate::proj::schema::{ExtractedPhysics, LoopbackInverseFilter};
 use crate::proj::vault::VaultCaptureSpec;
 use crate::resampler::{resample_arbitrary_rate_to_48k, resampled_frame_len};
 use crate::stimulus::laws::TopologyProbeMode;
@@ -204,6 +204,7 @@ pub(super) struct FullbandStemRequest<'a> {
     pub optional_spcm: Option<Vec<u8>>,
     pub pre_extracted_physics: Option<(ExtractedPhysics, BTreeMap<String, serde_json::Value>)>,
     pub pre_rendered_aligned_wet: Option<(Vec<f32>, Option<Vec<f32>>)>,
+    pub loopback_inverse: Option<&'a LoopbackInverseFilter>,
 }
 
 /// Input slices for [`compute_star_schoukens_physics`].
@@ -457,6 +458,11 @@ pub(super) fn render_and_seal_fullband_stem(
             windows: req.windows,
             controls_meta: req.controls_meta,
             user_metadata: req.user_metadata,
+            loopback_inverse: if used_pre_rendered {
+                None
+            } else {
+                req.loopback_inverse
+            },
         },
         Some(eff_align),
     )?;
@@ -621,6 +627,7 @@ mod tests {
                 optional_spcm: None,
                 pre_extracted_physics: None,
                 pre_rendered_aligned_wet: None,
+                loopback_inverse: None,
             },
         )
         .unwrap();
@@ -698,6 +705,7 @@ mod tests {
                 optional_spcm: None,
                 pre_extracted_physics: None,
                 pre_rendered_aligned_wet: None,
+                loopback_inverse: None,
             },
         )
         .unwrap();
@@ -783,6 +791,7 @@ mod tests {
                 optional_spcm: Some(vec![0_u8; 64]),
                 pre_extracted_physics: Some(pre_phys),
                 pre_rendered_aligned_wet: Some((exc.dry_l.clone(), Some(exc.dry_l.clone()))),
+                loopback_inverse: None,
             },
         )
         .unwrap();
@@ -847,6 +856,7 @@ mod tests {
                 optional_spcm: None,
                 pre_extracted_physics: None,
                 pre_rendered_aligned_wet: None,
+                loopback_inverse: None,
             },
         )
         .unwrap();

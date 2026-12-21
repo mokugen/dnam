@@ -7,10 +7,16 @@
 //! (`ref[train.capture.calib.loopback]`, `ref[train.capture.calib.clean-pad]`,
 //! `ref[train.capture.planner.null-homing]`, `ref[train.capture.excitation.live-tail]`).
 
+pub mod loopback_inverse;
+
 use std::f64::consts::PI;
 
-use crate::proj::CalbChunk64B;
+use crate::proj::{CalbChunk64B, CalibrationSummary, LoopbackInverseFilter};
 use crate::targets::CaptureBitDepth;
+
+pub use loopback_inverse::{
+    CALB_WIENER_FLOOR_DB, fit_loopback_inverse_filter, measure_loopback_null_db,
+};
 
 use super::AlignError;
 use super::regimes::{
@@ -43,6 +49,26 @@ pub struct LoopbackCalibrationReport {
     pub peak_dbfs: f32,
     /// Underlying 4-regime alignment telemetry at `sample_rate_device_hz`.
     pub alignment: MultiRegimeAlignment,
+    /// Fitted complex interface loopback inverse $H_{\mathrm{CALB}}^{-1}(e^{j\omega})$
+    /// (`4` minimum-phase + `2` allpass biquads, `-24 dB` Wiener floor, `|p| < 1`).
+    pub loopback_inverse: LoopbackInverseFilter,
+}
+
+impl LoopbackCalibrationReport {
+    /// Converts this calibration report into a manifest [`CalibrationSummary`] embedding the
+    /// fitted complex loopback inverse filter (`0` new container FourCCs).
+    #[must_use]
+    pub fn to_calibration_summary(&self) -> CalibrationSummary {
+        CalibrationSummary {
+            loopback_lag_samples: self.calb.loopback_lag_samples,
+            signed_gain: self.calb.signed_gain,
+            polarity_inverted: self.calb.polarity_inverted,
+            input_reference_dbfs: self.calb.input_reference_dbfs,
+            noise_floor_dbfs: self.calb.noise_floor_dbfs,
+            loopback_inverse: (!self.loopback_inverse.is_identity())
+                .then_some(self.loopback_inverse),
+        }
+    }
 }
 
 /// Differential `400 ms` `-18 dB` mic-pad ratio calibration (`ref[train.capture.calib.clean-pad]`).
@@ -192,26 +218,27 @@ pub fn calibrate_loopback_calb(
             quiet_cnt += 1;
         }
     }
+    let aligned_wet = realign_fractional_kaiser64(
+        wet,
+        alignment.total_lag_samples,
+        alignment.clock_drift_ppm,
+        alignment.polarity_inverted,
+    );
     let floor_rms = if quiet_cnt >= 32 {
         (quiet_sum_sq / (quiet_cnt as f64)).sqrt()
     } else {
-        let aligned = realign_fractional_kaiser64(
-            wet,
-            alignment.total_lag_samples,
-            alignment.clock_drift_ppm,
-            false,
-        );
-        let gain = alignment.signed_gain;
+        let gain_abs = alignment.signed_gain.abs();
         let err_sq: f64 = dry
             .iter()
-            .zip(&aligned)
+            .zip(&aligned_wet)
             .map(|(&d, &w)| {
-                let r = f64::from(w) - gain * f64::from(d);
+                let r = f64::from(w) - gain_abs * f64::from(d);
                 r * r
             })
             .sum();
         (err_sq / (dry.len() as f64)).sqrt()
     };
+    let loopback_inverse = fit_loopback_inverse_filter(dry, &aligned_wet, sample_rate_device_hz);
     let noise_floor_dbfs = if floor_rms > 1.0e-8 {
         (20.0 * floor_rms.log10() as f32).clamp(-160.0, 0.0)
     } else {
@@ -234,6 +261,7 @@ pub fn calibrate_loopback_calb(
         converter_clipped,
         peak_dbfs,
         alignment,
+        loopback_inverse,
     })
 }
 

@@ -222,6 +222,7 @@ fn test_proj_manifest_schema_validation_and_jcs_edges() {
         polarity_inverted: false,
         input_reference_dbfs: -20.5,
         noise_floor_dbfs: -96.0,
+        loopback_inverse: None,
     });
     assert!(m.validate().is_err());
 
