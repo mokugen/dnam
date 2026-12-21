@@ -15,12 +15,20 @@ pub(crate) mod hub_free_plan;
 pub mod schoukens;
 mod stems;
 mod sweeps;
+pub mod thermal_conditioning;
 
 pub use causal_probe::{
     build_v3_causal_probe_excitation, estimate_v3_causal_deadtime_and_polarity,
 };
 pub use fullband::{StudioPrecheckReport, evaluate_studio_active_signal_precheck_400ms};
 pub use hub_free_plan::plan_gray_code_minimum_turn_walk;
+pub use thermal_conditioning::{
+    HIGH_MEMORY_PRESOAK_FRAMES_48K, HIGH_MEMORY_RECOVERY_THRESHOLD_S, THERMAL_PILOT_INTERVAL_STEMS,
+    THERMAL_PILOT_SAMPLES_48K, ThermalPilotMeasurement, detrend_audio_thermal_drift,
+    detrend_vault_specs_with_thermal_pilots, measure_thermal_pilot_drift,
+    needs_high_memory_presoak, synthesize_high_memory_presoak_250ms_48k,
+    synthesize_thermal_pilot_150ms_48k,
+};
 
 use std::collections::BTreeSet;
 
@@ -310,6 +318,27 @@ pub fn train_adaptive_target_with_progress(
     };
     let mut captured_specs = vec![star_spec];
 
+    let presoak_buf = (use_fullband
+        && thermal_conditioning::needs_high_memory_presoak(
+            captured_specs[0].extracted_physics.as_ref(),
+            &captured_specs[0].user_metadata,
+        ))
+    .then(thermal_conditioning::synthesize_high_memory_presoak_250ms_48k);
+    let mut thermal_pilots = if use_fullband
+        && hub_plan.total_planned_stems() >= thermal_conditioning::THERMAL_PILOT_INTERVAL_STEMS
+    {
+        Some(thermal_conditioning::PeriodicThermalPilotSession::start(
+            target,
+            options.sample_rate_hz,
+            options.topology_mode,
+            &base_ctrls,
+            fullband::latency_tail_pad_48k(shared_align_stereo.lag_samples),
+        )?)
+    } else {
+        None
+    };
+    let mut stem_counter = captured_specs.len();
+
     // 2. Capture 1D Range sweeps/stops & Switch options + Law 4D Hadamard diagonals via `sweeps`.
     let sweep_ctx = SweepCaptureContext {
         manifest: &manifest,
@@ -326,8 +355,14 @@ pub fn train_adaptive_target_with_progress(
         star_tilt,
         noise_floor_dbfs,
         loopback_inverse: loopback_inverse.as_ref(),
+        presoak_48k: presoak_buf.as_deref(),
     };
-    let sweep_out = capture_range_and_switch_stems(target, &sweep_ctx)?;
+    let sweep_out = capture_range_and_switch_stems(
+        target,
+        &sweep_ctx,
+        thermal_pilots.as_mut(),
+        &mut stem_counter,
+    )?;
     all_warnings.extend(sweep_out.warnings);
     captured_specs.extend(sweep_out.specs);
 
@@ -336,9 +371,15 @@ pub fn train_adaptive_target_with_progress(
         &sweep_ctx,
         &sweep_out.active_range_indices,
         &sweep_out.shape_spread_by_ctrl,
+        thermal_pilots.as_mut(),
+        &mut stem_counter,
     )?;
     all_warnings.extend(had_warns);
     captured_specs.extend(had_specs);
+
+    if let Some(session) = thermal_pilots {
+        let _ = session.finish_and_detrend(target, &mut captured_specs)?;
+    }
 
     let stem_count = captured_specs.len();
     progress.emit_phase(TrainingStatus::Running, TrainingPhase::Capture, 380);

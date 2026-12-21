@@ -115,6 +115,7 @@ pub(in crate::stimulus::pipeline) fn capture_fullband_reference_pivot_schoukens(
             ctrl_start: base_ctrls,
             ctrl_end: None,
             tail_pad_48k: 0,
+            presoak_48k: None,
         },
     )?;
     let (tau_l, has_l) = if has_causal_probe_activity(&causal_probe, &pw_l) {
@@ -166,6 +167,7 @@ pub(in crate::stimulus::pipeline) fn capture_fullband_reference_pivot_schoukens(
                 ctrl_start: base_ctrls,
                 ctrl_end: None,
                 tail_pad_48k: latency_tail_pad_48k(tau_coarse),
+                presoak_48k: None,
             },
         )?;
         let (core_dry_l, core_dry_r, condense_offsets) = condense_spcm_to_coreset_for_topology(
@@ -255,6 +257,7 @@ pub(in crate::stimulus::pipeline) fn capture_fullband_reference_pivot_schoukens(
                 ctrl_start: base_ctrls,
                 ctrl_end: None,
                 tail_pad_48k: latency_tail_pad_48k(tau_coarse),
+                presoak_48k: None,
             },
         )?;
         let shifted_gaps: Vec<(usize, usize)> = exc_core
@@ -346,6 +349,7 @@ pub(in crate::stimulus::pipeline) fn capture_fullband_reference_pivot_schoukens(
             pre_extracted_physics: Some((extracted_phys, phys_meta)),
             pre_rendered_aligned_wet: Some((core_wet_l, core_wet_r)),
             loopback_inverse: None,
+            presoak_48k: None,
         },
     )?;
     let star_tilt = spectral_tilt_from_stmc_4096(&star_spec.spectral_summary_4096);

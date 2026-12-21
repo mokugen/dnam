@@ -15,11 +15,42 @@ pub const PPM_MIN_SAMPLES: usize = 24_000;
 /// trailing `[3N/4..N)` quarters before applying polyphase drift resampling.
 pub const PPM_QUARTER_MIN_COHERENCE: f64 = 0.75;
 
-/// Deadband floor (`|ppm| > 1.0`): drift within `[-1.0, +1.0] ppm` is skipped cleanly (`0.0`).
-pub const PPM_DEADBAND_MIN: f64 = 1.0;
+/// High-coherence threshold (`>= 0.95` on BOTH leading and trailing quarters) unlocking the
+/// sub-ppm `0.15 ppm` crystal-drift recovery floor (`ref[train.capture.alignment.multi-regime]`).
+pub const PPM_HIGH_COHERENCE_THRESHOLD: f64 = 0.95;
+
+/// High-coherence deadband floor (`|ppm| > 0.15` when both quarter coherences `>= 0.95`):
+/// recovers `0.30 ppm` crystal oscillator drift while keeping clean `0.000 ppm` synthetic captures locked.
+pub const PPM_DEADBAND_MIN: f64 = 0.15;
+
+/// Moderate-coherence deadband floor (`|ppm| > 1.0` when quarter coherence is in `[0.75, 0.95)`).
+pub const PPM_MODERATE_COHERENCE_DEADBAND_MIN: f64 = 1.0;
 
 /// Maximum plausible hardware sample-clock drift (`|ppm| <= 250.0`).
 pub const PPM_MAX_ABS: f64 = 250.0;
+
+const _: () = assert!(
+    PPM_DEADBAND_MIN > 0.0
+        && PPM_DEADBAND_MIN < PPM_MODERATE_COHERENCE_DEADBAND_MIN
+        && PPM_HIGH_COHERENCE_THRESHOLD > PPM_QUARTER_MIN_COHERENCE
+        && PPM_HIGH_COHERENCE_THRESHOLD <= 1.0
+        && PPM_MODERATE_COHERENCE_DEADBAND_MIN < PPM_MAX_ABS
+);
+
+/// Returns the active clock-drift deadband floor (`0.15 ppm` when both leading and trailing
+/// quarter coherences are `>= 0.95`, otherwise `1.0 ppm` for moderate `[0.75, 0.95)` captures).
+#[must_use]
+pub fn effective_ppm_deadband_min(early_coherence: f64, late_coherence: f64) -> f64 {
+    if early_coherence.is_finite()
+        && late_coherence.is_finite()
+        && early_coherence >= PPM_HIGH_COHERENCE_THRESHOLD
+        && late_coherence >= PPM_HIGH_COHERENCE_THRESHOLD
+    {
+        PPM_DEADBAND_MIN
+    } else {
+        PPM_MODERATE_COHERENCE_DEADBAND_MIN
+    }
+}
 
 /// Minimum per-band energy fraction (`1e-4`) required to apply the LP/HP drift uniformity check.
 const BAND_ACTIVE_ENERGY_RATIO: f64 = 1.0e-4;
@@ -72,7 +103,8 @@ pub struct PpmDriftEstimate {
     pub early_coherence: f64,
     /// Normalized correlation magnitude over the trailing quarter `[3N/4..N)`.
     pub late_coherence: f64,
-    /// True iff `law0a_ltv_flag == false`, both quarter coherences `>= 0.75`, and `1.0 < |raw_ppm| <= 250.0`.
+    /// True iff `law0a_ltv_flag == false`, both quarter coherences `>= 0.75`, and
+    /// `effective_ppm_deadband_min(early_coherence, late_coherence) < |raw_ppm| <= 250.0`.
     pub gated_applied: bool,
 }
 
@@ -231,8 +263,10 @@ fn bands_agree_on_ppm_drift(
 
 /// Estimates linear sample-clock skew (`ppm`) between `dry` and `wet` over `[0..N/4)` and
 /// `[3N/4..N)`, gating polyphase resampling strictly to `law0a_ltv_flag == false`,
-/// `early_coherence >= 0.75 && late_coherence >= 0.75`, and `1.0 < |ppm| <= 250.0`
-/// (`ref[train.capture.alignment.multi-regime]`).
+/// `early_coherence >= 0.75 && late_coherence >= 0.75`, and
+/// `effective_ppm_deadband_min(early_coherence, late_coherence) < |ppm| <= 250.0`
+/// (`0.15 ppm` when both quarter coherences `>= 0.95`, `1.0 ppm` otherwise;
+/// `ref[train.capture.alignment.multi-regime]`).
 #[must_use]
 pub fn estimate_ppm_clock_drift(
     dry: &[f32],
@@ -353,9 +387,10 @@ pub fn estimate_ppm_clock_drift(
         }
         out.early_coherence = final_coh_e;
         out.late_coherence = final_coh_l;
+        let deadband_min = effective_ppm_deadband_min(final_coh_e, final_coh_l);
         if final_coh_e >= PPM_QUARTER_MIN_COHERENCE
             && final_coh_l >= PPM_QUARTER_MIN_COHERENCE
-            && ppm_cur.abs() > PPM_DEADBAND_MIN
+            && ppm_cur.abs() > deadband_min
             && ppm_cur.abs() <= PPM_MAX_ABS
             && bands_agree_on_ppm_drift(
                 &dry[es..ee],
@@ -395,12 +430,60 @@ mod tests {
         assert_eq!(short.applied_ppm, 0.0);
         assert!(!short.gated_applied);
 
-        // Deadband (<= 1.0 ppm) keeps applied_ppm = 0.0
-        let wet_tiny = realign_fractional_kaiser64(&dry, -5.0, -0.4, false);
+        // Clean 0.000 ppm synthetic fractional lag stays locked at 0.0 ppm
+        let wet_zero = realign_fractional_kaiser64(&dry, -5.37, 0.0, false);
+        let zero_lock = estimate_ppm_clock_drift(&dry, &wet_zero, 64, false);
+        assert!(zero_lock.raw_ppm.abs() < PPM_DEADBAND_MIN);
+        assert_eq!(zero_lock.applied_ppm, 0.0);
+        assert!(!zero_lock.gated_applied);
+
+        // High-coherence sub-deadband (<= 0.15 ppm) keeps applied_ppm = 0.0
+        let wet_tiny = realign_fractional_kaiser64(&dry, -5.0, -0.08, false);
         let deadband = estimate_ppm_clock_drift(&dry, &wet_tiny, 64, false);
-        assert!(deadband.raw_ppm.abs() <= 1.0);
+        assert!(deadband.raw_ppm.abs() <= PPM_DEADBAND_MIN);
         assert_eq!(deadband.applied_ppm, 0.0);
         assert!(!deadband.gated_applied);
+
+        // High-coherence (>= 0.95) +0.30 ppm drift recovers cleanly via 0.15 ppm floor
+        let wet_030 = realign_fractional_kaiser64(&dry, -5.0, -0.30, false);
+        let est_030 = estimate_ppm_clock_drift(&dry, &wet_030, 64, false);
+        assert!(est_030.gated_applied, "est_030={est_030:?}");
+        assert!(
+            est_030.early_coherence >= PPM_HIGH_COHERENCE_THRESHOLD
+                && est_030.late_coherence >= PPM_HIGH_COHERENCE_THRESHOLD
+        );
+        assert!(
+            (est_030.applied_ppm - 0.30).abs() < 0.08,
+            "applied_ppm={}",
+            est_030.applied_ppm
+        );
+
+        // Moderate-coherence ([0.75, 0.95)) keeps the 1.0 ppm deadband for 0.40 ppm drift
+        assert_eq!(effective_ppm_deadband_min(0.96, 0.97), PPM_DEADBAND_MIN);
+        assert_eq!(
+            effective_ppm_deadband_min(0.85, 0.97),
+            PPM_MODERATE_COHERENCE_DEADBAND_MIN
+        );
+        let wet_040 = realign_fractional_kaiser64(&dry, -5.0, -0.40, false);
+        let mut rng_mod = 0x1234_5678_9ABC_DEF0_u64;
+        let wet_040_mod_coh: Vec<f32> = wet_040
+            .iter()
+            .map(|&w| {
+                rng_mod = rng_mod.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let u = (((rng_mod >> 32) as f64) / (u32::MAX as f64) - 0.5) as f32;
+                w + 0.18 * u
+            })
+            .collect();
+        let mod_deadband = estimate_ppm_clock_drift(&dry, &wet_040_mod_coh, 64, false);
+        assert!(
+            mod_deadband.early_coherence >= PPM_QUARTER_MIN_COHERENCE
+                && mod_deadband.late_coherence >= PPM_QUARTER_MIN_COHERENCE
+                && (mod_deadband.early_coherence < PPM_HIGH_COHERENCE_THRESHOLD
+                    || mod_deadband.late_coherence < PPM_HIGH_COHERENCE_THRESHOLD),
+            "mod_deadband={mod_deadband:?}"
+        );
+        assert_eq!(mod_deadband.applied_ppm, 0.0);
+        assert!(!mod_deadband.gated_applied);
 
         // +45 ppm LTI recovers accurate drift & passes coherence >= 0.75
         let wet_45 = realign_fractional_kaiser64(&dry, -18.4, -45.0, false);

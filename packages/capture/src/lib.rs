@@ -22,10 +22,11 @@ pub mod whitebox;
 
 pub use align::{
     AlignmentRegime, CALB_WIENER_FLOOR_DB, DifferentialPadCalibration, LoopbackCalibrationReport,
-    MultiRegimeAlignment, NullHomingReport, PpmDriftEstimate, ThermalRecoveryReport, WavData,
-    calibrate_loopback_calb, compute_pcm_sha256, decode_wav_bytes, encode_wav_12bit,
-    encode_wav_16bit, encode_wav_24bit, encode_wav_32bit_float, encode_wav_32bit_int,
-    encode_wav_with_bit_depth, estimate_hybrid_multiregime_alignment,
+    MultiRegimeAlignment, NullHomingReport, PPM_DEADBAND_MIN, PPM_HIGH_COHERENCE_THRESHOLD,
+    PPM_MODERATE_COHERENCE_DEADBAND_MIN, PpmDriftEstimate, ThermalRecoveryReport, WavData,
+    calibrate_loopback_calb, compute_pcm_sha256, decode_wav_bytes, effective_ppm_deadband_min,
+    encode_wav_12bit, encode_wav_16bit, encode_wav_24bit, encode_wav_32bit_float,
+    encode_wav_32bit_int, encode_wav_with_bit_depth, estimate_hybrid_multiregime_alignment,
     estimate_multiregime_alignment, estimate_ppm_clock_drift, estimate_subsample_lag_and_gain,
     evaluate_acoustic_null_homing, evaluate_acoustic_null_homing_with_coherence,
     evaluate_live_decay_tail, evaluate_thermal_recovery_gate,
@@ -69,10 +70,15 @@ pub use stimulus::pipeline::schoukens::{
 };
 pub use stimulus::{
     AdaptiveStimulusController, AdaptiveTrainingOptions, AdaptiveTrainingReport, BatchSolveReport,
-    BatchStimulusOptions, CaptureWarning, LiveNullTestReport, StimulusConfig, TopologyProbeMode,
-    generate_refinement_stimulus_batch, generate_stimulus_batch, recapture_clipped_stem,
-    run_live_null_test_and_autopatch, solve_from_responses, solve_from_responses_with_options,
+    BatchStimulusOptions, CaptureWarning, HIGH_MEMORY_PRESOAK_FRAMES_48K,
+    HIGH_MEMORY_RECOVERY_THRESHOLD_S, LiveNullTestReport, StimulusConfig,
+    THERMAL_PILOT_INTERVAL_STEMS, THERMAL_PILOT_SAMPLES_48K, ThermalPilotMeasurement,
+    TopologyProbeMode, detrend_audio_thermal_drift, detrend_vault_specs_with_thermal_pilots,
+    generate_refinement_stimulus_batch, generate_stimulus_batch, measure_thermal_pilot_drift,
+    needs_high_memory_presoak, recapture_clipped_stem, run_live_null_test_and_autopatch,
+    solve_from_responses, solve_from_responses_with_options,
     solve_from_responses_with_options_and_progress, solve_from_responses_with_progress,
+    synthesize_high_memory_presoak_250ms_48k, synthesize_thermal_pilot_150ms_48k,
     train_adaptive_target, train_adaptive_target_with_progress,
 };
 pub use targets::{

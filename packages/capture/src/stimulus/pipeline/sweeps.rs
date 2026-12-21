@@ -22,6 +22,7 @@ use super::hub_free_plan::{PlannedStationaryStem, PlannedVFoldSweep, build_hub_f
 use super::stems::{
     render_endpoint_probe_48k, run_single_closed_loop_stem, spectral_tilt_from_stmc_4096,
 };
+use super::thermal_conditioning::PeriodicThermalPilotSession;
 use crate::stimulus::StimulusConfig;
 use crate::stimulus::batch::{build_controls_meta_map, control_declared_bounds};
 use crate::stimulus::fft::{ADAPTIVE_FRAME_SAMPLES, DisjointCombSchedule};
@@ -47,6 +48,7 @@ pub(super) struct SweepCaptureContext<'a> {
     pub star_tilt: f64,
     pub noise_floor_dbfs: f32,
     pub loopback_inverse: Option<&'a LoopbackInverseFilter>,
+    pub presoak_48k: Option<&'a [f32]>,
 }
 
 /// Captured 1D sweep/stop, switch OA, and default-boundary outputs returned to Mode-1 pipeline.
@@ -99,6 +101,7 @@ fn capture_stationary_planned_stem(
                 pre_extracted_physics: None,
                 pre_rendered_aligned_wet: None,
                 loopback_inverse: ctx.loopback_inverse,
+                presoak_48k: ctx.presoak_48k,
             },
         )?;
         Ok((fb_spec, Vec::new()))
@@ -129,6 +132,8 @@ fn capture_vfold_range_sweep(
     ctx: &SweepCaptureContext<'_>,
     sw: &PlannedVFoldSweep,
     out: &mut SweepStageOutput,
+    mut pilot_session: Option<&mut PeriodicThermalPilotSession>,
+    stem_counter: &mut usize,
 ) -> Result<(), DnamError> {
     let p_idx = sw.ctrl_idx;
     let ctrl = &ctx.manifest.base.controls_schema[p_idx];
@@ -238,6 +243,10 @@ fn capture_vfold_range_sweep(
         };
         out.shape_spread_by_ctrl[p_idx] = (tilt - ctx.star_tilt).abs().max(probe_spread);
         out.specs.push(spec);
+        *stem_counter += 1;
+        if let Some(session) = pilot_session.as_deref_mut() {
+            session.on_physical_stem_captured(target, *stem_counter)?;
+        }
         return Ok(());
     }
 
@@ -288,6 +297,7 @@ fn capture_vfold_range_sweep(
                     pre_extracted_physics: None,
                     pre_rendered_aligned_wet: None,
                     loopback_inverse: ctx.loopback_inverse,
+                    presoak_48k: ctx.presoak_48k,
                 },
             )?;
             let fb_tilt = spectral_tilt_from_stmc_4096(&fb_spec.spectral_summary_4096);
@@ -314,6 +324,10 @@ fn capture_vfold_range_sweep(
         };
         tilts.push(tilt);
         out.specs.push(spec);
+        *stem_counter += 1;
+        if let Some(session) = pilot_session.as_deref_mut() {
+            session.on_physical_stem_captured(target, *stem_counter)?;
+        }
     }
     out.shape_spread_by_ctrl[p_idx] = (tilts[tilts.len() - 1] - tilts[0]).abs().max(probe_spread);
     Ok(())
@@ -324,6 +338,8 @@ fn capture_vfold_range_sweep(
 pub(super) fn capture_range_and_switch_stems(
     target: &mut dyn DistillationTarget,
     ctx: &SweepCaptureContext<'_>,
+    mut pilot_session: Option<&mut PeriodicThermalPilotSession>,
+    stem_counter: &mut usize,
 ) -> Result<SweepStageOutput, DnamError> {
     let is_stereo_out = ctx.manifest.base.io_config.output_mode != "mono";
     let plan = build_hub_free_capture_plan(
@@ -340,7 +356,14 @@ pub(super) fn capture_range_and_switch_stems(
     };
 
     for sw in &plan.vfold_sweeps {
-        capture_vfold_range_sweep(target, ctx, sw, &mut out)?;
+        capture_vfold_range_sweep(
+            target,
+            ctx,
+            sw,
+            &mut out,
+            pilot_session.as_deref_mut(),
+            stem_counter,
+        )?;
     }
 
     for anchor in &plan.switch_anchors {
@@ -357,6 +380,10 @@ pub(super) fn capture_range_and_switch_stems(
         )?;
         out.warnings.extend(warns);
         out.specs.push(spec);
+        *stem_counter += 1;
+        if let Some(session) = pilot_session.as_deref_mut() {
+            session.on_physical_stem_captured(target, *stem_counter)?;
+        }
     }
 
     if let Some(ref def_stem) = plan.default_boundary_stem {
@@ -364,6 +391,10 @@ pub(super) fn capture_range_and_switch_stems(
         let (spec, warns) = capture_stationary_planned_stem(target, ctx, def_stem, 0, 0, 0, u0)?;
         out.warnings.extend(warns);
         out.specs.push(spec);
+        *stem_counter += 1;
+        if let Some(session) = pilot_session {
+            session.on_physical_stem_captured(target, *stem_counter)?;
+        }
     }
 
     Ok(out)
@@ -377,6 +408,8 @@ pub(super) fn capture_hadamard_diagonal_stems(
     ctx: &SweepCaptureContext<'_>,
     active_range_indices: &[usize],
     shape_spread_by_ctrl: &[f64],
+    mut pilot_session: Option<&mut PeriodicThermalPilotSession>,
+    stem_counter: &mut usize,
 ) -> Result<(Vec<VaultCaptureSpec>, Vec<CaptureWarning>, usize, usize), DnamError> {
     let total_possible_pairs = if active_range_indices.len() >= 2 {
         (active_range_indices.len() * (active_range_indices.len() - 1)) / 2
@@ -420,6 +453,10 @@ pub(super) fn capture_hadamard_diagonal_stems(
             capture_stationary_planned_stem(target, ctx, probe, first_r as u16, 0, 0, u_p)?;
         warnings.extend(warns);
         specs.push(spec);
+        *stem_counter += 1;
+        if let Some(session) = pilot_session.as_deref_mut() {
+            session.on_physical_stem_captured(target, *stem_counter)?;
+        }
     }
     let probes_run = specs.len();
     Ok((specs, warnings, probes_run, pruned_count))
@@ -586,8 +623,10 @@ mod tests {
             star_tilt: 0.0,
             noise_floor_dbfs: -100.0,
             loopback_inverse: None,
+            presoak_48k: None,
         };
-        let sw_a = capture_range_and_switch_stems(&mut target, &ctx_a).unwrap();
+        let mut count_a = 1_usize;
+        let sw_a = capture_range_and_switch_stems(&mut target, &ctx_a, None, &mut count_a).unwrap();
         // 2 V-fold sweeps + 1 default-boundary supervision stem (||u_0 - u_pivot||_inf = 0.96 > 0.75)
         assert_eq!(sw_a.specs.len(), 3);
         assert_eq!(sw_a.specs[0].windows.len(), 9);
@@ -598,6 +637,8 @@ mod tests {
             &ctx_a,
             &sw_a.active_range_indices,
             &[1.0, 1.0],
+            None,
+            &mut count_a,
         )
         .unwrap();
         assert_eq!((dopt_a.len(), run_a, pruned_a), (1, 1, 0));
@@ -617,7 +658,8 @@ mod tests {
             options: &opts_b,
             ..ctx_a
         };
-        let sw_b = capture_range_and_switch_stems(&mut target, &ctx_b).unwrap();
+        let mut count_b = 1_usize;
+        let sw_b = capture_range_and_switch_stems(&mut target, &ctx_b, None, &mut count_b).unwrap();
         assert_eq!(sw_b.specs.len(), 5); // 4 stops + 1 default-boundary stem
         assert_eq!(sw_b.specs[0].stem_id, "stop_ctrl_0_0");
     }
@@ -702,20 +744,26 @@ mod tests {
             star_tilt: 0.0,
             noise_floor_dbfs: -100.0,
             loopback_inverse: None,
+            presoak_48k: None,
         };
-        let sw_cl = capture_range_and_switch_stems(&mut target, &ctx_cl).unwrap();
+        let mut count_cl = 1_usize;
+        let sw_cl =
+            capture_range_and_switch_stems(&mut target, &ctx_cl, None, &mut count_cl).unwrap();
         assert_eq!(sw_cl.specs.len(), 2);
 
         let opts_b = AdaptiveTrainingOptions {
             prefer_mode_b: true,
             ..opts_cl
         };
+        let mut count_cl_b = 1_usize;
         let sw_b = capture_range_and_switch_stems(
             &mut target,
             &SweepCaptureContext {
                 options: &opts_b,
                 ..ctx_cl
             },
+            None,
+            &mut count_cl_b,
         )
         .unwrap();
         assert_eq!(sw_b.specs.len(), 3);

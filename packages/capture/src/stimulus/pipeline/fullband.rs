@@ -14,7 +14,6 @@ use crate::proj::schema::{ExtractedPhysics, LoopbackInverseFilter};
 use crate::proj::vault::VaultCaptureSpec;
 use crate::resampler::{resample_arbitrary_rate_to_48k, resampled_frame_len};
 use crate::stimulus::laws::TopologyProbeMode;
-use crate::stimulus::physics_probe;
 use crate::stimulus::sealing::{
     SharedStemAlignment, StemSealRequest, resample_48k_channels_to_sr,
     seal_coresets_to_inpc_and_vault_with_full_align,
@@ -22,19 +21,17 @@ use crate::stimulus::sealing::{
 use crate::targets::{DistillationTarget, StemStimulus};
 
 use crate::stimulus::pipeline::causal_probe::build_v3_causal_probe_excitation;
-use crate::stimulus::pipeline::schoukens::{
-    OddRandomMultisinePlan, Regime2DecayInput, SchoukensAnalysisConfig,
-    analyze_schoukens_pintelon_physics,
-};
 
 mod active_align;
 mod causal_guard;
+mod star_physics;
 mod star_schoukens;
 mod vfold_render;
 
 pub(crate) use active_align::compute_default_departure_inf;
 pub(super) use active_align::run_active_alignment_probe_cascade;
 pub use active_align::{StudioPrecheckReport, evaluate_studio_active_signal_precheck_400ms};
+use star_physics::{StarPhysicsInputs, compute_star_schoukens_physics};
 pub(super) use star_schoukens::{
     ReferencePivotCaptureRequest, capture_fullband_reference_pivot_schoukens,
 };
@@ -85,6 +82,7 @@ pub(super) struct StemRenderRequest<'a> {
     pub ctrl_start: &'a [f32],
     pub ctrl_end: Option<&'a [f32]>,
     pub tail_pad_48k: usize,
+    pub presoak_48k: Option<&'a [f32]>,
 }
 
 /// Renders a canonical `48 kHz` multi-channel stem through `target` (resampling cleanly to/from
@@ -101,28 +99,33 @@ pub(super) fn render_stem_48k(
     let fallback_aux = need_aux.then_some(req.dry_l_48k);
     let eff_aux = req.aux_in_3_48k.or(fallback_aux);
     let pad = req.tail_pad_48k;
+    let presoak = req
+        .presoak_48k
+        .filter(|p| !p.is_empty() && req.ctrl_end.is_none());
+    let pre_len = presoak.map_or(0, <[f32]>::len);
     let padded_l;
     let padded_r;
     let padded_aux;
-    let (dry_l_use, dry_r_use, aux_use) = if pad > 0 {
-        padded_l = {
-            let mut v = Vec::with_capacity(req.dry_l_48k.len() + pad);
-            v.extend_from_slice(req.dry_l_48k);
-            v.resize(req.dry_l_48k.len() + pad, 0.0);
+    let (dry_l_use, dry_r_use, aux_use) = if pre_len > 0 || pad > 0 {
+        fn wrap_channel(
+            ch: &[f32],
+            presoak: Option<&[f32]>,
+            pre_len: usize,
+            pad: usize,
+        ) -> Vec<f32> {
+            let mut v = Vec::with_capacity(pre_len + ch.len() + pad);
+            if let Some(pre) = presoak {
+                v.extend_from_slice(pre);
+            }
+            v.extend_from_slice(ch);
+            v.resize(pre_len + ch.len() + pad, 0.0);
             v
-        };
-        padded_r = req.dry_r_48k.map(|r| {
-            let mut v = Vec::with_capacity(r.len() + pad);
-            v.extend_from_slice(r);
-            v.resize(r.len() + pad, 0.0);
-            v
-        });
-        padded_aux = eff_aux.map(|a| {
-            let mut v = Vec::with_capacity(a.len() + pad);
-            v.extend_from_slice(a);
-            v.resize(a.len() + pad, 0.0);
-            v
-        });
+        }
+        padded_l = wrap_channel(req.dry_l_48k, presoak, pre_len, pad);
+        padded_r = req
+            .dry_r_48k
+            .map(|r| wrap_channel(r, presoak, pre_len, pad));
+        padded_aux = eff_aux.map(|a| wrap_channel(a, presoak, pre_len, pad));
         (
             padded_l.as_slice(),
             padded_r.as_deref(),
@@ -174,11 +177,21 @@ pub(super) fn render_stem_48k(
     };
     target.reset_state();
     let resp = target.render_stem(&stim)?;
-    let wet_l_48k = normalize_response_to_48k(&resp.out_1, resp.sample_rate_hz);
-    let wet_r_48k = resp
+    let mut wet_l_48k = normalize_response_to_48k(&resp.out_1, resp.sample_rate_hz);
+    let mut wet_r_48k = resp
         .out_2
         .as_deref()
         .map(|o2| normalize_response_to_48k(o2, resp.sample_rate_hz));
+    if pre_len > 0 {
+        if wet_l_48k.len() > pre_len {
+            wet_l_48k.drain(..pre_len);
+        }
+        if let Some(ref mut wr) = wet_r_48k
+            && wr.len() > pre_len
+        {
+            wr.drain(..pre_len);
+        }
+    }
     Ok((wet_l_48k, wet_r_48k))
 }
 
@@ -205,200 +218,7 @@ pub(super) struct FullbandStemRequest<'a> {
     pub pre_extracted_physics: Option<(ExtractedPhysics, BTreeMap<String, serde_json::Value>)>,
     pub pre_rendered_aligned_wet: Option<(Vec<f32>, Option<Vec<f32>>)>,
     pub loopback_inverse: Option<&'a LoopbackInverseFilter>,
-}
-
-/// Input slices for [`compute_star_schoukens_physics`].
-#[derive(Debug)]
-pub(super) struct StarPhysicsInputs<'a> {
-    pub plan: &'a OddRandomMultisinePlan,
-    pub r1_dry_period_l: &'a [f32],
-    pub r1_settled_periods_l: &'a [&'a [f32]],
-    pub r1_settled_periods_r: Option<&'a [&'a [f32]]>,
-    pub aligned_wet_r2_l: &'a [f32],
-    pub aligned_wet_r2_r: Option<&'a [f32]>,
-    pub r2_gap_ranges: &'a [(usize, usize)],
-    pub coreset_dry_l: &'a [f32],
-    pub coreset_dry_r: Option<&'a [f32]>,
-    pub coreset_wet_l: &'a [f32],
-    pub coreset_wet_r: Option<&'a [f32]>,
-    pub probe_comb_dry_l: &'a [f32],
-    pub probe_comb_wet_l: &'a [f32],
-    pub probe_comb_wet_r: Option<&'a [f32]>,
-    pub probe_carrier_bins: &'a [usize],
-    pub coreset_regime_offsets: [u32; 5],
-    pub calb_noise_floor_dbfs: f32,
-}
-
-/// Computes merged `ExtractedPhysics` + `user_metadata` combining comb/echo probe telemetry and
-/// `Schoukens–Pintelon` (`BLA`, even/odd distortion, `Law 0.A` variance, `EDC` $T_{60}$, offsets).
-pub(super) fn compute_star_schoukens_physics(
-    inputs: StarPhysicsInputs<'_>,
-) -> (ExtractedPhysics, BTreeMap<String, serde_json::Value>) {
-    let coreset_probe_len = 13_824
-        .min(inputs.coreset_dry_l.len())
-        .min(inputs.coreset_wet_l.len());
-    let comb_len = 4_608
-        .min(inputs.probe_comb_dry_l.len())
-        .min(inputs.probe_comb_wet_l.len());
-    let tail_start = inputs.r2_gap_ranges.last().map_or(
-        inputs.probe_comb_wet_l.len().saturating_sub(4_608),
-        |&(gs, ge)| {
-            if ge.saturating_sub(gs) >= 4_608 && ge <= inputs.aligned_wet_r2_l.len() {
-                gs
-            } else {
-                inputs.probe_comb_wet_l.len().saturating_sub(4_608)
-            }
-        },
-    );
-    let (tail_l, tail_r) = if let Some(&(gs, ge)) = inputs.r2_gap_ranges.last()
-        && ge.saturating_sub(gs) >= 4_608
-        && ge <= inputs.aligned_wet_r2_l.len()
-    {
-        (
-            &inputs.aligned_wet_r2_l[tail_start..tail_start + 4_608],
-            inputs
-                .aligned_wet_r2_r
-                .filter(|r| tail_start + 4_608 <= r.len())
-                .map(|r| &r[tail_start..tail_start + 4_608])
-                .or_else(|| {
-                    inputs
-                        .probe_comb_wet_r
-                        .map(|r| &r[r.len().saturating_sub(4_608)..])
-                }),
-        )
-    } else {
-        (
-            &inputs.probe_comb_wet_l[inputs.probe_comb_wet_l.len().saturating_sub(4_608)..],
-            inputs
-                .probe_comb_wet_r
-                .map(|r| &r[r.len().saturating_sub(4_608)..]),
-        )
-    };
-
-    let full_core_len = inputs.coreset_dry_l.len().min(inputs.coreset_wet_l.len());
-    let mut r1_cat_dry = Vec::new();
-    let mut r1_cat_wet_l = Vec::new();
-    let mut r1_cat_wet_r = Vec::new();
-    let (lfo_probe_dry_l, lfo_probe_wet_l, lfo_probe_wet_r) = if full_core_len >= 4 * 48_000 {
-        (
-            Some(&inputs.coreset_dry_l[..full_core_len]),
-            Some(&inputs.coreset_wet_l[..full_core_len]),
-            inputs
-                .coreset_wet_r
-                .filter(|r| r.len() >= full_core_len)
-                .map(|r| &r[..full_core_len]),
-        )
-    } else if !inputs.r1_dry_period_l.is_empty() && !inputs.r1_settled_periods_l.is_empty() {
-        let p_len = inputs.r1_dry_period_l.len();
-        let total_r1: usize = inputs
-            .r1_settled_periods_l
-            .iter()
-            .map(|p| p.len().min(p_len))
-            .sum();
-        if total_r1 >= 48_000.max(full_core_len) {
-            r1_cat_dry.reserve(total_r1);
-            r1_cat_wet_l.reserve(total_r1);
-            let has_r = inputs
-                .r1_settled_periods_r
-                .is_some_and(|rs| rs.len() == inputs.r1_settled_periods_l.len());
-            if has_r {
-                r1_cat_wet_r.reserve(total_r1);
-            }
-            for (idx, wl_p) in inputs.r1_settled_periods_l.iter().enumerate() {
-                let n_p = wl_p.len().min(p_len);
-                r1_cat_dry.extend_from_slice(&inputs.r1_dry_period_l[..n_p]);
-                r1_cat_wet_l.extend_from_slice(&wl_p[..n_p]);
-                if let Some(wr_ps) = inputs.r1_settled_periods_r
-                    && has_r
-                    && wr_ps[idx].len() >= n_p
-                {
-                    r1_cat_wet_r.extend_from_slice(&wr_ps[idx][..n_p]);
-                }
-            }
-            (
-                Some(r1_cat_dry.as_slice()),
-                Some(r1_cat_wet_l.as_slice()),
-                (has_r && r1_cat_wet_r.len() == r1_cat_wet_l.len())
-                    .then_some(r1_cat_wet_r.as_slice()),
-            )
-        } else if full_core_len > coreset_probe_len {
-            (
-                Some(&inputs.coreset_dry_l[..full_core_len]),
-                Some(&inputs.coreset_wet_l[..full_core_len]),
-                inputs
-                    .coreset_wet_r
-                    .filter(|r| r.len() >= full_core_len)
-                    .map(|r| &r[..full_core_len]),
-            )
-        } else {
-            (None, None, None)
-        }
-    } else if full_core_len > coreset_probe_len {
-        (
-            Some(&inputs.coreset_dry_l[..full_core_len]),
-            Some(&inputs.coreset_wet_l[..full_core_len]),
-            inputs
-                .coreset_wet_r
-                .filter(|r| r.len() >= full_core_len)
-                .map(|r| &r[..full_core_len]),
-        )
-    } else {
-        (None, None, None)
-    };
-
-    let mut base =
-        physics_probe::extract_star_physics_from_input(&physics_probe::StarAudioProbeInput {
-            coreset_dry_l: &inputs.coreset_dry_l[..coreset_probe_len],
-            coreset_dry_r: inputs
-                .coreset_dry_r
-                .map(|r| &r[..coreset_probe_len.min(r.len())]),
-            coreset_wet_l: &inputs.coreset_wet_l[..coreset_probe_len],
-            coreset_wet_r: inputs
-                .coreset_wet_r
-                .map(|r| &r[..coreset_probe_len.min(r.len())]),
-            comb_dry_l: &inputs.probe_comb_dry_l[..comb_len],
-            comb_wet_l: &inputs.probe_comb_wet_l[..comb_len],
-            comb_wet_r: inputs.probe_comb_wet_r.map(|r| &r[..comb_len.min(r.len())]),
-            tail_wet_l: tail_l,
-            tail_wet_r: tail_r,
-            lfo_probe_dry_l,
-            lfo_probe_wet_l,
-            lfo_probe_wet_r,
-            carrier_bins: inputs.probe_carrier_bins,
-        });
-
-    let sp = analyze_schoukens_pintelon_physics(
-        inputs.plan,
-        inputs.r1_dry_period_l,
-        inputs.r1_settled_periods_l,
-        inputs.r1_settled_periods_r,
-        Regime2DecayInput {
-            wet_l: inputs.aligned_wet_r2_l,
-            wet_r: inputs.aligned_wet_r2_r,
-            gap_ranges: inputs.r2_gap_ranges,
-        },
-        SchoukensAnalysisConfig {
-            calb_noise_floor_dbfs: inputs.calb_noise_floor_dbfs,
-            coreset_regime_offsets: inputs.coreset_regime_offsets,
-        },
-    );
-    sp.apply_to_extracted_physics(&mut base.extracted);
-    if inputs.r1_settled_periods_l.len() >= 2 && !sp.law0a_ltv_flag {
-        base.extracted.lfo_freqs_hz.clear();
-        base.metadata
-            .insert("phys_lfo_hz".to_string(), serde_json::json!(0.0));
-        base.metadata
-            .insert("phys_lfo_depth".to_string(), serde_json::json!(0.0));
-    }
-    if !sp.edc_t60_s.is_finite() || sp.edc_t60_s == 0.0 {
-        base.extracted.edc_t60_s = 0.0;
-    } else {
-        base.metadata.insert(
-            "phys_rt60_s".to_string(),
-            serde_json::json!(f64::from(sp.edc_t60_s)),
-        );
-    }
-    (base.extracted, base.metadata)
+    pub presoak_48k: Option<&'a [f32]>,
 }
 
 /// Renders a shared `full_dry` coreset through `target` (or seals pre-rendered condensed `SPCM`
@@ -433,6 +253,7 @@ pub(super) fn render_and_seal_fullband_stem(
                     ctrl_start: req.ctrl_start,
                     ctrl_end: req.ctrl_end,
                     tail_pad_48k: latency_tail_pad_48k(req.shared_align.lag_samples),
+                    presoak_48k: req.presoak_48k,
                 },
             )?;
             (wl, wr, req.shared_align)
@@ -523,6 +344,7 @@ pub(super) fn probe_target_repeatability_profiles(
             ctrl_start: control_values,
             ctrl_end: None,
             tail_pad_48k: latency_tail_pad_48k(shared_align.lag_samples),
+            presoak_48k: None,
         },
     )?;
     let mut al_l = realign_fractional_kaiser64(
@@ -628,6 +450,7 @@ mod tests {
                 pre_extracted_physics: None,
                 pre_rendered_aligned_wet: None,
                 loopback_inverse: None,
+                presoak_48k: None,
             },
         )
         .unwrap();
@@ -706,6 +529,7 @@ mod tests {
                 pre_extracted_physics: None,
                 pre_rendered_aligned_wet: None,
                 loopback_inverse: None,
+                presoak_48k: None,
             },
         )
         .unwrap();
@@ -792,6 +616,7 @@ mod tests {
                 pre_extracted_physics: Some(pre_phys),
                 pre_rendered_aligned_wet: Some((exc.dry_l.clone(), Some(exc.dry_l.clone()))),
                 loopback_inverse: None,
+                presoak_48k: None,
             },
         )
         .unwrap();
@@ -857,6 +682,7 @@ mod tests {
                 pre_extracted_physics: None,
                 pre_rendered_aligned_wet: None,
                 loopback_inverse: None,
+                presoak_48k: None,
             },
         )
         .unwrap();

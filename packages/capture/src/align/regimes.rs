@@ -30,8 +30,9 @@ pub use hybrid_parabolic::{
     parabolic_peak_offset,
 };
 pub use ppm_drift::{
-    PPM_DEADBAND_MIN, PPM_MAX_ABS, PPM_MIN_SAMPLES, PPM_QUARTER_MIN_COHERENCE, PpmDriftEstimate,
-    estimate_ppm_clock_drift,
+    PPM_DEADBAND_MIN, PPM_HIGH_COHERENCE_THRESHOLD, PPM_MAX_ABS, PPM_MIN_SAMPLES,
+    PPM_MODERATE_COHERENCE_DEADBAND_MIN, PPM_QUARTER_MIN_COHERENCE, PpmDriftEstimate,
+    effective_ppm_deadband_min, estimate_ppm_clock_drift,
 };
 
 use super::{AlignError, estimate_subsample_lag_and_gain};

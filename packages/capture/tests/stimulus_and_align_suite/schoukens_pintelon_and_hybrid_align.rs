@@ -121,17 +121,59 @@ fn test_cases_01_05_fractional_lags_ppm_gates_noise_and_polarity_dc() {
         trail.total_lag_samples
     );
 
-    // Case #3: PPM blocking gates (LTV, <= 1.0 ppm deadband, > 250 ppm, low coherence).
+    // Case #3: PPM blocking gates (LTV, high-coherence <= 0.15 ppm deadband, 0.30 ppm recovery,
+    // moderate-coherence <= 1.0 ppm deadband, > 250 ppm, low coherence).
     let ltv_blocked =
         estimate_hybrid_multiregime_alignment(dry, &wet_ppm, 48_000, 256, Some(37.0), true)
             .unwrap();
     assert_eq!(ltv_blocked.clock_drift_ppm, 0.0);
 
-    let wet_deadband = realign_fractional_kaiser64(dry, -37.38, -0.4, false);
+    let wet_zero_lock = realign_fractional_kaiser64(dry, -37.38, 0.0, false);
+    let zero_lock_est =
+        estimate_hybrid_multiregime_alignment(dry, &wet_zero_lock, 48_000, 256, Some(37.0), false)
+            .unwrap();
+    assert_eq!(zero_lock_est.clock_drift_ppm, 0.0);
+
+    let wet_deadband = realign_fractional_kaiser64(dry, -37.38, -0.08, false);
     let deadband_est =
         estimate_hybrid_multiregime_alignment(dry, &wet_deadband, 48_000, 256, Some(37.0), false)
             .unwrap();
     assert_eq!(deadband_est.clock_drift_ppm, 0.0);
+
+    let wet_030 = realign_fractional_kaiser64(dry, -37.38, -0.30, false);
+    let est_030 =
+        estimate_hybrid_multiregime_alignment(dry, &wet_030, 48_000, 256, Some(37.0), false)
+            .unwrap();
+    assert!(
+        (est_030.clock_drift_ppm - 0.30).abs() < 0.08,
+        "0.30 ppm high-coherence drift must recover cleanly: got {}",
+        est_030.clock_drift_ppm
+    );
+
+    // Moderate-coherence ([0.75, 0.95)) 60 Hz hum interferer keeps 0.40 ppm inside the 1.0 ppm tier.
+    let wet_040_mod_coh: Vec<f32> = realign_fractional_kaiser64(dry, -37.38, -0.40, false)
+        .iter()
+        .enumerate()
+        .map(|(i, &w)| {
+            let hum = 0.24 * (std::f64::consts::TAU * 60.0 * (i as f64) / 48_000.0).sin();
+            (f64::from(w) + hum) as f32
+        })
+        .collect();
+    let mod_deadband_est = estimate_hybrid_multiregime_alignment(
+        dry,
+        &wet_040_mod_coh,
+        48_000,
+        256,
+        Some(37.0),
+        false,
+    )
+    .unwrap();
+    assert!(
+        mod_deadband_est.linear_coherence >= 0.75 && mod_deadband_est.linear_coherence < 0.95,
+        "expected moderate coherence in [0.75, 0.95), got {}",
+        mod_deadband_est.linear_coherence
+    );
+    assert_eq!(mod_deadband_est.clock_drift_ppm, 0.0);
 
     let wet_oor = realign_fractional_kaiser64(dry, -37.38, -320.0, false);
     let oor_est =
