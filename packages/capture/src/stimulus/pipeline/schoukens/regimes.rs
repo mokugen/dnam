@@ -133,7 +133,7 @@ fn splitmix64(state: &mut u64) -> u64 {
 }
 
 #[inline]
-fn hann_fade(i: usize, total: usize, ramp: usize) -> f64 {
+pub(super) fn hann_fade(i: usize, total: usize, ramp: usize) -> f64 {
     if total == 0 || ramp == 0 {
         return 1.0;
     }
@@ -404,56 +404,95 @@ pub fn regime2_gap_ranges(len: usize) -> Vec<(usize, usize)> {
     out
 }
 
-/// Synthesizes `Regime 2`: `-42/-24/-12/-1.5 dBFS` broadband staircase bursts interleaved with silent decay gaps.
+/// Broadband harmonic stack shared across `Regime 2` staircase and Stage-A empirical knee probe.
+pub(super) const REGIME2_HARMONICS: [(f64, f64); 8] = [
+    (82.406_89_f64, 0.42),
+    (164.813_78, 0.24),
+    (246.941_65, 0.20),
+    (440.0, 0.16),
+    (987.77, 0.12),
+    (2_217.46, 0.10),
+    (4_698.64, 0.08),
+    (9_397.27, 0.06),
+];
+
+fn synth_regime2_harmonic_burst(dst: &mut [f32], sr: f64, level_db: f64) {
+    let dur = dst.len();
+    if dur == 0 {
+        return;
+    }
+    let target_peak = (10.0_f64.powf(level_db / 20.0)).min(ADC_PEAK_GOVERNOR_FS);
+    let mut raw = Vec::with_capacity(dur);
+    let mut max_raw = 1.0e-12_f64;
+    for k in 0..dur {
+        let t = (k as f64) / sr;
+        let mut s = 0.0_f64;
+        for (h_i, &(freq, w)) in REGIME2_HARMONICS.iter().enumerate() {
+            let ph = (h_i as f64) * 0.61;
+            s += w * (TAU * freq * t + ph).sin();
+        }
+        let val = hann_fade(k, dur, 48) * s;
+        max_raw = max_raw.max(val.abs());
+        raw.push(val);
+    }
+    let scale = target_peak / max_raw;
+    for (k, val) in raw.into_iter().enumerate() {
+        dst[k] = (val * scale) as f32;
+    }
+}
+
+/// Synthesizes `Regime 2`: `-42/-24/-12/-1.5 dBFS` broadband staircase bursts interleaved with
+/// silent decay gaps. When `knee_peak_dbfs` is `Some(a_star)`, embeds two `150 ms` (`7,200`-frame)
+/// bursts straddling `a_star +/- 2.0 dB` at the trailing edge of Blocks `1` and `2` (or directly
+/// fills condensed coreset Blocks `1` and `2`), falling back bit-identically when `None`.
 #[must_use]
-pub fn synthesize_regime2_staircase_and_gaps(len: usize) -> Vec<f32> {
+pub fn synthesize_regime2_staircase_and_gaps_with_knee(
+    len: usize,
+    knee_peak_dbfs: Option<f64>,
+) -> Vec<f32> {
     if len == 0 {
         return Vec::new();
     }
     let sr = f64::from(CANONICAL_TRAINER_SAMPLE_RATE_HZ);
     let gaps = regime2_gap_ranges(len);
     let levels_db = [-42.0_f64, -24.0, -12.0, -1.5];
+    let knee_levels = knee_peak_dbfs
+        .filter(|v| v.is_finite())
+        .map(super::knee_probe::knee_straddle_levels_db);
+    let knee_burst_len = super::knee_probe::KNEE_BURST_SAMPLES_48K;
     let mut out = vec![0.0_f32; len];
     let mut active_cursor = 0_usize;
-    let harmonics = [
-        (82.406_89_f64, 0.42),
-        (164.813_78, 0.24),
-        (246.941_65, 0.20),
-        (440.0, 0.16),
-        (987.77, 0.12),
-        (2_217.46, 0.10),
-        (4_698.64, 0.08),
-        (9_397.27, 0.06),
-    ];
 
     for (idx, &(g_start, g_end)) in gaps.iter().enumerate() {
         let start = active_cursor.min(len);
         let end = g_start.min(len);
         if end > start {
             let dur = end - start;
-            let level_db = levels_db[idx.min(levels_db.len() - 1)];
-            let target_peak = (10.0_f64.powf(level_db / 20.0)).min(ADC_PEAK_GOVERNOR_FS);
-            let mut raw = Vec::with_capacity(dur);
-            let mut max_raw = 1.0e-12_f64;
-            for k in 0..dur {
-                let t = (k as f64) / sr;
-                let mut s = 0.0_f64;
-                for (h_i, &(freq, w)) in harmonics.iter().enumerate() {
-                    let ph = (h_i as f64) * 0.61;
-                    s += w * (TAU * freq * t + ph).sin();
+            let default_db = levels_db[idx.min(levels_db.len() - 1)];
+            if let Some([lo_knee_db, hi_knee_db]) = knee_levels
+                && (idx == 1 || idx == 2)
+            {
+                let knee_db = if idx == 1 { lo_knee_db } else { hi_knee_db };
+                if dur > knee_burst_len {
+                    let split = end - knee_burst_len;
+                    synth_regime2_harmonic_burst(&mut out[start..split], sr, default_db);
+                    synth_regime2_harmonic_burst(&mut out[split..end], sr, knee_db);
+                } else {
+                    synth_regime2_harmonic_burst(&mut out[start..end], sr, knee_db);
                 }
-                let val = hann_fade(k, dur, 48) * s;
-                max_raw = max_raw.max(val.abs());
-                raw.push(val);
-            }
-            let scale = target_peak / max_raw;
-            for (k, val) in raw.into_iter().enumerate() {
-                out[start + k] = (val * scale) as f32;
+            } else {
+                synth_regime2_harmonic_burst(&mut out[start..end], sr, default_db);
             }
         }
         active_cursor = g_end;
     }
     out
+}
+
+/// Synthesizes `Regime 2`: `-42/-24/-12/-1.5 dBFS` broadband staircase bursts interleaved with silent decay gaps.
+#[must_use]
+pub fn synthesize_regime2_staircase_and_gaps(len: usize) -> Vec<f32> {
+    synthesize_regime2_staircase_and_gaps_with_knee(len, None)
 }
 
 /// Lower frequency bound (`26.0 Hz`) for `Regime 3` monophonic logarithmic chirp (`Law 0.E`),
@@ -793,5 +832,44 @@ mod tests {
         assert!(masked.masked_bins.contains(&301));
         assert!(!masked.excited_odd_bins.iter().any(|&(b, _)| b == 301));
         assert!(!masked.omitted_odd_bins.contains(&301));
+    }
+
+    #[test]
+    fn test_regime2_knee_straddling_150ms_bursts_and_none_bit_identical_fallback() {
+        let def_spcm = synthesize_regime2_staircase_and_gaps(SCHOUKENS_SPCM_R2_LEN);
+        let none_spcm =
+            synthesize_regime2_staircase_and_gaps_with_knee(SCHOUKENS_SPCM_R2_LEN, None);
+        assert_eq!(def_spcm, none_spcm);
+
+        let a_star = -18.0_f64;
+        let knee_spcm =
+            synthesize_regime2_staircase_and_gaps_with_knee(SCHOUKENS_SPCM_R2_LEN, Some(a_star));
+        assert_eq!(knee_spcm.len(), SCHOUKENS_SPCM_R2_LEN);
+        let peak_db = |slice: &[f32]| -> f64 {
+            let pk = slice
+                .iter()
+                .fold(0.0_f64, |m, &v| m.max(f64::from(v).abs()));
+            20.0 * pk.max(1.0e-12).log10()
+        };
+        let b1_end = SCHOUKENS_SPCM_R2_BLOCK_LEN + SCHOUKENS_SPCM_R2_BURST_LEN;
+        let b2_end = 2 * SCHOUKENS_SPCM_R2_BLOCK_LEN + SCHOUKENS_SPCM_R2_BURST_LEN;
+        // Block 1 trailing 150 ms (7,200 samples) sits at A* - 2.0 dB = -20.0 dBFS, leading retains -24.0 dBFS.
+        assert!((peak_db(&knee_spcm[b1_end - 7_200..b1_end]) - (-20.0)).abs() < 0.05);
+        assert!(
+            (peak_db(&knee_spcm[SCHOUKENS_SPCM_R2_BLOCK_LEN..b1_end - 7_200]) - (-24.0)).abs()
+                < 0.05
+        );
+        // Block 2 trailing 150 ms (7,200 samples) sits at A* + 2.0 dB = -16.0 dBFS, leading retains -12.0 dBFS.
+        assert!((peak_db(&knee_spcm[b2_end - 7_200..b2_end]) - (-16.0)).abs() < 0.05);
+        assert!(
+            (peak_db(&knee_spcm[2 * SCHOUKENS_SPCM_R2_BLOCK_LEN..b2_end - 7_200]) - (-12.0)).abs()
+                < 0.05
+        );
+        // Direct coreset also straddles A* +/- 2.0 dB cleanly.
+        let knee_core =
+            synthesize_regime2_staircase_and_gaps_with_knee(SCHOUKENS_R2_25S_LEN, Some(a_star));
+        let gaps = regime2_gap_ranges(SCHOUKENS_R2_25S_LEN);
+        assert!((peak_db(&knee_core[gaps[0].1..gaps[1].0]) - (-20.0)).abs() < 0.05);
+        assert!((peak_db(&knee_core[gaps[1].1..gaps[2].0]) - (-16.0)).abs() < 0.05);
     }
 }

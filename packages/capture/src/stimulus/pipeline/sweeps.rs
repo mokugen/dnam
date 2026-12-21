@@ -7,6 +7,8 @@
 use std::collections::BTreeMap;
 
 use dnam_engine::schema::DnamError;
+use zerocopy::FromBytes;
+use zerocopy::byteorder::little_endian::F32;
 
 use crate::proj::directory::StmcTrajectoryWindow;
 use crate::proj::schema::{DnamProjManifest, LoopbackInverseFilter};
@@ -18,7 +20,11 @@ use super::fullband::{
     FullbandStemRequest, FullbandVFoldStemRequest, render_and_seal_fullband_stem,
     render_and_seal_fullband_vfold_stem,
 };
-use super::hub_free_plan::{PlannedStationaryStem, PlannedVFoldSweep, build_hub_free_capture_plan};
+use super::hub_free_plan::{
+    PlannedStationaryStem, PlannedVFoldSweep, WaveAVFoldProfile, build_hub_free_capture_plan,
+    ctrls_to_pafa_pose, extract_wave_a_vfold_profile_from_stem,
+    select_pafa_closed_loop_wave_b_probes,
+};
 use super::stems::{
     render_endpoint_probe_48k, run_single_closed_loop_stem, spectral_tilt_from_stmc_4096,
 };
@@ -57,6 +63,7 @@ pub(super) struct SweepStageOutput {
     pub warnings: Vec<CaptureWarning>,
     pub active_range_indices: Vec<usize>,
     pub shape_spread_by_ctrl: Vec<f64>,
+    pub wave_a_profiles: Vec<WaveAVFoldProfile>,
 }
 
 fn capture_stationary_planned_stem(
@@ -198,6 +205,26 @@ fn capture_vfold_range_sweep(
                 },
             )?;
             let fb_tilt = spectral_tilt_from_stmc_4096(&fb_spec.spectral_summary_4096);
+            if let Ok(words) = <[F32] as FromBytes>::ref_from_bytes(&fb_spec.wet_coreset_fp32) {
+                if fb_spec.is_stereo {
+                    let pairs = words.as_chunks::<2>().0;
+                    let wl: Vec<f32> = pairs.iter().map(|c| c[0].get()).collect();
+                    let wr: Vec<f32> = pairs.iter().map(|c| c[1].get()).collect();
+                    out.wave_a_profiles
+                        .push(extract_wave_a_vfold_profile_from_stem(
+                            p_idx,
+                            fb_l,
+                            &wl,
+                            Some(&wr),
+                        ));
+                } else {
+                    let wl: Vec<f32> = words.iter().map(|w| w.get()).collect();
+                    out.wave_a_profiles
+                        .push(extract_wave_a_vfold_profile_from_stem(
+                            p_idx, fb_l, &wl, None,
+                        ));
+                }
+            }
             (fb_spec, fb_tilt)
         } else {
             let mut start_v = sw.companion_ctrls.clone();
@@ -301,6 +328,26 @@ fn capture_vfold_range_sweep(
                 },
             )?;
             let fb_tilt = spectral_tilt_from_stmc_4096(&fb_spec.spectral_summary_4096);
+            if let Ok(words) = <[F32] as FromBytes>::ref_from_bytes(&fb_spec.wet_coreset_fp32) {
+                if fb_spec.is_stereo {
+                    let pairs = words.as_chunks::<2>().0;
+                    let wl: Vec<f32> = pairs.iter().map(|c| c[0].get()).collect();
+                    let wr: Vec<f32> = pairs.iter().map(|c| c[1].get()).collect();
+                    out.wave_a_profiles
+                        .push(extract_wave_a_vfold_profile_from_stem(
+                            p_idx,
+                            fb_l,
+                            &wl,
+                            Some(&wr),
+                        ));
+                } else {
+                    let wl: Vec<f32> = words.iter().map(|w| w.get()).collect();
+                    out.wave_a_profiles
+                        .push(extract_wave_a_vfold_profile_from_stem(
+                            p_idx, fb_l, &wl, None,
+                        ));
+                }
+            }
             (fb_spec, fb_tilt)
         } else {
             let cfg = StimulusConfig {
@@ -353,6 +400,7 @@ pub(super) fn capture_range_and_switch_stems(
         warnings: Vec::new(),
         active_range_indices: plan.vfold_sweeps.iter().map(|sw| sw.ctrl_idx).collect(),
         shape_spread_by_ctrl: vec![0.0_f64; ctx.manifest.base.controls_schema.len()],
+        wave_a_profiles: Vec::new(),
     };
 
     for sw in &plan.vfold_sweeps {
@@ -400,14 +448,16 @@ pub(super) fn capture_range_and_switch_stems(
     Ok(out)
 }
 
-/// Captures `1..=2` open-loop `PAFA` (`W_gras == 0`) active interior probes (`±0.75`), conditioned
-/// on the planned `ReferencePivot`, V-fold sweeps, switch anchors, and default-boundary stems so
-/// multi-control supervision targets informative interior octants rather than muted corners.
+/// Captures `1..=2` active `PAFA` interior probes (`+0` extra total stems): when empirical Wave-A
+/// V-fold ERB/gain profiles are present, runs mid-session closed-loop `< 1.5 ms` Wave-B placement
+/// targeting `10A` audio-taper pot cliffs and non-additive 2D/3D interaction ridges; otherwise falls
+/// back to open-loop isotropic `PAFA`.
 pub(super) fn capture_hadamard_diagonal_stems(
     target: &mut dyn DistillationTarget,
     ctx: &SweepCaptureContext<'_>,
     active_range_indices: &[usize],
     shape_spread_by_ctrl: &[f64],
+    wave_a_profiles: &[WaveAVFoldProfile],
     mut pilot_session: Option<&mut PeriodicThermalPilotSession>,
     stem_counter: &mut usize,
 ) -> Result<(Vec<VaultCaptureSpec>, Vec<CaptureWarning>, usize, usize), DnamError> {
@@ -428,7 +478,7 @@ pub(super) fn capture_hadamard_diagonal_stems(
         is_stereo_out,
         ctx.options.coreset_frames_48k,
     );
-    let probes = if active_range_indices.len() == plan.vfold_sweeps.len()
+    let open_loop_probes = if active_range_indices.len() == plan.vfold_sweeps.len()
         && active_range_indices
             .iter()
             .zip(plan.vfold_sweeps.iter())
@@ -442,6 +492,35 @@ pub(super) fn capture_hadamard_diagonal_stems(
             active_range_indices,
             &[],
         )
+    };
+    let probes = if !wave_a_profiles.is_empty() && !open_loop_probes.is_empty() {
+        let mut planned_poses = Vec::with_capacity(
+            1 + plan.vfold_sweeps.len() * 5
+                + plan.switch_anchors.len()
+                + usize::from(plan.default_boundary_stem.is_some()),
+        );
+        planned_poses.push(ctrls_to_pafa_pose(ctx.manifest, ctx.base_ctrls));
+        for sw in &plan.vfold_sweeps {
+            for kv in sw.knot_vectors.iter().take(5) {
+                planned_poses.push(ctrls_to_pafa_pose(ctx.manifest, kv));
+            }
+        }
+        for anc in &plan.switch_anchors {
+            planned_poses.push(ctrls_to_pafa_pose(ctx.manifest, &anc.ctrls));
+        }
+        if let Some(ref def_stem) = plan.default_boundary_stem {
+            planned_poses.push(ctrls_to_pafa_pose(ctx.manifest, &def_stem.ctrls));
+        }
+        select_pafa_closed_loop_wave_b_probes(
+            ctx.manifest,
+            ctx.base_ctrls,
+            active_range_indices,
+            &planned_poses,
+            wave_a_profiles,
+            open_loop_probes.len(),
+        )
+    } else {
+        open_loop_probes
     };
     let pruned_count = total_possible_pairs.saturating_sub(probes.len());
     let mut specs = Vec::with_capacity(probes.len());
@@ -637,6 +716,7 @@ mod tests {
             &ctx_a,
             &sw_a.active_range_indices,
             &[1.0, 1.0],
+            &sw_a.wave_a_profiles,
             None,
             &mut count_a,
         )

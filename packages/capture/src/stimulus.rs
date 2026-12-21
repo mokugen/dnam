@@ -51,11 +51,12 @@ pub use laws::{
 pub use null_test::{LiveNullTestReport, run_live_null_test_and_autopatch};
 pub use pipeline::{
     AdaptiveTrainingOptions, AdaptiveTrainingReport, HIGH_MEMORY_PRESOAK_FRAMES_48K,
-    HIGH_MEMORY_RECOVERY_THRESHOLD_S, THERMAL_PILOT_INTERVAL_STEMS, THERMAL_PILOT_SAMPLES_48K,
-    ThermalPilotMeasurement, detrend_audio_thermal_drift, detrend_vault_specs_with_thermal_pilots,
-    measure_thermal_pilot_drift, needs_high_memory_presoak,
-    synthesize_high_memory_presoak_250ms_48k, synthesize_thermal_pilot_150ms_48k,
-    train_adaptive_target, train_adaptive_target_with_progress,
+    HIGH_MEMORY_RECOVERY_THRESHOLD_S, PlannedStationaryStem, THERMAL_PILOT_INTERVAL_STEMS,
+    THERMAL_PILOT_SAMPLES_48K, ThermalPilotMeasurement, WAVE_A_ERB_BANDS, WAVE_A_FOLDED_KNOTS,
+    WaveAVFoldProfile, detrend_audio_thermal_drift, detrend_vault_specs_with_thermal_pilots,
+    extract_wave_a_vfold_profile_from_stem, measure_thermal_pilot_drift, needs_high_memory_presoak,
+    select_pafa_closed_loop_wave_b_probes, synthesize_high_memory_presoak_250ms_48k,
+    synthesize_thermal_pilot_150ms_48k, train_adaptive_target, train_adaptive_target_with_progress,
 };
 pub use safeguards::{CaptureWarning, LtvRegime, SafeguardState, evaluate_frame_safeguards};
 pub use waveforms::{

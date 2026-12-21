@@ -9,6 +9,7 @@
 
 pub mod analysis;
 pub mod edc;
+pub mod knee_probe;
 pub mod regimes;
 
 use core::mem::{align_of, size_of};
@@ -26,13 +27,18 @@ pub use analysis::{
     SchoukensAnalysisConfig, SchoukensPhysicsResult, analyze_schoukens_pintelon_physics,
 };
 pub use edc::compute_schroeder_edc_t60_s;
+pub use knee_probe::{
+    KNEE_BURST_SAMPLES_48K, KNEE_PROBE_LEVELS_DB, KNEE_PROBE_STEP_SAMPLES_48K,
+    KNEE_STRADDLE_HALF_WIDTH_DB, estimate_empirical_knee_peak_dbfs, knee_straddle_levels_db,
+    synthesize_stage_a_level_probe_48k,
+};
 pub use regimes::{
     OddRandomMultisinePlan, SCHOUKENS_CORESET_20S_OFFSETS, SCHOUKENS_CORESET_25S_OFFSETS,
     SCHOUKENS_PEAK_CEILING_FS, SCHOUKENS_R1_MAX_CREST_FACTOR_LIN, SCHOUKENS_R1_PERIOD_SAMPLES,
     SCHOUKENS_R1_SPCM_PERIODS, SCHOUKENS_SPCM_CANONICAL_FRAMES, SCHOUKENS_SPCM_REGIME_OFFSETS,
     build_odd_random_multisine_plan, regime2_gap_ranges, synthesize_odd_random_multisine_period,
-    synthesize_regime2_staircase_and_gaps, synthesize_regime3_chirp_and_imd,
-    synthesize_regime4_topology_contrast,
+    synthesize_regime2_staircase_and_gaps, synthesize_regime2_staircase_and_gaps_with_knee,
+    synthesize_regime3_chirp_and_imd, synthesize_regime4_topology_contrast,
 };
 use regimes::{
     SCHOUKENS_R3_20S_IMD_LEN, SCHOUKENS_R3_20S_MONO_LEN, SCHOUKENS_R3_25S_IMD_LEN,
@@ -83,6 +89,7 @@ fn assemble_excitation(
     offsets: [u32; 5],
     r1_periods: usize,
     is_spcm_tier1: bool,
+    knee_peak_dbfs: Option<f64>,
 ) -> SchoukensExcitation {
     let r1_plan = build_odd_random_multisine_plan(seed_256, squeal_mask_bins);
     let (r1_period_l, _) =
@@ -102,7 +109,10 @@ fn assemble_excitation(
         dry_l.extend_from_slice(&r1_period_l);
     }
     dry_l.truncate(r1_len);
-    dry_l.extend_from_slice(&synthesize_regime2_staircase_and_gaps(r2_len));
+    dry_l.extend_from_slice(&synthesize_regime2_staircase_and_gaps_with_knee(
+        r2_len,
+        knee_peak_dbfs,
+    ));
     dry_l.extend_from_slice(&synthesize_regime3_chirp_and_imd(r3_len));
 
     let (r4_l, r4_r_opt, r4_aux_opt) = synthesize_regime4_topology_contrast(r4_len, topology_mode);
@@ -196,12 +206,14 @@ pub fn coreset_offsets_for_frames(coreset_frames: usize) -> [u32; 5] {
     ]
 }
 
-/// Synthesizes full Tier-1 `9.0 s` (`432,000`-frame) 4-regime `Schoukens–Pintelon` excitation for transient `SPCM`.
+/// Synthesizes full Tier-1 `9.0 s` (`432,000`-frame) 4-regime `Schoukens–Pintelon` excitation
+/// with optional Stage-A knee-straddling `150 ms` Regime-2 bursts (`A* +/- 2.0 dB`).
 #[must_use]
-pub fn build_schoukens_pintelon_spcm_48k(
+pub fn build_schoukens_pintelon_spcm_48k_with_knee(
     seed_256: &[u8; 256],
     topology_mode: TopologyProbeMode,
     squeal_mask_bins: &BTreeSet<usize>,
+    knee_peak_dbfs: Option<f64>,
 ) -> SchoukensExcitation {
     assemble_excitation(
         seed_256,
@@ -210,6 +222,40 @@ pub fn build_schoukens_pintelon_spcm_48k(
         SCHOUKENS_SPCM_REGIME_OFFSETS,
         SCHOUKENS_R1_SPCM_PERIODS,
         true,
+        knee_peak_dbfs,
+    )
+}
+
+/// Synthesizes full Tier-1 `9.0 s` (`432,000`-frame) 4-regime `Schoukens–Pintelon` excitation for transient `SPCM`.
+#[must_use]
+pub fn build_schoukens_pintelon_spcm_48k(
+    seed_256: &[u8; 256],
+    topology_mode: TopologyProbeMode,
+    squeal_mask_bins: &BTreeSet<usize>,
+) -> SchoukensExcitation {
+    build_schoukens_pintelon_spcm_48k_with_knee(seed_256, topology_mode, squeal_mask_bins, None)
+}
+
+/// Synthesizes condensed Tier-2 `2.0–2.5 s` (`96,000–120,000`-frame) 4-regime `Schoukens–Pintelon`
+/// excitation with optional Stage-A knee-straddling Regime-2 bursts (`A* +/- 2.0 dB`).
+#[must_use]
+pub fn build_schoukens_pintelon_coreset_48k_with_knee(
+    seed_256: &[u8; 256],
+    topology_mode: TopologyProbeMode,
+    coreset_frames: usize,
+    squeal_mask_bins: &BTreeSet<usize>,
+    knee_peak_dbfs: Option<f64>,
+) -> SchoukensExcitation {
+    let offsets = coreset_offsets_for_frames(coreset_frames);
+    let r1_periods = (offsets[1] as usize) / SCHOUKENS_R1_PERIOD_SAMPLES;
+    assemble_excitation(
+        seed_256,
+        topology_mode,
+        squeal_mask_bins,
+        offsets,
+        r1_periods.max(1),
+        false,
+        knee_peak_dbfs,
     )
 }
 
@@ -221,15 +267,12 @@ pub fn build_schoukens_pintelon_coreset_48k(
     coreset_frames: usize,
     squeal_mask_bins: &BTreeSet<usize>,
 ) -> SchoukensExcitation {
-    let offsets = coreset_offsets_for_frames(coreset_frames);
-    let r1_periods = (offsets[1] as usize) / SCHOUKENS_R1_PERIOD_SAMPLES;
-    assemble_excitation(
+    build_schoukens_pintelon_coreset_48k_with_knee(
         seed_256,
         topology_mode,
+        coreset_frames,
         squeal_mask_bins,
-        offsets,
-        r1_periods.max(1),
-        false,
+        None,
     )
 }
 

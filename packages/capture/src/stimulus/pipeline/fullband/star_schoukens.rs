@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use dnam_engine::schema::DnamError;
 
+use crate::align::realign_fractional_kaiser64;
 use crate::metrics::TargetRepeatabilityProfile;
 use crate::proj::directory::StmcTrajectoryWindow;
 use crate::proj::schema::LoopbackInverseFilter;
@@ -14,9 +15,10 @@ use crate::proj::vault::VaultCaptureSpec;
 use crate::stimulus::laws::TopologyProbeMode;
 use crate::stimulus::pipeline::causal_probe::estimate_v3_causal_deadtime_and_polarity;
 use crate::stimulus::pipeline::schoukens::{
-    SCHOUKENS_R1_PERIOD_SAMPLES, SCHOUKENS_R1_SPCM_PERIODS, build_schoukens_pintelon_coreset_48k,
-    build_schoukens_pintelon_spcm_48k, condense_spcm_to_coreset_for_topology,
-    coreset_offsets_for_frames, encode_spcm_chunk,
+    SCHOUKENS_R1_PERIOD_SAMPLES, SCHOUKENS_R1_SPCM_PERIODS,
+    build_schoukens_pintelon_coreset_48k_with_knee, build_schoukens_pintelon_spcm_48k_with_knee,
+    condense_spcm_to_coreset_for_topology, coreset_offsets_for_frames, encode_spcm_chunk,
+    estimate_empirical_knee_peak_dbfs, synthesize_stage_a_level_probe_48k,
 };
 use crate::stimulus::pipeline::stems::spectral_tilt_from_stmc_4096;
 use crate::stimulus::sealing::SharedStemAlignment;
@@ -143,6 +145,34 @@ pub(in crate::stimulus::pipeline) fn capture_fullband_reference_pivot_schoukens(
     )) & !15;
     let empty_mask = BTreeSet::new();
 
+    // Stage-A Amplitude Loop: 0.45 s stepped level probe identifying empirical differential-gain
+    // knee peak `A*` so Regime 2 places two 150 ms bursts straddling `A* +/- 2.0 dB` (clean `None`
+    // fallback preserving default bursts bit-identically on linear/flat targets).
+    let knee_probe_dry = synthesize_stage_a_level_probe_48k();
+    let knee_probe_dry_r = matches!(topology_mode, TopologyProbeMode::TrueStereo2To2)
+        .then_some(knee_probe_dry.as_slice());
+    let (kp_wet_l, _) = render_stem_48k(
+        target,
+        StemRenderRequest {
+            stem_id: "stage_a_knee_probe",
+            sample_rate_hz,
+            topology_mode,
+            dry_l_48k: &knee_probe_dry,
+            dry_r_48k: knee_probe_dry_r,
+            aux_in_3_48k: None,
+            ctrl_start: base_ctrls,
+            ctrl_end: None,
+            tail_pad_48k: latency_tail_pad_48k(tau_coarse),
+            presoak_48k: None,
+        },
+    )?;
+    let kp_aligned = if tau_coarse > 0.0 {
+        realign_fractional_kaiser64(&kp_wet_l, tau_coarse, 0.0, false)
+    } else {
+        kp_wet_l
+    };
+    let knee_peak_dbfs = estimate_empirical_knee_peak_dbfs(&knee_probe_dry, &kp_aligned);
+
     let (
         core_dry_l,
         core_dry_r,
@@ -151,10 +181,15 @@ pub(in crate::stimulus::pipeline) fn capture_fullband_reference_pivot_schoukens(
         core_wet_r,
         shared_align_stereo,
         extracted_phys,
-        phys_meta,
+        mut phys_meta,
         optional_spcm,
     ) = if use_spcm_tier1 {
-        let exc_spcm = build_schoukens_pintelon_spcm_48k(seed_256, topology_mode, &empty_mask);
+        let exc_spcm = build_schoukens_pintelon_spcm_48k_with_knee(
+            seed_256,
+            topology_mode,
+            &empty_mask,
+            knee_peak_dbfs,
+        );
         let (wet_spcm_l, wet_spcm_r) = render_stem_48k(
             target,
             StemRenderRequest {
@@ -231,8 +266,13 @@ pub(in crate::stimulus::pipeline) fn capture_fullband_reference_pivot_schoukens(
             optional_spcm,
         )
     } else {
-        let exc_core =
-            build_schoukens_pintelon_coreset_48k(seed_256, topology_mode, coreset_len, &empty_mask);
+        let exc_core = build_schoukens_pintelon_coreset_48k_with_knee(
+            seed_256,
+            topology_mode,
+            coreset_len,
+            &empty_mask,
+            knee_peak_dbfs,
+        );
         let core_r1_periods = (exc_core.regime_offsets[1] as usize) / SCHOUKENS_R1_PERIOD_SAMPLES;
         let prepend_periods = 3_usize.saturating_sub(core_r1_periods).max(1);
         let prepend_samples = prepend_periods * SCHOUKENS_R1_PERIOD_SAMPLES;
@@ -307,6 +347,13 @@ pub(in crate::stimulus::pipeline) fn capture_fullband_reference_pivot_schoukens(
         )
     };
 
+    if let Some(a_star) = knee_peak_dbfs {
+        phys_meta.insert(
+            "stage_a_knee_peak_dbfs".to_string(),
+            serde_json::json!(a_star),
+        );
+    }
+
     let rep_profiles = if extracted_phys.law0a_ltv_flag || extracted_phys.edc_t60_s > 0.15 {
         Some(probe_target_repeatability_profiles(
             target,
@@ -368,7 +415,6 @@ pub(in crate::stimulus::pipeline) fn capture_fullband_reference_pivot_schoukens(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::align::realign_fractional_kaiser64;
     use crate::stimulus::pipeline::schoukens::{
         SCHOUKENS_CORESET_20S_OFFSETS, SCHOUKENS_CORESET_25S_OFFSETS,
         SCHOUKENS_SPCM_CANONICAL_FRAMES,

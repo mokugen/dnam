@@ -27,6 +27,13 @@ use crate::proj::schema::DnamProjManifest;
 use crate::stimulus::batch::{control_declared_bounds, default_control_vector};
 use crate::stimulus::pipeline::schoukens::SCHOUKENS_CORESET_20S_OFFSETS;
 
+pub mod wave_b_pafa;
+
+pub use wave_b_pafa::{
+    WAVE_A_ERB_BANDS, WAVE_A_FOLDED_KNOTS, WaveAVFoldProfile,
+    extract_wave_a_vfold_profile_from_stem, select_pafa_closed_loop_wave_b_probes,
+};
+
 /// Canonical `2.0 s` (`96,000`-frame) adaptive stereo coreset length (`REQ-3.3` `< 20 MB` ceiling).
 pub(crate) const ADAPTIVE_STEREO_CORESET_20S_FRAMES: usize =
     SCHOUKENS_CORESET_20S_OFFSETS[4] as usize;
@@ -64,14 +71,14 @@ fn halton_radical_inverse(mut index: usize, base: usize) -> f32 {
 
 /// Converts normalized `u_norm in [-1, 1]` to physical value inside `[lo, hi]`.
 #[inline]
-fn norm_to_phys_scalar(u_norm: f32, lo: f32, hi: f32) -> f32 {
+pub(super) fn norm_to_phys_scalar(u_norm: f32, lo: f32, hi: f32) -> f32 {
     let alpha = 0.5 * (u_norm.clamp(-1.0, 1.0) + 1.0);
     lo + (hi - lo) * alpha
 }
 
 /// Converts physical value inside `[lo, hi]` to normalized `u_norm in [-1, 1]`.
 #[inline]
-fn phys_to_norm_scalar(u_phys: f32, lo: f32, hi: f32) -> f32 {
+pub(super) fn phys_to_norm_scalar(u_phys: f32, lo: f32, hi: f32) -> f32 {
     let span = (hi - lo).max(1.0e-6);
     (((u_phys - lo) / span) * 2.0 - 1.0).clamp(-1.0, 1.0)
 }
@@ -93,7 +100,7 @@ pub(crate) struct PlannedVFoldSweep {
 
 /// Planned stationary stem (OA switch anchor, D-optimal 2D/3D interior probe, or default boundary).
 #[derive(Debug, Clone)]
-pub(crate) struct PlannedStationaryStem {
+pub struct PlannedStationaryStem {
     /// Deterministic stem identifier.
     pub stem_id: String,
     /// Physical control vector.
@@ -130,7 +137,7 @@ impl HubFreeCapturePlan {
 }
 
 /// Builds switch-option name map from `ctrls` for `build_controls_meta_map`.
-fn switch_name_map_from_ctrls(
+pub(super) fn switch_name_map_from_ctrls(
     manifest: &DnamProjManifest,
     ctrls: &[f32],
 ) -> BTreeMap<usize, String> {
@@ -249,7 +256,10 @@ fn build_switch_oa_tuples(opt_counts: &[usize], pivot_opts: &[usize]) -> Vec<Vec
     chosen
 }
 
-fn ctrls_to_pafa_pose(manifest: &DnamProjManifest, ctrls: &[f32]) -> PafaObservationPose {
+pub(crate) fn ctrls_to_pafa_pose(
+    manifest: &DnamProjManifest,
+    ctrls: &[f32],
+) -> PafaObservationPose {
     let mut switch_opts = [0_u8; 16];
     let mut u_norm = [0.0_f64; 16];
     for (idx, ctrl) in manifest.base.controls_schema.iter().enumerate().take(16) {

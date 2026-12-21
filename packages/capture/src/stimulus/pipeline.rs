@@ -21,7 +21,11 @@ pub use causal_probe::{
     build_v3_causal_probe_excitation, estimate_v3_causal_deadtime_and_polarity,
 };
 pub use fullband::{StudioPrecheckReport, evaluate_studio_active_signal_precheck_400ms};
-pub use hub_free_plan::plan_gray_code_minimum_turn_walk;
+pub use hub_free_plan::{
+    PlannedStationaryStem, WAVE_A_ERB_BANDS, WAVE_A_FOLDED_KNOTS, WaveAVFoldProfile,
+    extract_wave_a_vfold_profile_from_stem, plan_gray_code_minimum_turn_walk,
+    select_pafa_closed_loop_wave_b_probes,
+};
 pub use thermal_conditioning::{
     HIGH_MEMORY_PRESOAK_FRAMES_48K, HIGH_MEMORY_RECOVERY_THRESHOLD_S, THERMAL_PILOT_INTERVAL_STEMS,
     THERMAL_PILOT_SAMPLES_48K, ThermalPilotMeasurement, detrend_audio_thermal_drift,
@@ -371,6 +375,7 @@ pub fn train_adaptive_target_with_progress(
         &sweep_ctx,
         &sweep_out.active_range_indices,
         &sweep_out.shape_spread_by_ctrl,
+        &sweep_out.wave_a_profiles,
         thermal_pilots.as_mut(),
         &mut stem_counter,
     )?;
