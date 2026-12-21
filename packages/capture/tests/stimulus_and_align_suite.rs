@@ -9,6 +9,8 @@ mod causal_onset_alignment;
 mod dual_mode_and_align;
 #[path = "stimulus_and_align_suite/live_null_autopatch.rs"]
 mod live_null_autopatch;
+#[path = "stimulus_and_align_suite/metrology_and_active_capture.rs"]
+mod metrology_and_active_capture;
 #[path = "stimulus_and_align_suite/multirate_bitdepth_fixtures.rs"]
 mod multirate_bitdepth_fixtures;
 #[path = "stimulus_and_align_suite/schoukens_pintelon_and_hybrid_align.rs"]

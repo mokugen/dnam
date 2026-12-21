@@ -7,6 +7,8 @@ mod adversarial_regressions;
 mod bundle_and_vault_edges;
 #[path = "proj_suite/dau1_security.rs"]
 mod dau1_security;
+#[path = "proj_suite/loopback_manifest_compat.rs"]
+mod loopback_manifest_compat;
 #[path = "proj_suite/security.rs"]
 mod security;
 #[path = "proj_suite/test_support.rs"]
