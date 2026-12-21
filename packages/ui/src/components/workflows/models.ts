@@ -1,7 +1,7 @@
 import type { TrainerProgressFrame } from "../../host/trainer-progress.js";
 
 export type CaptureStepTier =
-  | "star_center"
+  | "reference_pivot"
   | "star_axis"
   | "switch_state"
   | "corner_anchor"

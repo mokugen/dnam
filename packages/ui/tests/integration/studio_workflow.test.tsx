@@ -66,7 +66,7 @@ describe("Cross-feature Studio workflow integration", () => {
               steps={[
                 {
                   stemId: "stem_center",
-                  tier: "star_center",
+                  tier: "reference_pivot",
                   prompt: "Set Gain=5.0",
                   rangeCoordinates: { gain: 0.5 },
                   switchIndices: { bright: 0 },

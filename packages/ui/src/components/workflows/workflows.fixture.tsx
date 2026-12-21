@@ -39,7 +39,7 @@ export default {
       steps={[
         {
           stemId: "stem_center",
-          tier: "star_center",
+          tier: "reference_pivot",
           prompt: "Set Gain=5.0, Space=5.0",
           rangeCoordinates: { gain: 0.5, space: 0.5 },
           switchIndices: { bright: 0 },
