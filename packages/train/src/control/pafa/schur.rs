@@ -3,6 +3,9 @@
 
 use super::design::{PotentialBasisSet, PrimaryDesign};
 
+/// Threshold of nonzero alias vectors above which dense `M x M` `Q_alias` beats direct sparse sum.
+const SPARSE_ALIAS_DIRECT_MAX: usize = 8;
+
 /// Mutable state for greedy sequential submodular selection (`k = 1..K`) via exact Sherman–Morrison
 /// primary covariance downdates and precomputed `M_prim x M_prim` `Q_alias = sum_c w_c a_c a_c^T`.
 #[derive(Clone, Debug)]
@@ -11,6 +14,8 @@ pub(super) struct SchurAcquisitionState {
     pivot_psi: Vec<f64>,
     p_prim: Vec<f64>,
     q_alias: Vec<f64>,
+    use_q_matrix: bool,
+    nonzero_alias_bases: Vec<usize>,
     p0: f64,
     p_piv: Vec<f64>,
     q0: f64,
@@ -28,6 +33,8 @@ impl SchurAcquisitionState {
             pivot_psi: primary.pivot_psi.clone(),
             p_prim: primary.p_prim_inv.clone(),
             q_alias: vec![0.0_f64; dim * dim],
+            use_q_matrix: false,
+            nonzero_alias_bases: Vec::new(),
             p0: 0.0,
             p_piv: vec![0.0_f64; dim],
             q0: 0.0,
@@ -41,32 +48,42 @@ impl SchurAcquisitionState {
 
     fn rebuild_q_alias_and_pivot_caches(&mut self) {
         let m = self.dim;
-        self.q_alias.fill(0.0);
+        self.nonzero_alias_bases.clear();
         for (c_idx, basis) in self.pot.bases.iter().enumerate() {
             if basis.alias_a.is_empty() || basis.weight <= 0.0 {
                 self.v_piv[c_idx] = 0.0;
                 continue;
             }
-            let w = basis.weight;
-            let a = &basis.alias_a;
             let mut vp = 0.0_f64;
             for i in 0..m {
-                let ai = a[i];
-                vp += self.pivot_psi[i] * ai;
-                let w_ai = w * ai;
-                if w_ai == 0.0 {
-                    continue;
-                }
-                let row_off = i * m;
-                for j in i..m {
-                    self.q_alias[row_off + j] += w_ai * a[j];
-                }
+                vp += self.pivot_psi[i] * basis.alias_a[i];
             }
             self.v_piv[c_idx] = vp;
+            self.nonzero_alias_bases.push(c_idx);
         }
-        for i in 0..m {
-            for j in (i + 1)..m {
-                self.q_alias[j * m + i] = self.q_alias[i * m + j];
+
+        self.use_q_matrix = self.nonzero_alias_bases.len() > SPARSE_ALIAS_DIRECT_MAX;
+        if self.use_q_matrix {
+            self.q_alias.fill(0.0);
+            for &c_idx in &self.nonzero_alias_bases {
+                let basis = &self.pot.bases[c_idx];
+                let w = basis.weight;
+                let a = &basis.alias_a;
+                for i in 0..m {
+                    let w_ai = w * a[i];
+                    if w_ai == 0.0 {
+                        continue;
+                    }
+                    let row_off = i * m;
+                    for j in i..m {
+                        self.q_alias[row_off + j] += w_ai * a[j];
+                    }
+                }
+            }
+            for i in 0..m {
+                for j in (i + 1)..m {
+                    self.q_alias[j * m + i] = self.q_alias[i * m + j];
+                }
             }
         }
 
@@ -75,48 +92,77 @@ impl SchurAcquisitionState {
         for i in 0..m {
             let row_off = i * m;
             let mut sp = 0.0_f64;
-            let mut sq = 0.0_f64;
             for j in 0..m {
-                let pj = self.pivot_psi[j];
-                sp += self.p_prim[row_off + j] * pj;
-                sq += self.q_alias[row_off + j] * pj;
+                sp += self.p_prim[row_off + j] * self.pivot_psi[j];
             }
             self.p_piv[i] = sp;
-            self.q_piv[i] = sq;
             self.p0 += self.pivot_psi[i] * sp;
-            self.q0 += self.pivot_psi[i] * sq;
+            if self.use_q_matrix {
+                let mut sq = 0.0_f64;
+                for j in 0..m {
+                    sq += self.q_alias[row_off + j] * self.pivot_psi[j];
+                }
+                self.q_piv[i] = sq;
+                self.q0 += self.pivot_psi[i] * sq;
+            } else {
+                self.q_piv[i] = 0.0;
+            }
         }
     }
 
-    /// Evaluates `(prim_leverage, pot_raw_sum)` at a candidate specified by sparse
-    /// `psi_delta = psi(x) - psi(x_pivot)` and sparse nonzero `active_phi = [(basis_idx, phi_val)]`
-    /// in `O(|psi_delta|^2 + |active_phi| * |psi_delta|)` flops (`< 250` flops for 2D/3D picks).
+    /// Evaluates primary leverage `psi(x)^T P_prim psi(x)` from sparse `psi_delta = psi(x) - psi(piv)`.
     #[inline]
-    pub(super) fn eval_candidate_quadratics(
-        &self,
-        psi_delta: &[(usize, f64)],
-        active_phi: &[(usize, f64)],
-    ) -> (f64, f64) {
+    pub(super) fn eval_prim_leverage(&self, psi_delta: &[(usize, f64)]) -> f64 {
         let m = self.dim;
         let mut p_lin = 0.0_f64;
         let mut p_quad = 0.0_f64;
-        let mut q_lin = 0.0_f64;
-        let mut q_quad = 0.0_f64;
-
         for (i_pos, &(ci, di)) in psi_delta.iter().enumerate() {
             p_lin += di * self.p_piv[ci];
-            q_lin += di * self.q_piv[ci];
             let row_off = ci * m;
             p_quad += di * di * self.p_prim[row_off + ci];
-            q_quad += di * di * self.q_alias[row_off + ci];
             for &(cj, dj) in &psi_delta[(i_pos + 1)..] {
-                let prod2 = 2.0 * di * dj;
-                p_quad += prod2 * self.p_prim[row_off + cj];
-                q_quad += prod2 * self.q_alias[row_off + cj];
+                p_quad += 2.0 * di * dj * self.p_prim[row_off + cj];
             }
         }
-        let prim_lev = (self.p0 + 2.0 * p_lin + p_quad).max(0.0);
-        let mut pot_sum = self.q0 + 2.0 * q_lin + q_quad;
+        (self.p0 + 2.0 * p_lin + p_quad).max(0.0)
+    }
+
+    /// Evaluates unscaled DuMouchel–Jones potential-interaction sum `sum_c w_c (phi_c - psi^T a_c)^2`
+    /// using zero-cost skip when no alias vectors are populated, direct sparse sum for `<= 8`
+    /// nonzero alias vectors, and `Q_alias` matrix acceleration otherwise.
+    #[inline]
+    pub(super) fn eval_pot_raw(
+        &self,
+        psi_delta: &[(usize, f64)],
+        active_phi: &[(usize, f64)],
+    ) -> f64 {
+        let mut pot_sum = if self.use_q_matrix {
+            let m = self.dim;
+            let mut q_lin = 0.0_f64;
+            let mut q_quad = 0.0_f64;
+            for (i_pos, &(ci, di)) in psi_delta.iter().enumerate() {
+                q_lin += di * self.q_piv[ci];
+                let row_off = ci * m;
+                q_quad += di * di * self.q_alias[row_off + ci];
+                for &(cj, dj) in &psi_delta[(i_pos + 1)..] {
+                    q_quad += 2.0 * di * dj * self.q_alias[row_off + cj];
+                }
+            }
+            self.q0 + 2.0 * q_lin + q_quad
+        } else if !self.nonzero_alias_bases.is_empty() {
+            let mut s = 0.0_f64;
+            for &c_idx in &self.nonzero_alias_bases {
+                let basis = &self.pot.bases[c_idx];
+                let mut dot = self.v_piv[c_idx];
+                for &(ci, di) in psi_delta {
+                    dot += di * basis.alias_a[ci];
+                }
+                s += basis.weight * dot * dot;
+            }
+            s
+        } else {
+            0.0_f64
+        };
 
         for &(c_idx, phi_val) in active_phi {
             let basis = &self.pot.bases[c_idx];
@@ -134,21 +180,38 @@ impl SchurAcquisitionState {
             };
             pot_sum += basis.weight * (phi_val * phi_val - 2.0 * phi_val * psi_dot_a);
         }
+        pot_sum.max(0.0)
+    }
 
-        (prim_lev, pot_sum.max(0.0))
+    /// Evaluates `(prim_leverage, pot_raw_sum)` at a candidate specified by sparse
+    /// `psi_delta = psi(x) - psi(x_pivot)` and sparse nonzero `active_phi = [(basis_idx, phi_val)]`.
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn eval_candidate_quadratics(
+        &self,
+        psi_delta: &[(usize, f64)],
+        active_phi: &[(usize, f64)],
+    ) -> (f64, f64) {
+        (
+            self.eval_prim_leverage(psi_delta),
+            self.eval_pot_raw(psi_delta, active_phi),
+        )
     }
 
     /// Applies exact rank-1 Sherman–Morrison–Woodbury update to `P_prim`, updates Box–Draper alias
     /// vectors `a_c` and orthogonal information `I_tilde_c`, and refreshes `Q_alias` & pivot caches.
+    /// Returns `Some((alpha, v_piv_dot, v))` so callers can rank-1 downdate cached per-candidate
+    /// `prim_lev <- prim_lev - alpha * (v_piv_dot + psi_delta^T v)^2` in `O(|psi_delta|)` flops.
     pub(super) fn apply_fantasized_pick(
         &mut self,
         psi_pick: &[f64],
         active_phi: &[(usize, f64)],
         pi_bar: f64,
-    ) {
+    ) -> Option<(f64, f64, Vec<f64>)> {
         let m = self.dim;
         let mut v = vec![0.0_f64; m];
         let mut psi_v = 0.0_f64;
+        let mut v_piv_dot = 0.0_f64;
         for i in 0..m {
             let row_off = i * m;
             let mut sum = 0.0_f64;
@@ -157,10 +220,11 @@ impl SchurAcquisitionState {
             }
             v[i] = sum;
             psi_v += psi_pick[i] * sum;
+            v_piv_dot += self.pivot_psi[i] * sum;
         }
         let denom = 1.0 + pi_bar * psi_v.max(0.0);
         if !denom.is_finite() || denom <= 0.0 {
-            return;
+            return None;
         }
         let alpha = pi_bar / denom;
 
@@ -220,6 +284,7 @@ impl SchurAcquisitionState {
         }
 
         self.rebuild_q_alias_and_pivot_caches();
+        Some((alpha, v_piv_dot, v))
     }
 }
 

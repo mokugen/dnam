@@ -26,7 +26,39 @@ pub(in super::super) struct SparseDInfIndex {
     top3_delta: Vec<f64>,
 }
 
+/// Reusable per-`moved_mask` partition of observation indices into zero-unmoved (`base == 0`)
+/// and ascending-`base` nonzero entries, amortizing `unmoved_base` across all grid combinations
+/// sharing the same pair `(a0, a1)` or triple `(a0, a1, a2)`.
+#[derive(Clone, Debug, Default)]
+pub(in super::super) struct MaskDInfCache {
+    valid: bool,
+    last_mask: u16,
+    zero_idxs: Vec<usize>,
+    nz_entries: Vec<(f64, usize)>,
+}
+
 impl SparseDInfIndex {
+    #[inline]
+    fn ensure_mask_cache(&self, moved_mask: u16, cache: &mut MaskDInfCache) {
+        if cache.valid && cache.last_mask == moved_mask {
+            return;
+        }
+        cache.valid = true;
+        cache.last_mask = moved_mask;
+        cache.zero_idxs.clear();
+        cache.nz_entries.clear();
+        for w in 0..self.w_len {
+            let base = self.unmoved_base(w, moved_mask);
+            if base == 0.0 {
+                cache.zero_idxs.push(w);
+            } else {
+                cache.nz_entries.push((base, w));
+            }
+        }
+        cache
+            .nz_entries
+            .sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    }
     pub(in super::super) fn build(axes: &[VaryingAxis], obs_phys: &[Vec<f64>]) -> Self {
         let p_var = axes.len();
         let w_len = obs_phys.len();
@@ -106,6 +138,7 @@ impl SparseDInfIndex {
 
     /// Exact minimum Chebyshev distance `d_inf` in `[0, 1]` from a candidate with displaced axes
     /// `moved_phys = &[(ax_idx, phys_val)]` and bitmask `moved_mask` to all indexed poses.
+    #[cfg(test)]
     pub(in super::super) fn min_d_inf_moved(
         &self,
         axes: &[VaryingAxis],
@@ -114,20 +147,53 @@ impl SparseDInfIndex {
         moved_phys: &[(usize, f64)],
         moved_mask: u16,
     ) -> f64 {
+        let mut cache = MaskDInfCache::default();
+        self.min_d_inf_moved_cached(
+            axes,
+            cand_norm01,
+            cand_sw_var,
+            moved_phys,
+            moved_mask,
+            &mut cache,
+        )
+    }
+
+    /// Cached-mask exact minimum Chebyshev distance `d_inf` in `[0, 1]` (bit-for-bit identical
+    /// to scanning all `W` records, amortized across consecutive candidates sharing `moved_mask`).
+    #[inline]
+    pub(in super::super) fn min_d_inf_moved_cached(
+        &self,
+        axes: &[VaryingAxis],
+        cand_norm01: &[f64; 16],
+        cand_sw_var: &[u8; 16],
+        moved_phys: &[(usize, f64)],
+        moved_mask: u16,
+        cache: &mut MaskDInfCache,
+    ) -> f64 {
         let w_len = self.w_len;
         if w_len == 0 {
             return 1.0;
         }
         let k = moved_phys.len();
 
-        // Fast stride-1 SoA specializations for all-range k = 1, 2, 3 (covers >99% of candidates).
+        // Fast specializations for all-range k = 1, 2, 3 using cached zero/ascending-base split.
         if k == 1 && self.is_range_axis[moved_phys[0].0] {
+            self.ensure_mask_cache(moved_mask, cache);
             let a0 = moved_phys[0].0;
             let v0 = cand_norm01[a0];
             let c0 = &self.col_norm01[a0];
             let mut best = f64::INFINITY;
-            for w in 0..w_len {
-                let d = self.unmoved_base(w, moved_mask).max((v0 - c0[w]).abs());
+            for &w in &cache.zero_idxs {
+                let d = (v0 - c0[w]).abs();
+                if d < best {
+                    best = d;
+                }
+            }
+            for &(base, w) in &cache.nz_entries {
+                if base >= best {
+                    break;
+                }
+                let d = base.max((v0 - c0[w]).abs());
                 if d < best {
                     best = d;
                 }
@@ -135,15 +201,22 @@ impl SparseDInfIndex {
             return best;
         }
         if k == 2 && self.is_range_axis[moved_phys[0].0] && self.is_range_axis[moved_phys[1].0] {
+            self.ensure_mask_cache(moved_mask, cache);
             let (a0, a1) = (moved_phys[0].0, moved_phys[1].0);
             let (v0, v1) = (cand_norm01[a0], cand_norm01[a1]);
             let (c0, c1) = (&self.col_norm01[a0], &self.col_norm01[a1]);
             let mut best = f64::INFINITY;
-            for w in 0..w_len {
-                let d = self
-                    .unmoved_base(w, moved_mask)
-                    .max((v0 - c0[w]).abs())
-                    .max((v1 - c1[w]).abs());
+            for &w in &cache.zero_idxs {
+                let d = (v0 - c0[w]).abs().max((v1 - c1[w]).abs());
+                if d < best {
+                    best = d;
+                }
+            }
+            for &(base, w) in &cache.nz_entries {
+                if base >= best {
+                    break;
+                }
+                let d = base.max((v0 - c0[w]).abs()).max((v1 - c1[w]).abs());
                 if d < best {
                     best = d;
                 }
@@ -155,6 +228,7 @@ impl SparseDInfIndex {
             && self.is_range_axis[moved_phys[1].0]
             && self.is_range_axis[moved_phys[2].0]
         {
+            self.ensure_mask_cache(moved_mask, cache);
             let (a0, a1, a2) = (moved_phys[0].0, moved_phys[1].0, moved_phys[2].0);
             let (v0, v1, v2) = (cand_norm01[a0], cand_norm01[a1], cand_norm01[a2]);
             let (c0, c1, c2) = (
@@ -163,9 +237,20 @@ impl SparseDInfIndex {
                 &self.col_norm01[a2],
             );
             let mut best = f64::INFINITY;
-            for w in 0..w_len {
-                let d = self
-                    .unmoved_base(w, moved_mask)
+            for &w in &cache.zero_idxs {
+                let d = (v0 - c0[w])
+                    .abs()
+                    .max((v1 - c1[w]).abs())
+                    .max((v2 - c2[w]).abs());
+                if d < best {
+                    best = d;
+                }
+            }
+            for &(base, w) in &cache.nz_entries {
+                if base >= best {
+                    break;
+                }
+                let d = base
                     .max((v0 - c0[w]).abs())
                     .max((v1 - c1[w]).abs())
                     .max((v2 - c2[w]).abs());

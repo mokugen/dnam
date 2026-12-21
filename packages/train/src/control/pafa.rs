@@ -29,8 +29,8 @@ use candidates::{
 };
 use design::{PotentialBasisSet, PrimaryDesign, build_varying_axes, round_half_away_i64};
 use metrics::{
-    FastAudibilityTables, SparseDInfIndex, build_gras_metrics_bundle, obs_poses_to_var_phys,
-    sort_enabled_gras,
+    FastAudibilityTables, MaskDInfCache, SparseDInfIndex, build_gras_metrics_bundle,
+    obs_poses_to_var_phys, sort_enabled_gras,
 };
 use schur::SchurAcquisitionState;
 
@@ -251,6 +251,7 @@ struct PreparedCandidate {
     s_aud_pot: f64,
     cusp_ratio: f64,
     d_inf_min: f64,
+    prim_lev: f64,
     psi_delta_range: (usize, usize),
     active_phi_range: (usize, usize),
     excluded: bool,
@@ -348,17 +349,25 @@ pub fn recommend_pafa_probes(input: &PafaInput<'_>) -> Result<PafaOutput, TrainE
     let mut phi_scratch: Vec<(usize, f64)> = Vec::with_capacity(16);
     let mut prepared: Vec<PreparedCandidate> = Vec::with_capacity(raw_cands.len());
 
+    let mut mask_cache = MaskDInfCache::default();
     let n_ctrl = input.controls.len();
     for raw in raw_cands {
         let moved = &raw.moved_phys[..usize::from(raw.moved_len)];
-        let d_inf_min =
-            d_inf_index.min_d_inf_moved(&axes, &raw.var_norm01, &raw.var_sw, moved, raw.moved_mask);
+        let d_inf_min = d_inf_index.min_d_inf_moved_cached(
+            &axes,
+            &raw.var_norm01,
+            &raw.var_sw,
+            moved,
+            raw.moved_mask,
+            &mut mask_cache,
+        );
         if d_inf_min <= PAFA_EXCLUSION_DINF {
             continue;
         }
         let (s_aud_prim, s_aud_pot, cusp_ratio) =
             aud_tables.eval_candidate_static(&axes, &bundle, moved, &raw.cand_sw);
         primary.eval_sparse_delta_into(&axes, moved, &mut delta_scratch);
+        let prim_lev = schur.eval_prim_leverage(&delta_scratch);
         schur
             .pot
             .eval_active_for_moved(&axes, moved, &mut phi_scratch);
@@ -381,6 +390,7 @@ pub fn recommend_pafa_probes(input: &PafaInput<'_>) -> Result<PafaOutput, TrainE
             s_aud_pot,
             cusp_ratio,
             d_inf_min,
+            prim_lev,
             psi_delta_range: (psi_start, psi_end),
             active_phi_range: (phi_start, phi_end),
             excluded: false,
@@ -422,8 +432,8 @@ pub fn recommend_pafa_probes(input: &PafaInput<'_>) -> Result<PafaOutput, TrainE
                 let psi_delta = &psi_delta_arena[cand.psi_delta_range.0..cand.psi_delta_range.1];
                 let active_phi =
                     &active_phi_arena[cand.active_phi_range.0..cand.active_phi_range.1];
-                let (prim_lev, pot_raw) = schur.eval_candidate_quadratics(psi_delta, active_phi);
-                let eps_prim_sq = (cand.s_aud_prim * bundle.sigma_obs_sq * prim_lev).max(0.0);
+                let pot_raw = schur.eval_pot_raw(psi_delta, active_phi);
+                let eps_prim_sq = (cand.s_aud_prim * bundle.sigma_obs_sq * cand.prim_lev).max(0.0);
                 let eps_pot_sq = (cand.s_aud_pot * pot_raw).max(0.0);
                 let d2 = cand.d_inf_min * cand.d_inf_min;
                 let eps_cusp_sq = ((d2 / (d2 + l0_sq)) * cand.cusp_ratio).max(0.0);
@@ -497,7 +507,7 @@ pub fn recommend_pafa_probes(input: &PafaInput<'_>) -> Result<PafaOutput, TrainE
             let active_phi = &active_phi_arena
                 [prepared[best_idx].active_phi_range.0..prepared[best_idx].active_phi_range.1];
             let psi_pick = primary.materialize_psi(psi_delta);
-            schur.apply_fantasized_pick(&psi_pick, active_phi, 1.0);
+            let downdate = schur.apply_fantasized_pick(&psi_pick, active_phi, 1.0);
 
             let picked_norm01 = prepared[best_idx].var_norm01;
             let picked_sw = prepared[best_idx].var_sw;
@@ -505,6 +515,14 @@ pub fn recommend_pafa_probes(input: &PafaInput<'_>) -> Result<PafaOutput, TrainE
             for cand in &mut prepared {
                 if cand.excluded {
                     continue;
+                }
+                if let Some((alpha, v_piv_dot, ref v)) = downdate {
+                    let pd = &psi_delta_arena[cand.psi_delta_range.0..cand.psi_delta_range.1];
+                    let mut proj = v_piv_dot;
+                    for &(ci, di) in pd {
+                        proj += di * v[ci];
+                    }
+                    cand.prim_lev = (cand.prim_lev - alpha * proj * proj).max(0.0);
                 }
                 let d_pick = d_inf_norm_masked(
                     &axes,

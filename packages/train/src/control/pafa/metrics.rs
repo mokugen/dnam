@@ -25,7 +25,7 @@ use super::{
 use audibility::gauss_hamming_kernel;
 
 pub(super) use audibility::FastAudibilityTables;
-pub(super) use d_inf_index::{SparseDInfIndex, obs_poses_to_var_phys};
+pub(super) use d_inf_index::{MaskDInfCache, SparseDInfIndex, obs_poses_to_var_phys};
 
 /// Returns the nonlinear causal SONA subunit index `0..22` for `kind`, or `None` for post-core
 /// linear scaling (`G_di`, `Slot31`, `StripLog2Gain`, `1x T` linear reflections) (`REQ-1.6`).

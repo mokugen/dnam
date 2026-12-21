@@ -57,17 +57,19 @@ fn level_bits_key(phys_val: f64) -> u64 {
 #[derive(Clone, Debug)]
 pub(in super::super) struct FastAudibilityTables {
     k_piv: Vec<f64>,
+    k_piv_m_tot: Vec<f64>,
+    k_piv_m_nl: Vec<f64>,
+    k_piv_cusp: Vec<f64>,
     axis_ratios: Vec<Vec<(u64, Vec<f64>)>>,
     no_switch_rail_gates: Vec<Vec<(u64, f64, f64)>>,
     switch_rail_gates: BTreeMap<(usize, u64, u64), (f64, f64)>,
     switch_wire_indices: Vec<usize>,
-    rec_m_tot: Vec<f64>,
-    rec_m_nl: Vec<f64>,
-    rec_e_fit_sq: Vec<f64>,
     mean_m_tot: f64,
     mean_m_nl: f64,
     has_any_cusp: bool,
     all_nl_equal_tot: bool,
+    uniform_m_tot: bool,
+    all_unit_rail_gates: bool,
     closed_loop: bool,
 }
 
@@ -141,17 +143,19 @@ impl FastAudibilityTables {
         if bundle.records.is_empty() {
             return Self {
                 k_piv: Vec::new(),
+                k_piv_m_tot: Vec::new(),
+                k_piv_m_nl: Vec::new(),
+                k_piv_cusp: Vec::new(),
                 axis_ratios: Vec::new(),
                 no_switch_rail_gates: Vec::new(),
                 switch_rail_gates: BTreeMap::new(),
                 switch_wire_indices: Vec::new(),
-                rec_m_tot: Vec::new(),
-                rec_m_nl: Vec::new(),
-                rec_e_fit_sq: Vec::new(),
                 mean_m_tot: 1.0,
                 mean_m_nl: 1.0,
                 has_any_cusp: false,
                 all_nl_equal_tot: true,
+                uniform_m_tot: true,
+                all_unit_rail_gates: true,
                 closed_loop: false,
             };
         }
@@ -172,16 +176,25 @@ impl FastAudibilityTables {
         }
 
         let mut k_piv = Vec::with_capacity(w_len);
-        let mut rec_m_tot = Vec::with_capacity(w_len);
-        let mut rec_m_nl = Vec::with_capacity(w_len);
-        let mut rec_e_fit_sq = Vec::with_capacity(w_len);
+        let mut k_piv_m_tot = Vec::with_capacity(w_len);
+        let mut k_piv_m_nl = Vec::with_capacity(w_len);
+        let mut k_piv_cusp = Vec::with_capacity(w_len);
+        let mut min_m_tot = f64::INFINITY;
+        let mut max_m_tot = 0.0_f64;
         for rec in &bundle.records {
             let k0 = gauss_hamming_kernel(axes, &piv_sw, &piv_u, &rec.switch_opts, &rec.u_norm);
-            k_piv.push(rec.density_weight * k0);
-            rec_m_tot.push(rec.m_tot);
-            rec_m_nl.push(rec.m_nl);
-            rec_e_fit_sq.push(rec.e_fit_sq);
+            let kp = rec.density_weight * k0;
+            k_piv.push(kp);
+            k_piv_m_tot.push(kp * rec.m_tot);
+            k_piv_m_nl.push(kp * rec.m_nl);
+            k_piv_cusp.push(kp * rec.e_fit_sq);
+            min_m_tot = min_m_tot.min(rec.m_tot);
+            max_m_tot = max_m_tot.max(rec.m_tot);
         }
+        let uniform_m_tot = !bundle.has_any_cusp
+            && bundle.all_nl_equal_tot
+            && max_m_tot > 1.0e-9
+            && (max_m_tot - min_m_tot) <= 1.0e-12 * max_m_tot;
 
         let mut observed_sw_strata: Vec<(u64, [u8; 16])> = Vec::new();
         if !switch_wire_indices.is_empty() {
@@ -253,19 +266,27 @@ impl FastAudibilityTables {
             no_switch_rail_gates.push(ns_gates);
         }
 
+        let all_unit_rail_gates = switch_wire_indices.is_empty()
+            && no_switch_rail_gates.iter().all(|g| {
+                g.iter()
+                    .all(|&(_, rt, rn)| (rt - 1.0).abs() <= 1.0e-12 && (rn - 1.0).abs() <= 1.0e-12)
+            });
+
         Self {
             k_piv,
+            k_piv_m_tot,
+            k_piv_m_nl,
+            k_piv_cusp,
             axis_ratios,
             no_switch_rail_gates,
             switch_rail_gates,
             switch_wire_indices,
-            rec_m_tot,
-            rec_m_nl,
-            rec_e_fit_sq,
             mean_m_tot: bundle.mean_m_tot,
             mean_m_nl: bundle.mean_m_nl,
             has_any_cusp: bundle.has_any_cusp,
             all_nl_equal_tot: bundle.all_nl_equal_tot,
+            uniform_m_tot,
+            all_unit_rail_gates,
             closed_loop: true,
         }
     }
@@ -276,18 +297,18 @@ impl FastAudibilityTables {
         let w_len = self.k_piv.len();
         if !self.has_any_cusp && self.all_nl_equal_tot {
             for w in 0..w_len {
-                let kw = self.k_piv[w] * r0[w];
-                ks += kw;
-                tn += kw * self.rec_m_tot[w];
+                let rw = r0[w];
+                ks += self.k_piv[w] * rw;
+                tn += self.k_piv_m_tot[w] * rw;
             }
             return (ks, tn, tn, 0.0);
         }
         for w in 0..w_len {
-            let kw = self.k_piv[w] * r0[w];
-            ks += kw;
-            tn += kw * self.rec_m_tot[w];
-            nn += kw * self.rec_m_nl[w];
-            cn += kw * self.rec_e_fit_sq[w];
+            let rw = r0[w];
+            ks += self.k_piv[w] * rw;
+            tn += self.k_piv_m_tot[w] * rw;
+            nn += self.k_piv_m_nl[w] * rw;
+            cn += self.k_piv_cusp[w] * rw;
         }
         (ks, tn, nn, cn)
     }
@@ -298,18 +319,18 @@ impl FastAudibilityTables {
         let w_len = self.k_piv.len();
         if !self.has_any_cusp && self.all_nl_equal_tot {
             for w in 0..w_len {
-                let kw = self.k_piv[w] * r0[w] * r1[w];
-                ks += kw;
-                tn += kw * self.rec_m_tot[w];
+                let rw = r0[w] * r1[w];
+                ks += self.k_piv[w] * rw;
+                tn += self.k_piv_m_tot[w] * rw;
             }
             return (ks, tn, tn, 0.0);
         }
         for w in 0..w_len {
-            let kw = self.k_piv[w] * r0[w] * r1[w];
-            ks += kw;
-            tn += kw * self.rec_m_tot[w];
-            nn += kw * self.rec_m_nl[w];
-            cn += kw * self.rec_e_fit_sq[w];
+            let rw = r0[w] * r1[w];
+            ks += self.k_piv[w] * rw;
+            tn += self.k_piv_m_tot[w] * rw;
+            nn += self.k_piv_m_nl[w] * rw;
+            cn += self.k_piv_cusp[w] * rw;
         }
         (ks, tn, nn, cn)
     }
@@ -320,24 +341,25 @@ impl FastAudibilityTables {
         let w_len = self.k_piv.len();
         if !self.has_any_cusp && self.all_nl_equal_tot {
             for w in 0..w_len {
-                let kw = self.k_piv[w] * r0[w] * r1[w] * r2[w];
-                ks += kw;
-                tn += kw * self.rec_m_tot[w];
+                let rw = r0[w] * r1[w] * r2[w];
+                ks += self.k_piv[w] * rw;
+                tn += self.k_piv_m_tot[w] * rw;
             }
             return (ks, tn, tn, 0.0);
         }
         for w in 0..w_len {
-            let kw = self.k_piv[w] * r0[w] * r1[w] * r2[w];
-            ks += kw;
-            tn += kw * self.rec_m_tot[w];
-            nn += kw * self.rec_m_nl[w];
-            cn += kw * self.rec_e_fit_sq[w];
+            let rw = r0[w] * r1[w] * r2[w];
+            ks += self.k_piv[w] * rw;
+            tn += self.k_piv_m_tot[w] * rw;
+            nn += self.k_piv_m_nl[w] * rw;
+            cn += self.k_piv_cusp[w] * rw;
         }
         (ks, tn, nn, cn)
     }
 
     /// Evaluates `(s_aud_prim, s_aud_pot, cusp_ratio)` at a candidate with displaced axes
     /// `moved_phys = &[(ax_idx, phys_val)]`.
+    #[inline]
     pub(in super::super) fn eval_candidate_static(
         &self,
         axes: &[VaryingAxis],
@@ -347,6 +369,22 @@ impl FastAudibilityTables {
     ) -> (f64, f64, f64) {
         if !self.closed_loop {
             return (1.0, 1.0, 0.0);
+        }
+        if self.uniform_m_tot && self.all_unit_rail_gates {
+            let mut all_on_grid = true;
+            for &(ax_idx, phys_val) in moved_phys {
+                let key = level_bits_key(phys_val);
+                if !self.no_switch_rail_gates[ax_idx]
+                    .iter()
+                    .any(|&(k, _, _)| k == key)
+                {
+                    all_on_grid = false;
+                    break;
+                }
+            }
+            if all_on_grid {
+                return (1.0, 1.0, 0.0);
+            }
         }
 
         let w_len = self.k_piv.len();
@@ -409,11 +447,10 @@ impl FastAudibilityTables {
                 0 => {
                     let (mut ks, mut tn, mut nn, mut cn) = (0.0, 0.0, 0.0, 0.0);
                     for w in 0..w_len {
-                        let kw = self.k_piv[w];
-                        ks += kw;
-                        tn += kw * self.rec_m_tot[w];
-                        nn += kw * self.rec_m_nl[w];
-                        cn += kw * self.rec_e_fit_sq[w];
+                        ks += self.k_piv[w];
+                        tn += self.k_piv_m_tot[w];
+                        nn += self.k_piv_m_nl[w];
+                        cn += self.k_piv_cusp[w];
                     }
                     (ks, tn, nn, cn)
                 }
@@ -429,11 +466,11 @@ impl FastAudibilityTables {
                         ratio_slices[3],
                     );
                     for w in 0..w_len {
-                        let kw = self.k_piv[w] * r0[w] * r1[w] * r2[w] * r3[w];
-                        ks += kw;
-                        tn += kw * self.rec_m_tot[w];
-                        nn += kw * self.rec_m_nl[w];
-                        cn += kw * self.rec_e_fit_sq[w];
+                        let rw = r0[w] * r1[w] * r2[w] * r3[w];
+                        ks += self.k_piv[w] * rw;
+                        tn += self.k_piv_m_tot[w] * rw;
+                        nn += self.k_piv_m_nl[w] * rw;
+                        cn += self.k_piv_cusp[w] * rw;
                     }
                     (ks, tn, nn, cn)
                 }
@@ -441,17 +478,17 @@ impl FastAudibilityTables {
         } else {
             let (mut ks, mut tn, mut nn, mut cn) = (0.0, 0.0, 0.0, 0.0);
             for w in 0..w_len {
-                let mut kw = self.k_piv[w];
+                let mut rw = 1.0_f64;
                 for r in ratio_slices.iter().take(n_fast) {
-                    kw *= r[w];
+                    rw *= r[w];
                 }
                 for r in &extra_slices {
-                    kw *= r[w];
+                    rw *= r[w];
                 }
-                ks += kw;
-                tn += kw * self.rec_m_tot[w];
-                nn += kw * self.rec_m_nl[w];
-                cn += kw * self.rec_e_fit_sq[w];
+                ks += self.k_piv[w] * rw;
+                tn += self.k_piv_m_tot[w] * rw;
+                nn += self.k_piv_m_nl[w] * rw;
+                cn += self.k_piv_cusp[w] * rw;
             }
             (ks, tn, nn, cn)
         };
