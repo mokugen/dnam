@@ -11,6 +11,7 @@ pub mod d0_front_bptt;
 pub mod hb31;
 pub mod lower_cache;
 pub mod pooled_p_bptt;
+pub mod pss;
 pub mod strip_bptt;
 pub mod t_refl_bptt;
 
@@ -38,6 +39,14 @@ pub use lower_cache::{
     extract_v5_basis_matrix_1x_cached,
 };
 pub use pooled_p_bptt::{PooledPGradsF64, PooledPParamsF64, PooledPStateF64};
+pub use pss::{
+    PSS_MIN_PERIOD_FRAMES, PssEligibility, PssFallbackReason, PssScalarFixedPoint,
+    StripPssForwardOutput, StripPssTape, check_pss_periodicity_guard,
+    compute_v5_model_pss_initial_state, eval_strip_pss_bptt_f64, eval_strip_pss_forward_f64,
+    eval_v5_model_pss_bptt, eval_v5_model_pss_forward, mat2_mul, mat2_pow,
+    solve_asym_paralru_pss_orbit, solve_linear_1pole_ift_wrap, solve_linear_1pole_pss,
+    solve_linear_2x2_ift_wrap, solve_linear_2x2_pss, solve_play_adaa1_pss_orbit,
+};
 pub use strip_bptt::{
     SimdF64x4, SonaV5StripGradsF64, StripFwdStepOutF64, StripHighwayInF64, StripRevStepOutF64,
     StripStateF64, StripStepTapeF64, step_strip_forward_f64, step_strip_reverse_f64,
@@ -77,6 +86,10 @@ pub struct SonaV5EvalConfig {
     pub g_strip: [f64; SONA_V5_STRIPS_ULTRA],
     /// Differential stereo readout AM gain scalars `[g_l, g_r]` (`slot 31 L/R`, `[1.0, 1.0]` default).
     pub slot31_lr: [f64; 2],
+    /// Optional exact integer period length `N_p` (`Some(16_384)` on settled Regime-1 multisines)
+    /// activating analytical Periodic Steady-State (`PSS`) and IFT wrap-around BPTT whenever the
+    /// periodicity guard confirms exact `N_p`-periodicity (`None` default -> standard rollout).
+    pub pss_period_frames: Option<usize>,
 }
 
 impl Default for SonaV5EvalConfig {
@@ -94,6 +107,7 @@ impl Default for SonaV5EvalConfig {
             wet_scale: 1.0,
             g_strip: [1.0; SONA_V5_STRIPS_ULTRA],
             slot31_lr: [1.0, 1.0],
+            pss_period_frames: None,
         }
     }
 }

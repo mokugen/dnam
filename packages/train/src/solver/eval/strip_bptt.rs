@@ -6,12 +6,14 @@
 //! `ref[arch.operators.differentiability]`).
 
 mod adjoint;
-mod cell_math;
+pub(in crate::solver::eval) mod cell_math;
 mod forward;
 pub mod simd_f64x4;
 
 pub use adjoint::step_strip_reverse_f64;
 pub(crate) use adjoint::step_strip_reverse_with_s3_adj_f64;
+pub(in crate::solver::eval) use adjoint::{backprop_ltv_lane, backprop_mix_m_f64};
+pub(in crate::solver::eval) use forward::step_mix_m_f64;
 pub use forward::step_strip_forward_f64;
 pub(crate) use forward::step_strip_forward_with_mode_f64;
 pub use simd_f64x4::SimdF64x4;
@@ -263,27 +265,27 @@ impl SonaV5StripGradsF64 {
 /// Per-subsample forward activation tape for one strip (consumed by exact reverse BPTT).
 #[derive(Clone, Copy, Debug)]
 pub struct StripStepTapeF64 {
-    pub(super) hwy_in: StripHighwayInF64,
-    pub(super) p_car: [[f64; 4]; 2],
-    pub(super) l_in: [[[f64; 4]; 2]; SONA_V5_STAGES_L],
-    pub(super) l_s1_prev: [[[f64; 4]; 2]; SONA_V5_STAGES_L],
-    pub(super) l_s2_prev: [[[f64; 4]; 2]; SONA_V5_STAGES_L],
-    pub(super) l_e_prev: [[[f64; 4]; 2]; SONA_V5_STAGES_L],
-    pub(super) l_lp: [[[f64; 4]; 2]; SONA_V5_STAGES_L],
-    pub(super) l_bp: [[[f64; 4]; 2]; SONA_V5_STAGES_L],
-    pub(super) l5_hp: [[f64; 4]; 2],
-    pub(super) y_l: [[[f64; 4]; 2]; SONA_V5_STAGES_M],
-    pub(super) y_m: [[[f64; 4]; 2]; SONA_V5_CELLS_PER_STRIP],
-    pub(super) d_e_prev: [[[f64; 4]; 2]; SONA_V5_CELLS_PER_STRIP],
-    pub(super) d_e_cur: [[[f64; 4]; 2]; SONA_V5_CELLS_PER_STRIP],
-    pub(super) d_out: [[[f64; 4]; 2]; SONA_V5_CELLS_PER_STRIP],
-    pub(super) s_r_prev: [[[f64; 4]; 2]; SONA_V5_CELLS_PER_STRIP],
-    pub(super) s_d_prev: [[[f64; 4]; 2]; SONA_V5_CELLS_PER_STRIP],
-    pub(super) s_play_prev: [[[f64; 4]; 2]; SONA_V5_CELLS_PER_STRIP],
-    pub(super) s_play_cur: [[[f64; 4]; 2]; SONA_V5_CELLS_PER_STRIP],
-    pub(super) l2_ro_delayed: [f64; 2],
-    pub(super) l4_ro: [f64; 2],
-    pub(super) l5_ro: [f64; 2],
+    pub(in crate::solver::eval) hwy_in: StripHighwayInF64,
+    pub(in crate::solver::eval) p_car: [[f64; 4]; 2],
+    pub(in crate::solver::eval) l_in: [[[f64; 4]; 2]; SONA_V5_STAGES_L],
+    pub(in crate::solver::eval) l_s1_prev: [[[f64; 4]; 2]; SONA_V5_STAGES_L],
+    pub(in crate::solver::eval) l_s2_prev: [[[f64; 4]; 2]; SONA_V5_STAGES_L],
+    pub(in crate::solver::eval) l_e_prev: [[[f64; 4]; 2]; SONA_V5_STAGES_L],
+    pub(in crate::solver::eval) l_lp: [[[f64; 4]; 2]; SONA_V5_STAGES_L],
+    pub(in crate::solver::eval) l_bp: [[[f64; 4]; 2]; SONA_V5_STAGES_L],
+    pub(in crate::solver::eval) l5_hp: [[f64; 4]; 2],
+    pub(in crate::solver::eval) y_l: [[[f64; 4]; 2]; SONA_V5_STAGES_M],
+    pub(in crate::solver::eval) y_m: [[[f64; 4]; 2]; SONA_V5_CELLS_PER_STRIP],
+    pub(in crate::solver::eval) d_e_prev: [[[f64; 4]; 2]; SONA_V5_CELLS_PER_STRIP],
+    pub(in crate::solver::eval) d_e_cur: [[[f64; 4]; 2]; SONA_V5_CELLS_PER_STRIP],
+    pub(in crate::solver::eval) d_out: [[[f64; 4]; 2]; SONA_V5_CELLS_PER_STRIP],
+    pub(in crate::solver::eval) s_r_prev: [[[f64; 4]; 2]; SONA_V5_CELLS_PER_STRIP],
+    pub(in crate::solver::eval) s_d_prev: [[[f64; 4]; 2]; SONA_V5_CELLS_PER_STRIP],
+    pub(in crate::solver::eval) s_play_prev: [[[f64; 4]; 2]; SONA_V5_CELLS_PER_STRIP],
+    pub(in crate::solver::eval) s_play_cur: [[[f64; 4]; 2]; SONA_V5_CELLS_PER_STRIP],
+    pub(in crate::solver::eval) l2_ro_delayed: [f64; 2],
+    pub(in crate::solver::eval) l4_ro: [f64; 2],
+    pub(in crate::solver::eval) l5_ro: [f64; 2],
 }
 
 impl Default for StripStepTapeF64 {
@@ -371,7 +373,7 @@ pub(super) fn post_s3_modal_scale_f64(
 }
 
 #[inline]
-pub(super) fn effective_w_ro_and_scale(
+pub(in crate::solver::eval) fn effective_w_ro_and_scale(
     strip: &SonaV5StripF64,
     ch: usize,
     feat: usize,
@@ -393,7 +395,10 @@ pub(super) fn effective_w_ro_and_scale(
 }
 
 #[inline]
-pub(super) fn prewarp_g_and_dlog2(log2_fc_hz: f64, f_s_core_hz: f64) -> (f64, f64) {
+pub(in crate::solver::eval) fn prewarp_g_and_dlog2(
+    log2_fc_hz: f64,
+    f_s_core_hz: f64,
+) -> (f64, f64) {
     let max_fc = (0.48 * f_s_core_hz).max(10.0);
     let raw_fc = 2.0_f64.powf(log2_fc_hz);
     let fc_open = raw_fc > 10.0 && raw_fc < max_fc;
@@ -414,7 +419,7 @@ pub(super) fn prewarp_g_and_dlog2(log2_fc_hz: f64, f_s_core_hz: f64) -> (f64, f6
 /// Continuous-time hydrated asymmetric `ParaLRU` poles and exact derivatives wrt
 /// `(tau_atk_inv_hz, tau_rel_inv_hz)` matching `dnam-vm` `hydrate_d_asym_poles`.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct DAsymPolesF64 {
+pub(in crate::solver::eval) struct DAsymPolesF64 {
     pub alpha: f64,
     pub delta_alpha: f64,
     pub d_alpha_dtatk: f64,
@@ -441,7 +446,7 @@ fn pole_and_drate_f64(rate: f64, f_s_core_hz: f64) -> (f64, f64) {
 }
 
 #[inline]
-pub(super) fn hydrate_d_asym_poles_and_derivs(
+pub(in crate::solver::eval) fn hydrate_d_asym_poles_and_derivs(
     tau_atk: f64,
     tau_rel: f64,
     f_s_core_hz: f64,
@@ -501,7 +506,7 @@ pub(super) fn hydrate_d_asym_poles_and_derivs(
 }
 
 #[inline]
-pub(super) fn demag_alpha_f64(f_s_core_hz: f64) -> f64 {
+pub(in crate::solver::eval) fn demag_alpha_f64(f_s_core_hz: f64) -> f64 {
     let raw = (-1.0 / (f64::from(SHAPE_S_DEMAG_TAU_SEC) * f_s_core_hz)).exp();
     raw.clamp(0.0, f64::from(MAX_PARALRU_R_F32))
 }

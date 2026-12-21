@@ -59,7 +59,7 @@ fn dot12_eff_f64(
 }
 
 #[inline]
-fn step_mix_m_f64(
+pub(in crate::solver::eval) fn step_mix_m_f64(
     ms: &StripMStageF64,
     yl: &[[f64; 4]; 2],
     num_ch: usize,

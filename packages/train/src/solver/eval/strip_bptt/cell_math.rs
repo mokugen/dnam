@@ -11,7 +11,7 @@ use dnam_kernels::{
 /// Smooth quartic soft-rectifier on `[0, 2*eps]` matching `dnam_kernels::soft_rect_quartic_f32`
 /// in `f64` (`phi(x <= 0) == 0.0`, `dphi(x <= 0) == 0.0`, `[STAB-ZERO-DC]`).
 #[inline]
-pub(super) fn soft_rect_quartic_f64(x: f64) -> (f64, f64) {
+pub(in crate::solver::eval) fn soft_rect_quartic_f64(x: f64) -> (f64, f64) {
     let eps = f64::from(SOFT_RECT_EPS);
     let two_eps = 2.0 * eps;
     if x <= 0.0 || !x.is_finite() {
@@ -29,7 +29,7 @@ pub(super) fn soft_rect_quartic_f64(x: f64) -> (f64, f64) {
 
 /// Evaluated LTV `TPT-SVF` forward coefficients and clamp openness flags for one lane.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct LtvCoeffsF64 {
+pub(in crate::solver::eval) struct LtvCoeffsF64 {
     pub a1: f64,
     pub a2: f64,
     pub a3: f64,
@@ -48,7 +48,7 @@ pub(super) struct LtvCoeffsF64 {
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
-pub(super) fn eval_ltv_coeffs_f64(
+pub(in crate::solver::eval) fn eval_ltv_coeffs_f64(
     g_base: f64,
     k_base: f64,
     w_g: f64,
@@ -241,7 +241,7 @@ impl Dual2 {
 /// Evaluates `AlgADAA1(0.5)` `(odd, even)` and exact analytic `f64` partial derivatives
 /// `(d_odd_drp, d_odd_drn, d_even_drp, d_even_drn)` matching `dnam_kernels::eval_alg_adaa1_f32`.
 #[inline]
-pub(super) fn eval_alg_adaa1_f64_val_and_derivs(
+pub(in crate::solver::eval) fn eval_alg_adaa1_f64_val_and_derivs(
     r_prev: f64,
     r_curr: f64,
 ) -> (f64, f64, f64, f64, f64, f64) {
@@ -316,7 +316,10 @@ pub(super) fn eval_alg_adaa1_f64_val_and_derivs(
 /// Evaluates odd $C^2$ wavefolder ADAA1 and exact analytic `f64` derivatives `(val, d_rp, d_rn)`
 /// matching `dnam_kernels::eval_c2_wf_odd_val_and_deriv_f32`.
 #[inline]
-pub(super) fn eval_c2_wf_odd_f64_val_and_derivs(r_prev: f64, r_curr: f64) -> (f64, f64, f64) {
+pub(in crate::solver::eval) fn eval_c2_wf_odd_f64_val_and_derivs(
+    r_prev: f64,
+    r_curr: f64,
+) -> (f64, f64, f64) {
     let lim = f64::from(MAX_ALG_R);
     let rp = r_prev.clamp(-lim, lim);
     let rn = r_curr.clamp(-lim, lim);

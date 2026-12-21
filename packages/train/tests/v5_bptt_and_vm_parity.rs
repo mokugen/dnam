@@ -293,6 +293,7 @@ fn test_sona_v5_central_fd_all_operator_families_rel_err_below_1e6() {
         g_strip: [0.92, 0.88, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
         slot31_lr: [1.0, 1.0],
         allow_mono_4lane: false,
+        pss_period_frames: None,
     };
 
     let bptt =

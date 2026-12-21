@@ -63,8 +63,7 @@ pub use seeding::{
     evaluate_dynamic_varpro_gate, find_top_erb_residual_peaks,
     seed_model_harmonic_then_dynamic_varpro, seed_staggered_dynamic_stage,
     seed_strip_dynamic_varpro, seed_strip_harmonic_varpro, seed_strip_staggered_m_and_d,
-    should_suppress_unsettled_short_window_dynamics, solve_h_diff_regularized_varpro_readout,
-    solve_shape_s_harmonic_varpro_lane,
+    solve_h_diff_regularized_varpro_readout, solve_shape_s_harmonic_varpro_lane,
 };
 pub use tier_stage::{
     ReducedManifoldOptStats, S3_HOMOTOPY_MAX_G_DI_ENERGY_FRAC, S3_HOMOTOPY_MIN_HF_ROLLOFF_DB,
@@ -308,6 +307,26 @@ pub fn run_constructive_strip_booster(
     }
 
     let pass1_lite_acoustic = model.clone();
+    // Activate analytical PSS strictly on settled full-slice integer-period Regime-1 buffers
+    // (`sample_range` covering `0..n`, excluding cold-start Period-0 warmup prefixes).
+    let pss_period_frames = cfg.bla_framing.as_ref().and_then(|framing| {
+        let np = framing.period_fft_len?;
+        let settled_full_slice = framing.sample_range.is_none_or(|(s, e)| s == 0 && e == n);
+        (settled_full_slice
+            && np >= crate::solver::eval::PSS_MIN_PERIOD_FRAMES
+            && n >= np
+            && n.is_multiple_of(np)
+            && crate::solver::eval::pss::inputs_are_periodic(dl, dr, np))
+        .then_some(np)
+    });
+
+    let eff_lock_dynamics = cfg.lock_dynamics_dormant
+        || (cfg.multi_rhs_stems.is_empty()
+            && !seeding::stimulus_has_dynamic_level_spread(
+                &dry_guide,
+                cfg.warmup_frames,
+                cfg.sample_rate_hz,
+            ));
 
     // =========================================================================
     // Stage t = 0: Lite (Arena 0, Strip 0 + Lite reflections, K-candidate 0-ULP parallel)
@@ -316,6 +335,7 @@ pub fn run_constructive_strip_booster(
         tier: Tier::Lite,
         sample_rate_hz: cfg.sample_rate_hz,
         oversample_factor: cfg.oversample_factor,
+        pss_period_frames,
         ..SonaV5EvalConfig::default()
     };
     let mut lite_used_unity_g0 = false;
@@ -365,7 +385,7 @@ pub fn run_constructive_strip_booster(
                 && pass1_modal_valid
                 && !tpq_handoff.has_active_op_t,
             lock_g_di_zero: cfg.lock_g_di_zero,
-            lock_dynamics_dormant: cfg.lock_dynamics_dormant,
+            lock_dynamics_dormant: eff_lock_dynamics,
             lock_post_clip_tail: !cfg.anchor_bla_spectra.is_empty() && pass1_modal_valid,
             min_svf_k: lite_min_svf_k,
             lbfgs_steps: cfg.lite_lbfgs_steps,
@@ -444,6 +464,7 @@ pub fn run_constructive_strip_booster(
             tier: prev_tier,
             sample_rate_hz: cfg.sample_rate_hz,
             oversample_factor: cfg.oversample_factor,
+            pss_period_frames,
             ..SonaV5EvalConfig::default()
         };
         let prev_fwd = eval_v5_model_forward(&cur_model, dl, dr, &prev_eval_cfg)?;
@@ -454,6 +475,7 @@ pub fn run_constructive_strip_booster(
             tier,
             sample_rate_hz: cfg.sample_rate_hz,
             oversample_factor: cfg.oversample_factor,
+            pss_period_frames,
             ..SonaV5EvalConfig::default()
         };
         let lower_cache = if pass1_is_pure_lti {
@@ -482,7 +504,7 @@ pub fn run_constructive_strip_booster(
                 && !tpq_handoff.has_active_op_t
                 && !er_pool.is_empty(),
             lock_g_di_zero: cfg.lock_g_di_zero,
-            lock_dynamics_dormant: cfg.lock_dynamics_dormant,
+            lock_dynamics_dormant: eff_lock_dynamics,
             lock_post_clip_tail: false,
             min_svf_k: 0.05,
             lbfgs_steps: cfg.tier_lbfgs_steps,
@@ -578,6 +600,7 @@ pub fn run_constructive_strip_booster(
         tier: Tier::Ultra,
         sample_rate_hz: cfg.sample_rate_hz,
         oversample_factor: cfg.oversample_factor,
+        pss_period_frames,
         ..SonaV5EvalConfig::default()
     };
     let phi_ultra = extract_v5_basis_matrix_1x(&cur_model, dl, dr, &eval_ultra_cfg)?;

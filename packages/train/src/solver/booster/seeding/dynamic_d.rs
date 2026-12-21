@@ -21,7 +21,8 @@ use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
 use super::harmonic_s::{HarmonicVarProConfig, HarmonicVarProLaneSeed, seed_strip_harmonic_varpro};
 use super::stagger_d::{STAGGERED_D_DEFAULT_KNEE, STAGGERED_D_TAU_SECONDS};
 
-pub use gate::{evaluate_dynamic_varpro_gate, should_suppress_unsettled_short_window_dynamics};
+pub use gate::evaluate_dynamic_varpro_gate;
+pub(in crate::solver::booster) use gate::stimulus_has_dynamic_level_spread;
 
 use gate::{
     RmsWindowFrames, estimate_stereo_link, extract_10ms_rms_frames, filter_l0_subband_lane,

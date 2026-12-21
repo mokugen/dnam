@@ -18,8 +18,6 @@ use super::{
 /// Minimum input level spread (`p90 - p10 >= 4.0 dB`) required to distinguish stepped/burst
 /// dynamics from stationary R1 multisine excitation.
 const DYNAMIC_VARPRO_MIN_INPUT_SPREAD_DB: f64 = 4.0;
-const SHORT_DYNAMIC_HORIZON_S: f64 = 0.25;
-const MIN_DYNAMIC_BLOCK_POWER_RATIO: f64 = 4.0;
 const SUBBAND_FC_RATIO_THRESHOLD: f64 = 2.0;
 
 #[inline]
@@ -51,39 +49,6 @@ fn median_of_slice(vals: &[f64]) -> Option<f64> {
     let mut s = vals.to_vec();
     s.sort_by(f64::total_cmp);
     Some(quantile_sorted(&s, 0.5))
-}
-
-/// Evaluates whether a `< 250 ms` active window lacks `>= 4.0` (`6.02 dB`) short-time block-power
-/// excursion, mirroring `tier_stage::should_suppress_unsettled_short_window_dynamics`.
-#[must_use]
-pub fn should_suppress_unsettled_short_window_dynamics(
-    dry_guide: &[f64],
-    warmup: usize,
-    sample_rate_hz: f64,
-) -> bool {
-    let active_frames = dry_guide.len().saturating_sub(warmup);
-    let min_settled = (SHORT_DYNAMIC_HORIZON_S * sample_rate_hz.max(8_000.0)).round() as usize;
-    if active_frames >= min_settled {
-        return false;
-    }
-    let start = warmup.min(dry_guide.len());
-    let active = &dry_guide[start..];
-    let block = ((0.005_333 * sample_rate_hz.max(8_000.0)).round() as usize).clamp(64, 512);
-    if active.len() < block * 2 {
-        return true;
-    }
-    let hop = (block / 2).max(1);
-    let inv_b = 1.0 / (block as f64);
-    let mut min_ms = f64::INFINITY;
-    let mut max_ms = 0.0_f64;
-    let mut pos = 0_usize;
-    while pos + block <= active.len() {
-        let ms = active[pos..pos + block].iter().map(|&x| x * x).sum::<f64>() * inv_b;
-        min_ms = min_ms.min(ms);
-        max_ms = max_ms.max(ms);
-        pos += hop;
-    }
-    !(max_ms > 1.0e-18 && max_ms >= MIN_DYNAMIC_BLOCK_POWER_RATIO * min_ms.max(1.0e-18 * max_ms))
 }
 
 /// Active `10 ms` (`2 ms` hop) windowed RMS empirical log-gain trajectory.
@@ -155,6 +120,27 @@ pub(super) fn extract_10ms_rms_frames(
     }
 }
 
+/// Returns `true` when `dry_guide[warmup..]` carries identifiable dynamic level variation
+/// (`p90 - p10 >= 4.0 dB` across `10 ms` RMS frames, `2 ms` hop) so `Atom D` VCA and `L_c`
+/// envelope couplings carry non-collinear Fisher information (returns `true` fail-open when
+/// fewer than `8` frames are available).
+#[must_use]
+pub(in crate::solver::booster) fn stimulus_has_dynamic_level_spread(
+    dry_guide: &[f64],
+    warmup: usize,
+    sample_rate_hz: f64,
+) -> bool {
+    let sr = sample_rate_hz.max(8_000.0);
+    let frames = extract_10ms_rms_frames(dry_guide, dry_guide, sr, warmup);
+    if frames.u_db.len() < 8 {
+        return true;
+    }
+    let mut u_sorted = frames.u_db;
+    u_sorted.sort_by(f64::total_cmp);
+    let spread_db = (quantile_sorted(&u_sorted, 0.90) - quantile_sorted(&u_sorted, 0.10)).max(0.0);
+    spread_db >= DYNAMIC_VARPRO_MIN_INPUT_SPREAD_DB
+}
+
 /// Evaluates the 4-point stationary multisine false-positive guard before enabling `Dynamic-VarPro`.
 #[must_use]
 pub fn evaluate_dynamic_varpro_gate(
@@ -179,10 +165,6 @@ pub fn evaluate_dynamic_varpro_gate(
     }
     let sr = cfg.sample_rate_hz.max(8_000.0);
     let dry_guide = build_dry_guide_signal(&dry_l[..n], &dry_r[..n], !cfg.is_stereo);
-    if should_suppress_unsettled_short_window_dynamics(&dry_guide, cfg.warmup_frames, sr) {
-        diag.suppressed_short_window = true;
-        return diag;
-    }
     let tgt_guide = build_dry_guide_signal(&target_l[..n], &target_r[..n], !cfg.is_stereo);
     let frames = extract_10ms_rms_frames(&dry_guide, &tgt_guide, sr, cfg.warmup_frames);
     if frames.u_db.len() < 8 {
@@ -349,11 +331,6 @@ mod tests {
         let short_sine: Vec<f64> = (0..2_048)
             .map(|i| 0.5 * (TAU * 330.0 * (i as f64) / sr).sin())
             .collect();
-        assert!(should_suppress_unsettled_short_window_dynamics(
-            &short_sine,
-            64,
-            sr
-        ));
         let dormant_cfg = DynamicVarProConfig {
             sample_rate_hz: sr,
             has_active_dynamics: true,
@@ -369,26 +346,29 @@ mod tests {
         );
         assert!(!diag.enabled);
 
-        // Cover active-flag short-window suppression, empty/short helpers, and mono stereo_link.
+        // Cover stationary flat-envelope rejection, degenerate short buffer, and mono stereo_link.
         let active_cfg = DynamicVarProConfig {
             sample_rate_hz: sr,
             has_active_dynamics: true,
             lock_dynamics_dormant: false,
             ..DynamicVarProConfig::default()
         };
-        let short_diag = evaluate_dynamic_varpro_gate(
+        let flat_diag = evaluate_dynamic_varpro_gate(
             &short_sine,
             &short_sine,
             &short_sine,
             &short_sine,
             &active_cfg,
         );
-        assert!(!short_diag.enabled && short_diag.suppressed_short_window);
-        assert!(should_suppress_unsettled_short_window_dynamics(
-            &short_sine[..32],
-            64,
-            sr
-        ));
+        assert!(!flat_diag.enabled);
+        let tiny_diag = evaluate_dynamic_varpro_gate(
+            &short_sine[..64],
+            &short_sine[..64],
+            &short_sine[..64],
+            &short_sine[..64],
+            &active_cfg,
+        );
+        assert!(!tiny_diag.enabled && tiny_diag.suppressed_short_window);
         assert_eq!(quantile_sorted(&[], 0.5), 0.0);
         assert!(
             extract_10ms_rms_frames(&short_sine[..32], &short_sine[..32], sr, 64)

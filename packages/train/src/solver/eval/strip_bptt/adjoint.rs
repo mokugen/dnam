@@ -630,7 +630,7 @@ pub(crate) fn step_strip_reverse_with_s3_adj_f64(
 }
 
 #[inline]
-fn backprop_mix_m_f64(
+pub(in crate::solver::eval) fn backprop_mix_m_f64(
     ms: &StripMStageF64,
     yl: &[[f64; 4]; 2],
     adj_ym: &[[f64; 4]; 2],
@@ -675,7 +675,7 @@ fn backprop_mix_m_f64(
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn backprop_ltv_lane(
+pub(in crate::solver::eval) fn backprop_ltv_lane(
     u: f64,
     s1_prev: f64,
     s2_prev: f64,

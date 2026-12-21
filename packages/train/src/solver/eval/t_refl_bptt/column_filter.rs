@@ -113,6 +113,128 @@ pub fn filter_column_by_hydrated_t_refl_f64(
     }
 }
 
+/// Filters a periodic stereo/mono basis column `(src_l, src_r)` of length `N = k * n_p` through
+/// `scale * (include_direct * I + g_refl * T_refl)` at exact Periodic Steady-State (`PSS`):
+/// circular Catmull-Rom taps modulo `n_p` and exact `(1 - p^{n_p})^{-1}` 1-pole damping jump.
+pub fn filter_column_by_hydrated_t_refl_pss_f64(
+    bank: &HydratedReflBankF64,
+    src_l: &[f64],
+    src_r: &[f64],
+    period_frames: usize,
+    spec: ColumnReflFilterSpec,
+    dst_l: &mut [f64],
+    dst_r: &mut [f64],
+) {
+    let n = src_l
+        .len()
+        .min(src_r.len())
+        .min(dst_l.len())
+        .min(dst_r.len());
+    if period_frames == 0 || n < period_frames || !n.is_multiple_of(period_frames) {
+        filter_column_by_hydrated_t_refl_f64(bank, src_l, src_r, spec, dst_l, dst_r);
+        return;
+    }
+    let ColumnReflFilterSpec {
+        mono_4lane,
+        include_direct,
+        scale,
+        g_refl,
+    } = spec;
+    let np = period_frames;
+    let active = bank.as_slice();
+    let mut damp_l = [0.0_f64; NUM_SPARSE_ER_TAPS_ULTRA];
+    let mut damp_r = [0.0_f64; NUM_SPARSE_ER_TAPS_ULTRA];
+
+    // Pass 1: closed-form 1-pole PSS initialization for damped reflection taps.
+    for ht in active {
+        if !ht.damped {
+            continue;
+        }
+        let d = ht.d_int;
+        let one_m_p = 1.0 - ht.p;
+        let (mut dl, mut dr) = (0.0_f64, 0.0_f64);
+        for t in 0..np {
+            let i_m1 = (t + np - ((d - 1) % np)) % np;
+            let i_0 = (t + np - (d % np)) % np;
+            let i_1 = (t + np - ((d + 1) % np)) % np;
+            let i_2 = (t + np - ((d + 2) % np)) % np;
+            let raw_l = ht.w[0] * src_l[i_m1]
+                + ht.w[1] * src_l[i_0]
+                + ht.w[2] * src_l[i_1]
+                + ht.w[3] * src_l[i_2];
+            dl = one_m_p * raw_l + ht.p * dl;
+            if !mono_4lane {
+                let raw_r = ht.w[0] * src_r[i_m1]
+                    + ht.w[1] * src_r[i_0]
+                    + ht.w[2] * src_r[i_1]
+                    + ht.w[3] * src_r[i_2];
+                dr = one_m_p * raw_r + ht.p * dr;
+            }
+        }
+        let denom = (1.0 - ht.p.powi(np.min(i32::MAX as usize) as i32)).max(1.0e-15);
+        damp_l[ht.idx] = dl / denom;
+        damp_r[ht.idx] = if mono_4lane {
+            damp_l[ht.idx]
+        } else {
+            dr / denom
+        };
+    }
+
+    // Pass 2: evaluate 1 exact periodic orbit and tile across all k = n / np periods.
+    for t in 0..np {
+        let mut refl_acc = [0.0_f64; 2];
+        for ht in active {
+            let d = ht.d_int;
+            let i_m1 = (t + np - ((d - 1) % np)) % np;
+            let i_0 = (t + np - (d % np)) % np;
+            let i_1 = (t + np - ((d + 1) % np)) % np;
+            let i_2 = (t + np - ((d + 2) % np)) % np;
+            let raw_l = ht.w[0] * src_l[i_m1]
+                + ht.w[1] * src_l[i_0]
+                + ht.w[2] * src_l[i_1]
+                + ht.w[3] * src_l[i_2];
+            let raw_r = if mono_4lane {
+                raw_l
+            } else {
+                ht.w[0] * src_r[i_m1]
+                    + ht.w[1] * src_r[i_0]
+                    + ht.w[2] * src_r[i_1]
+                    + ht.w[3] * src_r[i_2]
+            };
+            let (yl, yr) = if ht.damped {
+                let one_m_p = 1.0 - ht.p;
+                let nl = one_m_p * raw_l + ht.p * damp_l[ht.idx];
+                let nr = if mono_4lane {
+                    nl
+                } else {
+                    one_m_p * raw_r + ht.p * damp_r[ht.idx]
+                };
+                damp_l[ht.idx] = nl;
+                damp_r[ht.idx] = nr;
+                (nl, nr)
+            } else {
+                (raw_l, raw_r)
+            };
+            refl_acc[0] += ht.gain_l * yl;
+            refl_acc[1] += ht.gain_r * yr;
+        }
+        let dir_l = if include_direct { src_l[t] } else { 0.0 };
+        let out_l = scale * (dir_l + g_refl * refl_acc[0]);
+        let out_r = if mono_4lane {
+            out_l
+        } else {
+            let dir_r = if include_direct { src_r[t] } else { 0.0 };
+            scale * (dir_r + g_refl * refl_acc[1])
+        };
+        let mut dst_idx = t;
+        while dst_idx < n {
+            dst_l[dst_idx] = out_l;
+            dst_r[dst_idx] = out_r;
+            dst_idx += np;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::solver::eval::t_refl_bptt::{TReflStateF64, step_t_refl_forward_f64};

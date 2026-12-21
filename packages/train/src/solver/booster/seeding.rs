@@ -20,6 +20,7 @@ pub(super) use dual_mode::{
     eval_master4x_aligned_uatt_and_rms, eval_small_signal_live_master_parity_db,
     signal_rms_db_slice, solve_dual_mode_varpro_readout_pair, solve_master4x_varpro_readout,
 };
+pub(in crate::solver::booster) use dynamic_d::stimulus_has_dynamic_level_spread;
 pub use dynamic_d::{
     DYNAMIC_VARPRO_ACTIVE_QUANTILE_MARGIN_OCT, DYNAMIC_VARPRO_GATE_MAX_PEAK_OCT,
     DYNAMIC_VARPRO_INTRA_CELL_STAGGER, DYNAMIC_VARPRO_MIN_GAIN_SHIFT_DB,
@@ -27,7 +28,6 @@ pub use dynamic_d::{
     DYNAMIC_VARPRO_THETA_QUANTILES, DynamicGateDiagnostics, DynamicVarProConfig,
     DynamicVarProResult, HarmonicThenDynamicSeedResult, evaluate_dynamic_varpro_gate,
     seed_model_harmonic_then_dynamic_varpro, seed_strip_dynamic_varpro,
-    should_suppress_unsettled_short_window_dynamics,
 };
 pub use harmonic_s::{
     HARMONIC_VARPRO_HPF_HZ, HARMONIC_VARPRO_NL_ACTIVE_FLOOR, HARMONIC_VARPRO_WF_RANK_FLOOR,

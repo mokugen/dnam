@@ -113,6 +113,12 @@ impl LowerTierStripCache {
                 actual: 0,
             });
         }
+        if let Some(np) = eval_cfg.pss_period_frames
+            && super::pss::check_pss_periodicity_guard(locked_base, in_l, in_r, eval_cfg, np)
+                .is_eligible()
+        {
+            return Ok(None);
+        }
 
         let prev_cfg = SonaV5EvalConfig {
             tier: prev_tier,

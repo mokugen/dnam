@@ -11,7 +11,10 @@ use dnam_kernels::MAX_PARALRU_R_F32;
 
 use crate::solver::model::{NUM_SPARSE_ER_TAPS_ULTRA, SparseErTapF64};
 
-pub use column_filter::{ColumnReflFilterSpec, filter_column_by_hydrated_t_refl_f64};
+pub use column_filter::{
+    ColumnReflFilterSpec, filter_column_by_hydrated_t_refl_f64,
+    filter_column_by_hydrated_t_refl_pss_f64,
+};
 
 /// Power-of-two `u_1x` dry bypass ring capacity (`64 >= SONA_V5_MASTER_4X_PDC = 38`).
 pub const U1X_RING_CAP: usize = 64;
@@ -91,17 +94,17 @@ impl Default for TReflStateF64 {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct HydratedReflTapF64 {
-    idx: usize,
-    d_int: usize,
-    w: [f64; 4],
-    dw_dmu: [f64; 4],
-    dtau_dd48: f64,
-    gain_l: f64,
-    gain_r: f64,
-    damped: bool,
-    p: f64,
-    dp_dlog2: f64,
+pub(in crate::solver::eval) struct HydratedReflTapF64 {
+    pub idx: usize,
+    pub d_int: usize,
+    pub w: [f64; 4],
+    pub dw_dmu: [f64; 4],
+    pub dtau_dd48: f64,
+    pub gain_l: f64,
+    pub gain_r: f64,
+    pub damped: bool,
+    pub p: f64,
+    pub dp_dlog2: f64,
 }
 
 /// Pre-hydrated, zero-heap stack bank of active `[16..64]` `1x` `T` reflection taps for hot
@@ -204,7 +207,7 @@ impl HydratedReflBankF64 {
     }
 
     #[inline]
-    fn as_slice(&self) -> &[HydratedReflTapF64] {
+    pub(in crate::solver::eval) fn as_slice(&self) -> &[HydratedReflTapF64] {
         &self.taps[..self.len]
     }
 }

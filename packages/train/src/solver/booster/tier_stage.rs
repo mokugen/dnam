@@ -180,10 +180,7 @@ pub(super) fn optimize_single_tier_candidate_scored(
             }
         }
     }
-    let sr = ctx.eval_cfg.sample_rate_hz;
-    if ctx.lock_dynamics_dormant
-        || should_suppress_unsettled_short_window_dynamics(ctx.dry_guide, ctx.warmup, sr)
-    {
+    if ctx.lock_dynamics_dormant {
         for s in tier_new_strip_range(tier) {
             cand.strips[s].stages_d = [StripDStageF64::identity(); 4];
             for i in 1..dnam_kernels::SONA_V5_STAGES_L {
@@ -542,51 +539,6 @@ pub(super) fn run_incremental_tier_stage(
     Ok((best_model, best_summary))
 }
 
-/// Minimum active training horizon (`0.25 s`, equal to the slowest `250 ms` staggered `D_c` pole)
-/// above which staggered `D_0..D_3` ballistics settle within the fit window regardless of excursion.
-const SHORT_DYNAMIC_HORIZON_SECONDS: f64 = 0.25;
-
-/// Minimum post-warmup short-time block-power ratio (`4.0`, i.e. `>= 6.02 dB` RMS excursion across
-/// `~5.33 ms` overlapping frames) required for dynamic VCA ballistics to carry non-degenerate
-/// Fisher information distinct from static waveshaping on short `< 250 ms` windows.
-const MIN_DYNAMIC_ENVELOPE_POWER_RATIO: f64 = 4.0;
-
-fn should_suppress_unsettled_short_window_dynamics(
-    dry_guide: &[f64],
-    warmup: usize,
-    sample_rate_hz: f64,
-) -> bool {
-    let active_frames = dry_guide.len().saturating_sub(warmup);
-    let min_settled_frames = (SHORT_DYNAMIC_HORIZON_SECONDS * sample_rate_hz).round() as usize;
-    active_frames < min_settled_frames
-        && !has_identifiable_dynamic_envelope_spread(dry_guide, warmup, sample_rate_hz)
-}
-
-fn has_identifiable_dynamic_envelope_spread(
-    dry_guide: &[f64],
-    warmup: usize,
-    sample_rate_hz: f64,
-) -> bool {
-    let start = warmup.min(dry_guide.len());
-    let active = &dry_guide[start..];
-    let block = ((0.005_333 * sample_rate_hz).round() as usize).clamp(64, 512);
-    if active.len() < block * 2 {
-        return false;
-    }
-    let hop = (block / 2).max(1);
-    let inv_b = 1.0 / (block as f64);
-    let mut min_ms = f64::INFINITY;
-    let mut max_ms = 0.0_f64;
-    let mut pos = 0_usize;
-    while pos + block <= active.len() {
-        let ms = active[pos..pos + block].iter().map(|&x| x * x).sum::<f64>() * inv_b;
-        min_ms = min_ms.min(ms);
-        max_ms = max_ms.max(ms);
-        pos += hop;
-    }
-    max_ms > 1.0e-18 && max_ms >= MIN_DYNAMIC_ENVELOPE_POWER_RATIO * min_ms.max(1.0e-18 * max_ms)
-}
-
 #[cfg(test)]
 mod tests {
     use core::f64::consts::TAU;
@@ -740,61 +692,5 @@ mod tests {
                 worst_pair.1
             );
         }
-    }
-
-    #[test]
-    fn test_dynamic_envelope_spread_distinguishes_stationary_multisine_from_bursts() {
-        let sr = 48_000.0;
-        let stationary: Vec<f64> = (0..1_024)
-            .map(|i| {
-                let t = i as f64;
-                0.12 * (t * 0.017).sin()
-                    + 0.11 * (t * 0.053).sin()
-                    + 0.10 * (t * 0.137).sin()
-                    + 0.09 * (t * 0.331).sin()
-                    + 0.08 * (t * 0.719).sin()
-            })
-            .collect();
-        assert!(!has_identifiable_dynamic_envelope_spread(
-            &stationary,
-            64,
-            sr
-        ));
-        assert!(should_suppress_unsettled_short_window_dynamics(
-            &stationary,
-            64,
-            sr
-        ));
-
-        let bursty: Vec<f64> = (0..1_024)
-            .map(|i| {
-                let env = if (i / 320) % 2 == 0 { 0.85 } else { 0.05 };
-                env * (TAU * 310.0 * (i as f64) / sr).sin()
-            })
-            .collect();
-        assert!(has_identifiable_dynamic_envelope_spread(&bursty, 64, sr));
-        assert!(!should_suppress_unsettled_short_window_dynamics(
-            &bursty, 64, sr
-        ));
-
-        // Windows with `active_frames >= 0.25 * f_s` (>= 12,000 active frames at 48 kHz) always
-        // retain staggered D_0..D_3 even when envelope modulation is gentle (< 6 dB).
-        let long_gentle: Vec<f64> = (0..12_128)
-            .map(|i| {
-                let t = i as f64;
-                (1.0 + 0.15 * (TAU * 3.0 * t / sr).sin())
-                    * (0.14 * (t * 0.031).sin() + 0.12 * (t * 0.173).cos())
-            })
-            .collect();
-        assert!(!has_identifiable_dynamic_envelope_spread(
-            &long_gentle,
-            64,
-            sr
-        ));
-        assert!(!should_suppress_unsettled_short_window_dynamics(
-            &long_gentle,
-            64,
-            sr
-        ));
     }
 }

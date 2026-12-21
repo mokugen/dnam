@@ -405,6 +405,17 @@ pub fn eval_v5_model_forward_carrying_state(
             actual: in_r.len(),
         });
     }
+    if init_carry.is_none()
+        && let Some(np) = cfg.pss_period_frames
+        && super::pss::check_pss_periodicity_guard(model, in_l, in_r, cfg, np).is_eligible()
+    {
+        let fwd = super::pss::eval_v5_model_pss_forward(model, in_l, in_r, cfg, np)?;
+        let carry = SonaV5CarryState {
+            eval_state: fwd.final_state.clone(),
+            op_t_ckpts: [const { None }; 4],
+        };
+        return Ok((fwd, carry));
+    }
     let n = in_l.len();
     let plan = ResolvedEvalPlan::build(model, cfg, in_l, in_r);
     let mut state = if let Some(carry) = init_carry {
@@ -493,6 +504,18 @@ pub fn eval_v5_model_chunked_bptt_carrying_state(
             expected: n,
             actual: in_r.len().min(adj_out_l.len()).min(adj_out_r.len()),
         });
+    }
+    if init_carry.is_none()
+        && let Some(np) = cfg.pss_period_frames
+        && super::pss::check_pss_periodicity_guard(model, in_l, in_r, cfg, np).is_eligible()
+    {
+        let bptt =
+            super::pss::eval_v5_model_pss_bptt(model, in_l, in_r, adj_out_l, adj_out_r, cfg, np)?;
+        let carry = SonaV5CarryState {
+            eval_state: bptt.final_state.clone(),
+            op_t_ckpts: [const { None }; 4],
+        };
+        return Ok((bptt, carry));
     }
     let plan = ResolvedEvalPlan::build(model, cfg, in_l, in_r);
     if n == 0 {

@@ -36,17 +36,22 @@ pub use booster::{
 };
 pub use eval::{
     CORE_PDC_BYPASS_1X, CORE_PDC_LIVE_2X, D0FrontGradsF64, D0FrontParamsF64, D0FrontStateF64,
-    Hb31DownStateF64, Hb31UpStateF64, LowerTierStripCache, PooledPGradsF64, PooledPParamsF64,
-    PooledPStateF64, SONA_V5_CHUNK_BPTT_FRAMES, SONA_V5_CHUNK_BPTT_FRAMES_WASM, Sharp3StateF64,
-    SonaV5BpttOutput, SonaV5CarryState, SonaV5EvalConfig, SonaV5EvalGrads, SonaV5EvalState,
-    SonaV5ForwardOutput, SonaV5ParallelStemResult, SonaV5StripGradsF64, SparseErTapGradsF64,
-    StereoAdjointStem, StripFwdStepOutF64, StripHighwayInF64, StripRevStepOutF64, StripStateF64,
-    StripStepTapeF64, TReflStateF64, TransportReflectionTapGradsF64, eval_v5_model_chunked_bptt,
-    eval_v5_model_chunked_bptt_cached, eval_v5_model_chunked_bptt_carrying_state,
-    eval_v5_model_forward, eval_v5_model_forward_and_bptt, eval_v5_model_forward_cached,
-    eval_v5_model_forward_carrying_state, eval_v5_model_uatt_trajectory,
-    eval_v5_stems_parallel_0ulp, extract_v5_basis_matrix_1x_cached, step_strip_forward_f64,
-    step_strip_reverse_f64,
+    Hb31DownStateF64, Hb31UpStateF64, LowerTierStripCache, PSS_MIN_PERIOD_FRAMES, PooledPGradsF64,
+    PooledPParamsF64, PooledPStateF64, PssEligibility, PssFallbackReason, PssScalarFixedPoint,
+    SONA_V5_CHUNK_BPTT_FRAMES, SONA_V5_CHUNK_BPTT_FRAMES_WASM, Sharp3StateF64, SonaV5BpttOutput,
+    SonaV5CarryState, SonaV5EvalConfig, SonaV5EvalGrads, SonaV5EvalState, SonaV5ForwardOutput,
+    SonaV5ParallelStemResult, SonaV5StripGradsF64, SparseErTapGradsF64, StereoAdjointStem,
+    StripFwdStepOutF64, StripHighwayInF64, StripPssForwardOutput, StripPssTape, StripRevStepOutF64,
+    StripStateF64, StripStepTapeF64, TReflStateF64, TransportReflectionTapGradsF64,
+    check_pss_periodicity_guard, compute_v5_model_pss_initial_state, eval_strip_pss_bptt_f64,
+    eval_strip_pss_forward_f64, eval_v5_model_chunked_bptt, eval_v5_model_chunked_bptt_cached,
+    eval_v5_model_chunked_bptt_carrying_state, eval_v5_model_forward,
+    eval_v5_model_forward_and_bptt, eval_v5_model_forward_cached,
+    eval_v5_model_forward_carrying_state, eval_v5_model_pss_bptt, eval_v5_model_pss_forward,
+    eval_v5_model_uatt_trajectory, eval_v5_stems_parallel_0ulp, extract_v5_basis_matrix_1x_cached,
+    mat2_mul, mat2_pow, solve_asym_paralru_pss_orbit, solve_linear_1pole_ift_wrap,
+    solve_linear_1pole_pss, solve_linear_2x2_ift_wrap, solve_linear_2x2_pss,
+    solve_play_adaa1_pss_orbit, step_strip_forward_f64, step_strip_reverse_f64,
 };
 
 pub use afars::{

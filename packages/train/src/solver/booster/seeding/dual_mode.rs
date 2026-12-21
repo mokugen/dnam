@@ -238,11 +238,13 @@ pub(in crate::solver::booster) fn solve_dual_mode_varpro_readout_pair(
     enforce_lower_tier_lock(&mut out, locked_base, eval_cfg.tier);
     snap_tier_to_exact_wire(&mut out, eval_cfg.tier)?;
 
-    let phi_live = extract_v5_basis_matrix_1x(&out, &audio.in_l[..n], &audio.in_r[..n], eval_cfg)?;
+    let mut live_cfg = *eval_cfg;
+    live_cfg.pss_period_frames = None;
+    let phi_live = extract_v5_basis_matrix_1x(&out, &audio.in_l[..n], &audio.in_r[..n], &live_cfg)?;
     let phi_m4 =
-        extract_v5_basis_matrix_master4x(&out, &audio.in_l[..n], &audio.in_r[..n], eval_cfg)?;
-    let psi_live = filter_basis_by_t_reflections(&phi_live, &out, eval_cfg);
-    let psi_m4 = filter_basis_by_t_reflections(&phi_m4, &out, eval_cfg);
+        extract_v5_basis_matrix_master4x(&out, &audio.in_l[..n], &audio.in_r[..n], &live_cfg)?;
+    let psi_live = filter_basis_by_t_reflections(&phi_live, &out, &live_cfg);
+    let psi_m4 = filter_basis_by_t_reflections(&phi_m4, &out, &live_cfg);
 
     let zone_live = DryGuideZoneWeights::build(
         &audio.in_l[..n],
