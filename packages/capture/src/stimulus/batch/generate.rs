@@ -281,7 +281,7 @@ pub fn generate_stimulus_batch(
         });
     }
 
-    for probe in &hub_plan.d_optimal_probes {
+    for probe in &hub_plan.pafa_probes {
         stems.push(StemStimulus {
             stem_id: probe.stem_id.clone(),
             sample_rate_hz: sr,
@@ -569,7 +569,7 @@ mod tests {
             batch_b_dual
                 .stems
                 .iter()
-                .any(|s| s.stem_id == "dopt_probe_0")
+                .any(|s| s.stem_id == "pafa_probe_0")
         );
         assert!(
             batch_b_dual

@@ -5,7 +5,7 @@
 //!   sweeps (`[-1, -0.5, 0, +0.5, +1, +0.5, 0, -0.5, -1]`) canceling first-order `-du/dt * tau`
 //!   ballistic slew while keeping conditionally gated companion controls open,
 //! - Exhaustive (`|S| <= 8`) / Strength-2 Orthogonal Array (`|S| > 8`) switch strata anchors,
-//! - Pullback Fisher D-Optimal 2D/3D active interior probes (`±0.75`),
+//! - Open-loop `PAFA` (`uatt_jnd`, isotropic prior) 2D/3D active interior probes (`±0.75`),
 //! - Geometric default-boundary supervision stem when `||u_0 - u_pivot||_inf > 0.75`,
 //! - Adaptive `96,000`-frame stereo coreset sizing when `n_out == 2 && planned_stems > 16`
 //!   (`REQ-3.3` `< 20 MB` ceiling up to `P = 16`),
@@ -17,6 +17,10 @@
 use std::collections::BTreeMap;
 
 use dnam_engine::schema::ControlKind;
+use dnam_train::{
+    PafaConfig, PafaControlDesc, PafaControlKind, PafaInput, PafaObservationPose,
+    recommend_pafa_probes,
+};
 
 use crate::CORESET_FP32_CANONICAL_25S_FRAMES;
 use crate::proj::schema::DnamProjManifest;
@@ -106,8 +110,8 @@ pub(crate) struct HubFreeCapturePlan {
     pub vfold_sweeps: Vec<PlannedVFoldSweep>,
     /// Exhaustive (`|S| <= 8`) or Strength-2 OA (`|S| > 8`) stationary switch anchors.
     pub switch_anchors: Vec<PlannedStationaryStem>,
-    /// `1..=2` Pullback Fisher D-Optimal 2D/3D active interior probes (`±0.75`).
-    pub d_optimal_probes: Vec<PlannedStationaryStem>,
+    /// `1..=2` open-loop `PAFA` (`uatt_jnd`) 2D/3D active interior probes (`±0.75`).
+    pub pafa_probes: Vec<PlannedStationaryStem>,
     /// Optional dedicated default-boundary supervision stem when `||u_0 - u_pivot||_inf > 0.75`.
     pub default_boundary_stem: Option<PlannedStationaryStem>,
     /// Recommended coreset frame count (`96,000` when stereo & `planned_stems > 16`).
@@ -120,7 +124,7 @@ impl HubFreeCapturePlan {
     pub(crate) fn total_planned_stems(&self) -> usize {
         1 + self.vfold_sweeps.len()
             + self.switch_anchors.len()
-            + self.d_optimal_probes.len()
+            + self.pafa_probes.len()
             + usize::from(self.default_boundary_stem.is_some())
     }
 }
@@ -245,53 +249,132 @@ fn build_switch_oa_tuples(opt_counts: &[usize], pivot_opts: &[usize]) -> Vec<Vec
     chosen
 }
 
-/// Scores candidate `±0.75` interior 2D/3D probes by Pullback Fisher D-Optimal trace
-/// `tr(J H_pull^-1 J^T)` given diagonal precision estimates `prec_by_range_ctrl`, returning
-/// up to `max_probes` (`1..=2`) orthogonal interior probes.
+fn ctrls_to_pafa_pose(manifest: &DnamProjManifest, ctrls: &[f32]) -> PafaObservationPose {
+    let mut switch_opts = [0_u8; 16];
+    let mut u_norm = [0.0_f64; 16];
+    for (idx, ctrl) in manifest.base.controls_schema.iter().enumerate().take(16) {
+        let v = ctrls.get(idx).copied().unwrap_or(0.0);
+        match ctrl.kind {
+            ControlKind::Range => {
+                let (lo, hi) = control_declared_bounds(ctrl);
+                u_norm[idx] = f64::from(phys_to_norm_scalar(v, lo, hi));
+            }
+            ControlKind::Switch => {
+                let max_opt = ctrl
+                    .declared_options
+                    .as_deref()
+                    .map_or(0, |o| o.len().saturating_sub(1));
+                switch_opts[idx] = (v.round().max(0.0) as usize).min(max_opt).min(15) as u8;
+            }
+        }
+    }
+    PafaObservationPose {
+        switch_opts,
+        u_norm,
+        weight: 1.0,
+    }
+}
+
+/// Selects `1..=2` mutually orthogonal `±0.75` interior 2D/3D active probes using `dnam-train`'s
+/// unified `PAFA` acquisition engine in open-loop isotropic prior mode (`W_gras == 0`,
+/// `interior_only = true`, `ref[train.capture.planner.schedule]`, `ref[train.audit.report.prescription]`).
 #[must_use]
-pub(crate) fn select_pullback_fisher_d_optimal_probes(
+pub(crate) fn select_pafa_open_loop_probes(
     manifest: &DnamProjManifest,
     pivot_ctrls: &[f32],
-    range_indices: &[usize],
-    prec_by_range_ctrl: Option<&[f64]>,
+    active_range_indices: &[usize],
+    planned_poses: &[PafaObservationPose],
 ) -> Vec<PlannedStationaryStem> {
-    let pr = range_indices.len();
+    let pr = active_range_indices.len();
     if pr < 2 {
         return Vec::new();
     }
-    // Rank range controls by inverse diagonal precision (highest posterior uncertainty first),
-    // falling back to deterministic schema order when pre-solve precision is unavailable.
-    let mut ranked: Vec<usize> = (0..pr).collect();
-    if let Some(prec) = prec_by_range_ctrl {
-        ranked.sort_by(|&a, &b| {
-            let pa = prec.get(a).copied().unwrap_or(1.0).max(1.0e-9);
-            let pb = prec.get(b).copied().unwrap_or(1.0).max(1.0e-9);
-            pa.total_cmp(&pb).then_with(|| a.cmp(&b))
+    let n_probes = if pr >= 3 { 2 } else { 1 };
+    let default_ctrls = default_control_vector(manifest);
+    let schema = &manifest.base.controls_schema;
+
+    let mut pafa_controls = Vec::with_capacity(schema.len().min(16));
+    for (idx, ctrl) in schema.iter().enumerate().take(16) {
+        let piv = pivot_ctrls.get(idx).copied().unwrap_or(0.0);
+        let def = default_ctrls.get(idx).copied().unwrap_or(piv);
+        let kind = match ctrl.kind {
+            ControlKind::Range => {
+                let (lo, hi) = control_declared_bounds(ctrl);
+                let (s_min, s_max) = if active_range_indices.contains(&idx) {
+                    (f64::from(lo), f64::from(hi).max(f64::from(lo)))
+                } else {
+                    let pv = f64::from(piv.clamp(lo, hi));
+                    (pv, pv)
+                };
+                PafaControlKind::Range {
+                    safe_min: s_min,
+                    safe_max: s_max,
+                    default_val: f64::from(def),
+                    pivot_val: f64::from(piv).clamp(s_min, s_max),
+                }
+            }
+            ControlKind::Switch => {
+                // Keep switches locked at active ReferencePivot during interior continuous-probe
+                // selection (OA/exhaustive switch anchors already cover discrete switch strata).
+                let opts = ctrl.declared_options.clone().unwrap_or_default();
+                let max_opt = opts.len().saturating_sub(1);
+                let piv_opt = (piv.round().max(0.0) as usize).min(max_opt).min(15) as u8;
+                let def_opt = (def.round().max(0.0) as usize).min(max_opt).min(15) as u8;
+                PafaControlKind::Switch {
+                    active_options: vec![piv_opt],
+                    declared_option_names: opts,
+                    default_option: def_opt,
+                    pivot_option: piv_opt,
+                }
+            }
+        };
+        pafa_controls.push(PafaControlDesc {
+            control_id: ctrl.id.clone(),
+            wire_ctrl_idx: idx,
+            kind,
         });
     }
 
-    let n_probes = if pr >= 3 { 2 } else { 1 };
-    let mut out = Vec::with_capacity(n_probes);
-    for probe_idx in 0..n_probes {
+    let mut fallback_poses = Vec::new();
+    let obs_poses: &[PafaObservationPose] = if !planned_poses.is_empty() {
+        planned_poses
+    } else {
+        let base_pose = ctrls_to_pafa_pose(manifest, pivot_ctrls);
+        fallback_poses.push(base_pose);
+        for &r_idx in active_range_indices {
+            if r_idx >= 16 {
+                continue;
+            }
+            for &kn in &VFOLD_9_KNOTS_NORM[..5] {
+                let mut pose = base_pose;
+                pose.u_norm[r_idx] = f64::from(kn);
+                fallback_poses.push(pose);
+            }
+        }
+        &fallback_poses
+    };
+
+    let Ok(pafa_out) = recommend_pafa_probes(&PafaInput {
+        view: None,
+        controls: &pafa_controls,
+        gras_capsules: &[],
+        open_loop_poses: obs_poses,
+        config: PafaConfig::open_loop_planner(n_probes),
+    }) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::with_capacity(pafa_out.recommendations.len());
+    for (probe_idx, rec) in pafa_out.recommendations.into_iter().enumerate() {
         let mut ctrls = pivot_ctrls.to_vec();
-        for (rank_pos, &r_local) in ranked.iter().enumerate() {
-            let p_idx = range_indices[r_local];
-            let (lo, hi) = control_declared_bounds(&manifest.base.controls_schema[p_idx]);
-            // Orthogonal Walsh-Hadamard active interior signs at `±0.75` on top 3 controls and
-            // `±0.45` on remaining controls so every control remains active (never muted `-1.0`).
-            let amp = if rank_pos < 3 { 0.75_f32 } else { 0.45_f32 };
-            let sign = match (probe_idx, rank_pos % 4) {
-                (0, 0 | 1) => 1.0_f32,
-                (0, 2) => -1.0_f32,
-                (0, _) => 1.0_f32,
-                (_, 0 | 2) => 1.0_f32,
-                (_, _) => -1.0_f32,
-            };
-            ctrls[p_idx] = norm_to_phys_scalar(sign * amp, lo, hi);
+        for (idx, val) in rec.control_values.into_iter().enumerate() {
+            if idx < ctrls.len() {
+                ctrls[idx] = val as f32;
+            }
         }
         let sw_map = switch_name_map_from_ctrls(manifest, &ctrls);
         out.push(PlannedStationaryStem {
-            stem_id: format!("dopt_probe_{probe_idx}"),
+            stem_id: format!("pafa_probe_{probe_idx}"),
             ctrls,
             switch_map: sw_map,
         });
@@ -405,11 +488,7 @@ pub(crate) fn build_hub_free_capture_plan(
         });
     }
 
-    // 3. 1..=2 Pullback Fisher D-Optimal 2D/3D interior probes (`±0.75`).
-    let d_optimal_probes =
-        select_pullback_fisher_d_optimal_probes(manifest, pivot_ctrls, &range_indices, None);
-
-    // 4. Dedicated default-boundary supervision stem whenever `||u_0 - u_pivot||_inf > 0.75`.
+    // 3. Dedicated default-boundary supervision stem whenever `||u_0 - u_pivot||_inf > 0.75`.
     let dep = compute_default_departure_inf(manifest, &default_ctrls, pivot_ctrls);
     let default_boundary_stem = if dep > DEFAULT_BOUNDARY_SUPERVISION_INF_NORM {
         let sw_map = switch_name_map_from_ctrls(manifest, &default_ctrls);
@@ -422,10 +501,32 @@ pub(crate) fn build_hub_free_capture_plan(
         None
     };
 
+    // 4. 1..=2 open-loop `PAFA` (`uatt_jnd`) 2D/3D interior probes (`±0.75`), conditioned on all
+    //    planned pivot, 5-knot V-fold sweeps, OA switch anchors, and default-boundary poses.
+    let mut planned_poses = Vec::with_capacity(
+        1 + vfold_sweeps.len() * 5
+            + switch_anchors.len()
+            + usize::from(default_boundary_stem.is_some()),
+    );
+    planned_poses.push(ctrls_to_pafa_pose(manifest, pivot_ctrls));
+    for sw in &vfold_sweeps {
+        for kv in sw.knot_vectors.iter().take(5) {
+            planned_poses.push(ctrls_to_pafa_pose(manifest, kv));
+        }
+    }
+    for anc in &switch_anchors {
+        planned_poses.push(ctrls_to_pafa_pose(manifest, &anc.ctrls));
+    }
+    if let Some(ref def_stem) = default_boundary_stem {
+        planned_poses.push(ctrls_to_pafa_pose(manifest, &def_stem.ctrls));
+    }
+    let pafa_probes =
+        select_pafa_open_loop_probes(manifest, pivot_ctrls, &range_indices, &planned_poses);
+
     let mut plan = HubFreeCapturePlan {
         vfold_sweeps,
         switch_anchors,
-        d_optimal_probes,
+        pafa_probes,
         default_boundary_stem,
         recommended_coreset_frames_48k: requested_coreset_frames_48k,
     };
@@ -566,8 +667,17 @@ mod tests {
         let plan4 =
             build_hub_free_capture_plan(&m4, &pivot4, true, CORESET_FP32_CANONICAL_25S_FRAMES);
         assert_eq!(plan4.vfold_sweeps.len(), 4);
-        assert_eq!(plan4.d_optimal_probes.len(), 2);
+        assert_eq!(plan4.pafa_probes.len(), 2);
         assert!(plan4.default_boundary_stem.is_some());
+        for probe in &plan4.pafa_probes {
+            assert!(probe.stem_id.starts_with("pafa_probe_"));
+            for &v in &probe.ctrls {
+                assert!(
+                    (0.10..=0.90).contains(&v),
+                    "PAFA interior probe must avoid extreme muted boundaries: {v}"
+                );
+            }
+        }
         assert_eq!(
             plan4.recommended_coreset_frames_48k,
             CORESET_FP32_CANONICAL_25S_FRAMES

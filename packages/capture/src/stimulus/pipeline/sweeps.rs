@@ -382,20 +382,12 @@ pub(super) fn capture_hadamard_diagonal_stems(
         return Ok((Vec::new(), Vec::new(), 0, 0));
     }
 
-    // Weight D-optimal control ranking inversely by observed 1D spread proxy (prioritizing controls
-    // with significant sensitivity while staying 100% deterministic).
-    let prec_proxy: Vec<f64> = active_range_indices
-        .iter()
-        .map(|&idx| {
-            let sp = shape_spread_by_ctrl.get(idx).copied().unwrap_or(0.0);
-            1.0 / (sp.abs() + 0.1)
-        })
-        .collect();
-    let probes = super::hub_free_plan::select_pullback_fisher_d_optimal_probes(
+    let _ = shape_spread_by_ctrl;
+    let probes = super::hub_free_plan::select_pafa_open_loop_probes(
         ctx.manifest,
         ctx.base_ctrls,
         active_range_indices,
-        Some(&prec_proxy),
+        &[],
     );
     let pruned_count = total_possible_pairs.saturating_sub(probes.len());
     let mut specs = Vec::with_capacity(probes.len());
