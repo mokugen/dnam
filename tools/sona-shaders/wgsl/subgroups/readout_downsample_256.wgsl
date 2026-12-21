@@ -21,7 +21,7 @@ struct type_19_ {
     member: type_18_,
 }
 
-struct type_21_ {
+struct type_23_ {
     member: f32,
     member_1_: f32,
 }
@@ -378,7 +378,7 @@ fn function_() {
     var local_241_: f32;
     var phi_22088_: bool;
     var phi_26240_: bool;
-    var phi_22095_: type_21_;
+    var phi_22095_: type_23_;
     var phi_22167_: u32;
     var phi_22170_: f32;
     var phi_22172_: f32;
@@ -466,9 +466,9 @@ fn function_() {
     var local_243_: f32;
     var phi_23850_: bool;
     var phi_26337_: bool;
-    var phi_23857_: type_21_;
+    var phi_23857_: type_23_;
     var phi_26336_: bool;
-    var phi_23862_: type_21_;
+    var phi_23862_: type_23_;
     var phi_26334_: bool;
     var phi_26333_: bool;
     var phi_24537_: bool;
@@ -1855,7 +1855,7 @@ fn function_() {
     var phi_1693_: f32;
     var phi_1704_: bool;
     var phi_1720_: bool;
-    var phi_1819_: type_21_;
+    var phi_1819_: type_23_;
     var phi_1315_: vec4<f32>;
     var phi_1326_: f32;
     var phi_1343_: vec4<f32>;
@@ -1870,7 +1870,7 @@ fn function_() {
     var phi_1453_: f32;
     var phi_1464_: bool;
     var phi_1480_: bool;
-    var phi_1488_: type_21_;
+    var phi_1488_: type_23_;
     var phi_1511_: vec4<f32>;
     var phi_1522_: f32;
     var phi_1539_: vec4<f32>;
@@ -1878,7 +1878,7 @@ fn function_() {
     var phi_1551_: f32;
     var phi_1562_: bool;
     var phi_1578_: bool;
-    var phi_1586_: type_21_;
+    var phi_1586_: type_23_;
     var phi_1603_: bool;
     var phi_1623_: bool;
     var phi_778_: vec4<f32>;
@@ -1895,7 +1895,7 @@ fn function_() {
     var phi_916_: f32;
     var phi_927_: bool;
     var phi_943_: bool;
-    var phi_951_: type_21_;
+    var phi_951_: type_23_;
     var phi_974_: vec4<f32>;
     var phi_985_: f32;
     var phi_1002_: vec4<f32>;
@@ -1903,7 +1903,7 @@ fn function_() {
     var phi_1014_: f32;
     var phi_1025_: bool;
     var phi_1041_: bool;
-    var phi_1049_: type_21_;
+    var phi_1049_: type_23_;
     var phi_1072_: vec4<f32>;
     var phi_1083_: f32;
     var phi_1100_: vec4<f32>;
@@ -1911,7 +1911,7 @@ fn function_() {
     var phi_1112_: f32;
     var phi_1123_: bool;
     var phi_1139_: bool;
-    var phi_1147_: type_21_;
+    var phi_1147_: type_23_;
     var phi_1170_: vec4<f32>;
     var phi_1181_: f32;
     var phi_1198_: vec4<f32>;
@@ -1919,12 +1919,12 @@ fn function_() {
     var phi_1210_: f32;
     var phi_1221_: bool;
     var phi_1237_: bool;
-    var phi_1245_: type_21_;
+    var phi_1245_: type_23_;
     var phi_1265_: bool;
     var phi_1288_: bool;
-    var phi_1630_: type_21_;
-    var phi_1820_: type_21_;
-    var phi_1821_: type_21_;
+    var phi_1630_: type_23_;
+    var phi_1820_: type_23_;
+    var phi_1821_: type_23_;
     var phi_2864_: vec4<f32>;
     var phi_2875_: f32;
     var phi_2892_: vec4<f32>;
@@ -1939,7 +1939,7 @@ fn function_() {
     var phi_2812_: f32;
     var phi_2823_: bool;
     var phi_2839_: bool;
-    var phi_2938_: type_21_;
+    var phi_2938_: type_23_;
     var phi_2434_: vec4<f32>;
     var phi_2445_: f32;
     var phi_2462_: vec4<f32>;
@@ -1954,7 +1954,7 @@ fn function_() {
     var phi_2572_: f32;
     var phi_2583_: bool;
     var phi_2599_: bool;
-    var phi_2607_: type_21_;
+    var phi_2607_: type_23_;
     var phi_2630_: vec4<f32>;
     var phi_2641_: f32;
     var phi_2658_: vec4<f32>;
@@ -1962,7 +1962,7 @@ fn function_() {
     var phi_2670_: f32;
     var phi_2681_: bool;
     var phi_2697_: bool;
-    var phi_2705_: type_21_;
+    var phi_2705_: type_23_;
     var phi_2722_: bool;
     var phi_2742_: bool;
     var phi_1897_: vec4<f32>;
@@ -1979,7 +1979,7 @@ fn function_() {
     var phi_2035_: f32;
     var phi_2046_: bool;
     var phi_2062_: bool;
-    var phi_2070_: type_21_;
+    var phi_2070_: type_23_;
     var phi_2093_: vec4<f32>;
     var phi_2104_: f32;
     var phi_2121_: vec4<f32>;
@@ -1987,7 +1987,7 @@ fn function_() {
     var phi_2133_: f32;
     var phi_2144_: bool;
     var phi_2160_: bool;
-    var phi_2168_: type_21_;
+    var phi_2168_: type_23_;
     var phi_2191_: vec4<f32>;
     var phi_2202_: f32;
     var phi_2219_: vec4<f32>;
@@ -1995,7 +1995,7 @@ fn function_() {
     var phi_2231_: f32;
     var phi_2242_: bool;
     var phi_2258_: bool;
-    var phi_2266_: type_21_;
+    var phi_2266_: type_23_;
     var phi_2289_: vec4<f32>;
     var phi_2300_: f32;
     var phi_2317_: vec4<f32>;
@@ -2003,13 +2003,13 @@ fn function_() {
     var phi_2329_: f32;
     var phi_2340_: bool;
     var phi_2356_: bool;
-    var phi_2364_: type_21_;
+    var phi_2364_: type_23_;
     var phi_2384_: bool;
     var phi_2407_: bool;
-    var phi_2749_: type_21_;
-    var phi_2939_: type_21_;
-    var phi_2940_: type_21_;
-    var phi_2945_: type_21_;
+    var phi_2749_: type_23_;
+    var phi_2939_: type_23_;
+    var phi_2940_: type_23_;
+    var phi_2945_: type_23_;
     var phi_3622_: bool;
     var phi_3548_: u32;
     var phi_3551_: f32;
@@ -2195,7 +2195,7 @@ fn function_() {
                                                 if _e12162_ {
                                                     let _e12163_ = (_e11346_ + _e563_);
                                                     if (_e12163_ >= _e566_) {
-                                                        phi_1821_ = type_21_(0f, 0f);
+                                                        phi_1821_ = type_23_(0f, 0f);
                                                     } else {
                                                         let _e12165_ = select(4u, 2u, _e11334_);
                                                         if (_e12161_ < 8u) {
@@ -2383,9 +2383,9 @@ fn function_() {
                                                                         phi_943_ = (_e12569_ == 0u);
                                                                     }
                                                                     let _e12573_ = phi_943_;
-                                                                    phi_951_ = type_21_(bitcast<f32>(select(_e12560_, 0u, _e12565_)), bitcast<f32>(select(_e12568_, 0u, _e12573_)));
+                                                                    phi_951_ = type_23_(bitcast<f32>(select(_e12560_, 0u, _e12565_)), bitcast<f32>(select(_e12568_, 0u, _e12573_)));
                                                                 } else {
-                                                                    phi_951_ = type_21_(0f, 0f);
+                                                                    phi_951_ = type_23_(0f, 0f);
                                                                 }
                                                                 let _e12578_ = phi_951_;
                                                                 if (_e12163_ >= 2u) {
@@ -2478,9 +2478,9 @@ fn function_() {
                                                                         phi_1041_ = (_e12625_ == 0u);
                                                                     }
                                                                     let _e12629_ = phi_1041_;
-                                                                    phi_1049_ = type_21_(bitcast<f32>(select(_e12616_, 0u, _e12621_)), bitcast<f32>(select(_e12624_, 0u, _e12629_)));
+                                                                    phi_1049_ = type_23_(bitcast<f32>(select(_e12616_, 0u, _e12621_)), bitcast<f32>(select(_e12624_, 0u, _e12629_)));
                                                                 } else {
-                                                                    phi_1049_ = type_21_(0f, 0f);
+                                                                    phi_1049_ = type_23_(0f, 0f);
                                                                 }
                                                                 let _e12634_ = phi_1049_;
                                                                 if (_e12163_ >= 3u) {
@@ -2573,9 +2573,9 @@ fn function_() {
                                                                         phi_1139_ = (_e12681_ == 0u);
                                                                     }
                                                                     let _e12685_ = phi_1139_;
-                                                                    phi_1147_ = type_21_(bitcast<f32>(select(_e12672_, 0u, _e12677_)), bitcast<f32>(select(_e12680_, 0u, _e12685_)));
+                                                                    phi_1147_ = type_23_(bitcast<f32>(select(_e12672_, 0u, _e12677_)), bitcast<f32>(select(_e12680_, 0u, _e12685_)));
                                                                 } else {
-                                                                    phi_1147_ = type_21_(0f, 0f);
+                                                                    phi_1147_ = type_23_(0f, 0f);
                                                                 }
                                                                 let _e12690_ = phi_1147_;
                                                                 if (_e12163_ >= 4u) {
@@ -2668,9 +2668,9 @@ fn function_() {
                                                                         phi_1237_ = (_e12737_ == 0u);
                                                                     }
                                                                     let _e12741_ = phi_1237_;
-                                                                    phi_1245_ = type_21_(bitcast<f32>(select(_e12728_, 0u, _e12733_)), bitcast<f32>(select(_e12736_, 0u, _e12741_)));
+                                                                    phi_1245_ = type_23_(bitcast<f32>(select(_e12728_, 0u, _e12733_)), bitcast<f32>(select(_e12736_, 0u, _e12741_)));
                                                                 } else {
-                                                                    phi_1245_ = type_21_(0f, 0f);
+                                                                    phi_1245_ = type_23_(0f, 0f);
                                                                 }
                                                                 let _e12746_ = phi_1245_;
                                                                 let _e12756_ = bitcast<u32>((0.0625f * (((bitcast<f32>(select(_e12509_, 0u, _e12514_)) + _e12746_.member) + (4f * (_e12578_.member + _e12690_.member))) + (6f * _e12634_.member))));
@@ -2689,7 +2689,7 @@ fn function_() {
                                                                     phi_1288_ = (_e12772_ == 0u);
                                                                 }
                                                                 let _e12776_ = phi_1288_;
-                                                                phi_1630_ = type_21_(bitcast<f32>(select(_e12756_, 0u, _e12761_)), bitcast<f32>(select(_e12771_, 0u, _e12776_)));
+                                                                phi_1630_ = type_23_(bitcast<f32>(select(_e12756_, 0u, _e12761_)), bitcast<f32>(select(_e12771_, 0u, _e12776_)));
                                                             } else {
                                                                 let _e12286_ = (_e12157_ * _e566_);
                                                                 let _e12288_ = ((_e12286_ + _e12163_) * _e12165_);
@@ -2872,9 +2872,9 @@ fn function_() {
                                                                         phi_1480_ = (_e12381_ == 0u);
                                                                     }
                                                                     let _e12385_ = phi_1480_;
-                                                                    phi_1488_ = type_21_(bitcast<f32>(select(_e12372_, 0u, _e12377_)), bitcast<f32>(select(_e12380_, 0u, _e12385_)));
+                                                                    phi_1488_ = type_23_(bitcast<f32>(select(_e12372_, 0u, _e12377_)), bitcast<f32>(select(_e12380_, 0u, _e12385_)));
                                                                 } else {
-                                                                    phi_1488_ = type_21_(0f, 0f);
+                                                                    phi_1488_ = type_23_(0f, 0f);
                                                                 }
                                                                 let _e12390_ = phi_1488_;
                                                                 if (_e12163_ >= 2u) {
@@ -2967,9 +2967,9 @@ fn function_() {
                                                                         phi_1578_ = (_e12437_ == 0u);
                                                                     }
                                                                     let _e12441_ = phi_1578_;
-                                                                    phi_1586_ = type_21_(bitcast<f32>(select(_e12428_, 0u, _e12433_)), bitcast<f32>(select(_e12436_, 0u, _e12441_)));
+                                                                    phi_1586_ = type_23_(bitcast<f32>(select(_e12428_, 0u, _e12433_)), bitcast<f32>(select(_e12436_, 0u, _e12441_)));
                                                                 } else {
-                                                                    phi_1586_ = type_21_(0f, 0f);
+                                                                    phi_1586_ = type_23_(0f, 0f);
                                                                 }
                                                                 let _e12446_ = phi_1586_;
                                                                 let _e12453_ = bitcast<u32>((0.25f * ((bitcast<f32>(select(_e12321_, 0u, _e12326_)) + _e12446_.member) + (2f * _e12390_.member))));
@@ -2988,7 +2988,7 @@ fn function_() {
                                                                     phi_1623_ = (_e12466_ == 0u);
                                                                 }
                                                                 let _e12470_ = phi_1623_;
-                                                                phi_1630_ = type_21_(bitcast<f32>(select(_e12453_, 0u, _e12458_)), bitcast<f32>(select(_e12465_, 0u, _e12470_)));
+                                                                phi_1630_ = type_23_(bitcast<f32>(select(_e12453_, 0u, _e12458_)), bitcast<f32>(select(_e12465_, 0u, _e12470_)));
                                                             }
                                                             let _e12781_ = phi_1630_;
                                                             phi_1820_ = _e12781_;
@@ -3086,7 +3086,7 @@ fn function_() {
                                                                     phi_1720_ = (_e12273_ == 0u);
                                                                 }
                                                                 let _e12277_ = phi_1720_;
-                                                                phi_1819_ = type_21_(bitcast<f32>(select(_e12264_, 0u, _e12269_)), bitcast<f32>(select(_e12272_, 0u, _e12277_)));
+                                                                phi_1819_ = type_23_(bitcast<f32>(select(_e12264_, 0u, _e12269_)), bitcast<f32>(select(_e12272_, 0u, _e12277_)));
                                                             } else {
                                                                 let _e12169_ = (_e12161_ - 16u);
                                                                 let _e12171_ = (_e12169_ >> bitcast<u32>(2i));
@@ -3180,7 +3180,7 @@ fn function_() {
                                                                     phi_1812_ = (_e12217_ == 0u);
                                                                 }
                                                                 let _e12221_ = phi_1812_;
-                                                                phi_1819_ = type_21_(bitcast<f32>(select(_e12208_, 0u, _e12213_)), bitcast<f32>(select(_e12216_, 0u, _e12221_)));
+                                                                phi_1819_ = type_23_(bitcast<f32>(select(_e12208_, 0u, _e12213_)), bitcast<f32>(select(_e12216_, 0u, _e12221_)));
                                                             }
                                                             let _e12282_ = phi_1819_;
                                                             phi_1820_ = _e12282_;
@@ -3211,7 +3211,7 @@ fn function_() {
                                                             if (_e12163_ >= 64u) {
                                                                 let _e12794_ = (_e12163_ - 64u);
                                                                 if (_e12794_ >= _e566_) {
-                                                                    phi_2940_ = type_21_(0f, 0f);
+                                                                    phi_2940_ = type_23_(0f, 0f);
                                                                 } else {
                                                                     let _e12796_ = select(4u, 2u, _e11334_);
                                                                     if (_e12161_ < 8u) {
@@ -3399,9 +3399,9 @@ fn function_() {
                                                                                     phi_2062_ = (_e13200_ == 0u);
                                                                                 }
                                                                                 let _e13204_ = phi_2062_;
-                                                                                phi_2070_ = type_21_(bitcast<f32>(select(_e13191_, 0u, _e13196_)), bitcast<f32>(select(_e13199_, 0u, _e13204_)));
+                                                                                phi_2070_ = type_23_(bitcast<f32>(select(_e13191_, 0u, _e13196_)), bitcast<f32>(select(_e13199_, 0u, _e13204_)));
                                                                             } else {
-                                                                                phi_2070_ = type_21_(0f, 0f);
+                                                                                phi_2070_ = type_23_(0f, 0f);
                                                                             }
                                                                             let _e13209_ = phi_2070_;
                                                                             if (_e12794_ >= 2u) {
@@ -3494,9 +3494,9 @@ fn function_() {
                                                                                     phi_2160_ = (_e13256_ == 0u);
                                                                                 }
                                                                                 let _e13260_ = phi_2160_;
-                                                                                phi_2168_ = type_21_(bitcast<f32>(select(_e13247_, 0u, _e13252_)), bitcast<f32>(select(_e13255_, 0u, _e13260_)));
+                                                                                phi_2168_ = type_23_(bitcast<f32>(select(_e13247_, 0u, _e13252_)), bitcast<f32>(select(_e13255_, 0u, _e13260_)));
                                                                             } else {
-                                                                                phi_2168_ = type_21_(0f, 0f);
+                                                                                phi_2168_ = type_23_(0f, 0f);
                                                                             }
                                                                             let _e13265_ = phi_2168_;
                                                                             if (_e12794_ >= 3u) {
@@ -3589,9 +3589,9 @@ fn function_() {
                                                                                     phi_2258_ = (_e13312_ == 0u);
                                                                                 }
                                                                                 let _e13316_ = phi_2258_;
-                                                                                phi_2266_ = type_21_(bitcast<f32>(select(_e13303_, 0u, _e13308_)), bitcast<f32>(select(_e13311_, 0u, _e13316_)));
+                                                                                phi_2266_ = type_23_(bitcast<f32>(select(_e13303_, 0u, _e13308_)), bitcast<f32>(select(_e13311_, 0u, _e13316_)));
                                                                             } else {
-                                                                                phi_2266_ = type_21_(0f, 0f);
+                                                                                phi_2266_ = type_23_(0f, 0f);
                                                                             }
                                                                             let _e13321_ = phi_2266_;
                                                                             if (_e12794_ >= 4u) {
@@ -3684,9 +3684,9 @@ fn function_() {
                                                                                     phi_2356_ = (_e13368_ == 0u);
                                                                                 }
                                                                                 let _e13372_ = phi_2356_;
-                                                                                phi_2364_ = type_21_(bitcast<f32>(select(_e13359_, 0u, _e13364_)), bitcast<f32>(select(_e13367_, 0u, _e13372_)));
+                                                                                phi_2364_ = type_23_(bitcast<f32>(select(_e13359_, 0u, _e13364_)), bitcast<f32>(select(_e13367_, 0u, _e13372_)));
                                                                             } else {
-                                                                                phi_2364_ = type_21_(0f, 0f);
+                                                                                phi_2364_ = type_23_(0f, 0f);
                                                                             }
                                                                             let _e13377_ = phi_2364_;
                                                                             let _e13387_ = bitcast<u32>((0.0625f * (((bitcast<f32>(select(_e13140_, 0u, _e13145_)) + _e13377_.member) + (4f * (_e13209_.member + _e13321_.member))) + (6f * _e13265_.member))));
@@ -3705,7 +3705,7 @@ fn function_() {
                                                                                 phi_2407_ = (_e13403_ == 0u);
                                                                             }
                                                                             let _e13407_ = phi_2407_;
-                                                                            phi_2749_ = type_21_(bitcast<f32>(select(_e13387_, 0u, _e13392_)), bitcast<f32>(select(_e13402_, 0u, _e13407_)));
+                                                                            phi_2749_ = type_23_(bitcast<f32>(select(_e13387_, 0u, _e13392_)), bitcast<f32>(select(_e13402_, 0u, _e13407_)));
                                                                         } else {
                                                                             let _e12917_ = (_e12157_ * _e566_);
                                                                             let _e12919_ = ((_e12917_ + _e12794_) * _e12796_);
@@ -3888,9 +3888,9 @@ fn function_() {
                                                                                     phi_2599_ = (_e13012_ == 0u);
                                                                                 }
                                                                                 let _e13016_ = phi_2599_;
-                                                                                phi_2607_ = type_21_(bitcast<f32>(select(_e13003_, 0u, _e13008_)), bitcast<f32>(select(_e13011_, 0u, _e13016_)));
+                                                                                phi_2607_ = type_23_(bitcast<f32>(select(_e13003_, 0u, _e13008_)), bitcast<f32>(select(_e13011_, 0u, _e13016_)));
                                                                             } else {
-                                                                                phi_2607_ = type_21_(0f, 0f);
+                                                                                phi_2607_ = type_23_(0f, 0f);
                                                                             }
                                                                             let _e13021_ = phi_2607_;
                                                                             if (_e12794_ >= 2u) {
@@ -3983,9 +3983,9 @@ fn function_() {
                                                                                     phi_2697_ = (_e13068_ == 0u);
                                                                                 }
                                                                                 let _e13072_ = phi_2697_;
-                                                                                phi_2705_ = type_21_(bitcast<f32>(select(_e13059_, 0u, _e13064_)), bitcast<f32>(select(_e13067_, 0u, _e13072_)));
+                                                                                phi_2705_ = type_23_(bitcast<f32>(select(_e13059_, 0u, _e13064_)), bitcast<f32>(select(_e13067_, 0u, _e13072_)));
                                                                             } else {
-                                                                                phi_2705_ = type_21_(0f, 0f);
+                                                                                phi_2705_ = type_23_(0f, 0f);
                                                                             }
                                                                             let _e13077_ = phi_2705_;
                                                                             let _e13084_ = bitcast<u32>((0.25f * ((bitcast<f32>(select(_e12952_, 0u, _e12957_)) + _e13077_.member) + (2f * _e13021_.member))));
@@ -4004,7 +4004,7 @@ fn function_() {
                                                                                 phi_2742_ = (_e13097_ == 0u);
                                                                             }
                                                                             let _e13101_ = phi_2742_;
-                                                                            phi_2749_ = type_21_(bitcast<f32>(select(_e13084_, 0u, _e13089_)), bitcast<f32>(select(_e13096_, 0u, _e13101_)));
+                                                                            phi_2749_ = type_23_(bitcast<f32>(select(_e13084_, 0u, _e13089_)), bitcast<f32>(select(_e13096_, 0u, _e13101_)));
                                                                         }
                                                                         let _e13412_ = phi_2749_;
                                                                         phi_2939_ = _e13412_;
@@ -4102,7 +4102,7 @@ fn function_() {
                                                                                 phi_2839_ = (_e12904_ == 0u);
                                                                             }
                                                                             let _e12908_ = phi_2839_;
-                                                                            phi_2938_ = type_21_(bitcast<f32>(select(_e12895_, 0u, _e12900_)), bitcast<f32>(select(_e12903_, 0u, _e12908_)));
+                                                                            phi_2938_ = type_23_(bitcast<f32>(select(_e12895_, 0u, _e12900_)), bitcast<f32>(select(_e12903_, 0u, _e12908_)));
                                                                         } else {
                                                                             let _e12800_ = (_e12161_ - 16u);
                                                                             let _e12802_ = (_e12800_ >> bitcast<u32>(2i));
@@ -4196,7 +4196,7 @@ fn function_() {
                                                                                 phi_2931_ = (_e12848_ == 0u);
                                                                             }
                                                                             let _e12852_ = phi_2931_;
-                                                                            phi_2938_ = type_21_(bitcast<f32>(select(_e12839_, 0u, _e12844_)), bitcast<f32>(select(_e12847_, 0u, _e12852_)));
+                                                                            phi_2938_ = type_23_(bitcast<f32>(select(_e12839_, 0u, _e12844_)), bitcast<f32>(select(_e12847_, 0u, _e12852_)));
                                                                         }
                                                                         let _e12913_ = phi_2938_;
                                                                         phi_2939_ = _e12913_;
@@ -4207,7 +4207,7 @@ fn function_() {
                                                                 let _e13416_ = phi_2940_;
                                                                 phi_2945_ = _e13416_;
                                                             } else {
-                                                                phi_2945_ = type_21_(0f, 0f);
+                                                                phi_2945_ = type_23_(0f, 0f);
                                                             }
                                                             let _e13418_ = phi_2945_;
                                                             let _e13421_ = (_e563_ < 320u);
@@ -18001,7 +18001,7 @@ fn function_() {
                                                 let _e603_ = (_e600_ + _e563_);
                                                 if (_e603_ >= _e566_) {
                                                     phi_26240_ = false;
-                                                    phi_22095_ = type_21_(0f, 0f);
+                                                    phi_22095_ = type_23_(0f, 0f);
                                                 } else {
                                                     let _e605_ = select(4u, 2u, _e590_);
                                                     phi_20405_ = 0u;
@@ -18971,7 +18971,7 @@ fn function_() {
                                                     }
                                                     let _e1719_ = phi_22088_;
                                                     phi_26240_ = _e1701_;
-                                                    phi_22095_ = type_21_(bitcast<f32>(select(_e1704_, 0u, _e1709_)), bitcast<f32>(select(_e1714_, 0u, _e1719_)));
+                                                    phi_22095_ = type_23_(bitcast<f32>(select(_e1704_, 0u, _e1709_)), bitcast<f32>(select(_e1714_, 0u, _e1719_)));
                                                 }
                                                 let _e1724_ = phi_26240_;
                                                 let _e1726_ = phi_22095_;
@@ -19009,7 +19009,7 @@ fn function_() {
                                                             let _e1743_ = (_e603_ - 64u);
                                                             if (_e1743_ >= _e566_) {
                                                                 phi_26337_ = _e1724_;
-                                                                phi_23857_ = type_21_(0f, 0f);
+                                                                phi_23857_ = type_23_(0f, 0f);
                                                             } else {
                                                                 let _e1745_ = select(4u, 2u, _e590_);
                                                                 phi_22167_ = 0u;
@@ -19979,7 +19979,7 @@ fn function_() {
                                                                 }
                                                                 let _e2859_ = phi_23850_;
                                                                 phi_26337_ = _e2841_;
-                                                                phi_23857_ = type_21_(bitcast<f32>(select(_e2844_, 0u, _e2849_)), bitcast<f32>(select(_e2854_, 0u, _e2859_)));
+                                                                phi_23857_ = type_23_(bitcast<f32>(select(_e2844_, 0u, _e2849_)), bitcast<f32>(select(_e2854_, 0u, _e2859_)));
                                                             }
                                                             let _e2864_ = phi_26337_;
                                                             let _e2866_ = phi_23857_;
@@ -19987,7 +19987,7 @@ fn function_() {
                                                             phi_23862_ = _e2866_;
                                                         } else {
                                                             phi_26336_ = _e1724_;
-                                                            phi_23862_ = type_21_(0f, 0f);
+                                                            phi_23862_ = type_23_(0f, 0f);
                                                         }
                                                         let _e2868_ = phi_26336_;
                                                         let _e2870_ = phi_23862_;

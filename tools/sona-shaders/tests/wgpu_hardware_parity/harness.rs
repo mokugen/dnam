@@ -257,6 +257,123 @@ pub fn dispatch_kernel(
     (out, elapsed)
 }
 
+/// Compute pass workgroup dispatch `(gx, gy, gz)` paired with serialized uniform bytes.
+pub type ComputePassSpec = ((u32, u32, u32), Vec<u8>);
+
+/// Encodes multiple passes of one compute kernel into a single `wgpu::CommandEncoder` submission
+/// with zero CPU synchronization between passes.
+pub fn dispatch_kernel_single_encoder_passes(
+    ctx: &GpuContext,
+    id: KernelId,
+    variant: ShaderVariant,
+    passes: &[ComputePassSpec],
+    buffers: &[(bool, &[u8])],
+) -> (Vec<Vec<u8>>, Duration) {
+    let entry = id.entry_point();
+    let pipeline = ctx.pipeline(id, variant);
+
+    let mut gpu_bufs = Vec::with_capacity(buffers.len());
+    let mut rw_indices = Vec::new();
+    for (idx, &(is_rw, data)) in buffers.iter().enumerate() {
+        let size = (data.len().max(16) as u64 + 3) & !3;
+        let mut usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+        if is_rw {
+            usage |= wgpu::BufferUsages::COPY_SRC;
+            rw_indices.push((idx, size));
+        }
+        let buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("storage"),
+            size,
+            usage,
+            mapped_at_creation: false,
+        });
+        if !data.is_empty() {
+            ctx.queue.write_buffer(&buf, 0, data);
+        }
+        gpu_bufs.push(buf);
+    }
+
+    let bgl = pipeline.get_bind_group_layout(0);
+    let mut uniform_bufs = Vec::with_capacity(passes.len());
+    let mut bind_groups = Vec::with_capacity(passes.len());
+    for (_, u_bytes) in passes {
+        let ub = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pass_uniforms"),
+            size: u_bytes.len().max(32) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        ctx.queue.write_buffer(&ub, 0, u_bytes);
+        let mut bind_entries = Vec::with_capacity(1 + gpu_bufs.len());
+        bind_entries.push(wgpu::BindGroupEntry {
+            binding: 0,
+            resource: ub.as_entire_binding(),
+        });
+        for (idx, buf) in gpu_bufs.iter().enumerate() {
+            bind_entries.push(wgpu::BindGroupEntry {
+                binding: (idx + 1) as u32,
+                resource: buf.as_entire_binding(),
+            });
+        }
+        let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pass_bg"),
+            layout: &bgl,
+            entries: &bind_entries,
+        });
+        uniform_bufs.push(ub);
+        bind_groups.push(bg);
+    }
+
+    let mut readback_bufs = Vec::with_capacity(rw_indices.len());
+    let mut encoder = ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("single_encoder_multi_pass"),
+        });
+    let t0 = Instant::now();
+    for (p_idx, &(wg, _)) in passes.iter().enumerate() {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some(entry),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind_groups[p_idx], &[]);
+        pass.dispatch_workgroups(wg.0, wg.1, wg.2);
+    }
+    for &(idx, size) in &rw_indices {
+        let rb = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback"),
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        encoder.copy_buffer_to_buffer(&gpu_bufs[idx], 0, &rb, 0, size);
+        readback_bufs.push(rb);
+    }
+    ctx.queue.submit([encoder.finish()]);
+    let _ = ctx.device.poll(wgpu::PollType::wait_indefinitely());
+    let elapsed = t0.elapsed();
+    let _ = uniform_bufs;
+
+    let mut out = Vec::with_capacity(readback_bufs.len());
+    for rb in readback_bufs {
+        let slice = rb.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = ctx.device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let data = slice
+            .get_mapped_range()
+            .expect("mapped buffer range must be readable")
+            .to_vec();
+        rb.unmap();
+        out.push(data);
+    }
+    (out, elapsed)
+}
+
 #[must_use]
 pub fn read_f32_vec(bytes: &[u8]) -> Vec<f32> {
     bytes

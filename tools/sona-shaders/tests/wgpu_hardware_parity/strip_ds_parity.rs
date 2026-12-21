@@ -25,6 +25,7 @@ use zerocopy::IntoBytes;
 fn sample_ds_params(
     slope: f32,
     b_makeup: f32,
+    active_asym_and_hyst: bool,
 ) -> (
     DynDParams4<GpuVec4>,
     ShapeSParams4<GpuVec4>,
@@ -37,8 +38,25 @@ fn sample_ds_params(
         slope,
         b_makeup,
     };
+    let delta_alpha = if active_asym_and_hyst {
+        GpuVec4::from_array([0.22, 0.18, 0.30, 0.15])
+    } else {
+        GpuVec4::splat(0.0)
+    };
+    let hyst_rho = if active_asym_and_hyst {
+        GpuVec4::from_array([0.18, 0.25, 0.12, 0.22])
+    } else {
+        GpuVec4::splat(0.0)
+    };
+    let hyst_eta = if active_asym_and_hyst {
+        GpuVec4::from_array([0.45, 0.35, 0.55, 0.40])
+    } else {
+        GpuVec4::splat(0.0)
+    };
+    let alpha_demag = (-1.0_f64 / (96_000.0 * 0.025)).exp() as f32;
     let d = DynDParams4 {
-        alpha: GpuVec4::from_array([0.72, 0.78, 0.84, 0.68]),
+        alpha: GpuVec4::from_array([0.82, 0.86, 0.90, 0.78]),
+        delta_alpha,
         beta_signed: GpuVec4::from_array([0.2, -0.15, 0.25, -0.1]),
         beta_rect: GpuVec4::from_array([0.85, 0.65, 0.75, 0.9]),
         stereo_link: GpuVec4::from_array([0.6, 0.4, 0.8, 0.5]),
@@ -51,6 +69,9 @@ fn sample_ds_params(
         g_even: GpuVec4::from_array([0.3, -0.25, 0.2, -0.35]),
         wf_mix: GpuVec4::from_array([0.3, 0.0, 0.4, 0.25]),
         lin_mix: GpuVec4::from_array([0.35, 0.4, 0.25, 0.3]),
+        hyst_rho,
+        hyst_eta,
+        alpha_demag,
     };
     let mut p = [[0.0_f32; 4]; DS_PARAMS_VEC4_STRIDE];
     p[ds_param_slots::ALPHA] = d.alpha.to_array();
@@ -68,6 +89,10 @@ fn sample_ds_params(
     p[ds_param_slots::S_G_EVEN] = s.g_even.to_array();
     p[ds_param_slots::S_WF_MIX] = s.wf_mix.to_array();
     p[ds_param_slots::S_LIN_MIX] = s.lin_mix.to_array();
+    p[ds_param_slots::DELTA_ALPHA] = d.delta_alpha.to_array();
+    p[ds_param_slots::S_HYST_RHO] = s.hyst_rho.to_array();
+    p[ds_param_slots::S_HYST_ETA] = s.hyst_eta.to_array();
+    p[ds_param_slots::S_ALPHA_DEMAG] = [s.alpha_demag; 4];
     (d, s, p)
 }
 
@@ -209,9 +234,14 @@ pub fn verify_strip_ds_fwd_parity_and_mono(ctx: &GpuContext, variant: ShaderVari
         p_in[t * 2 + 1] = [-0.2 * ph.sin(), 0.25 * ph.cos(), -0.18, 0.22];
     }
 
-    // Check both compression (slope > 0) + Live 2x AND gating (slope < 0) + Master 4x.
-    for &(slope, b_makeup, is_4x) in &[(0.85_f32, 0.25_f32, false), (-0.75_f32, -1.2_f32, true)] {
-        let (d_p, s_p, packed) = sample_ds_params(slope, b_makeup);
+    // Check legacy linear (0-ULP bypass) AND active asymmetric ParaLRU + Play-ADAA1 across Live 2x & Master 4x.
+    for &(slope, b_makeup, is_4x, active) in &[
+        (0.85_f32, 0.25_f32, false, false),
+        (-0.75_f32, -1.2_f32, true, false),
+        (0.85_f32, 0.25_f32, false, true),
+        (-0.75_f32, -1.2_f32, true, true),
+    ] {
+        let (d_p, s_p, packed) = sample_ds_params(slope, b_makeup, active);
         let flags = STRIP_DS_FLAG_HAS_P_CARRIER | if is_4x { STRIP_DS_FLAG_MASTER_4X } else { 0 };
         let (_, gpu_ys, gpu_es) =
             run_ds_fwd_gpu(ctx, variant, num_frames, 1, flags, &u_in, &p_in, &packed);
@@ -249,18 +279,22 @@ pub fn verify_strip_ds_fwd_parity_and_mono(ctx: &GpuContext, variant: ShaderVari
                     .max((gpu_es[t * 2 + 1][lane] - cer).abs());
             }
         }
+        // Legacy linear/non-hysteretic path preserves <= 2 ULP vs unfused CPU GpuVec4; active
+        // asymmetric ParaLRU + Play-ADAA1 chains 4 .fma stages (<= 4 * 1.5 = 6 ULP per
+        // ref[arch.simd.single-library-dispatch] between hardware-FMA GPU and non-FMA GpuVec4).
+        let step0_ulp_budget = if active { 6 } else { 2 };
         assert!(
-            max_step0_ulp <= 2,
-            "D+S step-0 ULP={max_step0_ulp} is_4x={is_4x} slope={slope} ({label})"
+            max_step0_ulp <= step0_ulp_budget,
+            "D+S step-0 ULP={max_step0_ulp} (budget {step0_ulp_budget}) is_4x={is_4x} active={active} slope={slope} ({label})"
         );
         assert!(
             max_err <= 1.0e-4 * peak,
-            "D+S 300-frame scan err={max_err} peak={peak} is_4x={is_4x} ({label})"
+            "D+S 300-frame scan err={max_err} peak={peak} is_4x={is_4x} active={active} ({label})"
         );
     }
 
     // Mono 4-lane vs centered stereo 8-lane 0-ULP parity + Zero-DC +0.0 equilibrium.
-    let (_, _, packed) = sample_ds_params(0.85, 0.25);
+    let (_, _, packed) = sample_ds_params(0.85, 0.25, true);
     let mut centered_u = vec![[0.0_f32; 4]; 256 * 2];
     let mut mono_u = vec![[0.0_f32; 4]; 256];
     let mut centered_p = vec![[0.0_f32; 4]; 256 * 2];
@@ -329,7 +363,7 @@ pub fn verify_strip_ds_adj_3pass_fd(ctx: &GpuContext, variant: ShaderVariant) {
     }
 
     for &is_4x in &[false, true] {
-        let (_, _, base_p) = sample_ds_params(0.85, 0.25);
+        let (_, _, base_p) = sample_ds_params(0.85, 0.25, true);
         let flags = STRIP_DS_FLAG_HAS_P_CARRIER | if is_4x { STRIP_DS_FLAG_MASTER_4X } else { 0 };
         let (ckpts, _, _) =
             run_ds_fwd_gpu(ctx, variant, num_frames, 1, flags, &u_in, &p_in, &base_p);
@@ -406,6 +440,7 @@ pub fn verify_strip_ds_adj_3pass_fd(ctx: &GpuContext, variant: ShaderVariant) {
             let mut d_st = [[0.0_f64; 4]; 2];
             let mut d2_st = [[0.0_f64; 4]; 2];
             let mut nl_st = [[0.0_f64; 4]; 2];
+            let mut pl_st = [[0.0_f64; 4]; 2];
             let mut loss = 0.0_f64;
             for t in 0..num_frames {
                 for l in 0..4 {
@@ -425,11 +460,15 @@ pub fn verify_strip_ds_adj_3pass_fd(ctx: &GpuContext, variant: ShaderVariant) {
                     let u_ch = [ul, ur];
                     let p_ch = [pl, pr];
                     let a = p64[ds_param_slots::ALPHA][l];
+                    let da = p64[ds_param_slots::DELTA_ALPHA][l];
+                    let rho = p64[ds_param_slots::S_HYST_RHO][l];
+                    let eta = p64[ds_param_slots::S_HYST_ETA][l];
+                    let a_dem = p64[ds_param_slots::S_ALPHA_DEMAG][l];
                     for ch in 0..2 {
-                        e_st[ch][l] = a * e_st[ch][l]
-                            + (1.0 - a)
-                                * (p64[ds_param_slots::BETA_SIGNED][l] * u_ch[ch]
-                                    + p64[ds_param_slots::BETA_RECT][l] * rlink[ch]);
+                        let drv = p64[ds_param_slots::BETA_SIGNED][l] * u_ch[ch]
+                            + p64[ds_param_slots::BETA_RECT][l] * rlink[ch];
+                        let e_prev = e_st[ch][l];
+                        e_st[ch][l] = a * e_prev + (1.0 - a) * drv + da * soft_rect(drv - e_prev);
                         let ec = e_st[ch][l];
                         let ex = (ec.max(0.0) - p64[ds_param_slots::VCA_THETA_LIN][l]).max(0.0)
                             + p64[ds_param_slots::VCA_C_KNEE][l];
@@ -442,8 +481,15 @@ pub fn verify_strip_ds_adj_3pass_fd(ctx: &GpuContext, variant: ShaderVariant) {
                         let dc = g * (1.0 + p64[ds_param_slots::W_P][l] * p_ch[ch]) * u_ch[ch]
                             + p64[ds_param_slots::B_DYN][l] * ec;
                         let rn = dc * p64[ds_param_slots::S_DRIVE][l];
-                        let (ao, ae) = alg_adaa1(r_st[ch][l], rn);
-                        let wo = wf_odd(r_st[ch][l], rn);
+                        let r_eff = if rho > 0.0 && eta > 0.0 {
+                            let pn = rn - (rn - a_dem * pl_st[ch][l]).clamp(-rho, rho);
+                            pl_st[ch][l] = pn;
+                            rn + eta * (pn - rn)
+                        } else {
+                            rn
+                        };
+                        let (ao, ae) = alg_adaa1(r_st[ch][l], r_eff);
+                        let wo = wf_odd(r_st[ch][l], r_eff);
                         let wf = p64[ds_param_slots::S_WF_MIX][l];
                         let nl = (1.0 - wf) * ao + wf * wo + p64[ds_param_slots::S_G_EVEN][l] * ae;
                         let lm = p64[ds_param_slots::S_LIN_MIX][l];
@@ -453,7 +499,7 @@ pub fn verify_strip_ds_adj_3pass_fd(ctx: &GpuContext, variant: ShaderVariant) {
                         } else {
                             (1.0 - lm) * nl + lm * 0.5 * (dc + d_st[ch][l])
                         };
-                        r_st[ch][l] = rn;
+                        r_st[ch][l] = r_eff;
                         d2_st[ch][l] = d_st[ch][l];
                         d_st[ch][l] = dc;
                         nl_st[ch][l] = nl;
@@ -468,6 +514,7 @@ pub fn verify_strip_ds_adj_3pass_fd(ctx: &GpuContext, variant: ShaderVariant) {
         let eps = 1.0e-6_f64;
         let param_checks = [
             ("alpha", ds_param_slots::ALPHA, 0),
+            ("delta_alpha", ds_param_slots::DELTA_ALPHA, 0),
             ("beta_signed", ds_param_slots::BETA_SIGNED, 1),
             ("beta_rect", ds_param_slots::BETA_RECT, 2),
             ("stereo_link", ds_param_slots::STEREO_LINK, 0),
@@ -482,6 +529,8 @@ pub fn verify_strip_ds_adj_3pass_fd(ctx: &GpuContext, variant: ShaderVariant) {
             ("s_g_even", ds_param_slots::S_G_EVEN, 2),
             ("s_wf_mix", ds_param_slots::S_WF_MIX, 0),
             ("s_lin_mix", ds_param_slots::S_LIN_MIX, 3),
+            ("s_hyst_rho", ds_param_slots::S_HYST_RHO, 1),
+            ("s_hyst_eta", ds_param_slots::S_HYST_ETA, 2),
         ];
         for (name, slot, lane) in param_checks {
             let fd = (eval_ds_loss_f64(Some((slot, lane, eps)), 0.0, 0.0)

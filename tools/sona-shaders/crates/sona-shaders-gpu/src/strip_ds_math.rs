@@ -17,9 +17,9 @@ use dnam_kernels::{
     IEEE754_F32_MANTISSA_MASK, IEEE754_F32_ONE_BITS, LOG_VCA_MAX_C_KNEE, LOG_VCA_MAX_ENV,
     LOG_VCA_MAX_OCT, LOG_VCA_MIN_C_KNEE, LOG_VCA_MIN_OCT, MAX_ALG_R, MAX_DYN_D_B_DYN,
     MAX_DYN_D_BETA, MAX_DYN_D_CARRIER, MAX_DYN_D_W_P, MAX_PARALRU_R_F32, MAX_SHAPE_S_DRIVE,
-    MAX_SHAPE_S_G_EVEN, SHAPE_S_SAFETY_RAIL, const_abs_f32, const_f32_pow2,
-    eval_alg_adaa1_backward_f32, eval_alg_adaa1_f32, eval_c2_wf_odd_val_and_deriv_f32,
-    scrub_clamped_alg_endpoint_f32, soft_rect_quartic_f32,
+    MAX_SHAPE_S_G_EVEN, MAX_SHAPE_S_HYST_ETA, MAX_SHAPE_S_HYST_RHO, SHAPE_S_SAFETY_RAIL,
+    const_abs_f32, const_f32_pow2, eval_alg_adaa1_backward_f32, eval_alg_adaa1_f32,
+    eval_c2_wf_odd_val_and_deriv_f32, scrub_clamped_alg_endpoint_f32, soft_rect_quartic_f32,
 };
 use spirv_std::glam::Vec4;
 
@@ -28,10 +28,10 @@ const LOG2_A0: f32 = 0.440_780_8;
 const LOG2_A1: f32 = -0.242_669_46;
 const LOG2_A2: f32 = 0.081_615_74;
 
-const _: () = assert!(DS_PARAMS_VEC4_STRIDE == 16);
+const _: () = assert!(DS_PARAMS_VEC4_STRIDE == 20);
 const _: () = assert!(DYN_D_SAFETY_RAIL == 1.0e9 && SHAPE_S_SAFETY_RAIL >= 100.0);
 
-/// Unpacked `16 x Vec4` parameters for one `(stem, strip)` `D + S` cell.
+/// Unpacked `20 x Vec4` parameters for one `(stem, strip)` `D + S` cell.
 #[derive(Copy, Clone)]
 pub struct DsParamsUnpacked {
     pub alpha: Vec4,
@@ -49,12 +49,17 @@ pub struct DsParamsUnpacked {
     pub s_g_even: Vec4,
     pub s_wf_mix: Vec4,
     pub s_lin_mix: Vec4,
+    pub delta_alpha: Vec4,
+    pub s_hyst_rho: Vec4,
+    pub s_hyst_eta: Vec4,
+    pub s_alpha_demag: Vec4,
 }
 
 /// Clamped scalar parameters for one `D + S` lane.
 #[derive(Copy, Clone)]
 pub struct DsLaneParams {
     pub alpha: f32,
+    pub delta_alpha: f32,
     pub beta_signed: f32,
     pub beta_rect: f32,
     pub stereo_link: f32,
@@ -69,10 +74,13 @@ pub struct DsLaneParams {
     pub g_even: f32,
     pub wf_mix: f32,
     pub lin_mix: f32,
+    pub hyst_rho: f32,
+    pub hyst_eta: f32,
+    pub alpha_demag: f32,
 }
 
 impl DsParamsUnpacked {
-    /// Loads all `16` `Vec4` parameter slots starting at `cell_params[base + 0..16]`.
+    /// Loads all `20` `Vec4` parameter slots starting at `cell_params[base + 0..20]`.
     #[inline]
     #[must_use]
     pub fn load(cell_params: &[Vec4], base: usize) -> Self {
@@ -92,6 +100,10 @@ impl DsParamsUnpacked {
             s_g_even: load_vec4(cell_params, base + ds_param_slots::S_G_EVEN),
             s_wf_mix: load_vec4(cell_params, base + ds_param_slots::S_WF_MIX),
             s_lin_mix: load_vec4(cell_params, base + ds_param_slots::S_LIN_MIX),
+            delta_alpha: load_vec4(cell_params, base + ds_param_slots::DELTA_ALPHA),
+            s_hyst_rho: load_vec4(cell_params, base + ds_param_slots::S_HYST_RHO),
+            s_hyst_eta: load_vec4(cell_params, base + ds_param_slots::S_HYST_ETA),
+            s_alpha_demag: load_vec4(cell_params, base + ds_param_slots::S_ALPHA_DEMAG),
         }
     }
 
@@ -99,8 +111,11 @@ impl DsParamsUnpacked {
     #[inline(always)]
     #[must_use]
     pub fn lane(&self, lane: usize) -> DsLaneParams {
+        let alpha = clamp_f32_fallback(get_lane(self.alpha, lane), 0.0, MAX_PARALRU_R_F32, 0.0);
+        let delta_alpha = clamp_f32_fallback(get_lane(self.delta_alpha, lane), 0.0, alpha, 0.0);
         DsLaneParams {
-            alpha: clamp_f32_fallback(get_lane(self.alpha, lane), 0.0, MAX_PARALRU_R_F32, 0.0),
+            alpha,
+            delta_alpha,
             beta_signed: clamp_f32_fallback(
                 get_lane(self.beta_signed, lane),
                 -MAX_DYN_D_BETA,
@@ -145,7 +160,65 @@ impl DsParamsUnpacked {
             ),
             wf_mix: clamp_f32_fallback(get_lane(self.s_wf_mix, lane), 0.0, 1.0, 0.0),
             lin_mix: clamp_f32_fallback(get_lane(self.s_lin_mix, lane), 0.0, 1.0, 0.0),
+            hyst_rho: clamp_f32_fallback(
+                get_lane(self.s_hyst_rho, lane),
+                0.0,
+                MAX_SHAPE_S_HYST_RHO,
+                0.0,
+            ),
+            hyst_eta: clamp_f32_fallback(
+                get_lane(self.s_hyst_eta, lane),
+                0.0,
+                MAX_SHAPE_S_HYST_ETA,
+                0.0,
+            ),
+            alpha_demag: clamp_f32_fallback(
+                get_lane(self.s_alpha_demag, lane),
+                0.0,
+                MAX_PARALRU_R_F32,
+                0.0,
+            ),
         }
+    }
+}
+
+/// Evaluates scalar asymmetric `ParaLRU` recurrence step (`0-ULP` legacy identity when `delta_alpha == 0`).
+#[inline(always)]
+#[must_use]
+pub fn eval_asymmetric_paralru_step_gpu(
+    e_prev: f32,
+    drive_e: f32,
+    alpha: f32,
+    delta_alpha: f32,
+) -> f32 {
+    let e_lin = alpha * flush_zero(e_prev) + (1.0 - alpha) * drive_e;
+    let e_raw = if delta_alpha > 0.0 {
+        let (phi, _) = soft_rect_quartic_f32(drive_e - flush_zero(e_prev));
+        delta_alpha * phi + e_lin
+    } else {
+        e_lin
+    };
+    clamp_f32_fallback(e_raw, -DYN_D_SAFETY_RAIL, DYN_D_SAFETY_RAIL, 0.0)
+}
+
+/// Evaluates scalar demagnetized `Play-ADAA1` step `p = r - clamp(r - alpha_demag * p_prev, -rho, +rho)`.
+#[inline(always)]
+#[must_use]
+pub fn step_play_hyst_gpu(r: f32, p_prev: f32, rho: f32, alpha_demag: f32) -> f32 {
+    let p_dec = flush_zero(alpha_demag * p_prev);
+    let diff = r - p_dec;
+    let clamped = clamp_f32_fallback(diff, -rho, rho, 0.0);
+    flush_zero(r - clamped)
+}
+
+/// Blends `Play-ADAA1` effective drive `r_eff = eta * (p - r) + r` (`0-ULP` bypass when inactive).
+#[inline(always)]
+#[must_use]
+pub fn eval_play_r_eff_gpu(r: f32, p: f32, rho: f32, eta: f32) -> f32 {
+    if rho > 0.0 && eta > 0.0 {
+        scrub_clamped_alg_endpoint_f32(eta * (p - r) + r)
+    } else {
+        r
     }
 }
 
@@ -336,12 +409,13 @@ pub struct ShapeSLocalPullback {
 
 /// Pulls `adj_nonlin` and `adj_y` back through Atom `S` (`1x/2x` midpoint or `Master 4x` `Box2`
 /// + binomial `[1, 2, 1] / 4` `d_aligned`), separating `adj_r_prev_loc` / `adj_d_prev_loc`
-/// (shifted to `t - 1`) from `t`-local terms.
+/// (shifted to `t - 1`) from `t`-local terms over effective `Play-ADAA1` drive `(r_eff_prev, r_eff_curr)`.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 #[must_use]
 pub fn eval_shape_s_local_pullback(
-    r_prev: f32,
+    r_eff_prev: f32,
+    r_eff_curr: f32,
     d_prev: f32,
     d_prev2: f32,
     d_curr: f32,
@@ -355,8 +429,8 @@ pub fn eval_shape_s_local_pullback(
     let d_c = clamp_f32_fallback(d_curr, -SHAPE_S_SAFETY_RAIL, SHAPE_S_SAFETY_RAIL, 0.0);
     let d_p = clamp_f32_fallback(d_prev, -SHAPE_S_SAFETY_RAIL, SHAPE_S_SAFETY_RAIL, 0.0);
     let d_p2 = clamp_f32_fallback(d_prev2, -SHAPE_S_SAFETY_RAIL, SHAPE_S_SAFETY_RAIL, 0.0);
-    let r_p = scrub_clamped_alg_endpoint_f32(r_prev);
-    let r_curr = scrub_clamped_alg_endpoint_f32(d_c * p.drive);
+    let r_p = scrub_clamped_alg_endpoint_f32(r_eff_prev);
+    let r_curr = scrub_clamped_alg_endpoint_f32(r_eff_curr);
 
     let (alg_odd, alg_even, _) = eval_alg_adaa1_f32(r_p, r_curr);
     let alg_bwd = eval_alg_adaa1_backward_f32(r_p, r_curr);

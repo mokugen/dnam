@@ -7,6 +7,8 @@
 
 #[path = "wgpu_hardware_parity/harness.rs"]
 mod harness;
+#[path = "wgpu_hardware_parity/hier_262k_parity.rs"]
+mod hier_262k_parity;
 #[path = "wgpu_hardware_parity/inner_opt.rs"]
 mod inner_opt;
 #[path = "wgpu_hardware_parity/inner_opt_diag.rs"]
@@ -66,5 +68,17 @@ fn test_wgpu_inner_opt_step_lbfgs_and_bounds() {
     };
     for variant in ctx.variants() {
         inner_opt::verify_inner_opt_step_lbfgs_and_bounds(&ctx, variant);
+    }
+}
+
+/// verify[train.pipeline.webgpu-scans-and-ozaki]
+#[test]
+fn test_wgpu_single_encoder_hierarchical_301_tile_scans() {
+    let Some(ctx) = init_gpu_context() else {
+        return;
+    };
+    for variant in ctx.variants() {
+        hier_262k_parity::verify_hier_strip_lm_301_tiles(&ctx, variant);
+        hier_262k_parity::verify_hier_strip_ds_301_tiles(&ctx, variant);
     }
 }

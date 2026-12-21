@@ -26,6 +26,10 @@ pub const GPU_STAT_MAX_COLUMNS: usize = SONA_V5_STAT_MAX_COLUMNS;
 /// Number of threads per workgroup and core frames per tile across all SONA v5.0 kernels.
 pub const WORKGROUP_SIZE: usize = 256;
 pub const TILE_FRAMES: usize = WORKGROUP_SIZE;
+/// Maximum number of `256`-frame tiles supported by 2-level hierarchical GPU scans (`1,024`).
+pub const MAX_HIER_TILES: usize = 4 * TILE_FRAMES;
+/// Maximum core audio frames supported in a single hierarchical GPU wave (`262,144`).
+pub const MAX_HIER_FRAMES: usize = MAX_HIER_TILES * TILE_FRAMES;
 
 /// Strict SONA v5.0 per-entrypoint workgroup SRAM ceiling (`4,096 B`, `3.75x` below `15,360 B` `REQ-4.2`).
 pub const MAX_WORKGROUP_SRAM_BYTES: usize = 4 * 1024;
@@ -34,9 +38,9 @@ pub const MAX_WEBGPU_STORAGE_BUFFERS_PER_STAGE: usize = 8;
 
 /// Fused `L + M` workgroup scan scratch (`1,024 x f32 = 4,096 B`).
 pub const STRIP_LM_SCAN_FLOATS: usize = 4 * TILE_FRAMES;
-/// Fused `D + S` workgroup scan scratch (`512 x f32 = 2,048 B`) + 1-element halo (`4 x f32 = 16 B`).
-pub const STRIP_DS_SCAN_FLOATS: usize = 2 * TILE_FRAMES;
-pub const STRIP_DS_HALO_FLOATS: usize = 4;
+/// Fused `D + S` workgroup scan scratch (`768 x f32 = 3,072 B`) + boundary halo (`16 x f32 = 64 B`).
+pub const STRIP_DS_SCAN_FLOATS: usize = 3 * TILE_FRAMES;
+pub const STRIP_DS_HALO_FLOATS: usize = 16;
 /// `readout_downsample_256` history halo (`64` core frames) and per-channel staging length (`320` floats).
 pub const READOUT_DOWNSAMPLE_HALO_FRAMES: usize = 64;
 pub const READOUT_DOWNSAMPLE_BUF_FLOATS: usize = READOUT_DOWNSAMPLE_HALO_FRAMES + TILE_FRAMES;
@@ -53,6 +57,7 @@ pub const STRIP_LM_STAGE_L5_TERMINAL: u32 = 2;
 pub const STRIP_LM_FLAG_MONO_4LANE: u32 = 1 << 0;
 pub const STRIP_LM_FLAG_EMIT_ORTHO_TAPS: u32 = 1 << 1;
 pub const STRIP_LM_FLAG_HAS_MOD_INPUTS: u32 = 1 << 2;
+pub const STRIP_LM_FLAG_HIER_SCAN: u32 = 1 << 3;
 
 /// Canonical `20 x Vec4` (`320 B`) parameter/gradient slot layout for `strip_lm_fwd_256` and `strip_lm_adj_256`.
 pub mod lm_param_slots {
@@ -88,8 +93,10 @@ pub const LM_TILE_ADJ_VEC4_STRIDE: usize = 16;
 pub const STRIP_DS_FLAG_MONO_4LANE: u32 = 1 << 0;
 pub const STRIP_DS_FLAG_MASTER_4X: u32 = 1 << 1;
 pub const STRIP_DS_FLAG_HAS_P_CARRIER: u32 = 1 << 2;
+pub const STRIP_DS_FLAG_HIER_SCAN: u32 = 1 << 3;
+pub const STRIP_DS_FLAG_HIER_REFINE: u32 = 1 << 4;
 
-/// Canonical `16 x Vec4` (`256 B`) parameter/gradient slot layout for `strip_ds_fwd_256` and `strip_ds_adj_256`.
+/// Canonical `20 x Vec4` (`320 B`) parameter/gradient slot layout for `strip_ds_fwd_256` and `strip_ds_adj_256`.
 pub mod ds_param_slots {
     pub const ALPHA: usize = 0;
     pub const BETA_SIGNED: usize = 1;
@@ -106,12 +113,16 @@ pub mod ds_param_slots {
     pub const S_G_EVEN: usize = 12;
     pub const S_WF_MIX: usize = 13;
     pub const S_LIN_MIX: usize = 14;
-    pub const RESERVED: usize = 15;
+    pub const DELTA_ALPHA: usize = 15;
+    pub const S_HYST_RHO: usize = 16;
+    pub const S_HYST_ETA: usize = 17;
+    pub const S_ALPHA_DEMAG: usize = 18;
+    pub const RESERVED: usize = 19;
     pub const TOTAL_SLOTS: usize = RESERVED + 1;
 }
 
 pub const DS_PARAMS_VEC4_STRIDE: usize = ds_param_slots::TOTAL_SLOTS;
-pub const DS_CKPT_VEC4_STRIDE: usize = 10;
+pub const DS_CKPT_VEC4_STRIDE: usize = 12;
 pub const DS_EXIT_ADJ_VEC4_STRIDE: usize = 12;
 pub const DS_TILE_ADJ_VEC4_STRIDE: usize = 10;
 
@@ -250,14 +261,15 @@ const _: () = assert!(WORKGROUP_SIZE == 256 && TILE_FRAMES == 256);
 const _: () = assert!(MAX_WORKGROUP_SRAM_BYTES == 4_096);
 const _: () = assert!(MAX_WEBGPU_STORAGE_BUFFERS_PER_STAGE == 8);
 const _: () = assert!(STRIP_LM_SCAN_FLOATS * size_of::<f32>() == 4_096);
-const _: () = assert!((STRIP_DS_SCAN_FLOATS + STRIP_DS_HALO_FLOATS) * size_of::<f32>() == 2_064);
+const _: () = assert!((STRIP_DS_SCAN_FLOATS + STRIP_DS_HALO_FLOATS) * size_of::<f32>() == 3_136);
+const _: () = assert!(MAX_HIER_TILES == 1_024 && MAX_HIER_FRAMES == 262_144);
 const _: () = assert!(2 * READOUT_DOWNSAMPLE_BUF_FLOATS * size_of::<f32>() == 2_560);
 const _: () = assert!(OZAKI_REDUCE_I32_WORDS * size_of::<i32>() == 4_096);
 const _: () = assert!(GPU_MAX_STRIPS == 8 && GPU_FEATURES_PER_STRIP == 28 && GPU_DRY_COLUMNS == 2);
 const _: () = assert!(GPU_VARPRO_COLUMNS[0] == 30 && GPU_VARPRO_COLUMNS[3] == 226);
 const _: () = assert!(LM_PARAMS_VEC4_STRIDE == 20 && LM_CKPT_VEC4_STRIDE == 4);
 const _: () = assert!(LM_EXIT_ADJ_VEC4_STRIDE == 8 && LM_TILE_ADJ_VEC4_STRIDE == 16);
-const _: () = assert!(DS_PARAMS_VEC4_STRIDE == 16 && DS_CKPT_VEC4_STRIDE == 10);
+const _: () = assert!(DS_PARAMS_VEC4_STRIDE == 20 && DS_CKPT_VEC4_STRIDE == 12);
 const _: () = assert!(DS_EXIT_ADJ_VEC4_STRIDE == 12 && DS_TILE_ADJ_VEC4_STRIDE == 10);
 const _: () = assert!(READOUT_PARAMS_VEC4_STRIDE == 16);
 const _: () = assert!(OZAKI_WORDS_PER_PAIR == 6 && OZAKI_SPLIT64_WORDS_PER_PAIR == 4);

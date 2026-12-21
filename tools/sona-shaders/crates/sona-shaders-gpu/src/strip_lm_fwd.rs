@@ -6,10 +6,13 @@
 //! ingress `(u_in, s_core_<t, v_T)`; `ADR-0030`, `REQ-4.2`,
 //! `ref[train.pipeline.webgpu-scans-and-ozaki]`).
 
+mod hier;
+
 use crate::abi::{
     LM_CKPT_VEC4_STRIDE, LM_PARAMS_VEC4_STRIDE, STRIP_LM_FLAG_EMIT_ORTHO_TAPS,
-    STRIP_LM_FLAG_HAS_MOD_INPUTS, STRIP_LM_FLAG_MONO_4LANE, STRIP_LM_SCAN_FLOATS,
-    STRIP_LM_STAGE_L0_MS_ENTRY, STRIP_LM_STAGE_L5_TERMINAL, StripLmUniforms, TILE_FRAMES,
+    STRIP_LM_FLAG_HAS_MOD_INPUTS, STRIP_LM_FLAG_HIER_SCAN, STRIP_LM_FLAG_MONO_4LANE,
+    STRIP_LM_SCAN_FLOATS, STRIP_LM_STAGE_L0_MS_ENTRY, STRIP_LM_STAGE_L5_TERMINAL, StripLmUniforms,
+    TILE_FRAMES,
 };
 use crate::reduce::wg_barrier;
 use crate::strip_math::{
@@ -260,6 +263,7 @@ pub fn strip_lm_fwd_256_impl(
     let is_mono = (uniforms.mode_flags & STRIP_LM_FLAG_MONO_4LANE) != 0;
     let emit_ortho = (uniforms.mode_flags & STRIP_LM_FLAG_EMIT_ORTHO_TAPS) != 0;
     let has_mod = (uniforms.mode_flags & STRIP_LM_FLAG_HAS_MOD_INPUTS) != 0;
+    let is_hier = (uniforms.mode_flags & STRIP_LM_FLAG_HIER_SCAN) != 0;
     let stage = uniforms.stage_mode;
     let ch_stride = if is_mono { 1_usize } else { 2_usize };
     let ortho_taps_stride = if is_mono { 2_usize } else { 4_usize };
@@ -269,7 +273,48 @@ pub fn strip_lm_fwd_256_impl(
     let params = LmParamsUnpacked::load(stage_params, ss_idx * LM_PARAMS_VEC4_STRIDE);
     let ckpt_ss_base = ss_idx * (num_tiles + 1) * LM_CKPT_VEC4_STRIDE;
 
-    let tiles_per_window = if uniforms.pass_mode == 0 {
+    if is_hier {
+        if uniforms.pass_mode == 0 {
+            let tile_idx = (uniforms.tile_start as usize) + (wg_id.x as usize);
+            if tile_idx < num_tiles {
+                hier::run_lm_hier_pass0(
+                    lid,
+                    tile_idx,
+                    stem_idx,
+                    ss_idx,
+                    num_frames,
+                    stage,
+                    is_mono,
+                    has_mod,
+                    &params,
+                    inputs,
+                    mod_inputs,
+                    outputs,
+                    scan_scratch,
+                );
+            }
+            return;
+        }
+        if uniforms.pass_mode == 1 {
+            hier::run_lm_hier_pass1(
+                lid,
+                ss_idx,
+                num_frames,
+                num_tiles,
+                stage,
+                is_mono,
+                ckpt_ss_base,
+                tile_checkpoints,
+                outputs,
+                scan_scratch,
+            );
+            return;
+        }
+    }
+
+    let tiles_per_window = if is_hier {
+        1_usize
+    } else if uniforms.pass_mode == 0 {
         num_tiles
     } else {
         uniforms.pass_mode as usize
@@ -418,7 +463,7 @@ pub fn strip_lm_fwd_256_impl(
         tile_idx += 1;
     }
 
-    if lid == 0 {
+    if lid == 0 && !is_hier {
         store_lm_ckpt(
             tile_checkpoints,
             ckpt_ss_base,

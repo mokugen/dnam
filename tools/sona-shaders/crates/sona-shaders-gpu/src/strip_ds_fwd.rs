@@ -1,36 +1,37 @@
 #![forbid(unsafe_code)]
 
-//! Fused `SONA v5.0` Atom `D` (`1-D` envelope/flux scan + vertical `stereo_link` + bidirectional
-//! `0-FDIV` `UnifiedLogKneeVca` + `P -> D` AM + `b_dyn * e`) and Atom `S` (in-thread memoryless
-//! `AlgADAA1(4096, NR3)` + $C^2$ wavefolder + zero-DC `g_even` + delay-matched `lin_mix` for
-//! `1x/2x` and `Master 4x`) forward scan kernel (`strip_ds_fwd_256`, exact `2,064 B` workgroup
-//! SRAM = `2,048 B` scan + `16 B` 1-element boundary halo; `ADR-0030`, `REQ-4.2`,
+//! Fused `SONA v5.0` Atom `D` (asymmetric `C^2` `ParaLRU` via `2-step` `Quasi-ELK` + vertical
+//! `stereo_link` + bidirectional `0-FDIV` `UnifiedLogKneeVca` + `P -> D` AM + `b_dyn * e`) and
+//! Atom `S` (exact demagnetized `Play-ADAA1` monoid scan + `AlgADAA1(4096, NR3)` + $C^2$
+//! wavefolder + zero-DC `g_even` + delay-matched `lin_mix` for `1x/2x` and `Master 4x`) forward
+//! scan kernel (`strip_ds_fwd_256`, exact `3,136 B <= 4,096 B` workgroup SRAM, with 2-level
+//! `256 x 1,024 = 262,144`-subsample hierarchical spine scan; `ADR-0030`, `REQ-4.2`,
 //! `ref[train.pipeline.webgpu-scans-and-ozaki]`).
+
+mod hier;
 
 use crate::abi::{
     DS_CKPT_VEC4_STRIDE, DS_PARAMS_VEC4_STRIDE, STRIP_DS_FLAG_HAS_P_CARRIER,
-    STRIP_DS_FLAG_MASTER_4X, STRIP_DS_FLAG_MONO_4LANE, STRIP_DS_HALO_FLOATS, STRIP_DS_SCAN_FLOATS,
-    StripDsUniforms, TILE_FRAMES,
+    STRIP_DS_FLAG_HIER_SCAN, STRIP_DS_FLAG_MASTER_4X, STRIP_DS_FLAG_MONO_4LANE,
+    STRIP_DS_HALO_FLOATS, STRIP_DS_SCAN_FLOATS, StripDsUniforms, TILE_FRAMES,
 };
 use crate::reduce::wg_barrier;
 use crate::strip_ds_math::{
-    DsLaneParams, DsParamsUnpacked, eval_dyn_d_output_fwd, eval_shape_s_nonlin_fwd,
-    smooth_full_wave_val_and_deriv,
+    DsLaneParams, DsParamsUnpacked, eval_dyn_d_output_fwd, eval_play_r_eff_gpu,
+    eval_shape_s_nonlin_fwd, smooth_full_wave_val_and_deriv,
 };
 use crate::strip_math::{
     clamp_f32_fallback, flush_vec4, flush_zero, get_lane, load_vec4, set_lane, store_vec4,
 };
-use crate::strip_scans::linear_forward_scan_256;
-use dnam_kernels::{
-    DYN_D_SAFETY_RAIL, LinearScanElem, SHAPE_S_SAFETY_RAIL, scrub_clamped_alg_endpoint_f32,
-};
+use crate::strip_scans::{PlayScanElem, play_forward_scan_256, quasi_elk_paralru_forward_scan_256};
+use dnam_kernels::{DYN_D_SAFETY_RAIL, SHAPE_S_SAFETY_RAIL, scrub_clamped_alg_endpoint_f32};
 use spirv_std::glam::{UVec3, Vec4};
 
-const _: () = assert!(STRIP_DS_SCAN_FLOATS == 512 && STRIP_DS_HALO_FLOATS == 4);
-const _: () = assert!(DS_PARAMS_VEC4_STRIDE == 16 && DS_CKPT_VEC4_STRIDE == 10);
+const _: () = assert!(STRIP_DS_SCAN_FLOATS == 768 && STRIP_DS_HALO_FLOATS == 16);
+const _: () = assert!(DS_PARAMS_VEC4_STRIDE == 20 && DS_CKPT_VEC4_STRIDE == 12);
 
 /// Runs fused `D + S` for one scalar channel `(lane, ch)` across a 256-frame tile inside
-/// `2,064 B` SRAM (`scan_scratch[0..512]` + `halo[0..4]`).
+/// `3,136 B` SRAM (`scan_scratch[0..768]` + `halo[0..16]`).
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn run_ds_channel_tile(
@@ -47,23 +48,22 @@ fn run_ds_channel_tile(
     d_init: f32,
     nonlin_init: f32,
     d_prev2_init: f32,
+    play_init: f32,
     scan_scratch: &mut [f32; STRIP_DS_SCAN_FLOATS],
     halo: &mut [f32; STRIP_DS_HALO_FLOATS],
-) -> (f32, f32, f32, f32, f32, f32, f32) {
-    let one_m_alpha = 1.0 - lp.alpha;
+) -> (f32, f32, f32, f32, f32, f32, f32, f32) {
     let drive_e = lp.beta_signed * u_c + lp.beta_rect * r_link;
-    let elem = if is_active {
-        LinearScanElem {
-            a: lp.alpha,
-            b: one_m_alpha * drive_e,
-        }
-    } else {
-        LinearScanElem::identity()
-    };
-
-    let (e_raw, e_end_raw) = linear_forward_scan_256(scan_scratch, lid, valid_len, elem, e_init);
-    let e_val = clamp_f32_fallback(e_raw, -DYN_D_SAFETY_RAIL, DYN_D_SAFETY_RAIL, 0.0);
-    let e_end = clamp_f32_fallback(e_end_raw, -DYN_D_SAFETY_RAIL, DYN_D_SAFETY_RAIL, 0.0);
+    let (e_val, _, e_end, _) = quasi_elk_paralru_forward_scan_256(
+        scan_scratch,
+        halo,
+        lid,
+        valid_len,
+        is_active,
+        lp.alpha,
+        lp.delta_alpha,
+        drive_e,
+        e_init,
+    );
 
     let d_val = if is_active {
         eval_dyn_d_output_fwd(u_c, p_raw, e_val, lp)
@@ -73,7 +73,22 @@ fn run_ds_channel_tile(
     let d_c = clamp_f32_fallback(d_val, -SHAPE_S_SAFETY_RAIL, SHAPE_S_SAFETY_RAIL, 0.0);
     let r_curr = scrub_clamped_alg_endpoint_f32(d_c * lp.drive);
 
-    // Stage (d_c, r_curr) in scan_scratch + 1-element boundary halo[0..2] (0 B extra SRAM).
+    let (r_eff_curr, play_end) = if lp.hyst_rho > 0.0 && lp.hyst_eta > 0.0 {
+        let pe = if is_active {
+            PlayScanElem::from_step(lp.alpha_demag, r_curr, lp.hyst_rho)
+        } else {
+            PlayScanElem::identity()
+        };
+        let (p_val, p_end, _, _) =
+            play_forward_scan_256(scan_scratch, lid, valid_len, pe, play_init);
+        (
+            eval_play_r_eff_gpu(r_curr, p_val, lp.hyst_rho, lp.hyst_eta),
+            p_end,
+        )
+    } else {
+        (r_curr, 0.0)
+    };
+
     let last_idx = if valid_len == 0 {
         0
     } else if valid_len <= TILE_FRAMES {
@@ -82,7 +97,7 @@ fn run_ds_channel_tile(
         TILE_FRAMES - 1
     };
     scan_scratch[lid] = d_c;
-    scan_scratch[TILE_FRAMES + lid] = r_curr;
+    scan_scratch[TILE_FRAMES + lid] = r_eff_curr;
     if lid == 0 {
         halo[0] = clamp_f32_fallback(d_init, -SHAPE_S_SAFETY_RAIL, SHAPE_S_SAFETY_RAIL, 0.0);
         halo[1] = scrub_clamped_alg_endpoint_f32(r_init);
@@ -127,7 +142,7 @@ fn run_ds_channel_tile(
     wg_barrier();
 
     let nonlin_curr = if is_active {
-        eval_shape_s_nonlin_fwd(r_prev, r_curr, lp)
+        eval_shape_s_nonlin_fwd(r_prev, r_eff_curr, lp)
     } else {
         0.0
     };
@@ -157,7 +172,16 @@ fn run_ds_channel_tile(
         } else {
             0.0
         };
-        (y_s, e_val, e_end, r_end, d_end, nonlin_end, d_prev2_end)
+        (
+            y_s,
+            e_val,
+            e_end,
+            r_end,
+            d_end,
+            nonlin_end,
+            d_prev2_end,
+            play_end,
+        )
     } else {
         let d_aligned = 0.5 * (d_c + d_prev);
         let y_s = if is_active {
@@ -165,11 +189,11 @@ fn run_ds_channel_tile(
         } else {
             0.0
         };
-        (y_s, e_val, e_end, r_end, d_end, 0.0, d_prev2_end)
+        (y_s, e_val, e_end, r_end, d_end, 0.0, d_prev2_end, play_end)
     }
 }
 
-/// Shared implementation of `strip_ds_fwd_256` (`2,064 B` exact workgroup SRAM).
+/// Shared implementation of `strip_ds_fwd_256` (`3,136 B <= 4,096 B` workgroup SRAM).
 ///
 /// Dispatch `(num_windows, num_strips, num_stems)` with `@workgroup_size(256, 1, 1)`.
 #[allow(clippy::too_many_arguments)]
@@ -202,10 +226,109 @@ pub fn strip_ds_fwd_256_impl(
     let is_mono = (uniforms.mode_flags & STRIP_DS_FLAG_MONO_4LANE) != 0;
     let is_master4x = (uniforms.mode_flags & STRIP_DS_FLAG_MASTER_4X) != 0;
     let has_p = (uniforms.mode_flags & STRIP_DS_FLAG_HAS_P_CARRIER) != 0;
+    let is_hier = (uniforms.mode_flags & STRIP_DS_FLAG_HIER_SCAN) != 0;
     let ch_stride = if is_mono { 1_usize } else { 2_usize };
 
     let params = DsParamsUnpacked::load(cell_params, ss_idx * DS_PARAMS_VEC4_STRIDE);
     let ckpt_ss_base = ss_idx * (num_tiles + 1) * DS_CKPT_VEC4_STRIDE;
+
+    if is_hier {
+        let pass = uniforms.pass_mode;
+        if pass == 0 {
+            let tile_idx = (uniforms.tile_start as usize) + (wg_id.x as usize);
+            if tile_idx < num_tiles {
+                hier::run_ds_hier_pass0(
+                    lid,
+                    tile_idx,
+                    ss_idx,
+                    num_frames,
+                    is_mono,
+                    uniforms.mode_flags,
+                    ckpt_ss_base,
+                    &params,
+                    inputs,
+                    tile_checkpoints,
+                    e_outputs,
+                    scan_scratch,
+                    halo,
+                );
+            }
+        } else if pass == 1 {
+            hier::run_ds_hier_pass1(
+                lid,
+                ss_idx,
+                num_frames,
+                num_tiles,
+                is_mono,
+                uniforms.mode_flags,
+                ckpt_ss_base,
+                &params,
+                tile_checkpoints,
+                e_outputs,
+                scan_scratch,
+                halo,
+            );
+        } else if pass == 2 {
+            let tile_idx = (uniforms.tile_start as usize) + (wg_id.x as usize);
+            if tile_idx < num_tiles {
+                hier::run_ds_hier_pass2(
+                    lid,
+                    tile_idx,
+                    ss_idx,
+                    num_frames,
+                    is_mono,
+                    has_p,
+                    ckpt_ss_base,
+                    &params,
+                    inputs,
+                    p_carrier,
+                    tile_checkpoints,
+                    y_s_outputs,
+                    e_outputs,
+                    scan_scratch,
+                    halo,
+                );
+            }
+        } else if pass == 3 {
+            hier::run_ds_hier_pass3(
+                lid,
+                ss_idx,
+                num_frames,
+                num_tiles,
+                is_mono,
+                is_master4x,
+                ckpt_ss_base,
+                &params,
+                tile_checkpoints,
+                y_s_outputs,
+                scan_scratch,
+                halo,
+            );
+        } else if pass == 4 {
+            let tile_idx = (uniforms.tile_start as usize) + (wg_id.x as usize);
+            if tile_idx < num_tiles {
+                hier::run_ds_hier_pass4(
+                    lid,
+                    tile_idx,
+                    ss_idx,
+                    num_frames,
+                    is_mono,
+                    is_master4x,
+                    has_p,
+                    ckpt_ss_base,
+                    &params,
+                    inputs,
+                    p_carrier,
+                    tile_checkpoints,
+                    y_s_outputs,
+                    e_outputs,
+                    scan_scratch,
+                    halo,
+                );
+            }
+        }
+        return;
+    }
 
     let tiles_per_window = if uniforms.pass_mode == 0 {
         num_tiles
@@ -234,6 +357,8 @@ pub fn strip_ds_fwd_256_impl(
     let mut nl_r_st = load_vec4(tile_checkpoints, c0 + 7);
     let mut d2_l_st = load_vec4(tile_checkpoints, c0 + 8);
     let mut d2_r_st = load_vec4(tile_checkpoints, c0 + 9);
+    let mut pl_l_st = load_vec4(tile_checkpoints, c0 + 10);
+    let mut pl_r_st = load_vec4(tile_checkpoints, c0 + 11);
 
     let mut tile_idx = t_begin;
     while tile_idx < t_end {
@@ -259,6 +384,8 @@ pub fn strip_ds_fwd_256_impl(
             store_vec4(tile_checkpoints, cb + 7, flush_vec4(nl_r_st));
             store_vec4(tile_checkpoints, cb + 8, flush_vec4(d2_l_st));
             store_vec4(tile_checkpoints, cb + 9, flush_vec4(d2_r_st));
+            store_vec4(tile_checkpoints, cb + 10, flush_vec4(pl_l_st));
+            store_vec4(tile_checkpoints, cb + 11, flush_vec4(pl_r_st));
         }
         wg_barrier();
 
@@ -329,23 +456,25 @@ pub fn strip_ds_fwd_256_impl(
                 }
             };
 
-            let (ysl, el, e_end_l, r_end_l, d_end_l, nl_end_l, d2_end_l) = run_ds_channel_tile(
-                lid,
-                valid_len,
-                is_active,
-                is_master4x,
-                ul_c,
-                r_link_l,
-                get_lane(p_l_v, lane),
-                &lp,
-                get_lane(e_l_st, lane),
-                get_lane(r_l_st, lane),
-                get_lane(d_l_st, lane),
-                get_lane(nl_l_st, lane),
-                get_lane(d2_l_st, lane),
-                scan_scratch,
-                halo,
-            );
+            let (ysl, el, e_end_l, r_end_l, d_end_l, nl_end_l, d2_end_l, pl_end_l) =
+                run_ds_channel_tile(
+                    lid,
+                    valid_len,
+                    is_active,
+                    is_master4x,
+                    ul_c,
+                    r_link_l,
+                    get_lane(p_l_v, lane),
+                    &lp,
+                    get_lane(e_l_st, lane),
+                    get_lane(r_l_st, lane),
+                    get_lane(d_l_st, lane),
+                    get_lane(nl_l_st, lane),
+                    get_lane(d2_l_st, lane),
+                    get_lane(pl_l_st, lane),
+                    scan_scratch,
+                    halo,
+                );
             set_lane(&mut ys_l_out, lane, ysl);
             set_lane(&mut e_l_out, lane, el);
             set_lane(&mut e_l_st, lane, e_end_l);
@@ -353,25 +482,28 @@ pub fn strip_ds_fwd_256_impl(
             set_lane(&mut d_l_st, lane, d_end_l);
             set_lane(&mut nl_l_st, lane, nl_end_l);
             set_lane(&mut d2_l_st, lane, d2_end_l);
+            set_lane(&mut pl_l_st, lane, pl_end_l);
 
             if !is_mono {
-                let (ysr, er, e_end_r, r_end_r, d_end_r, nl_end_r, d2_end_r) = run_ds_channel_tile(
-                    lid,
-                    valid_len,
-                    is_active,
-                    is_master4x,
-                    ur_c,
-                    r_link_r,
-                    get_lane(p_r_v, lane),
-                    &lp,
-                    get_lane(e_r_st, lane),
-                    get_lane(r_r_st, lane),
-                    get_lane(d_r_st, lane),
-                    get_lane(nl_r_st, lane),
-                    get_lane(d2_r_st, lane),
-                    scan_scratch,
-                    halo,
-                );
+                let (ysr, er, e_end_r, r_end_r, d_end_r, nl_end_r, d2_end_r, pl_end_r) =
+                    run_ds_channel_tile(
+                        lid,
+                        valid_len,
+                        is_active,
+                        is_master4x,
+                        ur_c,
+                        r_link_r,
+                        get_lane(p_r_v, lane),
+                        &lp,
+                        get_lane(e_r_st, lane),
+                        get_lane(r_r_st, lane),
+                        get_lane(d_r_st, lane),
+                        get_lane(nl_r_st, lane),
+                        get_lane(d2_r_st, lane),
+                        get_lane(pl_r_st, lane),
+                        scan_scratch,
+                        halo,
+                    );
                 set_lane(&mut ys_r_out, lane, ysr);
                 set_lane(&mut e_r_out, lane, er);
                 set_lane(&mut e_r_st, lane, e_end_r);
@@ -379,6 +511,7 @@ pub fn strip_ds_fwd_256_impl(
                 set_lane(&mut d_r_st, lane, d_end_r);
                 set_lane(&mut nl_r_st, lane, nl_end_r);
                 set_lane(&mut d2_r_st, lane, d2_end_r);
+                set_lane(&mut pl_r_st, lane, pl_end_r);
             }
             lane += 1;
         }
@@ -406,5 +539,7 @@ pub fn strip_ds_fwd_256_impl(
         store_vec4(tile_checkpoints, ce + 7, flush_vec4(nl_r_st));
         store_vec4(tile_checkpoints, ce + 8, flush_vec4(d2_l_st));
         store_vec4(tile_checkpoints, ce + 9, flush_vec4(d2_r_st));
+        store_vec4(tile_checkpoints, ce + 10, flush_vec4(pl_l_st));
+        store_vec4(tile_checkpoints, ce + 11, flush_vec4(pl_r_st));
     }
 }

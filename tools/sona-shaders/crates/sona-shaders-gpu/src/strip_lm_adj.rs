@@ -11,9 +11,10 @@ use crate::abi::{
     LM_EXIT_ADJ_VEC4_STRIDE, LM_PARAMS_VEC4_STRIDE, LM_TILE_ADJ_VEC4_STRIDE,
     STRIP_LM_FLAG_MONO_4LANE, STRIP_LM_SCAN_FLOATS, StripLmUniforms,
 };
+use crate::reduce::wg_barrier;
 use crate::strip_math::{LmParamsUnpacked, flush_zero, get_lane, load_vec4, set_lane, store_vec4};
 use crate::strip_scans::{reduce_sum_f32_4_in_lm_scratch, tpt_adjoint_reverse_suffix_256};
-use dnam_kernels::{TptAdjointElem, apply_tpt_adjoint};
+use dnam_kernels::{TptAdjointElem, apply_tpt_adjoint, compose_tpt_adjoint_scan};
 use spirv_std::glam::{UVec3, Vec4};
 
 const _: () = assert!(STRIP_LM_SCAN_FLOATS == 1_024);
@@ -48,7 +49,8 @@ pub(crate) fn reduce_and_store_vec4(
     }
 }
 
-/// Pass 1: reverse suffix scan over per-tile `TptAdjointElem` summaries (`num_tiles <= 256`).
+/// Pass 1: 4-way contracted reverse suffix scan over per-tile `TptAdjointElem` summaries
+/// (`num_tiles <= 1,024`, `262,144` subsamples inside `4,096 B` SRAM).
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn run_lm_adj_pass1(
@@ -78,41 +80,59 @@ fn run_lm_adj_pass1(
     while ch < num_ch {
         let mut lane = lane_start;
         while lane < lane_end {
-            let elem = if lid < num_tiles {
-                let slot = tile_boundary_slot(total_ss, ss_idx, num_tiles, lid, ch, lane);
-                let m = load_vec4(tile_adj_boundaries, slot);
-                let g = load_vec4(tile_adj_boundaries, slot + 1);
-                TptAdjointElem {
-                    t00: m.x,
-                    t01: m.y,
-                    t10: m.z,
-                    t11: m.w,
-                    g0: g.x,
-                    g1: g.y,
+            let mut elems = [TptAdjointElem::identity(); 4];
+            let mut k = 0_usize;
+            while k < 4 {
+                let t = lid * 4 + k;
+                if t < num_tiles {
+                    let slot = tile_boundary_slot(total_ss, ss_idx, num_tiles, t, ch, lane);
+                    let m = load_vec4(tile_adj_boundaries, slot);
+                    let g = load_vec4(tile_adj_boundaries, slot + 1);
+                    elems[k] = TptAdjointElem {
+                        t00: m.x,
+                        t01: m.y,
+                        t10: m.z,
+                        t11: m.w,
+                        g0: g.x,
+                        g1: g.y,
+                    };
                 }
-            } else {
-                TptAdjointElem::identity()
-            };
+                k += 1;
+            }
+            let s23 = compose_tpt_adjoint_scan(elems[2], elems[3]);
+            let s123 = compose_tpt_adjoint_scan(elems[1], s23);
+            let s0123 = compose_tpt_adjoint_scan(elems[0], s123);
+
             let exit_adj = if ch == 0 {
                 [get_lane(in_exit_s1_l, lane), get_lane(in_exit_s2_l, lane)]
             } else {
                 [get_lane(in_exit_s1_r, lane), get_lane(in_exit_s2_r, lane)]
             };
-            let (wave_sum, resolved_out) =
-                tpt_adjoint_reverse_suffix_256(scan_scratch, lid, elem, exit_adj);
-            if lid < num_tiles {
-                let slot = tile_boundary_slot(total_ss, ss_idx, num_tiles, lid, ch, lane);
-                let prev_g = load_vec4(tile_adj_boundaries, slot + 1);
-                store_vec4(
-                    tile_adj_boundaries,
-                    slot + 1,
-                    Vec4::new(
-                        prev_g.x,
-                        prev_g.y,
-                        flush_zero(resolved_out[0]),
-                        flush_zero(resolved_out[1]),
-                    ),
-                );
+            let (wave_sum, adj_after_3) =
+                tpt_adjoint_reverse_suffix_256(scan_scratch, lid, s0123, exit_adj);
+            let adj_after_2 = apply_tpt_adjoint(elems[3], adj_after_3);
+            let adj_after_1 = apply_tpt_adjoint(elems[2], adj_after_2);
+            let adj_after_0 = apply_tpt_adjoint(elems[1], adj_after_1);
+            let resolved = [adj_after_0, adj_after_1, adj_after_2, adj_after_3];
+
+            wg_barrier();
+            let mut j = 0_usize;
+            while j < 4 {
+                let t = lid * 4 + j;
+                if t < num_tiles {
+                    let slot = tile_boundary_slot(total_ss, ss_idx, num_tiles, t, ch, lane);
+                    store_vec4(
+                        tile_adj_boundaries,
+                        slot + 1,
+                        Vec4::new(
+                            elems[j].g0,
+                            elems[j].g1,
+                            flush_zero(resolved[j][0]),
+                            flush_zero(resolved[j][1]),
+                        ),
+                    );
+                }
+                j += 1;
             }
             if lid == 0 {
                 let entry_adj = apply_tpt_adjoint(wave_sum, exit_adj);

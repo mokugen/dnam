@@ -1,35 +1,31 @@
 #![forbid(unsafe_code)]
 
-//! Fused `SONA v5.0` Atom `D + S` `O(log2 N)` reverse-mode adjoint BPTT kernel
-//! (`strip_ds_adj_256`, exact `2,064 B` workgroup SRAM = `2,048 B` `1-D` scan + `16 B` boundary
-//! halo; `ADR-0030`, `REQ-4.2`, `ref[train.pipeline.webgpu-scans-and-ozaki]`,
-//! `ref[arch.operators.differentiability]`).
+//! Fused `SONA v5.0` Atom `D + S` `O(log2 N)` reverse-mode adjoint BPTT kernel (`strip_ds_adj_256`,
+//! exact `3,136 B <= 4,096 B` workgroup SRAM, `<= 1,024`-tile `262,144`-subsample coupled
+//! asymmetric `ParaLRU` + demagnetized `Play-ADAA1` adjoint; `ADR-0030`, `REQ-4.2`,
+//! `ref[train.pipeline.webgpu-scans-and-ozaki]`, `ref[arch.operators.differentiability]`).
 
 mod channel;
+mod pass1;
 
 use crate::abi::{
     DS_CKPT_VEC4_STRIDE, DS_EXIT_ADJ_VEC4_STRIDE, DS_PARAMS_VEC4_STRIDE, DS_TILE_ADJ_VEC4_STRIDE,
     STRIP_DS_FLAG_HAS_P_CARRIER, STRIP_DS_FLAG_MASTER_4X, STRIP_DS_FLAG_MONO_4LANE,
     STRIP_DS_HALO_FLOATS, STRIP_DS_SCAN_FLOATS, StripDsUniforms, TILE_FRAMES, ds_param_slots,
 };
-use crate::reduce::wg_barrier;
 use crate::strip_ds_math::{DsParamsUnpacked, smooth_full_wave_val_and_deriv};
 use crate::strip_math::{
     clamp_f32_fallback, flush_vec4, flush_zero, get_lane, load_vec4, set_lane, store_vec4,
 };
-use crate::strip_scans::{linear_reverse_suffix_scan_256, reduce_sum_f32_2_in_ds_scratch};
-use dnam_kernels::{DYN_D_SAFETY_RAIL, LinearScanElem};
+use crate::strip_scans::reduce_sum_f32_2_in_ds_scratch;
+use dnam_kernels::DYN_D_SAFETY_RAIL;
 use spirv_std::glam::{UVec3, Vec4};
 
 use channel::run_ds_channel_adj_tile;
+use pass1::{ds_tile_base, run_ds_adj_pass1};
 
-const _: () = assert!(STRIP_DS_SCAN_FLOATS == 512 && STRIP_DS_HALO_FLOATS == 4);
+const _: () = assert!(STRIP_DS_SCAN_FLOATS == 768 && STRIP_DS_HALO_FLOATS == 16);
 const _: () = assert!(DS_EXIT_ADJ_VEC4_STRIDE == 12 && DS_TILE_ADJ_VEC4_STRIDE == 10);
-
-#[inline(always)]
-fn ds_tile_base(total_ss: usize, ss_idx: usize, num_tiles: usize, tile_idx: usize) -> usize {
-    total_ss * DS_EXIT_ADJ_VEC4_STRIDE + (ss_idx * num_tiles + tile_idx) * DS_TILE_ADJ_VEC4_STRIDE
-}
 
 #[inline]
 fn reduce_and_store_ds_vec4(
@@ -47,97 +43,11 @@ fn reduce_and_store_ds_vec4(
     }
 }
 
-/// Pass 1: reverse suffix scan over per-tile `LinearScanElem` summaries (`num_tiles <= 256`).
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn run_ds_adj_pass1(
-    lid: usize,
-    ss_idx: usize,
-    total_ss: usize,
-    num_tiles: usize,
-    is_mono: bool,
-    tile_adj_boundaries: &mut [Vec4],
-    scan_scratch: &mut [f32; STRIP_DS_SCAN_FLOATS],
-) {
-    let hdr = ss_idx * DS_EXIT_ADJ_VEC4_STRIDE;
-    let in_exit_e_l = load_vec4(tile_adj_boundaries, hdr);
-    let in_exit_e_r = load_vec4(tile_adj_boundaries, hdr + 1);
-    let mut out_entry_e_l = Vec4::ZERO;
-    let mut out_entry_e_r = Vec4::ZERO;
-
-    let mut resolved_l = Vec4::ZERO;
-    let mut resolved_r = Vec4::ZERO;
-
-    let num_ch = if is_mono { 1_usize } else { 2_usize };
-    let mut ch = 0_usize;
-    while ch < num_ch {
-        let mut lane = 0_usize;
-        while lane < 4 {
-            let elem = if lid < num_tiles {
-                let tb = ds_tile_base(total_ss, ss_idx, num_tiles, lid);
-                let va = load_vec4(tile_adj_boundaries, tb + ch);
-                let vb = load_vec4(tile_adj_boundaries, tb + 2 + ch);
-                LinearScanElem {
-                    a: get_lane(va, lane),
-                    b: get_lane(vb, lane),
-                }
-            } else {
-                LinearScanElem::identity()
-            };
-            let exit_e = if ch == 0 {
-                get_lane(in_exit_e_l, lane)
-            } else {
-                get_lane(in_exit_e_r, lane)
-            };
-            let (_, lam_inc) = linear_reverse_suffix_scan_256(scan_scratch, lid, elem, exit_e);
-
-            // Shift lam_inc left by 1 tile so tile `t` receives `adj_e_init[t + 1]` (or `exit_e`).
-            scan_scratch[lid] = lam_inc;
-            wg_barrier();
-            let adj_e_out_tile = if lid + 1 < num_tiles {
-                scan_scratch[lid + 1]
-            } else {
-                exit_e
-            };
-            let wave_entry = scan_scratch[0];
-            wg_barrier();
-
-            if ch == 0 {
-                set_lane(&mut resolved_l, lane, flush_zero(adj_e_out_tile));
-                if lid == 0 {
-                    set_lane(&mut out_entry_e_l, lane, flush_zero(wave_entry));
-                }
-            } else {
-                set_lane(&mut resolved_r, lane, flush_zero(adj_e_out_tile));
-                if lid == 0 {
-                    set_lane(&mut out_entry_e_r, lane, flush_zero(wave_entry));
-                }
-            }
-            lane += 1;
-        }
-        ch += 1;
-    }
-
-    if lid < num_tiles {
-        let tb = ds_tile_base(total_ss, ss_idx, num_tiles, lid);
-        store_vec4(tile_adj_boundaries, tb + 4, resolved_l);
-        if !is_mono {
-            store_vec4(tile_adj_boundaries, tb + 5, resolved_r);
-        }
-    }
-    if lid == 0 {
-        store_vec4(tile_adj_boundaries, hdr + 6, out_entry_e_l);
-        if !is_mono {
-            store_vec4(tile_adj_boundaries, hdr + 7, out_entry_e_r);
-        }
-    }
-}
-
-/// Shared implementation of `strip_ds_adj_256` (`2,064 B` exact workgroup SRAM).
+/// Shared implementation of `strip_ds_adj_256` (`3,136 B <= 4,096 B` workgroup SRAM).
 ///
 /// Dispatch:
 /// - `pass_mode = 0`: `(num_tiles, num_strips, num_stems)`
-/// - `pass_mode = 1`: `(1, num_strips, num_stems)` (`num_tiles <= 256`)
+/// - `pass_mode = 1`: `(1, num_strips, num_stems)` (`num_tiles <= 1,024`)
 /// - `pass_mode = 2`: `(num_tiles, num_strips, num_stems)`
 #[allow(clippy::too_many_arguments)]
 #[inline]
@@ -220,6 +130,8 @@ pub fn strip_ds_adj_256_impl(
     let nl_r0 = load_vec4(tile_checkpoints, ckpt_base + 7);
     let d2_l0 = load_vec4(tile_checkpoints, ckpt_base + 8);
     let d2_r0 = load_vec4(tile_checkpoints, ckpt_base + 9);
+    let pl_l0 = load_vec4(tile_checkpoints, ckpt_base + 10);
+    let pl_r0 = load_vec4(tile_checkpoints, ckpt_base + 11);
 
     let hdr = ss_idx * DS_EXIT_ADJ_VEC4_STRIDE;
     let in_exit_r_l = load_vec4(tile_adj_boundaries, hdr + 2);
@@ -235,6 +147,16 @@ pub fn strip_ds_adj_256_impl(
     };
     let resolved_e_r = if pass == 2 && !is_mono {
         load_vec4(tile_adj_boundaries, tb + 5)
+    } else {
+        Vec4::ZERO
+    };
+    let resolved_p_l = if pass == 2 {
+        load_vec4(tile_adj_boundaries, tb + 6)
+    } else {
+        Vec4::ZERO
+    };
+    let resolved_p_r = if pass == 2 && !is_mono {
+        load_vec4(tile_adj_boundaries, tb + 7)
     } else {
         Vec4::ZERO
     };
@@ -307,10 +229,16 @@ pub fn strip_ds_adj_256_impl(
         Vec4::ZERO
     };
 
-    let mut suf_a_l = Vec4::ZERO;
-    let mut suf_a_r = Vec4::ZERO;
-    let mut suf_b_l = Vec4::ZERO;
-    let mut suf_b_r = Vec4::ZERO;
+    let mut a_ee_l = Vec4::ZERO;
+    let mut a_ee_r = Vec4::ZERO;
+    let mut b_e_l = Vec4::ZERO;
+    let mut b_e_r = Vec4::ZERO;
+    let mut a_ep_l = Vec4::ZERO;
+    let mut a_ep_r = Vec4::ZERO;
+    let mut a_pp_l = Vec4::ZERO;
+    let mut a_pp_r = Vec4::ZERO;
+    let mut b_p_l = Vec4::ZERO;
+    let mut b_p_r = Vec4::ZERO;
     let mut ent_r_l = Vec4::ZERO;
     let mut ent_r_r = Vec4::ZERO;
     let mut ent_d_l = Vec4::ZERO;
@@ -322,6 +250,7 @@ pub fn strip_ds_adj_256_impl(
     let mut adj_p_r_v = Vec4::ZERO;
 
     let mut d_alpha = Vec4::ZERO;
+    let mut d_delta_alpha = Vec4::ZERO;
     let mut d_beta_s = Vec4::ZERO;
     let mut d_beta_r = Vec4::ZERO;
     let mut d_link = Vec4::ZERO;
@@ -336,6 +265,8 @@ pub fn strip_ds_adj_256_impl(
     let mut d_geven = Vec4::ZERO;
     let mut d_wf = Vec4::ZERO;
     let mut d_lin = Vec4::ZERO;
+    let mut d_hyst_rho = Vec4::ZERO;
+    let mut d_hyst_eta = Vec4::ZERO;
 
     let mut lane = 0_usize;
     while lane < 4 {
@@ -405,7 +336,9 @@ pub fn strip_ds_adj_256_impl(
             get_lane(d_l0, lane),
             get_lane(nl_l0, lane),
             get_lane(d2_l0, lane),
+            get_lane(pl_l0, lane),
             get_lane(resolved_e_l, lane),
+            get_lane(resolved_p_l, lane),
             get_lane(in_exit_r_l, lane),
             get_lane(in_exit_d_l, lane),
             &lp,
@@ -416,8 +349,11 @@ pub fn strip_ds_adj_256_impl(
             scan_scratch,
             halo,
         );
-        set_lane(&mut suf_a_l, lane, out_l.summary.a);
-        set_lane(&mut suf_b_l, lane, out_l.summary.b);
+        set_lane(&mut a_ee_l, lane, out_l.summary.a_ee);
+        set_lane(&mut b_e_l, lane, out_l.summary.b_e);
+        set_lane(&mut a_ep_l, lane, out_l.summary.a_ep);
+        set_lane(&mut a_pp_l, lane, out_l.summary.a_pp);
+        set_lane(&mut b_p_l, lane, out_l.summary.b_p);
         set_lane(&mut ent_r_l, lane, out_l.entry_r_adj);
         set_lane(&mut ent_d_l, lane, out_l.entry_d_adj);
 
@@ -425,7 +361,7 @@ pub fn strip_ds_adj_256_impl(
         if is_mono {
             if pass == 2 && is_active {
                 let drive_l = lp.beta_signed * ul_c + lp.beta_rect * r_link_l;
-                let adj_drive_l = out_l.lam * one_m_alpha;
+                let adj_drive_l = out_l.lam * (one_m_alpha + lp.delta_alpha * out_l.dphi_e);
                 let adj_rl = adj_drive_l * lp.beta_rect;
                 set_lane(
                     &mut adj_u_l_v,
@@ -434,6 +370,7 @@ pub fn strip_ds_adj_256_impl(
                 );
                 set_lane(&mut adj_p_l_v, lane, flush_zero(out_l.adj_p));
                 set_lane(&mut d_alpha, lane, out_l.lam * (out_l.e_prev - drive_l));
+                set_lane(&mut d_delta_alpha, lane, out_l.lam * out_l.phi_e);
                 set_lane(&mut d_beta_s, lane, adj_drive_l * ul_c);
                 set_lane(&mut d_beta_r, lane, adj_drive_l * r_link_l);
                 set_lane(&mut d_theta, lane, out_l.adj_theta_lin);
@@ -447,6 +384,8 @@ pub fn strip_ds_adj_256_impl(
                 set_lane(&mut d_geven, lane, out_l.adj_g_even);
                 set_lane(&mut d_wf, lane, out_l.adj_wf_mix);
                 set_lane(&mut d_lin, lane, out_l.adj_lin_mix);
+                set_lane(&mut d_hyst_rho, lane, out_l.adj_hyst_rho);
+                set_lane(&mut d_hyst_eta, lane, out_l.adj_hyst_eta);
             }
         } else {
             let out_r = run_ds_channel_adj_tile(
@@ -476,7 +415,9 @@ pub fn strip_ds_adj_256_impl(
                 get_lane(d_r0, lane),
                 get_lane(nl_r0, lane),
                 get_lane(d2_r0, lane),
+                get_lane(pl_r0, lane),
                 get_lane(resolved_e_r, lane),
+                get_lane(resolved_p_r, lane),
                 get_lane(in_exit_r_r, lane),
                 get_lane(in_exit_d_r, lane),
                 &lp,
@@ -487,16 +428,19 @@ pub fn strip_ds_adj_256_impl(
                 scan_scratch,
                 halo,
             );
-            set_lane(&mut suf_a_r, lane, out_r.summary.a);
-            set_lane(&mut suf_b_r, lane, out_r.summary.b);
+            set_lane(&mut a_ee_r, lane, out_r.summary.a_ee);
+            set_lane(&mut b_e_r, lane, out_r.summary.b_e);
+            set_lane(&mut a_ep_r, lane, out_r.summary.a_ep);
+            set_lane(&mut a_pp_r, lane, out_r.summary.a_pp);
+            set_lane(&mut b_p_r, lane, out_r.summary.b_p);
             set_lane(&mut ent_r_r, lane, out_r.entry_r_adj);
             set_lane(&mut ent_d_r, lane, out_r.entry_d_adj);
 
             if pass == 2 && is_active {
                 let drive_l = lp.beta_signed * ul_c + lp.beta_rect * r_link_l;
                 let drive_r = lp.beta_signed * ur_c + lp.beta_rect * r_link_r;
-                let adj_drive_l = out_l.lam * one_m_alpha;
-                let adj_drive_r = out_r.lam * one_m_alpha;
+                let adj_drive_l = out_l.lam * (one_m_alpha + lp.delta_alpha * out_l.dphi_e);
+                let adj_drive_r = out_r.lam * (one_m_alpha + lp.delta_alpha * out_r.dphi_e);
                 let adj_rlink_l = adj_drive_l * lp.beta_rect;
                 let adj_rlink_r = adj_drive_r * lp.beta_rect;
                 let half_link = 0.5 * lp.stereo_link;
@@ -521,6 +465,11 @@ pub fn strip_ds_adj_256_impl(
                     &mut d_alpha,
                     lane,
                     out_l.lam * (out_l.e_prev - drive_l) + out_r.lam * (out_r.e_prev - drive_r),
+                );
+                set_lane(
+                    &mut d_delta_alpha,
+                    lane,
+                    out_l.lam * out_l.phi_e + out_r.lam * out_r.phi_e,
                 );
                 set_lane(&mut d_beta_s, lane, adj_drive_l * ul_c + adj_drive_r * ur_c);
                 set_lane(
@@ -552,6 +501,16 @@ pub fn strip_ds_adj_256_impl(
                 set_lane(&mut d_geven, lane, out_l.adj_g_even + out_r.adj_g_even);
                 set_lane(&mut d_wf, lane, out_l.adj_wf_mix + out_r.adj_wf_mix);
                 set_lane(&mut d_lin, lane, out_l.adj_lin_mix + out_r.adj_lin_mix);
+                set_lane(
+                    &mut d_hyst_rho,
+                    lane,
+                    out_l.adj_hyst_rho + out_r.adj_hyst_rho,
+                );
+                set_lane(
+                    &mut d_hyst_eta,
+                    lane,
+                    out_l.adj_hyst_eta + out_r.adj_hyst_eta,
+                );
             }
         }
         lane += 1;
@@ -559,15 +518,17 @@ pub fn strip_ds_adj_256_impl(
 
     if pass == 0 {
         if lid == 0 {
-            store_vec4(tile_adj_boundaries, tb, suf_a_l);
-            store_vec4(tile_adj_boundaries, tb + 2, suf_b_l);
-            store_vec4(tile_adj_boundaries, tb + 6, ent_r_l);
-            store_vec4(tile_adj_boundaries, tb + 8, ent_d_l);
+            store_vec4(tile_adj_boundaries, tb, a_ee_l);
+            store_vec4(tile_adj_boundaries, tb + 2, b_e_l);
+            store_vec4(tile_adj_boundaries, tb + 4, a_ep_l);
+            store_vec4(tile_adj_boundaries, tb + 6, a_pp_l);
+            store_vec4(tile_adj_boundaries, tb + 8, b_p_l);
             if !is_mono {
-                store_vec4(tile_adj_boundaries, tb + 1, suf_a_r);
-                store_vec4(tile_adj_boundaries, tb + 3, suf_b_r);
-                store_vec4(tile_adj_boundaries, tb + 7, ent_r_r);
-                store_vec4(tile_adj_boundaries, tb + 9, ent_d_r);
+                store_vec4(tile_adj_boundaries, tb + 1, a_ee_r);
+                store_vec4(tile_adj_boundaries, tb + 3, b_e_r);
+                store_vec4(tile_adj_boundaries, tb + 5, a_ep_r);
+                store_vec4(tile_adj_boundaries, tb + 7, a_pp_r);
+                store_vec4(tile_adj_boundaries, tb + 9, b_p_r);
             }
             if tile_idx == 0 {
                 store_vec4(tile_adj_boundaries, hdr + 8, flush_vec4(ent_r_l));
@@ -717,5 +678,29 @@ pub fn strip_ds_adj_256_impl(
         d_lin,
         param_grads,
         gb + ds_param_slots::S_LIN_MIX,
+    );
+    reduce_and_store_ds_vec4(
+        scan_scratch,
+        lid,
+        sg_lid,
+        d_delta_alpha,
+        param_grads,
+        gb + ds_param_slots::DELTA_ALPHA,
+    );
+    reduce_and_store_ds_vec4(
+        scan_scratch,
+        lid,
+        sg_lid,
+        d_hyst_rho,
+        param_grads,
+        gb + ds_param_slots::S_HYST_RHO,
+    );
+    reduce_and_store_ds_vec4(
+        scan_scratch,
+        lid,
+        sg_lid,
+        d_hyst_eta,
+        param_grads,
+        gb + ds_param_slots::S_HYST_ETA,
     );
 }
