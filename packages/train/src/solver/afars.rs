@@ -4,6 +4,7 @@
 //! `docs/specs/training/webgpu_and_varpro_solver.md`).
 
 pub mod assemble;
+pub mod attention;
 pub mod board;
 pub mod ctrl_latch;
 pub mod gras_capsule;
@@ -22,6 +23,16 @@ pub use assemble::spline_1d::compute_fritsch_carlson_slopes;
 pub use assemble::{
     AfarsAssemblyConfig, AfarsAssemblyResult, assemble_afars_from_solved_settings,
     resolve_afars_from_vault_gras_zero_wav,
+};
+pub use attention::{
+    BLA_ATTENTION_TAU, BlaStemInput, DELAY_WAKE_CLUSTER_TOL_OCT, DELAY_WAKE_MIN_STRENGTH,
+    DelayClusterWake, DelayWakeObservation, LEVERAGE_ATTENTION_MAX_DIM, LFO_WAKE_ATTENTION_TAU,
+    LeverageAttentionCandidate, LfoWakeObservation, LfoWakePooled, MAX_MODULATED_OBSERVATIONS,
+    RESIDUAL_PEAK_MIN_SEP_OCT, RESIDUAL_PEAK_PIVOT_FLOOR, SVD_NOVELTY_EPS, SVD_NOVELTY_TAU,
+    SubspaceNoveltyCandidate, allocate_non_collinear_upper_strip_peaks,
+    compute_cross_stem_residual_salience, extract_subspace_novelty_heads,
+    pool_delay_clusters_attention, pool_lfo_wake_attention, pool_simo_bla_entmax_phasor,
+    select_z_head_leverage_observations, upper_strip_stagger_params,
 };
 pub use board::{
     CircuitUnionBoardConfig, CircuitUnionBoardResult, MIN_LANE_CUTOFF_GAP_OCT,
