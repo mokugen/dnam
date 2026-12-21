@@ -113,11 +113,13 @@ pub use stat::{
 pub use varpro::{
     DryGuideZoneWeights, Erb36WhiteningFilter, PreweightedVarProContext, ProjectedVarProEval,
     SONA_V5_AUX_COL, SONA_V5_G_DI_COL, SONA_V5_TIER_BLOCK_DIMS, SONA_V5_TIER_CUMULATIVE_DIMS,
-    SonaV5BasisMatrix, VARPRO_COHERENCE_GATE, VARPRO_ERB_NOTCH_FLOOR_RATIO, VARPRO_MAX_ZONE_WEIGHT,
-    VARPRO_MIN_ZONE_WEIGHT, VarProConfig, VarProReadoutSolution, apply_zone_and_erb_weighting,
-    extract_v5_basis_matrix_1x, extract_v5_basis_matrix_master4x, filter_basis_by_t_reflections,
-    pack_model_readout_weights, solve_alternating_monic_varpro, solve_preweighted_varpro_uplo_u,
-    strip_basis_col_offset, tier_basis_dim, unpack_readout_weights_into_model,
+    SonaV5BasisMatrix, VARPRO_COHERENCE_GATE, VARPRO_ERB_NOTCH_FLOOR_RATIO, VARPRO_FLUX_BOOST_GAIN,
+    VARPRO_FLUX_FAST_TAU_SEC, VARPRO_FLUX_SILENCE_FLOOR_RATIO, VARPRO_FLUX_SLOW_TAU_SEC,
+    VARPRO_MAX_ZONE_WEIGHT, VARPRO_MIN_ZONE_WEIGHT, VarProConfig, VarProReadoutSolution,
+    apply_zone_and_erb_weighting, extract_v5_basis_matrix_1x, extract_v5_basis_matrix_master4x,
+    filter_basis_by_t_reflections, pack_model_readout_weights, solve_alternating_monic_varpro,
+    solve_preweighted_varpro_uplo_u, strip_basis_col_offset, tier_basis_dim,
+    unpack_readout_weights_into_model,
 };
 pub use vector_fit::{
     BlaStimulusFraming, CoupledModalBiquadF64, ERB_VF_MAX_HZ, ERB_VF_MIN_HZ, ErbSpectrum2048,

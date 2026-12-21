@@ -25,7 +25,8 @@ pub use basis::{
 pub use basis_master4x::extract_v5_basis_matrix_master4x;
 pub use weights::{
     DryGuideZoneWeights, Erb36WhiteningFilter, VARPRO_COHERENCE_GATE, VARPRO_ERB_NOTCH_FLOOR_RATIO,
-    VARPRO_MAX_ZONE_WEIGHT, VARPRO_MIN_ZONE_WEIGHT,
+    VARPRO_FLUX_BOOST_GAIN, VARPRO_FLUX_FAST_TAU_SEC, VARPRO_FLUX_SILENCE_FLOOR_RATIO,
+    VARPRO_FLUX_SLOW_TAU_SEC, VARPRO_MAX_ZONE_WEIGHT, VARPRO_MIN_ZONE_WEIGHT,
 };
 
 #[cfg(test)]

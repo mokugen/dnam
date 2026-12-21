@@ -23,6 +23,26 @@ pub const VARPRO_MAX_ZONE_WEIGHT: f64 = 64.0;
 /// Minimum per-zone weight floor so high-energy peaks retain clean conditioning.
 pub const VARPRO_MIN_ZONE_WEIGHT: f64 = 0.10;
 
+/// Fast squared-envelope time constant (`1.5 ms`) for rational envelope-flux temporal attention
+/// (`ref[train.pipeline.nested-varpro-schur]`, `ref[train.pipeline.offline-attention]`).
+pub const VARPRO_FLUX_FAST_TAU_SEC: f64 = 0.0015;
+
+/// Slow squared-envelope time constant (`25 ms`) paired with [`VARPRO_FLUX_FAST_TAU_SEC`].
+pub const VARPRO_FLUX_SLOW_TAU_SEC: f64 = 0.025;
+
+/// Relative squared-energy silence gate (`1.6e-5`, `-48 dB` below `peak_sq`) suppressing flux
+/// boosts during digital silence.
+pub const VARPRO_FLUX_SILENCE_FLOOR_RATIO: f64 = 1.6e-5;
+
+/// Rational envelope-flux contrast boost multiplier (`1.0 + 1.5 * delta_flux` up to `2.5x`).
+pub const VARPRO_FLUX_BOOST_GAIN: f64 = 1.5;
+
+const _: () =
+    assert!(VARPRO_FLUX_FAST_TAU_SEC > 0.0 && VARPRO_FLUX_SLOW_TAU_SEC > VARPRO_FLUX_FAST_TAU_SEC);
+const _: () =
+    assert!(VARPRO_FLUX_SILENCE_FLOOR_RATIO > 0.0 && VARPRO_FLUX_SILENCE_FLOOR_RATIO < 1.0e-3);
+const _: () = assert!(VARPRO_FLUX_BOOST_GAIN > 0.0 && VARPRO_FLUX_BOOST_GAIN <= 3.0);
+
 /// Per-frame `DryGuide` Zone-0..3 classification and inverse-variance balancing weights.
 #[derive(Clone, Debug)]
 pub struct DryGuideZoneWeights {
@@ -57,8 +77,11 @@ impl DryGuideZoneWeights {
         let dry_guide = build_dry_guide_signal(&dry_l[..n], &dry_r[..n], single_in);
 
         // Smooth 1-pole RMS envelope (~1.5 ms time constant) on DryGuide to assign Zone 0..3.
-        let alpha = (-1.0 / (0.0015 * sample_rate_hz.max(8_000.0))).exp();
+        let sr = sample_rate_hz.max(8_000.0);
+        let alpha = (-1.0 / (VARPRO_FLUX_FAST_TAU_SEC * sr)).exp();
         let one_m_a = 1.0 - alpha;
+        let alpha_slow = (-1.0 / (VARPRO_FLUX_SLOW_TAU_SEC * sr)).exp();
+        let one_m_slow = 1.0 - alpha_slow;
         let mut env_sq = vec![0.0_f64; n];
         let mut state = 0.0_f64;
         let mut peak_sq = 1.0e-12_f64;
@@ -129,10 +152,28 @@ impl DryGuideZoneWeights {
             }
         }
 
+        // Pair 1.5 ms fast and 25 ms slow causal squared envelopes via a 0-libm rational flux
+        // contrast gated above -48 dB (`e_floor = 1.6e-5 * peak_sq`) so 5..25 ms attack/release
+        // knees receive up to 2.5x temporal attention over flat sustain plateaus while stationary
+        // multisines remain ~1.0x and digital silence receives zero boost.
+        let e_floor = (VARPRO_FLUX_SILENCE_FLOOR_RATIO * peak_sq).max(1.0e-18);
+        let mut e_fast = 0.0_f64;
+        let mut e_slow = 0.0_f64;
+        for &dg in &dry_guide[..w_start] {
+            let x2 = dg * dg;
+            e_fast = alpha * e_fast + one_m_a * x2;
+            e_slow = alpha_slow * e_slow + one_m_slow * x2;
+        }
+
         let mut frame_weights = vec![0.0_f64; n];
         let mut w_sum = 0.0_f64;
         for i in w_start..n {
-            let w = zone_w[usize::from(zone_index[i])];
+            let x2 = dry_guide[i] * dry_guide[i];
+            e_fast = alpha * e_fast + one_m_a * x2;
+            e_slow = alpha_slow * e_slow + one_m_slow * x2;
+            let delta_flux = (e_fast - e_slow).abs() / (e_fast + e_slow + e_floor);
+            let w =
+                zone_w[usize::from(zone_index[i])] * (1.0 + VARPRO_FLUX_BOOST_GAIN * delta_flux);
             frame_weights[i] = w;
             w_sum += w;
         }
@@ -373,6 +414,99 @@ mod tests {
             w_quiet > w_peak * 10.0,
             "Zone-0 decay weight ({w_quiet:.1}) must heavily upweight quiet decay over Zone-3 ({w_peak:.1})"
         );
+    }
+
+    #[test]
+    fn test_envelope_flux_temporal_attention_boosts_transients_and_gates_silence() {
+        let sr = 48_000.0;
+        // 1. Stationary broadband Schroeder multisine: unit mean and near-1.0x uniform weights.
+        let n_stat = 8_192;
+        let warmup = 2_048;
+        let stat: Vec<f64> = (0..n_stat)
+            .map(|i| {
+                let t = (i as f64) / sr;
+                let mut acc = 0.0_f64;
+                for m in 1..=12_u32 {
+                    let f_hz = 180.0 * f64::from(m);
+                    let phi = core::f64::consts::PI * f64::from(m * m) / 12.0;
+                    acc += (TAU * f_hz * t + phi).sin();
+                }
+                acc * 0.12
+            })
+            .collect();
+        let zw_stat = DryGuideZoneWeights::build(&stat, &stat, &stat, &stat, warmup, sr);
+        let mean_stat =
+            zw_stat.frame_weights[warmup..].iter().sum::<f64>() / ((n_stat - warmup) as f64);
+        assert!((mean_stat - 1.0).abs() < 1.0e-12);
+        let min_stat = zw_stat.frame_weights[warmup..]
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
+        let max_stat = zw_stat.frame_weights[warmup..]
+            .iter()
+            .copied()
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_stat / min_stat.max(1.0e-12) < 1.35,
+            "stationary multisine should remain ~1.0x uniform: min={min_stat:.3} max={max_stat:.3}"
+        );
+
+        // 2. Attack transient (`0..15 ms` after step from silence into 0 dBFS Zone 3) vs
+        //    `385 ms` flat Zone-3 sustain plateau, plus `-54 dBFS` silence immunity.
+        let n_dyn = 28_800; // 600 ms
+        let step_at = 4_800; // 100 ms silence (-54 dBFS noise) -> 500 ms 0 dBFS sustain
+        let mut dry = vec![0.0_f64; n_dyn];
+        for (i, slot) in dry.iter_mut().enumerate() {
+            let t = (i as f64) / sr;
+            let tone = 0.45 * (TAU * 410.0 * t).sin()
+                + 0.35 * (TAU * 1_130.0 * t).cos()
+                + 0.20 * (TAU * 2_900.0 * t).sin();
+            if i < step_at {
+                // -60 dB low-level noise step below the -48 dB flux floor must stay gated.
+                let silent_env = if i < step_at / 2 { 0.0 } else { 8.5e-4 };
+                *slot = silent_env * tone;
+            } else {
+                *slot = 0.85 * tone;
+            }
+        }
+        let zw_dyn = DryGuideZoneWeights::build(&dry, &dry, &dry, &dry, 256, sr);
+        let mean_dyn = zw_dyn.frame_weights[256..].iter().sum::<f64>() / ((n_dyn - 256) as f64);
+        assert!((mean_dyn - 1.0).abs() < 1.0e-12);
+
+        // Compare peak Zone-3 attack weight (1..8 ms after step_at) vs flat Zone-3 sustain tail.
+        let attack_peak = zw_dyn.frame_weights[step_at + 48..step_at + 384]
+            .iter()
+            .copied()
+            .fold(0.0_f64, f64::max);
+        let sustain_mean = zw_dyn.frame_weights[step_at + 9_600..n_dyn - 256]
+            .iter()
+            .sum::<f64>()
+            / ((n_dyn - 256 - (step_at + 9_600)) as f64);
+        let attack_ratio = attack_peak / sustain_mean.max(1.0e-12);
+        assert!(
+            attack_ratio > 1.8 && attack_ratio <= 2.55,
+            "expected >1.8x attack transient boost vs sustain plateau, got {attack_ratio:.3}x"
+        );
+
+        // Inside the `-60 dB` silence transition at `step_at / 2`, flux boost must be suppressed.
+        let sil_step = step_at / 2;
+        let sil_pre = zw_dyn.frame_weights[sil_step - 256];
+        let sil_post_peak = zw_dyn.frame_weights[sil_step..sil_step + 384]
+            .iter()
+            .copied()
+            .fold(0.0_f64, f64::max);
+        assert!(
+            sil_post_peak / sil_pre.max(1.0e-12) < 1.15,
+            "-60 dB silence step should remain suppressed by -48 dB floor: ratio={:.3}",
+            sil_post_peak / sil_pre.max(1.0e-12)
+        );
+
+        // 3. All-zero digital silence remains strictly finite with exact unit mean.
+        let zeros = vec![0.0_f64; 512];
+        let zw_zero = DryGuideZoneWeights::build(&zeros, &zeros, &zeros, &zeros, 64, sr);
+        assert!(zw_zero.frame_weights.iter().all(|w| w.is_finite()));
+        let mean_zero = zw_zero.frame_weights[64..].iter().sum::<f64>() / ((512 - 64) as f64);
+        assert!((mean_zero - 1.0).abs() < 1.0e-12);
     }
 
     #[test]
