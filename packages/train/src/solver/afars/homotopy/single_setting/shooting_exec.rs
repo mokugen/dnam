@@ -4,7 +4,6 @@
 mod bundle;
 mod macro_polish;
 
-use dnam_kernels::SONA_V5_MAX_STRIPS;
 use dnam_vm::Tier;
 use dnam_vm::bin::{AFARS_Z_HEAD_DIM, AfarsTargetId, AfarsTargetKind};
 
@@ -19,9 +18,6 @@ use super::super::muted_setting::{
     MUTED_SETTING_RMS_THRESHOLD, try_solve_muted_setting_closed_form,
 };
 use super::super::subspace_lm::{ObservableSubspaceBasis, SubspaceLmSolveOptions, SubspaceLmState};
-use super::super::z_head_varpro::{
-    polish_strip_l_log2_fc_for_master4x, try_damped_z_head_varpro_update,
-};
 use super::super::{AfarsHomotopyConfig, PerSettingSolveResult};
 use super::bounds::{
     afars_target_trust_bounds, pack_subspace_grad, should_lock_dora_head0, stereo_rms,
@@ -30,7 +26,10 @@ use super::pullback::{calibrate_iter0_ultra_dual_weights, intersect_active_dual_
 use super::shooting::{
     MultipleShootingPlan, latch_multiple_shooting_carries, requires_macro_horizon_polish,
 };
-use bundle::{CompositeForwardEval, MultiShotEvaluators};
+use bundle::{
+    MultiShotEvaluators, finalize_multiple_shooting_result, relatch_and_refresh_shooting_state,
+    run_multiple_shooting_z_head_varpro_init, try_polish_dual_mode_multiple_shooting,
+};
 use macro_polish::run_macro_horizon_polish;
 
 const MAX_Z_HEAD_ABS_F64: f64 = 15.5;
@@ -147,48 +146,28 @@ pub(super) fn solve_single_setting_multiple_shooting(
     let uatt_weights =
         calibrate_iter0_ultra_dual_weights(ms.union_mask, &cfg_weights, &fwd_init.raw);
 
-    let mut z_head_prec = [1.0_f32; AFARS_Z_HEAD_DIM];
-    if !lock_z_head_zero {
-        let base_comp = ms
-            .eval_forward(&app_init, dry_l, dry_r, &carries, &uatt_weights)
-            .map_or(f64::INFINITY, |f| f.total);
-        let s0_base = ms.evals[0]
-            .eval_and_adjoint(
-                &fwd_init.shot_out_l[0],
-                &fwd_init.shot_out_r[0],
-                &uatt_weights,
-                None,
-                None,
-            )
-            .map_or(f64::INFINITY, |b| b.total);
-        let (prec0, damped0) = try_damped_z_head_varpro_update(
+    let z_head_prec = if lock_z_head_zero {
+        [1.0_f32; AFARS_Z_HEAD_DIM]
+    } else {
+        run_multiple_shooting_z_head_varpro_init(
+            &mut ms,
             board_model,
             &base_eval_cfg,
+            &app_init,
+            &fwd_init,
             &target_kinds[..n_coords],
-            &theta,
-            &z_head,
-            s0_base,
-            &dry_l[s0.start..s0.end()],
-            &dry_r[s0.start..s0.end()],
-            &tgt_l[s0.start..s0.end()],
-            &tgt_r[s0.start..s0.end()],
+            dry_l,
+            dry_r,
+            tgt_l,
+            tgt_r,
+            s0,
             s0_warmup,
-            Some(&carries[0]),
-            &mut ms.evals[0],
+            &carries,
             &uatt_weights,
-            false,
-        );
-        z_head_prec = prec0;
-        if let Some(upd) = damped0 {
-            let cand_comp = ms
-                .eval_forward(&upd.applied, dry_l, dry_r, &carries, &uatt_weights)
-                .map_or(f64::INFINITY, |f| f.total);
-            if cand_comp.is_finite() && cand_comp < base_comp {
-                theta = upd.theta;
-                z_head = upd.z_head;
-            }
-        }
-    }
+            &mut theta,
+            &mut z_head,
+        )
+    };
 
     let z_indices: Vec<usize> = if lock_z_head_zero {
         Vec::new()
@@ -217,7 +196,7 @@ pub(super) fn solve_single_setting_multiple_shooting(
     let mut comp = ms.eval_forward(&applied, dry_l, dry_r, &carries, &uatt_weights)?;
     let mut best_uatt = comp.total;
     let mut cur_r_groups = comp.r_groups;
-    let mut final_carry = comp.last_carry;
+    let mut final_carry = core::mem::take(&mut comp.last_carry);
 
     let mut pb = ms.eval_four_group_pullback(
         board_model,
@@ -262,29 +241,23 @@ pub(super) fn solve_single_setting_multiple_shooting(
             &theta,
             &z_head,
         );
-        carries = latch_multiple_shooting_carries(
-            &applied.model,
-            &applied.eval_cfg,
-            dry_l,
-            dry_r,
-            &plan.shots,
-        )?;
-        comp = ms.eval_forward(&applied, dry_l, dry_r, &carries, &uatt_weights)?;
-        best_uatt = comp.total;
-        cur_r_groups = comp.r_groups;
-        final_carry = comp.last_carry;
-        pb = ms.eval_four_group_pullback(
+        let (nc, nf, npb) = relatch_and_refresh_shooting_state(
+            &mut ms,
             board_model,
             &applied,
             dry_l,
             dry_r,
-            &comp.shot_out_l,
-            &comp.shot_out_r,
-            &carries,
+            &plan.shots,
             &uatt_weights,
             &target_kinds[..n_coords],
             &theta,
-        );
+        )?;
+        carries = nc;
+        comp = nf;
+        best_uatt = comp.total;
+        cur_r_groups = comp.r_groups;
+        final_carry = core::mem::take(&mut comp.last_carry);
+        pb = npb;
     }
 
     let mut cur_g_theta = pb.total_g_theta;
@@ -368,15 +341,8 @@ pub(super) fn solve_single_setting_multiple_shooting(
                 applied = cand_applied;
                 best_uatt = cand_comp.total;
                 cur_r_groups = cand_comp.r_groups;
-                final_carry = cand_comp.last_carry;
-                comp = CompositeForwardEval {
-                    total: best_uatt,
-                    r_groups: cur_r_groups,
-                    raw: cand_comp.raw,
-                    shot_out_l: cand_comp.shot_out_l,
-                    shot_out_r: cand_comp.shot_out_r,
-                    last_carry: SonaV5CarryState::default(),
-                };
+                comp = cand_comp;
+                final_carry = core::mem::take(&mut comp.last_carry);
                 accepted_steps += 1;
                 accepted = true;
 
@@ -453,37 +419,22 @@ pub(super) fn solve_single_setting_multiple_shooting(
         }
 
         if cfg.max_iters_per_setting >= 4 && iter + 1 == cfg.max_iters_per_setting / 2 {
-            carries = latch_multiple_shooting_carries(
-                &applied.model,
-                &applied.eval_cfg,
-                dry_l,
-                dry_r,
-                &plan.shots,
-            )?;
-            let refreshed = ms.eval_forward(&applied, dry_l, dry_r, &carries, &uatt_weights)?;
-            best_uatt = refreshed.total;
-            cur_r_groups = refreshed.r_groups;
-            final_carry = refreshed.last_carry;
-            comp = CompositeForwardEval {
-                total: best_uatt,
-                r_groups: cur_r_groups,
-                raw: refreshed.raw,
-                shot_out_l: refreshed.shot_out_l,
-                shot_out_r: refreshed.shot_out_r,
-                last_carry: SonaV5CarryState::default(),
-            };
-            let pb_mid = ms.eval_four_group_pullback(
+            let (nc, refreshed, pb_mid) = relatch_and_refresh_shooting_state(
+                &mut ms,
                 board_model,
                 &applied,
                 dry_l,
                 dry_r,
-                &comp.shot_out_l,
-                &comp.shot_out_r,
-                &carries,
+                &plan.shots,
                 &uatt_weights,
                 &target_kinds[..n_coords],
                 &theta,
-            );
+            )?;
+            carries = nc;
+            comp = refreshed;
+            best_uatt = comp.total;
+            cur_r_groups = comp.r_groups;
+            final_carry = core::mem::take(&mut comp.last_carry);
             lm.refresh_group_rows(&basis, &pb_mid.b_theta, &pb_mid.b_z);
             lm.reset_secant_history();
             cur_g_theta = pb_mid.total_g_theta;
@@ -540,118 +491,65 @@ pub(super) fn solve_single_setting_multiple_shooting(
             dry_r,
             &plan.shots,
         )?;
-        let post_macro = ms.eval_forward(&applied, dry_l, dry_r, &carries, &uatt_weights)?;
-        best_uatt = post_macro.total;
-        comp = CompositeForwardEval {
-            total: best_uatt,
-            r_groups: post_macro.r_groups,
-            raw: post_macro.raw,
-            shot_out_l: post_macro.shot_out_l,
-            shot_out_r: post_macro.shot_out_r,
-            last_carry: SonaV5CarryState::default(),
-        };
+        comp = ms.eval_forward(&applied, dry_l, dry_r, &carries, &uatt_weights)?;
+        best_uatt = comp.total;
         final_carry = macro_out.final_carry;
         macro_gras = Some((macro_out.hess_diag, macro_out.pullback_b_rows));
         exact_b_is_fresh = true;
     }
 
     let dual_mode_slack = cfg.oversample_factor >= 2 && cfg.sample_rate_hz <= 100_000.0;
-    if dual_mode_slack {
-        let mut pol_theta = theta.clone();
-        if let Some((pol_app, _)) = polish_strip_l_log2_fc_for_master4x(
+    if dual_mode_slack
+        && let Some((pol_app, pf)) = try_polish_dual_mode_multiple_shooting(
+            &mut ms,
             board_model,
             &base_eval_cfg,
+            &basis,
+            &anchor,
             &target_kinds[..n_coords],
             &trust_bounds,
-            &mut pol_theta,
-            &z_head,
-            &dry_l[s0.start..s0.end()],
-            &dry_r[s0.start..s0.end()],
-            Some(&carries[0]),
-            &mut ms.evals[0],
+            dry_l,
+            dry_r,
+            s0,
+            &carries,
             &uatt_weights,
-        ) {
-            let d_anc: Vec<f64> = pol_theta
-                .iter()
-                .zip(&anchor)
-                .map(|(&a, &b)| a - b)
-                .collect();
-            let null_err = basis
-                .project_nullspace(&d_anc)
-                .iter()
-                .map(|&v| v * v)
-                .sum::<f64>()
-                .sqrt();
-            if null_err <= NULLSPACE_DRIFT_GUARD_TOL {
-                theta = pol_theta;
-                applied = pol_app;
-                if let Ok(pf) = ms.eval_forward(&applied, dry_l, dry_r, &carries, &uatt_weights) {
-                    best_uatt = pf.total;
-                    final_carry = pf.last_carry;
-                    comp = CompositeForwardEval {
-                        total: best_uatt,
-                        r_groups: pf.r_groups,
-                        raw: pf.raw,
-                        shot_out_l: pf.shot_out_l,
-                        shot_out_r: pf.shot_out_r,
-                        last_carry: SonaV5CarryState::default(),
-                    };
-                }
-                exact_b_is_fresh = false;
-                macro_gras = None;
-            }
-        }
+            NULLSPACE_DRIFT_GUARD_TOL,
+            &mut theta,
+            &z_head,
+        )
+    {
+        applied = pol_app;
+        comp = pf;
+        best_uatt = comp.total;
+        final_carry = core::mem::take(&mut comp.last_carry);
+        exact_b_is_fresh = false;
+        macro_gras = None;
     }
 
-    let (hess_diag, pullback_b_rows) = if let Some(gras) = macro_gras {
-        gras
-    } else {
-        if !exact_b_is_fresh && n_coords > 0 {
-            let pb_end = ms.eval_four_group_pullback(
-                board_model,
-                &applied,
-                dry_l,
-                dry_r,
-                &comp.shot_out_l,
-                &comp.shot_out_r,
-                &carries,
-                &uatt_weights,
-                &target_kinds[..n_coords],
-                &theta,
-            );
-            lm.refresh_group_rows(&basis, &pb_end.b_theta, &pb_end.b_z);
-            last_exact_b_theta = pb_end.b_theta;
-        }
-        lm.export_gras_pullback(&basis, Some(&last_exact_b_theta))
-    };
-
-    let mut z_head_hat_per_strip = [[0.0_f32; AFARS_Z_HEAD_DIM]; SONA_V5_MAX_STRIPS];
-    let mut z_head_prec_all = [[0.0_f32; AFARS_Z_HEAD_DIM]; SONA_V5_MAX_STRIPS];
-    for k in 0..AFARS_Z_HEAD_DIM {
-        z_head_hat_per_strip[0][k] = z_head[k] as f32;
-        z_head_prec_all[0][k] = z_head_prec[k].max(1.0e-3);
-    }
-
-    Ok((
-        PerSettingSolveResult {
-            stem_index: stem.stem_index,
-            is_reference_pivot: stem.is_reference_pivot,
-            is_sweep: stem.is_sweep,
-            is_switch_flip,
-            enabled: stem.enabled,
-            stem_weight: stem.stem_weight,
-            switch_opts: stem.switch_opts,
-            u_norm: stem.u_norm,
-            uatt_loss: best_uatt,
-            target_ids: target_ids[..n_coords].to_vec(),
-            theta_hat_delta: theta,
-            z_head_hat_per_strip,
-            z_head_prec: z_head_prec_all,
-            hess_diag,
-            pullback_b_rows,
-        },
-        final_carry,
-    ))
+    let res = finalize_multiple_shooting_result(
+        &mut ms,
+        board_model,
+        &applied,
+        &basis,
+        &mut lm,
+        stem,
+        &target_ids[..n_coords],
+        &target_kinds[..n_coords],
+        dry_l,
+        dry_r,
+        &comp,
+        &carries,
+        &uatt_weights,
+        is_switch_flip,
+        best_uatt,
+        theta,
+        z_head,
+        z_head_prec,
+        macro_gras,
+        exact_b_is_fresh,
+        last_exact_b_theta,
+    );
+    Ok((res, final_carry))
 }
 
 #[cfg(test)]
@@ -820,5 +718,154 @@ mod tests {
             res.theta_hat_delta
         );
         assert!(!res.pullback_b_rows.is_empty());
+    }
+
+    #[test]
+    fn test_multiple_shooting_muted_nullspace_prior_and_dual_mode_polish_branches() {
+        use crate::solver::booster::set_strip_unity_passthrough;
+        use dnam_vm::bin::StripLParam;
+
+        let sr = 48_000.0;
+        let n = 17_408;
+        let dry: Vec<f64> = (0..n)
+            .map(|i| {
+                let t = (i as f64) / sr;
+                0.18 * (TAU * 1_200.0 * t).sin()
+                    + 0.18 * (TAU * 6_500.0 * t + 0.3).cos()
+                    + 0.18 * (TAU * 12_000.0 * t + 0.7).sin()
+                    + 0.14 * (TAU * 16_000.0 * t + 1.1).cos()
+            })
+            .collect();
+        let silence = vec![0.0_f64; n];
+        let mut board = SonaV5ModelF64::new(sr);
+        board.oversample_factor = 2;
+        set_strip_unity_passthrough(&mut board.strips[0]);
+        board.strips[0].stages_l[4].log2_fc_hz = [10_000.0_f64.log2(); 4];
+        board.strips[0].stages_l[4].k = [0.25; 4];
+        board.strips[0].stages_l[4].c_lp = [1.0; 4];
+        board.strips[0].stages_l[4].c_u = [0.0; 4];
+        board.strips[0].w_ro_lr = [[0.0; 28]; 2];
+        board.strips[0].w_ro_lr[0][8] = 1.0;
+        board.strips[0].w_ro_lr[1][8] = 1.0;
+
+        fn mk_stem<'a>(dry: &'a [f64], tgt: &'a [f64]) -> AfarsControlStem<'a> {
+            AfarsControlStem {
+                stem_index: 2,
+                is_reference_pivot: false,
+                is_sweep: false,
+                enabled: true,
+                stem_weight: 1.0,
+                switch_opts: [0; 16],
+                u_norm: [0.0; 16],
+                dry_l: dry,
+                dry_r: dry,
+                target_l: tgt,
+                target_r: tgt,
+                sweep_windows: &[],
+                freeze_hold_window: None,
+            }
+        }
+        let base_cfg = AfarsHomotopyConfig {
+            tier: Tier::Lite,
+            sample_rate_hz: sr,
+            oversample_factor: 2,
+            is_stereo: false,
+            max_iters_per_setting: 1,
+            max_eval_frames: 0,
+            enable_multiple_shooting: true,
+            enable_macro_polish: false,
+            ..AfarsHomotopyConfig::default()
+        };
+
+        // 1. Muted setting takes closed-form early exit inside multiple-shooting.
+        let k_fc = [
+            AfarsTargetKind::StripL {
+                strip: 0,
+                stage: 4,
+                lane: 0,
+                param: StripLParam::Log2Fc,
+            },
+            AfarsTargetKind::StripS {
+                strip: 0,
+                cell: 0,
+                lane: 3,
+                param: StripSParam::Log2Drive,
+            },
+        ];
+        let id_fc = [
+            AfarsTargetId::encode(k_fc[0]).unwrap(),
+            AfarsTargetId::encode(k_fc[1]).unwrap(),
+        ];
+        let (r_mut, _) = solve_single_setting_with_options(
+            &board,
+            &mk_stem(&dry, &silence),
+            &id_fc,
+            &k_fc,
+            &[f64::NAN, 0.0],
+            &[0.0; AFARS_Z_HEAD_DIM],
+            None,
+            false,
+            &base_cfg,
+            &SubspaceLmSolveOptions::default(),
+        )
+        .unwrap();
+        assert!(r_mut.theta_hat_delta[0].is_finite());
+
+        // 2. Dual-mode Master-4x pre-warp + nullspace consensus prior hook (`lambda_nullspace > 0`).
+        let eval_cfg = SonaV5EvalConfig {
+            tier: Tier::Lite,
+            sample_rate_hz: sr,
+            oversample_factor: 2,
+            ..SonaV5EvalConfig::default()
+        };
+        let app_live = apply_afars_targets_to_model_f64(
+            &board,
+            &eval_cfg,
+            &k_fc,
+            &[0.50, 0.0],
+            &[0.0; AFARS_Z_HEAD_DIM],
+        );
+        let y_live = eval_v5_model_forward(&app_live.model, &dry, &dry, &eval_cfg).unwrap();
+        let prior = [0.0, -0.80];
+        let (r_dm, _) = solve_single_setting_with_options(
+            &board,
+            &mk_stem(&dry, &y_live.out_l),
+            &id_fc,
+            &k_fc,
+            &[0.50, 0.0],
+            &[0.0; AFARS_Z_HEAD_DIM],
+            None,
+            false,
+            &base_cfg,
+            &SubspaceLmSolveOptions {
+                theta_prior: Some(&prior),
+                lambda_nullspace: 3.0,
+                ..SubspaceLmSolveOptions::default()
+            },
+        )
+        .unwrap();
+        assert!((r_dm.theta_hat_delta[1] - (-0.60)).abs() < 1.0e-9);
+        assert!(r_dm.theta_hat_delta[0] > 0.50);
+
+        // 3. Slot31-only target exercises `lock_z_head_zero` path in multiple-shooting.
+        let k_s31 = [AfarsTargetKind::Slot31 { ch: 0 }];
+        let id_s31 = [AfarsTargetId::encode(k_s31[0]).unwrap()];
+        let (r_s31, _) = solve_single_setting_with_options(
+            &board,
+            &mk_stem(&dry, &y_live.out_l),
+            &id_s31,
+            &k_s31,
+            &[0.0],
+            &[0.0; AFARS_Z_HEAD_DIM],
+            None,
+            false,
+            &AfarsHomotopyConfig {
+                oversample_factor: 1,
+                ..base_cfg
+            },
+            &SubspaceLmSolveOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(r_s31.z_head_hat_per_strip[0], [0.0; AFARS_Z_HEAD_DIM]);
     }
 }

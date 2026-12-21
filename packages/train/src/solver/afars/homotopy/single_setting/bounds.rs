@@ -13,10 +13,14 @@ use dnam_vm::bin::{
 };
 
 use crate::error::TrainError;
+use crate::perceptual::loss::{UattLossEvaluator, UattLossWeights};
 use crate::runner::parallel::deterministic_map_ordered;
-use crate::solver::eval::{SonaV5EvalConfig, eval_v5_model_forward_carrying_state};
+use crate::solver::eval::{
+    SonaV5CarryState, SonaV5EvalConfig, SonaV5ForwardOutput, eval_v5_model_forward_carrying_state,
+};
 use crate::solver::model::SonaV5ModelF64;
 
+use super::super::super::ctrl_latch::AppliedAfarsModelF64;
 use super::super::mst::controls_differing_from_pose;
 use super::super::pure_gain_gauge::{
     OneDimAxisCurve, add_slot31_offset_to_result, demodulate_targets_by_slot31, eval_pure_gain_sum,
@@ -26,7 +30,7 @@ use super::super::subspace_lm::{
     ObservableSubspaceBasis, SubspaceLmSolveOptions, extract_wave1_curve_tangent,
 };
 use super::super::wave_dispatch::{HomotopyWaveCtx, StationaryBatchJob};
-use super::super::z_head_varpro::RADIAL_GATE_LOCK_DB;
+use super::super::z_head_varpro::{RADIAL_GATE_LOCK_DB, polish_strip_l_log2_fc_for_master4x};
 use super::super::{PerSettingSolveResult, expand_subset_result, routed_slots_for_moved};
 use super::solve_single_setting_with_options;
 
@@ -293,4 +297,256 @@ pub(in super::super) fn solve_stationary_batch_with_wave1_tangents(
         }
         Ok((idx, expanded))
     })
+}
+
+/// Computes the Euclidean norm of the orthogonal `(I - U_r U_r^T)` drift of `cand - anchor`.
+#[must_use]
+pub(super) fn nullspace_drift_norm(
+    basis: &ObservableSubspaceBasis,
+    anchor: &[f64],
+    cand: &[f64],
+) -> f64 {
+    let d_anc: Vec<f64> = cand.iter().zip(anchor).map(|(&a, &b)| a - b).collect();
+    basis
+        .project_nullspace(&d_anc)
+        .iter()
+        .map(|&v| v * v)
+        .sum::<f64>()
+        .sqrt()
+}
+
+/// Applies analytical `Live 2x <-> Master 4x` cutoff pre-warp to `theta` on a single-window solve
+/// while enforcing `nullspace_drift_norm <= null_tol`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_polish_dual_mode_single_setting(
+    board_model: &SonaV5ModelF64,
+    base_eval_cfg: &SonaV5EvalConfig,
+    basis: &ObservableSubspaceBasis,
+    anchor: &[f64],
+    target_kinds: &[AfarsTargetKind],
+    trust_bounds: &[(f64, f64)],
+    dry_l: &[f64],
+    dry_r: &[f64],
+    carry_in: Option<&SonaV5CarryState>,
+    uatt_eval: &mut UattLossEvaluator,
+    uatt_weights: &UattLossWeights,
+    null_tol: f64,
+    theta: &mut Vec<f64>,
+    z_head: &[f64; AFARS_Z_HEAD_DIM],
+) -> Option<(
+    AppliedAfarsModelF64,
+    f64,
+    SonaV5ForwardOutput,
+    SonaV5CarryState,
+)> {
+    let mut pol_theta = theta.clone();
+    let (pol_app, pol_live) = polish_strip_l_log2_fc_for_master4x(
+        board_model,
+        base_eval_cfg,
+        target_kinds,
+        trust_bounds,
+        &mut pol_theta,
+        z_head,
+        dry_l,
+        dry_r,
+        carry_in,
+        uatt_eval,
+        uatt_weights,
+    )?;
+    if nullspace_drift_norm(basis, anchor, &pol_theta) > null_tol {
+        return None;
+    }
+    let (pf, pc) = eval_v5_model_forward_carrying_state(
+        &pol_app.model,
+        dry_l,
+        dry_r,
+        &pol_app.eval_cfg,
+        carry_in,
+    )
+    .ok()?;
+    *theta = pol_theta;
+    Some((pol_app, pol_live, pf, pc))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_afars_target_trust_bounds_all_variants_and_rms_guards() {
+        let all_kinds = [
+            AfarsTargetKind::StripL {
+                strip: 0,
+                stage: 0,
+                lane: 0,
+                param: StripLParam::Log2Fc,
+            },
+            AfarsTargetKind::StripL {
+                strip: 0,
+                stage: 0,
+                lane: 0,
+                param: StripLParam::K,
+            },
+            AfarsTargetKind::StripL {
+                strip: 0,
+                stage: 0,
+                lane: 0,
+                param: StripLParam::CLp,
+            },
+            AfarsTargetKind::StripL {
+                strip: 0,
+                stage: 0,
+                lane: 0,
+                param: StripLParam::EnvWG,
+            },
+            AfarsTargetKind::StripL {
+                strip: 0,
+                stage: 0,
+                lane: 0,
+                param: StripLParam::EnvWK,
+            },
+            AfarsTargetKind::StripS {
+                strip: 0,
+                cell: 0,
+                lane: 0,
+                param: StripSParam::Log2Drive,
+            },
+            AfarsTargetKind::StripS {
+                strip: 0,
+                cell: 0,
+                lane: 0,
+                param: StripSParam::GEven,
+            },
+            AfarsTargetKind::StripS {
+                strip: 0,
+                cell: 0,
+                lane: 0,
+                param: StripSParam::WfMix,
+            },
+            AfarsTargetKind::StripD {
+                strip: 0,
+                cell: 0,
+                lane: 0,
+                param: StripDParam::Log2TauAtk,
+            },
+            AfarsTargetKind::StripD {
+                strip: 0,
+                cell: 0,
+                lane: 0,
+                param: StripDParam::VcaThreshold,
+            },
+            AfarsTargetKind::StripD {
+                strip: 0,
+                cell: 0,
+                lane: 0,
+                param: StripDParam::VcaSlope,
+            },
+            AfarsTargetKind::StripD {
+                strip: 0,
+                cell: 0,
+                lane: 0,
+                param: StripDParam::BDyn,
+            },
+            AfarsTargetKind::StripD {
+                strip: 0,
+                cell: 0,
+                lane: 0,
+                param: StripDParam::WP,
+            },
+            AfarsTargetKind::StripD {
+                strip: 0,
+                cell: 0,
+                lane: 0,
+                param: StripDParam::BetaSigned,
+            },
+            AfarsTargetKind::StripD {
+                strip: 0,
+                cell: 0,
+                lane: 0,
+                param: StripDParam::StereoLink,
+            },
+            AfarsTargetKind::Slot31 { ch: 0 },
+            AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::DelayOct,
+            },
+            AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::DelaySamp,
+            },
+            AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::GLoop,
+            },
+            AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::WetScale,
+            },
+            AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::DampPole,
+            },
+            AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::FreezeMix,
+            },
+            AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::LfoRateHz,
+            },
+            AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::WindowDepth,
+            },
+            AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::RampRateHz,
+            },
+            AfarsTargetKind::OpTQuad {
+                quad: 0,
+                param: OpTQuadParam::MTap(0),
+            },
+            AfarsTargetKind::PooledQ {
+                param: PooledQParam::GammaBc,
+            },
+            AfarsTargetKind::PooledQ {
+                param: PooledQParam::ZohHoldDepth,
+            },
+            AfarsTargetKind::PooledQ {
+                param: PooledQParam::BetaQ,
+            },
+            AfarsTargetKind::GDi { ch: 0 },
+            AfarsTargetKind::ReflTap {
+                bank: 0,
+                tap: 0,
+                param: ReflTapParam::GainL,
+            },
+            AfarsTargetKind::ReflTap {
+                bank: 0,
+                tap: 0,
+                param: ReflTapParam::DampLog2Fc,
+            },
+            AfarsTargetKind::LfoRateDelta { lfo: 0 },
+            AfarsTargetKind::LfoSkewDelta { lfo: 0 },
+            AfarsTargetKind::DynGateCh { ch: 0 },
+            AfarsTargetKind::StripHighwayVtReturn { strip: 0 },
+        ];
+        for kind in all_kinds {
+            let (lo, hi) = afars_target_trust_bounds(kind);
+            assert!(lo < 0.0 && hi > 0.0 && lo.is_finite() && hi.is_finite());
+        }
+        assert_eq!(stereo_rms(&[], &[], false), 0.0);
+        assert!(stereo_rms(&[1.0, -1.0], &[0.0, 0.0], true) > 0.0);
+        let board = SonaV5ModelF64::new(48_000.0);
+        assert!(!should_lock_dora_head0(
+            &board,
+            &SonaV5EvalConfig::default(),
+            &[],
+            &[0.1; 16],
+            &[0.1; 16],
+            0.0,
+            0,
+            false
+        ));
+    }
 }

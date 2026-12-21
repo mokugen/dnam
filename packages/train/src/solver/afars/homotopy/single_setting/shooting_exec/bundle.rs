@@ -1,7 +1,8 @@
 //! Multi-shot `8-Domain UATT` composite forward, adjoint, and 4-group pullback evaluation bundle
 //! across the `4` warm-carried shooting windows (`ADR-0030`, `REQ-4.3`).
 
-use dnam_vm::bin::{AFARS_Z_HEAD_DIM, AfarsTargetKind};
+use dnam_kernels::SONA_V5_MAX_STRIPS;
+use dnam_vm::bin::{AFARS_Z_HEAD_DIM, AfarsTargetId, AfarsTargetKind};
 
 use crate::error::TrainError;
 use crate::perceptual::loss::{
@@ -9,20 +10,25 @@ use crate::perceptual::loss::{
     UattLossWeights, build_dry_guide_signal,
 };
 use crate::solver::eval::{
-    SonaV5CarryState, eval_v5_model_chunked_bptt_carrying_state,
+    SonaV5CarryState, SonaV5EvalConfig, eval_v5_model_chunked_bptt_carrying_state,
     eval_v5_model_forward_carrying_state,
 };
 use crate::solver::model::SonaV5ModelF64;
 
 use super::super::super::super::ctrl_latch::{AppliedAfarsModelF64, pullback_afars_targets_f64};
-use super::super::super::AfarsHomotopyConfig;
+use super::super::super::super::stem::AfarsControlStem;
 use super::super::super::subspace_lm::{
-    SUBSPACE_LM_GROUP_COUNT, group_weights_active, split_uatt_four_domain_groups,
+    ObservableSubspaceBasis, SUBSPACE_LM_GROUP_COUNT, SubspaceLmState, group_weights_active,
+    split_uatt_four_domain_groups,
 };
+use super::super::super::z_head_varpro::{
+    polish_strip_l_log2_fc_for_master4x, try_damped_z_head_varpro_update,
+};
+use super::super::super::{AfarsHomotopyConfig, PerSettingSolveResult};
 use super::super::pullback::FourGroupPullback;
 use super::super::shooting::{
     MULTIPLE_SHOOTING_NUM_SHOTS, MULTIPLE_SHOOTING_TOTAL_FRAMES, MultipleShootingPlan,
-    ShootingWindow,
+    ShootingWindow, latch_multiple_shooting_carries,
 };
 
 pub(super) struct CompositeForwardEval {
@@ -343,4 +349,229 @@ fn accumulate_group_losses(
     group_loss[1] += w * (bd.harm_fine + bd.skew_5view).max(0.0);
     group_loss[2] += w * (bd.dyn_env + bd.env_ot).max(0.0);
     group_loss[3] += w * (bd.mod_am + bd.bispectrum + bd.fm_spin + bd.stereo).max(0.0);
+}
+
+/// Runs the initial `iter = 0` damped `z_head` VarPro projection on Shot 0 and accepts it only
+/// when it strictly improves the full `4`-regime warm-carried composite objective.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_multiple_shooting_z_head_varpro_init(
+    ms: &mut MultiShotEvaluators,
+    board_model: &SonaV5ModelF64,
+    base_eval_cfg: &SonaV5EvalConfig,
+    app_init: &AppliedAfarsModelF64,
+    fwd_init: &CompositeForwardEval,
+    target_kinds: &[AfarsTargetKind],
+    dry_l: &[f64],
+    dry_r: &[f64],
+    tgt_l: &[f64],
+    tgt_r: &[f64],
+    s0: ShootingWindow,
+    s0_warmup: usize,
+    carries: &[SonaV5CarryState; MULTIPLE_SHOOTING_NUM_SHOTS],
+    uatt_weights: &UattLossWeights,
+    theta: &mut Vec<f64>,
+    z_head: &mut [f64; AFARS_Z_HEAD_DIM],
+) -> [f32; AFARS_Z_HEAD_DIM] {
+    let base_comp = ms
+        .eval_forward(app_init, dry_l, dry_r, carries, uatt_weights)
+        .map_or(f64::INFINITY, |f| f.total);
+    let s0_base = ms.evals[0]
+        .eval_and_adjoint(
+            &fwd_init.shot_out_l[0],
+            &fwd_init.shot_out_r[0],
+            uatt_weights,
+            None,
+            None,
+        )
+        .map_or(f64::INFINITY, |b| b.total);
+    let (prec0, damped0) = try_damped_z_head_varpro_update(
+        board_model,
+        base_eval_cfg,
+        target_kinds,
+        theta,
+        z_head,
+        s0_base,
+        &dry_l[s0.start..s0.end()],
+        &dry_r[s0.start..s0.end()],
+        &tgt_l[s0.start..s0.end()],
+        &tgt_r[s0.start..s0.end()],
+        s0_warmup,
+        Some(&carries[0]),
+        &mut ms.evals[0],
+        uatt_weights,
+        false,
+    );
+    if let Some(upd) = damped0 {
+        let cand_comp = ms
+            .eval_forward(&upd.applied, dry_l, dry_r, carries, uatt_weights)
+            .map_or(f64::INFINITY, |f| f.total);
+        if cand_comp.is_finite() && cand_comp < base_comp {
+            *theta = upd.theta;
+            *z_head = upd.z_head;
+        }
+    }
+    prec0
+}
+
+/// Applies analytical `Live 2x <-> Master 4x` `StripL::Log2Fc` cutoff pre-warp on Shot 0 while
+/// guarding strict zero orthogonal nullspace drift (`<= null_tol`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_polish_dual_mode_multiple_shooting(
+    ms: &mut MultiShotEvaluators,
+    board_model: &SonaV5ModelF64,
+    base_eval_cfg: &SonaV5EvalConfig,
+    basis: &ObservableSubspaceBasis,
+    anchor: &[f64],
+    target_kinds: &[AfarsTargetKind],
+    trust_bounds: &[(f64, f64)],
+    dry_l: &[f64],
+    dry_r: &[f64],
+    s0: ShootingWindow,
+    carries: &[SonaV5CarryState; MULTIPLE_SHOOTING_NUM_SHOTS],
+    uatt_weights: &UattLossWeights,
+    null_tol: f64,
+    theta: &mut Vec<f64>,
+    z_head: &[f64; AFARS_Z_HEAD_DIM],
+) -> Option<(AppliedAfarsModelF64, CompositeForwardEval)> {
+    let mut pol_theta = theta.clone();
+    let (pol_app, _) = polish_strip_l_log2_fc_for_master4x(
+        board_model,
+        base_eval_cfg,
+        target_kinds,
+        trust_bounds,
+        &mut pol_theta,
+        z_head,
+        &dry_l[s0.start..s0.end()],
+        &dry_r[s0.start..s0.end()],
+        Some(&carries[0]),
+        &mut ms.evals[0],
+        uatt_weights,
+    )?;
+    let d_anc: Vec<f64> = pol_theta.iter().zip(anchor).map(|(&a, &b)| a - b).collect();
+    let null_err = basis
+        .project_nullspace(&d_anc)
+        .iter()
+        .map(|&v| v * v)
+        .sum::<f64>()
+        .sqrt();
+    if null_err > null_tol {
+        return None;
+    }
+    *theta = pol_theta;
+    let pf = ms
+        .eval_forward(&pol_app, dry_l, dry_r, carries, uatt_weights)
+        .ok()?;
+    Some((pol_app, pf))
+}
+
+/// Re-latches `[SonaV5CarryState; 4]` at `applied`, evaluates the `4`-regime composite forward
+/// residual, and computes an exact `4`-group `8-Domain UATT` Jacobian pullback.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn relatch_and_refresh_shooting_state(
+    ms: &mut MultiShotEvaluators,
+    board_model: &SonaV5ModelF64,
+    applied: &AppliedAfarsModelF64,
+    dry_l: &[f64],
+    dry_r: &[f64],
+    shots: &[ShootingWindow; MULTIPLE_SHOOTING_NUM_SHOTS],
+    uatt_weights: &UattLossWeights,
+    target_kinds: &[AfarsTargetKind],
+    theta: &[f64],
+) -> Result<
+    (
+        [SonaV5CarryState; MULTIPLE_SHOOTING_NUM_SHOTS],
+        CompositeForwardEval,
+        FourGroupPullback,
+    ),
+    TrainError,
+> {
+    let carries =
+        latch_multiple_shooting_carries(&applied.model, &applied.eval_cfg, dry_l, dry_r, shots)?;
+    let comp = ms.eval_forward(applied, dry_l, dry_r, &carries, uatt_weights)?;
+    let pb = ms.eval_four_group_pullback(
+        board_model,
+        applied,
+        dry_l,
+        dry_r,
+        &comp.shot_out_l,
+        &comp.shot_out_r,
+        &carries,
+        uatt_weights,
+        target_kinds,
+        theta,
+    );
+    Ok((carries, comp, pb))
+}
+
+/// Finalizes `"GRAS"` pullback factors (refreshing exact 4-group rows when stale) and packs a
+/// [`PerSettingSolveResult`] for a multiple-shooting solve.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finalize_multiple_shooting_result(
+    ms: &mut MultiShotEvaluators,
+    board_model: &SonaV5ModelF64,
+    applied: &AppliedAfarsModelF64,
+    basis: &ObservableSubspaceBasis,
+    lm: &mut SubspaceLmState,
+    stem: &AfarsControlStem<'_>,
+    target_ids: &[AfarsTargetId],
+    target_kinds: &[AfarsTargetKind],
+    dry_l: &[f64],
+    dry_r: &[f64],
+    comp: &CompositeForwardEval,
+    carries: &[SonaV5CarryState; MULTIPLE_SHOOTING_NUM_SHOTS],
+    uatt_weights: &UattLossWeights,
+    is_switch_flip: bool,
+    best_uatt: f64,
+    theta: Vec<f64>,
+    z_head: [f64; AFARS_Z_HEAD_DIM],
+    z_head_prec: [f32; AFARS_Z_HEAD_DIM],
+    macro_gras: Option<(Vec<f64>, Vec<Vec<f32>>)>,
+    exact_b_is_fresh: bool,
+    mut last_exact_b_theta: [Vec<f64>; SUBSPACE_LM_GROUP_COUNT],
+) -> PerSettingSolveResult {
+    let n_coords = target_ids.len().min(target_kinds.len());
+    let (hess_diag, pullback_b_rows) = if let Some(gras) = macro_gras {
+        gras
+    } else {
+        if !exact_b_is_fresh && n_coords > 0 {
+            let pb_end = ms.eval_four_group_pullback(
+                board_model,
+                applied,
+                dry_l,
+                dry_r,
+                &comp.shot_out_l,
+                &comp.shot_out_r,
+                carries,
+                uatt_weights,
+                &target_kinds[..n_coords],
+                &theta,
+            );
+            lm.refresh_group_rows(basis, &pb_end.b_theta, &pb_end.b_z);
+            last_exact_b_theta = pb_end.b_theta;
+        }
+        lm.export_gras_pullback(basis, Some(&last_exact_b_theta))
+    };
+    let mut z_head_hat_per_strip = [[0.0_f32; AFARS_Z_HEAD_DIM]; SONA_V5_MAX_STRIPS];
+    let mut z_head_prec_all = [[0.0_f32; AFARS_Z_HEAD_DIM]; SONA_V5_MAX_STRIPS];
+    for k in 0..AFARS_Z_HEAD_DIM {
+        z_head_hat_per_strip[0][k] = z_head[k] as f32;
+        z_head_prec_all[0][k] = z_head_prec[k].max(1.0e-3);
+    }
+    PerSettingSolveResult {
+        stem_index: stem.stem_index,
+        is_reference_pivot: stem.is_reference_pivot,
+        is_sweep: stem.is_sweep,
+        is_switch_flip,
+        enabled: stem.enabled,
+        stem_weight: stem.stem_weight,
+        switch_opts: stem.switch_opts,
+        u_norm: stem.u_norm,
+        uatt_loss: best_uatt,
+        target_ids: target_ids[..n_coords].to_vec(),
+        theta_hat_delta: theta,
+        z_head_hat_per_strip,
+        z_head_prec: z_head_prec_all,
+        hess_diag,
+        pullback_b_rows,
+    }
 }
