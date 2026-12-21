@@ -328,26 +328,6 @@ fn capture_vfold_range_sweep(
                 },
             )?;
             let fb_tilt = spectral_tilt_from_stmc_4096(&fb_spec.spectral_summary_4096);
-            if let Ok(words) = <[F32] as FromBytes>::ref_from_bytes(&fb_spec.wet_coreset_fp32) {
-                if fb_spec.is_stereo {
-                    let pairs = words.as_chunks::<2>().0;
-                    let wl: Vec<f32> = pairs.iter().map(|c| c[0].get()).collect();
-                    let wr: Vec<f32> = pairs.iter().map(|c| c[1].get()).collect();
-                    out.wave_a_profiles
-                        .push(extract_wave_a_vfold_profile_from_stem(
-                            p_idx,
-                            fb_l,
-                            &wl,
-                            Some(&wr),
-                        ));
-                } else {
-                    let wl: Vec<f32> = words.iter().map(|w| w.get()).collect();
-                    out.wave_a_profiles
-                        .push(extract_wave_a_vfold_profile_from_stem(
-                            p_idx, fb_l, &wl, None,
-                        ));
-                }
-            }
             (fb_spec, fb_tilt)
         } else {
             let cfg = StimulusConfig {
@@ -708,6 +688,7 @@ mod tests {
         let sw_a = capture_range_and_switch_stems(&mut target, &ctx_a, None, &mut count_a).unwrap();
         // 2 V-fold sweeps + 1 default-boundary supervision stem (||u_0 - u_pivot||_inf = 0.96 > 0.75)
         assert_eq!(sw_a.specs.len(), 3);
+        assert_eq!(sw_a.wave_a_profiles.len(), 2);
         assert_eq!(sw_a.specs[0].windows.len(), 9);
         assert_eq!(sw_a.specs[1].windows.len(), 9);
         assert_eq!(sw_a.specs[2].stem_id, "default_boundary_supervision");
@@ -741,6 +722,7 @@ mod tests {
         let mut count_b = 1_usize;
         let sw_b = capture_range_and_switch_stems(&mut target, &ctx_b, None, &mut count_b).unwrap();
         assert_eq!(sw_b.specs.len(), 5); // 4 stops + 1 default-boundary stem
+        assert!(sw_b.wave_a_profiles.is_empty());
         assert_eq!(sw_b.specs[0].stem_id, "stop_ctrl_0_0");
     }
 
