@@ -11,6 +11,7 @@ use crate::perceptual::uatt::{UattEvaluator, UattTierSummary};
 use crate::solver::eval::eval_v5_model_forward;
 use crate::solver::model::{SonaV5ModelF64, SonaV5StripF64, StereoTrainingPairs};
 use crate::solver::varpro::PreweightedVarProContext;
+use crate::solver::vector_fit::wh_split::seed_strip_parafac_multibranch;
 use crate::solver::vector_fit::{
     ErbSpectrum2048, WienerHammersteinSplitResult, seed_strip_l0_from_pre_spectrum,
     seed_strip_l0_l1_allpass_sections, seed_strip_two_stage_pre_cascade,
@@ -136,6 +137,11 @@ pub(in crate::solver::booster) fn run_lite_candidate_pool(
     let add_tpq_carrier = tpq.carrier_strip0_seed.is_some();
     let add_allpass_seed =
         wh_split.is_some_and(|w| w.split_active && !w.pre_allpass_sections.is_empty());
+    let add_parafac_seed = wh_split.is_some_and(|w| {
+        w.parafac
+            .as_ref()
+            .is_some_and(|pf| pf.rank >= 2 || pf.faraday.detected)
+    });
     let cell_seed_opt = if !zero_direct_tap
         && !tpq.has_active_tpq
         && (!has_controls || !cfg.multi_rhs_stems.is_empty())
@@ -170,7 +176,8 @@ pub(in crate::solver::booster) fn run_lite_candidate_pool(
     let idx_pre_broadband = idx_broadband + usize::from(add_broadband_mod);
     let idx_tpq_carrier = idx_pre_broadband + usize::from(add_pre_broadband_mod);
     let idx_allpass = idx_tpq_carrier + usize::from(add_tpq_carrier);
-    let idx_cell_seed = idx_allpass + usize::from(add_allpass_seed);
+    let idx_parafac = idx_allpass + usize::from(add_allpass_seed);
+    let idx_cell_seed = idx_parafac + usize::from(add_parafac_seed);
     let total_lite = idx_cell_seed + usize::from(add_cell_seed);
 
     let results =
@@ -254,6 +261,32 @@ pub(in crate::solver::booster) fn run_lite_candidate_pool(
                     cfg.sample_rate_hz,
                     cfg.oversample_factor,
                 );
+            } else if add_parafac_seed
+                && c_idx == idx_parafac
+                && let Some(pf) = wh_split.and_then(|w| w.parafac.as_ref())
+            {
+                seed_strip_at_erb_peak(
+                    &mut lite_seed.strips[0],
+                    lite_peaks[0],
+                    0,
+                    cfg.sample_rate_hz,
+                    false,
+                );
+                if pass1_modal_valid {
+                    restore_pass1_post_clip_modal(&mut lite_seed.strips[0], &base_model.strips[0]);
+                }
+                seed_strip_parafac_multibranch(
+                    &mut lite_seed.strips[0],
+                    pf,
+                    cfg.sample_rate_hz,
+                    cfg.oversample_factor,
+                );
+                if pf.bypass_active && !cand_ctx.lock_g_di_zero {
+                    lite_seed.g_di_lr = [
+                        pf.bypass_gain_est.clamp(-2.0, 2.0),
+                        pf.bypass_gain_est.clamp(-2.0, 2.0),
+                    ];
+                }
             } else if add_cell_seed
                 && c_idx == idx_cell_seed
                 && let Some(seeded) = cell_seed_opt.as_ref()

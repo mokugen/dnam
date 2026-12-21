@@ -146,6 +146,15 @@ pub use varpro::{
     quantize_wire_fp16, solve_alternating_monic_varpro, solve_preweighted_varpro_uplo_u,
     strip_basis_col_offset, tier_basis_dim, unpack_readout_weights_into_model,
 };
+pub use vector_fit::wh_split::{
+    FARADAY_DIFF_CORNER_HZ, FARADAY_LP_CORNER_HZ, FARADAY_SEED_HYST_ETA, FARADAY_SEED_HYST_RHO,
+    FaradayIronDetection, PARAFAC_ERB_BANDS, PARAFAC_ERB_MAX_HZ, PARAFAC_ERB_MIN_HZ,
+    PARAFAC_MAX_RANK, ParafacBranchSpectrum, ParafacCoreSolution, ParafacGfrfResult,
+    RegressedGfrfTensor24, build_parafac_erb_grid, detect_faraday_iron_flux,
+    factorize_gfrf_parafac_from_multisine, factorize_gfrf_tensor_24,
+    regress_gfrf_tensor_24_from_multisine, seed_strip_faraday_iron, seed_strip_parafac_multibranch,
+    solve_jennrich_parafac_24x24x24,
+};
 pub use vector_fit::{
     BlaStimulusFraming, CoupledModalBiquadF64, ERB_VF_MAX_HZ, ERB_VF_MIN_HZ, ErbSpectrum2048,
     ErbVectorFitConfig, ErbVectorFitResult, NUM_ERB_VF_BINS, RelocatedModalPole,

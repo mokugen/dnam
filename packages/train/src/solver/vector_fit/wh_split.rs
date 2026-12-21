@@ -7,11 +7,21 @@
 //! `ref[train.capture.attention-and-qualification]`).
 
 mod cross_stem;
+pub mod parafac;
 mod pre_svf;
 mod unexcited;
 
 use core::f64::consts::{LN_2, PI};
 
+pub use parafac::{
+    FARADAY_DIFF_CORNER_HZ, FARADAY_LP_CORNER_HZ, FARADAY_SEED_HYST_ETA, FARADAY_SEED_HYST_RHO,
+    FaradayIronDetection, PARAFAC_ERB_BANDS, PARAFAC_ERB_MAX_HZ, PARAFAC_ERB_MIN_HZ,
+    PARAFAC_MAX_RANK, ParafacBranchSpectrum, ParafacCoreSolution, ParafacGfrfResult,
+    RegressedGfrfTensor24, build_parafac_erb_grid, detect_faraday_iron_flux,
+    factorize_gfrf_parafac_from_multisine, factorize_gfrf_tensor_24,
+    regress_gfrf_tensor_24_from_multisine, seed_strip_faraday_iron, seed_strip_parafac_multibranch,
+    solve_jennrich_parafac_24x24x24,
+};
 pub use pre_svf::{seed_strip_l0_from_pre_spectrum, seed_strip_two_stage_pre_cascade};
 pub use unexcited::{
     ALLPASS_TOMO_ETA_RIDGE, ALLPASS_TOMO_GN_STEPS, ALLPASS_TOMO_MAX_ABS_A,
@@ -90,6 +100,9 @@ pub struct WienerHammersteinSplitResult {
     pub unexcited_odd_snr_db: f64,
     /// Recovered 2nd-order non-minimum-phase pre-clip allpass sections (`<= 2`) for `L_0..L_1`.
     pub pre_allpass_sections: Vec<PreAllpassBiquadSection>,
+    /// Optional Jennrich `24 x 24 x 24` 3rd-order GFRF `CP/PARAFAC` multi-branch, clean parallel
+    /// bypass (`H_BLA - sum F_r`), and `1/f` Faraday iron factorization result.
+    pub parafac: Option<ParafacGfrfResult>,
 }
 
 /// Separates `star_bla_spec` into causal minimum-phase pre-clip `pre_spec` (`Strip 0` `L_0..L_1`)
@@ -208,6 +221,7 @@ pub fn factorize_wiener_hammerstein_spectra(
             split_active: false,
             unexcited_odd_snr_db,
             pre_allpass_sections: Vec::new(),
+            parafac: None,
         });
     }
 
@@ -251,16 +265,23 @@ pub fn factorize_wiener_hammerstein_spectra(
         (Vec::new(), Vec::new())
     };
 
+    let post_spec = ErbSpectrum2048 {
+        sample_rate_hz: spec.sample_rate_hz,
+        freqs_hz: freqs.to_vec(),
+        h_l: post_hl,
+        h_r: post_hr,
+        weights: spec.weights[..m].to_vec(),
+        ir_l,
+        ir_r,
+    };
+    let parafac = unexc_l.as_ref().or(unexc_r.as_ref()).and_then(|u| {
+        parafac::factorize_gfrf_parafac_from_dft(u, spec, &post_spec)
+            .ok()
+            .flatten()
+    });
+
     Ok(WienerHammersteinSplitResult {
-        post_spec: ErbSpectrum2048 {
-            sample_rate_hz: spec.sample_rate_hz,
-            freqs_hz: freqs.to_vec(),
-            h_l: post_hl,
-            h_r: post_hr,
-            weights: spec.weights[..m].to_vec(),
-            ir_l,
-            ir_r,
-        },
+        post_spec,
         pre_spec: ErbSpectrum2048 {
             sample_rate_hz: spec.sample_rate_hz,
             freqs_hz: freqs.to_vec(),
@@ -275,6 +296,7 @@ pub fn factorize_wiener_hammerstein_spectra(
         split_active: true,
         unexcited_odd_snr_db,
         pre_allpass_sections,
+        parafac,
     })
 }
 
