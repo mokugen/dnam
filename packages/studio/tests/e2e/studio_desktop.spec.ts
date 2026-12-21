@@ -74,6 +74,14 @@ test.describe("DNAM Desktop Studio End-to-End (Playwright E2E)", () => {
     await expect(
       page.getByText(/GRAS zero-WAV re-solve \(< 10 ms\): stem_axis_drive_max muted/),
     ).toBeVisible();
+    await expect(page.getByTestId("vault-stem-badge-stem_00_reference_pivot")).toHaveText(
+      "STAT Reference Pivot",
+    );
+    await page.getByTestId("vault-stem-toggle-stem_00_reference_pivot").click();
+    await expect(page.getByTestId("vault-stem-badge-stem_axis_presence_bright")).toHaveText(
+      "STAT Reference Pivot",
+    );
+    await expect(page.getByTestId("vault-stem-toggle-stem_axis_presence_bright")).toBeDisabled();
     await page.getByTestId("studio-resolve-stat-btn").click();
     await expect(
       page.getByText(/STAT zero-WAV re-solve \(< 0\.2 ms\): uplo='U' weights updated/),

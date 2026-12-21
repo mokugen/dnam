@@ -8,7 +8,7 @@ import { createRoot } from "react-dom/client";
 import { TauriNativeAudioHost } from "../host.js";
 import type { DnamDeepLinkRoute } from "../ipc.js";
 import { StudioApp } from "./StudioApp.js";
-import { DEFAULT_STUDIO_VIEW_MODEL } from "./studio_store.js";
+import { DEFAULT_STUDIO_VIEW_MODEL, toggleVaultStemWithPivotPromotion } from "./studio_store.js";
 
 export function InteractiveStudioRoot() {
   const host = useMemo(() => new TauriNativeAudioHost({ backend: "arm-sme" }), []);
@@ -139,9 +139,7 @@ export function InteractiveStudioRoot() {
         }
       }}
       onToggleVaultStem={(stemId, enabled) => {
-        setVaultStems((prev) =>
-          prev.map((stem) => (stem.stemId === stemId ? { ...stem, enabled } : stem)),
-        );
+        setVaultStems((prev) => toggleVaultStemWithPivotPromotion(prev, stemId, enabled));
         const label = enabled ? "enabled" : "muted";
         setLastVaultSummary(`GRAS zero-WAV re-solve (< 10 ms): ${stemId} ${label}`);
         setDesktopStatus(`vault: Toggled ${stemId} (${label}) via instant GRAS zero-WAV re-solve`);

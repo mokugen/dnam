@@ -29,7 +29,7 @@ export function VaultControlPanel({
   onResolveVaultStat,
 }: VaultControlPanelProps) {
   const { telemetry } = useDnamAudioHost();
-  const activeCount = stems.filter((s) => s.enabled).length;
+  const enabledStemCount = stems.filter((s) => s.enabled).length;
 
   return (
     <Card data-testid="studio-vault-panel">
@@ -41,7 +41,7 @@ export function VaultControlPanel({
           </div>
           <CardDescription>
             {lastVaultSummary ??
-              `${activeCount} / ${stems.length} stems enabled · Zero-WAV STAT (< 0.2 ms) & AFARS GRAS (7,104 B, < 10 ms) instant re-solve`}
+              `${enabledStemCount} / ${stems.length} stems enabled · Zero-WAV STAT (< 0.2 ms) & AFARS GRAS (7,104 B, < 10 ms) instant re-solve`}
           </CardDescription>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -64,36 +64,49 @@ export function VaultControlPanel({
       </CardHeader>
 
       <CardContent className="flex flex-col gap-2">
-        {stems.map((stem) => (
-          <div
-            key={stem.stemId}
-            className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-800 bg-slate-950/70 px-3 py-2 font-mono text-xs"
-          >
-            <div className="flex items-center gap-2">
-              <span className="text-slate-200">{stem.label}</span>
-              <Badge variant={stem.isStarCenter ? "core1" : "core2"}>
-                {stem.isStarCenter ? "STAT StarCenter" : "GRAS Stem"}
-              </Badge>
+        {stems.map((stem) => {
+          const isLastEnabledStem = stem.enabled && enabledStemCount <= 1;
+          return (
+            <div
+              key={stem.stemId}
+              className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-800 bg-slate-950/70 px-3 py-2 font-mono text-xs"
+            >
+              <div className="flex items-center gap-2">
+                <span className="text-slate-200">{stem.label}</span>
+                <Badge
+                  variant={stem.isReferencePivot ? "core1" : "core2"}
+                  data-testid={`vault-stem-badge-${stem.stemId}`}
+                >
+                  {stem.isReferencePivot ? "STAT Reference Pivot" : "GRAS Stem"}
+                </Badge>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="text-slate-400">
+                  {stem.isReferencePivot ? "< 0.2 ms STAT" : "< 10 ms GRAS"}
+                </span>
+                <Button
+                  size="sm"
+                  variant={stem.enabled ? "secondary" : "outline"}
+                  disabled={isLastEnabledStem}
+                  aria-pressed={stem.enabled}
+                  title={
+                    isLastEnabledStem
+                      ? "At least one enabled stem must remain active"
+                      : stem.isReferencePivot
+                        ? "Disable reference pivot and promote next enabled stem"
+                        : undefined
+                  }
+                  data-testid={`vault-stem-toggle-${stem.stemId}`}
+                  onClick={() => {
+                    onToggleVaultStem?.(stem.stemId, !stem.enabled);
+                  }}
+                >
+                  {isLastEnabledStem ? "Pinned" : stem.enabled ? "Enabled" : "Muted"}
+                </Button>
+              </div>
             </div>
-            <div className="flex items-center gap-2">
-              <span className="text-slate-400">
-                {stem.isStarCenter ? "< 0.2 ms STAT" : "< 10 ms GRAS"}
-              </span>
-              <Button
-                size="sm"
-                variant={stem.enabled ? "secondary" : "outline"}
-                disabled={stem.isStarCenter}
-                aria-pressed={stem.enabled}
-                data-testid={`vault-stem-toggle-${stem.stemId}`}
-                onClick={() => {
-                  onToggleVaultStem?.(stem.stemId, !stem.enabled);
-                }}
-              >
-                {stem.isStarCenter ? "Pinned" : stem.enabled ? "Enabled" : "Muted"}
-              </Button>
-            </div>
-          </div>
-        ))}
+          );
+        })}
       </CardContent>
     </Card>
   );

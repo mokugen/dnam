@@ -114,6 +114,13 @@ pub fn handle_toggle_vault_stem(
     }
     let gras_record_count = gras_total_bytes / AFARS_GRAS_RECORD_BYTES;
 
+    let active_reference_pivot_stem_id = view
+        .manifest
+        .stems_registry
+        .iter()
+        .find(|s| s.enabled && s.is_reference_pivot)
+        .map(|s| s.stem_id.as_str());
+
     Ok(StudioIpcResponse {
         ok: true,
         data: json!({
@@ -123,6 +130,7 @@ pub fn handle_toggle_vault_stem(
             "projBytesLen": updated_bytes.len(),
             "activeStems": active_stems,
             "totalStems": view.manifest.stems_registry.len(),
+            "activeReferencePivotStemId": active_reference_pivot_stem_id,
             "grasTotalBytes": gras_total_bytes,
             "grasRecordCount": gras_record_count,
         }),
@@ -353,7 +361,7 @@ mod tests {
         sched[8..12].copy_from_slice(&1_024_u32.to_le_bytes());
         let inpc = build_proj_inpc_capsule(1, &[0x11; 256], &sched, &wet_fp32).expect("build INPC");
 
-        let mut stmc_star = build_proj_stmc_capsule(
+        let mut stmc_pivot = build_proj_stmc_capsule(
             0,
             1,
             1.0,
@@ -371,8 +379,8 @@ mod tests {
             &[0; 4_096],
             &wet_fp32,
         )
-        .expect("build star STMC");
-        set_stmc_capsule_reference_pivot_flag(&mut stmc_star, true).expect("set pivot flag");
+        .expect("build pivot STMC");
+        set_stmc_capsule_reference_pivot_flag(&mut stmc_pivot, true).expect("set pivot flag");
         let stmc_axis = build_proj_stmc_capsule(
             1,
             1,
@@ -398,7 +406,7 @@ mod tests {
         manifest.base.io_config.output_mode = "mono".into();
         manifest.stems_registry = vec![
             StemRegistryEntry {
-                stem_id: "stem_star".into(),
+                stem_id: "stem_00_reference_pivot".into(),
                 chunk_id: 0,
                 enabled: true,
                 is_reference_pivot: true,
@@ -438,7 +446,7 @@ mod tests {
                 ProjChunkInput {
                     kind: ProjChunkKind::Stmc,
                     chunk_id: 0,
-                    payload: stmc_star,
+                    payload: stmc_pivot,
                 },
                 ProjChunkInput {
                     kind: ProjChunkKind::Stmc,
@@ -481,8 +489,41 @@ mod tests {
         assert!(toggle_resp.ok);
         assert_eq!(toggle_resp.data["activeStems"], json!(1));
         assert_eq!(toggle_resp.data["totalStems"], json!(2));
+        assert_eq!(
+            toggle_resp.data["activeReferencePivotStemId"],
+            json!("stem_00_reference_pivot")
+        );
         let gras_bytes = toggle_resp.data["grasTotalBytes"].as_u64().unwrap_or(0) as usize;
         assert!(gras_bytes == 0 || is_valid_gras_chunk_len(gras_bytes));
+
+        // Re-enable stem_axis and then mute the active Reference Pivot to verify auto-promotion.
+        let reenable_resp = handler
+            .handle(
+                &StudioIpcRequest {
+                    command: "toggle_vault_stem".into(),
+                    args: json!({"stemId": "stem_axis", "enabled": true}),
+                },
+                Some(&proj_path),
+            )
+            .expect("re-enable stem_axis");
+        assert!(reenable_resp.ok);
+        assert_eq!(reenable_resp.data["activeStems"], json!(2));
+
+        let promote_resp = handler
+            .handle(
+                &StudioIpcRequest {
+                    command: "toggle_vault_stem".into(),
+                    args: json!({"stemId": "stem_00_reference_pivot", "enabled": false}),
+                },
+                Some(&proj_path),
+            )
+            .expect("disable reference pivot and auto-promote stem_axis");
+        assert!(promote_resp.ok);
+        assert_eq!(promote_resp.data["activeStems"], json!(1));
+        assert_eq!(
+            promote_resp.data["activeReferencePivotStemId"],
+            json!("stem_axis")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

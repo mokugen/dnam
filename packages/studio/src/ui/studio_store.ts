@@ -5,8 +5,56 @@ import type { CapturePlanStepView, TrainingTimelineView } from "@dnam-project/ui
 export interface StudioVaultStemItem {
   readonly stemId: string;
   readonly label: string;
-  readonly isStarCenter: boolean;
+  readonly isReferencePivot: boolean;
   readonly enabled: boolean;
+}
+
+/**
+ * Toggles `stemId` in the Capture Vault stem list and promotes the first remaining enabled stem
+ * to `isReferencePivot` whenever the active Reference Pivot is muted (`>= 2` enabled stems).
+ * Refuses to mute the last remaining enabled stem.
+ */
+export function toggleVaultStemWithPivotPromotion(
+  stems: readonly StudioVaultStemItem[],
+  stemId: string,
+  enabled: boolean,
+): readonly StudioVaultStemItem[] {
+  const targetIndex = stems.findIndex((stem) => stem.stemId === stemId);
+  if (targetIndex < 0) {
+    return stems;
+  }
+  const target = stems[targetIndex];
+  if (!target) {
+    return stems;
+  }
+  const enabledCount = stems.filter((stem) => stem.enabled).length;
+  if (!enabled && target.enabled && enabledCount <= 1) {
+    return stems;
+  }
+
+  const updated = stems.map((stem, idx) =>
+    idx === targetIndex ? { ...stem, enabled } : { ...stem },
+  );
+  const wasActivePivot = target.isReferencePivot && target.enabled;
+  if (wasActivePivot && !enabled) {
+    const promotedIndex = updated.findIndex((stem) => stem.enabled);
+    return updated.map((stem, idx) => ({
+      ...stem,
+      isReferencePivot: idx === promotedIndex,
+    }));
+  }
+  if (enabled) {
+    const hasOtherActivePivot = updated.some(
+      (stem, idx) => idx !== targetIndex && stem.enabled && stem.isReferencePivot,
+    );
+    if (target.isReferencePivot || !hasOtherActivePivot) {
+      return updated.map((stem, idx) => ({
+        ...stem,
+        isReferencePivot: idx === targetIndex,
+      }));
+    }
+  }
+  return updated;
 }
 
 export interface StudioWorkspaceViewModel {
@@ -76,8 +124,8 @@ export const DEFAULT_STUDIO_VIEW_MODEL: StudioWorkspaceViewModel = {
   },
   captureSteps: [
     {
-      stemId: "stem_00_star_center",
-      tier: "star_center",
+      stemId: "stem_00_reference_pivot",
+      tier: "reference_pivot",
       prompt: "Set Input Drive=5.0, Presence=5.0, Op-T Space=4.0, Amp Voicing=Crunch",
       rangeCoordinates: { drive: 0.5, presence: 0.5, space: 0.4, mod_depth: 0.3 },
       switchIndices: { voice: 1 },
@@ -96,21 +144,21 @@ export const DEFAULT_STUDIO_VIEW_MODEL: StudioWorkspaceViewModel = {
   ],
   vaultStems: [
     {
-      stemId: "stem_00_star_center",
-      label: "stem_00_star_center (Drive=5.0, Crunch)",
-      isStarCenter: true,
+      stemId: "stem_00_reference_pivot",
+      label: "stem_00_reference_pivot (Drive=5.0, Crunch)",
+      isReferencePivot: true,
       enabled: true,
     },
     {
       stemId: "stem_axis_drive_max",
       label: "stem_axis_drive_max (Drive=9.0, Crunch)",
-      isStarCenter: false,
+      isReferencePivot: false,
       enabled: true,
     },
     {
       stemId: "stem_axis_presence_bright",
       label: "stem_axis_presence_bright (Presence=8.5, Crunch)",
-      isStarCenter: false,
+      isReferencePivot: false,
       enabled: true,
     },
   ],
