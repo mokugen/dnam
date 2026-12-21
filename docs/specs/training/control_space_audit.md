@@ -182,7 +182,7 @@ $$m_{w, i} = \max\left(d_{w, i}, \sum_{r=0}^{\text{rank}_w - 1} B_{w, r, i}^2\ri
 
 $$\tau_{pq}^2 = \eta_{\text{nl}} \sum_{u \in \mathcal{U}_{\text{nl}}} \sqrt{E_{p, u} E_{q, u}} + \eta_{\text{gn}} \frac{1}{W} \sum_{w=1}^W \lvert \mathbf{g}_{p, w}^\top \mathbf{g}_{q, w} \rvert + \tau_{\text{floor}}^2, \qquad \tau_{pqr}^2 = \eta_3 (\tau_{pq}^2 \tau_{qr}^2 \tau_{pr}^2)^{1/3}$$
 
-`PAFA` decomposes predicted perceptual uncertainty $\hat{\varepsilon}_{\text{UATT}}(x)$ in `uatt_jnd` into three orthogonal terms combining primary Helmert-ANOVA epistemic variance, DuMouchel–Jones alias-orthogonalized potential-interaction uncertainty accelerated via precomputed $M_{\text{prim}} \times M_{\text{prim}}$ $\mathbf{Q}_{\text{alias}} = \sum_c w_c \mathbf{a}_c \mathbf{a}_c^\top$, and empirical local `"GRAS"` underfit cusp energy:
+`PAFA` decomposes predicted perceptual uncertainty $\hat{\varepsilon}_{\text{UATT}}(x)$ in `uatt_jnd` into three orthogonal terms combining primary Helmert-ANOVA epistemic variance, DuMouchel–Jones alias-orthogonalized potential-interaction uncertainty accelerated via precomputed $M_{\text{prim}} \times M_{\text{prim}}$ $\mathbf{Q}_{\text{alias}} = \sum_c w_c \mathbf{a}_c \mathbf{a}_c^\top$ with alias weights $w_c = \tau_c^2 / (1 + \gamma_{\text{info}} \tilde{I}_c)$ , and empirical local `"GRAS"` underfit cusp energy:
 
 $$\hat{\varepsilon}_{\text{UATT}}(x) = \sqrt{\varepsilon_{\text{prim}}^2(x) + \varepsilon_{\text{pot}}^2(x) + \varepsilon_{\text{cusp}}^2(x)}, \qquad \varepsilon_{\text{prim}}^2(x) = \sigma_{\text{base}}^2(x) \Vert \mathbf{L}_{\text{prim}}^{-1} \boldsymbol{\psi}_{\text{prim}}(x) \Vert_2^2$$
 

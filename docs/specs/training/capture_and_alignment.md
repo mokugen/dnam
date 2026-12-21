@@ -35,7 +35,7 @@ This specification defines universal hardware excitation, two-step converter cal
 
 ```mermaid
 flowchart LR
-    Calib["1.2 Two-Step Calibration<br/>Loopback CALB (64 B Aligned)<br/>+ Clean Float32/Int Pad"] --> Plan["1.3 Hub-Free Space-Filling Planner<br/>Active Pivot w* + 9-Knot V-Fold Sweeps<br/>+ OA Switches & D-Optimal Probes"]
+    Calib["1.2 Two-Step Calibration<br/>Loopback CALB (64 B Aligned)<br/>+ Clean Float32/Int Pad"] --> Plan["1.3 Hub-Free Space-Filling Planner<br/>ReferencePivot w* + 9-Knot V-Fold Sweeps<br/>+ OA Switches & PAFA Probes"]
     Plan --> Excite["1.4 Co-Designed Excitation<br/>Disjoint-Comb + >= 32,768 Macro Tail<br/>+ Live Tail / DNWB White-Box"]
     Excite --> Align["1.5 Active Alignment Cascade<br/>Interior Active Probe + HB-FIR Aware<br/>Parabolic Sub-Sample Lag"]
 ```
@@ -67,9 +67,9 @@ Converter calibration measures round-trip DAC-to-ADC loopback latency $\hat{\tau
 
 Before and after toggling hardware pad switches, capture records a 400 ms (`MIC_PAD_PROBE_SAMPLES_48K = 19,200` at 48 kHz, −18 dBFS) differential probe, solving $\hat{G}_{\text{pad}} \in (0, 2.0]$, relative lag compensation, and $\gamma^2$. It tracks `input_reference_dbfs` relative to 1 dBu (0.869 Vrms, default -20.5 dBFS), warns on converter clipping (>= −0.1 dBFS, 0.988553 full scale), and stages aligned signals in unclipped 32-bit IEEE-754 float buffers (±100.0 = +40 dBFS linear headroom, REQ-7.3).
 
-### 1.3 Hub-Free Space-Filling & D-Optimal Schedule & Null-Homing Verification
+### 1.3 Hub-Free Space-Filling & `PAFA` Schedule & Null-Homing Verification
 
-#### Hub-Free Space-Filling, V-Fold Sweeps & D-Optimal Schedule
+#### Hub-Free Space-Filling, V-Fold Sweeps & `PAFA` Probe Schedule
 
 `r[train.capture.planner.schedule]`
 
@@ -195,6 +195,6 @@ In parallel, capture-side physics probing detects pooled Q clocked ZOH track-and
 | **Full-Coreset 4-Regime Warm-Carry Horizons (16,384 + >= 32,768 fr)** | Retains and decodes full 2.0–2.5 s (96,000–120,000-frame) `INPC`/`STMC` coresets across all enabled stationary stems for Stratified 4-Regime Warm-Carry Multiple-Shooting (16,384 active frames across R1..R4 with exact causal carry states) plus >= 32,768-frame continuous macro polish on temporal, dynamic, and LFO controls |
 | **Sub-1.5 ms `PAFA` (`uatt_jnd`) Probe Acquisition** | Consumes packed 7,104 B `"GRAS"` capsules across all `D <= 128` unaliased targets + `z_head[0..8]` (or open-loop isotropic prior pre-solve) with Nadaraya–Watson audibility, operator non-commutativity heredity prior, DuMouchel–Jones alias decomposition, and sequential Schur downdating to schedule orthogonal probes above 0.15 `uatt_jnd` inside <= 100-stem budgets |
 | **Level-Invariant `SSM-LFO` Quad-Bus Extraction** | Excites a single 4.0 s (192,000 samples at 48 kHz, scaled 44.1..192 kHz) P = 1,024 periodic (46.875 Hz fundamental, 93.75..10,968.75 Hz) band-balanced spread-phase multisine whose settled interior certifies static time invariance directly while keeping `INPC` framing unchanged; applies synchronous P-sample boxcar averaging, 4-pole 25 Hz anti-aliasing filtering, mains-orthogonal 50/60 Hz harmonic projection, coreset stereo lag handoff (capped at 480 samples standalone), and global RMS normalization across 4 observables (Δlog E, incoherent-stereo 4-band contrast, signed ILD, signed lag-1 ITD) with aperiodic fallback, Harmonic-Manifold GLRT + BIC/MDL selection (α ≤ 1e-5), monotonic decay / brake gating, Pass 4 Log-`u8` inertia fitting (`tau_up`, `tau_dn`), and ±64 Hz shimmer detection |
-| **Hub-Free V-Fold `MODE_A_SWEEP`, OA & D-Optimal Capsules** | Supplies stationary `INPC`/`STMC` stems, Strength-2 OA strata, Pullback Fisher D-Optimal probes, and antithetic 9-knot symmetric V-fold `MODE_A_SWEEP` trajectories directly to `w⋆`-anchored SIMO Circuit-Union seeding, MST homotopy `P = 0` solves, and Helmert-gauge Joint Sparse Functional-ANOVA `AFARS` assembly (`STAT` + packed `W_s × 7,104 B` `"GRAS"` capsules), reserving blind `OOD` holdouts strictly for `T4` qualification |
+| **Hub-Free V-Fold `MODE_A_SWEEP`, OA & `PAFA` Capsules** | Supplies stationary `INPC`/`STMC` stems, Strength-2 OA strata, `PAFA` (`uatt_jnd`) active interior probes, and antithetic 9-knot symmetric V-fold `MODE_A_SWEEP` trajectories directly to `w⋆`-anchored SIMO Circuit-Union seeding, MST-rooted Observable `PiSSA` `Subspace-LM` solves (4-Regime Warm-Carry Multiple-Shooting), and Helmert-gauge Joint Sparse Functional-ANOVA `AFARS` assembly (`STAT` + packed `W_s × 7,104 B` `"GRAS"` capsules), reserving blind `OOD` holdouts strictly for `T4` qualification |
 | **Creator Advisory UX (`FidelityAdvisoryReport`)** | Surfaces progressive, plain-English capture guidance (e.g., quiet noise-floor, analog harmonic spread, extreme delay tail, or phase repeatability advisories) without blocking export or signing (`ADR-0027`) |
 | **Five-Tier Pyramid (`T0..T4`) Mapping** | Capture invariants, `CALB` pad math, and causal onset alignment gate `T0`/`T1`; single-effect and coupled/multi-rate synthetic fixtures (32..384 kHz, `DNWB`) gate `T2`/`T3`; physical blind `OOD` hardware captures gate `T4` |
