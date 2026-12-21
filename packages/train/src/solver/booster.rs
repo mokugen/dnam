@@ -31,7 +31,7 @@ use crate::solver::model::{
 };
 use crate::solver::stat::{BlockTriangularStatPayload, contract_v5_stat_from_basis};
 use crate::solver::varpro::{
-    SonaV5BasisMatrix, extract_v5_basis_matrix_1x, filter_basis_by_t_reflections,
+    MultiRhsAuxStem, SonaV5BasisMatrix, extract_v5_basis_matrix_1x, filter_basis_by_t_reflections,
 };
 use crate::solver::vector_fit::{
     BlaStimulusFraming, ErbSpectrum2048, WienerHammersteinSplitResult,
@@ -71,8 +71,8 @@ pub use tier_stage::{
 };
 pub use wire_snap::{
     enforce_lower_tier_lock, prepare_unfrozen_additive_t_reflections, set_strip_unity_passthrough,
-    set_strip_unity_passthrough_with_gain, snap_tier_to_exact_wire, tier_new_er_range,
-    tier_new_strip_range, tier_new_t_refl_range, tier_new_transport_quad_range,
+    set_strip_unity_passthrough_with_gain, snap_tier_to_exact_wire, snap_tier_to_exact_wire_babai,
+    tier_new_er_range, tier_new_strip_range, tier_new_t_refl_range, tier_new_transport_quad_range,
     zero_init_additive_tier,
 };
 
@@ -147,6 +147,10 @@ pub struct ConstructiveBoosterConfig {
     /// Lock bidirectional `D_0..D_3` to `identity()` and `L_1..L_5.{env_w_g, env_w_k}` to `0.0`
     /// on memoryless static circuits without time-varying envelope dynamics (`false` default).
     pub lock_dynamics_dormant: bool,
+    /// Up to `3` diverse PDC-aligned off-pivot shared-`INPC` stems (`K_rep <= 4` including
+    /// `ReferencePivot`) co-trained in Multi-RHS `VarPro` on `Tier::Lite` so shared `M_0..M_4`
+    /// and `L/D/S` retain off-pivot control-mode leverage while locking `w_ro_lr` to stem `0`.
+    pub multi_rhs_stems: Vec<MultiRhsAuxStem>,
 }
 
 impl Default for ConstructiveBoosterConfig {
@@ -174,6 +178,7 @@ impl Default for ConstructiveBoosterConfig {
             cert_coreset_audio: None,
             lock_g_di_zero: false,
             lock_dynamics_dormant: false,
+            multi_rhs_stems: Vec::new(),
         }
     }
 }
@@ -347,8 +352,10 @@ pub fn run_constructive_strip_booster(
             target_l: tl,
             target_r: tr,
             eval_cfg: eval_lite_cfg,
+            uatt_live: Some(&uatt_eval),
             uatt_master,
             er_pool: &er_pool,
+            multi_rhs_stems: &cfg.multi_rhs_stems,
             warmup: cfg.warmup_frames,
             is_stereo: cfg.is_stereo,
             opt_acoustic: cfg.run_erb_vector_fit
@@ -460,8 +467,10 @@ pub fn run_constructive_strip_booster(
             target_l: tl,
             target_r: tr,
             eval_cfg: eval_tier_cfg,
+            uatt_live: Some(&uatt_eval),
             uatt_master,
             er_pool: &er_pool,
+            multi_rhs_stems: &[],
             warmup: cfg.warmup_frames,
             is_stereo: cfg.is_stereo,
             opt_acoustic: !pass1_is_pure_lti

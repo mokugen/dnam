@@ -3,10 +3,26 @@
 //! closed-form updates across `[W_ro,t, G_di] <-> T_reflections` (`ADR-0030`,
 //! `ref[train.pipeline.nested-varpro-schur]`).
 
+mod babai;
 mod er_proj;
 mod fast_proj;
+mod gn_vpro;
+mod multi_rhs;
 
+pub use babai::{
+    babai_nearest_plane_uplo_u_f32, babai_nearest_plane_uplo_u_fp16,
+    babai_nearest_plane_uplo_u_fp16_pinned, gram_quantization_loss_uplo_u, quantize_wire_f32,
+    quantize_wire_fp16,
+};
 pub use fast_proj::{PreweightedVarProContext, ProjectedVarProEval};
+pub use gn_vpro::{
+    GNVPRO_MAX_JE_BYTES, GNVPRO_MAX_STEPS, GNVPRO_SYMMETRY_BREAK_GAMMA_MAX, GnVproConfig,
+    GnVproResult, project_readout_perceptual_gn_vpro,
+};
+pub use multi_rhs::{
+    MAX_MULTI_RHS_AUX_STEMS, MULTI_RHS_AUX_TOTAL_WEIGHT, MULTI_RHS_PIVOT_WEIGHT, MultiRhsAuxStem,
+    MultiRhsProjectedEval, MultiRhsVarProContext,
+};
 
 use crate::error::TrainError;
 use crate::linalg::cholesky::{solve_uplo_u_cholesky, symv_uplo_u};

@@ -24,7 +24,9 @@ use obs_ridge::{
 };
 use pissa_dora::{MetricWhitener, assemble_pissa_dora_heads, regularize_metric_gram_28};
 
-pub use pissa_dora::{METRIC_GRAM_REL_RIDGE, PISSA_DORA_MAX_HEAD_ABS};
+pub use pissa_dora::{
+    METRIC_GRAM_REL_RIDGE, PISSA_DORA_MAX_HEAD_ABS, quantize_strip_w_ro_head_babai_fp16,
+};
 
 pub(super) const SVD_PROBE_MAX_FRAMES: usize = 8_192;
 /// Minimum explained residual variance `R_s^2` required for an off-pivot stem or settled V-fold

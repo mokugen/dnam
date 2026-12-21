@@ -5,13 +5,21 @@
 
 use dnam_kernels::{SONA_V5_FEATURES_PER_STRIP, SONA_V5_L5_READOUT_OFFSET};
 use dnam_vm::Tier;
-use dnam_vm::bin::STRIP_POST_S3_MODAL_BIQUADS;
+use dnam_vm::bin::{DNBN_FLAG_STEREO_OUT, STRIP_POST_S3_MODAL_BIQUADS};
 
 use crate::error::TrainError;
+use crate::solver::afars::quantize_strip_w_ro_head_babai_fp16;
+use crate::solver::eval::SonaV5EvalConfig;
 use crate::solver::model::{
     SonaV5ModelF64, SparseErTapF64, TransportQuadF64, decode_dnam_bin_to_v5_model,
     encode_v5_model_to_dnam_bin,
 };
+use crate::solver::varpro::{
+    PreweightedVarProContext, SonaV5BasisMatrix, apply_zone_and_erb_weighting,
+    babai_nearest_plane_uplo_u_f32, filter_basis_by_t_reflections, pack_model_readout_weights,
+    tier_basis_dim, unpack_readout_weights_into_model,
+};
+use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
 
 /// Returns the inclusive-exclusive range of newly unlocked strip indices for `tier`:
 /// `Lite => 0..1`, `Full => 1..2`, `Pro => 2..4`, `Ultra => 4..8`.
@@ -168,6 +176,108 @@ pub fn snap_tier_to_exact_wire(model: &mut SonaV5ModelF64, tier: Tier) -> Result
         model.tier_gain_trim[t_idx] = snapped.tier_gain_trim[t_idx];
     }
     Ok(())
+}
+
+/// Snaps ONLY the parameters owned by `tier` (`Arena t`) to exact `.dnam-bin` v5.0 wire precision,
+/// applying curvature-ordered backward Cholesky Babai Nearest-Plane (`GPTQ`) lattice quantization:
+/// - `f64 -> f32` Babai on unlocked `[w_ro_lr_f32, g_di_lr]` and active unlocked
+///   `t_reflections.gain_{l,r}_f32` (keeping `Arena 0..t-1` `0-ULP` untouched),
+/// - `f64 -> fp16` Babai on `Strip 0` `w_ro_head_fp16[1..8]` on `Lite` (strictly pinning `Head 0`
+///   at `0-ULP` for exact `z_head[0] = -1.0` linear mute).
+pub fn snap_tier_to_exact_wire_babai(
+    model: &mut SonaV5ModelF64,
+    tier: Tier,
+    phi_1x: &SonaV5BasisMatrix,
+    vp_ctx: &PreweightedVarProContext,
+    eval_cfg: &SonaV5EvalConfig,
+) -> Result<(), TrainError> {
+    let unlock_col = match tier {
+        Tier::Lite => 0,
+        Tier::Full => tier_basis_dim(Tier::Lite),
+        Tier::Pro => tier_basis_dim(Tier::Full),
+        Tier::Ultra => tier_basis_dim(Tier::Pro),
+    };
+    let psi = filter_basis_by_t_reflections(phi_1x, model, eval_cfg);
+    let n = psi.num_frames.min(vp_ctx.num_frames);
+    let w_start = vp_ctx.warmup_frames.min(n);
+    let zero_tgt = vec![0.0_f64; n];
+    let (psi_w, _, _) = apply_zone_and_erb_weighting(
+        &psi,
+        &zero_tgt,
+        &zero_tgt,
+        &vp_ctx.zone_weights,
+        &vp_ctx.erb_filter,
+        w_start,
+    );
+    let dim = psi_w.dim;
+    let is_stereo = (model.header_flags & DNBN_FLAG_STEREO_OUT) != 0;
+
+    let build_full_gram = |cols: &[f64]| -> Vec<f64> {
+        let mut g = vec![0.0_f64; uplo_u_packed_len(dim)];
+        for c in 0..dim {
+            let col_c = &cols[c * n + w_start..c * n + n];
+            let col_off = uplo_u_index(0, c);
+            for r in 0..=c {
+                let col_r = &cols[r * n + w_start..r * n + n];
+                let mut sum = 0.0_f64;
+                for (&a, &b) in col_r.iter().zip(col_c) {
+                    sum += a * b;
+                }
+                g[col_off + r] = sum;
+            }
+        }
+        g
+    };
+
+    let gram_l = build_full_gram(&psi_w.cols_l);
+    let gram_r = if is_stereo && !psi_w.mono_4lane {
+        build_full_gram(&psi_w.cols_r)
+    } else {
+        gram_l.clone()
+    };
+
+    // 1. `f64 -> f32` Babai on unlocked `[w_ro_lr_f32, g_di_lr]` (`0..unlock_col` 0-ULP pinned).
+    let (wl, wr) = pack_model_readout_weights(model, tier);
+    let ql = babai_nearest_plane_uplo_u_f32(&gram_l, &wl, unlock_col)?;
+    let qr = if is_stereo {
+        babai_nearest_plane_uplo_u_f32(&gram_r, &wr, unlock_col)?
+    } else {
+        ql.clone()
+    };
+    unpack_readout_weights_into_model(model, tier, &ql, &qr, unlock_col);
+
+    // 2. `f64 -> f32` Babai on unlocked active `t_reflections.gain_{l,r}_f32`.
+    let _ = vp_ctx.snap_active_er_gains_babai_f32(model, phi_1x, eval_cfg)?;
+
+    // 3. On `Lite`, `f64 -> fp16` Babai on `w_ro_head[1..8]` (strictly pinning `Head 0` at `0-ULP`).
+    if tier == Tier::Lite && dim >= SONA_V5_FEATURES_PER_STRIP {
+        let has_nonzero_dir_heads = (1..dnam_vm::bin::AFARS_Z_HEAD_DIM).any(|k| {
+            model.strips[0].w_ro_head[k]
+                .iter()
+                .flatten()
+                .any(|&v| v.abs() > 1.0e-12)
+        });
+        if has_nonzero_dir_heads {
+            let mut g28_l = vec![0.0_f64; uplo_u_packed_len(SONA_V5_FEATURES_PER_STRIP)];
+            let mut g28_r = vec![0.0_f64; uplo_u_packed_len(SONA_V5_FEATURES_PER_STRIP)];
+            for c in 0..SONA_V5_FEATURES_PER_STRIP {
+                for r in 0..=c {
+                    g28_l[uplo_u_index(r, c)] = gram_l[uplo_u_index(r, c)];
+                    g28_r[uplo_u_index(r, c)] = gram_r[uplo_u_index(r, c)];
+                }
+            }
+            quantize_strip_w_ro_head_babai_fp16(
+                &mut model.strips[0],
+                &g28_l,
+                is_stereo.then_some(g28_r.as_slice()),
+                is_stereo,
+                true,
+            )?;
+        }
+    }
+
+    // 4. Final exact `.dnam-bin` round-trip snap (`0-ULP` pass-through on already-quantized weights).
+    snap_tier_to_exact_wire(model, tier)
 }
 
 /// Copies all lower-tier fields (`Arena 0..t-1`) from `locked_base` into `candidate` to enforce

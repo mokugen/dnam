@@ -74,7 +74,8 @@ pub use homotopy::{
 pub use ro_head_svd::{
     METRIC_GRAM_REL_RIDGE, PISSA_DORA_MAX_HEAD_ABS, RoHeadSvdSeedReport, SVD_MIN_EXPLAINED_R2,
     canonical_tap_mode_head_pattern_28, compute_strip0_regularized_metric_gram,
-    seed_strip_w_ro_head_orthogonal_fallback, seed_strip0_w_ro_head_from_off_center_svd,
+    quantize_strip_w_ro_head_babai_fp16, seed_strip_w_ro_head_orthogonal_fallback,
+    seed_strip0_w_ro_head_from_off_center_svd,
 };
 pub use router::{AfarsRoutingPlan, ControlEffectMask, route_controls_from_audio_observables};
 pub use stem::{AfarsControlMeta, AfarsControlStem, SweepWindowSlice, compute_board_digest};

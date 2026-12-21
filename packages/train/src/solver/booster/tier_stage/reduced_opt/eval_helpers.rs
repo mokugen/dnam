@@ -10,7 +10,9 @@ use crate::solver::eval::{
 };
 use crate::solver::model::{SonaV5ModelF64, StereoTrainingPairs};
 use crate::solver::varpro::{
-    PreweightedVarProContext, ProjectedVarProEval, VarProConfig, solve_alternating_monic_varpro,
+    GnVproConfig, GnVproResult, MultiRhsProjectedEval, MultiRhsVarProContext,
+    PreweightedVarProContext, ProjectedVarProEval, VarProConfig, filter_basis_by_t_reflections,
+    project_readout_perceptual_gn_vpro, solve_alternating_monic_varpro,
 };
 
 use super::super::super::params::{
@@ -64,6 +66,91 @@ pub(in crate::solver::booster::tier_stage) fn refresh_closed_form_readouts(
     }
     enforce_lower_tier_lock(cand, ctx.locked_base, tier);
     Ok(())
+}
+
+/// Refreshes unlocked readouts directly under the active `UATT` composite objective via
+/// matrix-free `< 0.8 ms` perceptual [`project_readout_perceptual_gn_vpro`] (`UattScore`-gated
+/// when `ctx.uatt_live` is present), waking phase-incoherent targets and preventing Phase-2
+/// L2-vs-`UATT` refresh clashes.
+pub(super) fn refresh_perceptual_gn_vpro_readouts(
+    cand: &mut SonaV5ModelF64,
+    ctx: &TierCandidateCtx<'_>,
+    vp_ctx: &PreweightedVarProContext,
+    vp_cfg: &VarProConfig,
+    loss_eval: &mut UattLossEvaluator,
+    weights: &UattLossWeights,
+) -> Result<GnVproResult, TrainError> {
+    let tier = ctx.eval_cfg.tier;
+    let phi = extract_v5_basis_matrix_1x_cached(
+        cand,
+        ctx.dry_l,
+        ctx.dry_r,
+        &ctx.eval_cfg,
+        ctx.lower_cache,
+    )?;
+    let psi = filter_basis_by_t_reflections(&phi, cand, &ctx.eval_cfg);
+    let gn_cfg = GnVproConfig {
+        mean_gamma_phase_sq: ctx.mean_gamma_phase_sq,
+        unlock_from_col: vp_cfg.unlock_from_col,
+        lock_g_di_zero: vp_cfg.lock_g_di_zero,
+        max_steps: crate::solver::varpro::GNVPRO_MAX_STEPS,
+    };
+    let res = project_readout_perceptual_gn_vpro(
+        cand,
+        &psi,
+        vp_ctx,
+        loss_eval,
+        weights,
+        &ctx.eval_cfg,
+        &gn_cfg,
+        ctx.uatt_live,
+    )?;
+    if ctx.opt_acoustic && ctx.mean_gamma_phase_sq > 0.15 {
+        let _ = vp_ctx.project_active_er_gains_uplo_u(cand, &phi, &ctx.eval_cfg)?;
+    }
+    enforce_lower_tier_lock(cand, ctx.locked_base, tier);
+    Ok(res)
+}
+
+pub(super) fn eval_multi_rhs_vp_trial(
+    template: &SonaV5ModelF64,
+    ctx: &TierCandidateCtx<'_>,
+    vp_ctx: &PreweightedVarProContext,
+    multi_rhs: &MultiRhsVarProContext,
+    mask: TierParamMask,
+    x_vec: &[f64],
+) -> Result<(SonaV5ModelF64, MultiRhsProjectedEval), TrainError> {
+    let mut m_tmp = template.clone();
+    unpack_tier_params(&mut m_tmp, mask, x_vec);
+    enforce_lower_tier_lock(&mut m_tmp, ctx.locked_base, ctx.eval_cfg.tier);
+    let proj = multi_rhs.project_readout_multi_rhs_cached(
+        vp_ctx,
+        &mut m_tmp,
+        ctx.dry_l,
+        ctx.dry_r,
+        &ctx.eval_cfg,
+        ctx.lower_cache,
+    )?;
+    Ok((m_tmp, proj))
+}
+
+pub(super) fn eval_multi_rhs_vp_grad(
+    m_tmp: &SonaV5ModelF64,
+    proj: &MultiRhsProjectedEval,
+    ctx: &TierCandidateCtx<'_>,
+    vp_ctx: &PreweightedVarProContext,
+    multi_rhs: &MultiRhsVarProContext,
+    mask: TierParamMask,
+) -> Result<Vec<f64>, TrainError> {
+    let grads = multi_rhs.eval_multi_rhs_bptt_grads_cached(
+        vp_ctx,
+        m_tmp,
+        proj,
+        (ctx.dry_l, ctx.dry_r),
+        &ctx.eval_cfg,
+        ctx.lower_cache,
+    )?;
+    Ok(pack_tier_grads(m_tmp, &grads, mask))
 }
 
 pub(super) fn eval_vp_trial(
@@ -267,8 +354,10 @@ mod tests {
             target_l: &target,
             target_r: &target,
             eval_cfg,
+            uatt_live: None,
             uatt_master: None,
             er_pool: &[],
+            multi_rhs_stems: &[],
             warmup: 32,
             is_stereo: false,
             opt_acoustic: false,

@@ -148,6 +148,48 @@ impl UattLossEvaluator {
         self.cache.active_domain_mask()
     }
 
+    /// Returns a read-only reference to the shared `36`-band minimum-phase ERBlet bank.
+    #[inline]
+    #[must_use]
+    pub(crate) fn bank(&self) -> &MinPhaseErbletBank {
+        &self.bank
+    }
+
+    /// Returns a read-only reference to the precomputed target perceptual cache.
+    #[inline]
+    #[must_use]
+    pub(crate) fn cache(&self) -> &UattLossCache {
+        &self.cache
+    }
+
+    /// Returns the warmup prefix length excluded from perceptual evaluation.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn warmup(&self) -> usize {
+        self.warmup
+    }
+
+    /// Returns the post-warmup active signal length (`total_len - warmup`).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn sig_len(&self) -> usize {
+        self.sig_len
+    }
+
+    /// Returns the stereo output configuration flag.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_stereo(&self) -> bool {
+        self.cfg.is_stereo
+    }
+
+    /// Returns the cached ERBlet subband outputs from the most recent `eval_and_adjoint` call.
+    #[inline]
+    #[must_use]
+    pub(crate) fn last_erblet_out(&self) -> &ErbletStereoOutputs {
+        &self.out
+    }
+
     pub(super) fn eval_mse_only_term(
         &self,
         ml: &[f64],

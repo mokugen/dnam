@@ -13,8 +13,14 @@ mod basis_master4x;
 mod weights;
 
 pub use alternating::{
-    PreweightedVarProContext, ProjectedVarProEval, VarProConfig, VarProReadoutSolution,
-    apply_zone_and_erb_weighting, solve_alternating_monic_varpro, solve_preweighted_varpro_uplo_u,
+    GNVPRO_MAX_JE_BYTES, GNVPRO_MAX_STEPS, GNVPRO_SYMMETRY_BREAK_GAMMA_MAX, GnVproConfig,
+    GnVproResult, MAX_MULTI_RHS_AUX_STEMS, MULTI_RHS_AUX_TOTAL_WEIGHT, MULTI_RHS_PIVOT_WEIGHT,
+    MultiRhsAuxStem, MultiRhsProjectedEval, MultiRhsVarProContext, PreweightedVarProContext,
+    ProjectedVarProEval, VarProConfig, VarProReadoutSolution, apply_zone_and_erb_weighting,
+    babai_nearest_plane_uplo_u_f32, babai_nearest_plane_uplo_u_fp16,
+    babai_nearest_plane_uplo_u_fp16_pinned, gram_quantization_loss_uplo_u,
+    project_readout_perceptual_gn_vpro, quantize_wire_f32, quantize_wire_fp16,
+    solve_alternating_monic_varpro, solve_preweighted_varpro_uplo_u,
 };
 pub use basis::{
     SONA_V5_AUX_COL, SONA_V5_G_DI_COL, SONA_V5_TIER_BLOCK_DIMS, SONA_V5_TIER_CUMULATIVE_DIMS,

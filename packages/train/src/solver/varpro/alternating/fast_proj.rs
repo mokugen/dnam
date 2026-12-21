@@ -2,25 +2,31 @@
 //! reduced-manifold quadratic objective + self-adjoint ERB output gradient (`ADR-0030`,
 //! `ref[train.pipeline.backbone-trajectory-opt]`, `ref[train.pipeline.nested-varpro-schur]`).
 
+mod ridge;
+
 use core::f64::consts::FRAC_1_SQRT_2;
 
 use dnam_vm::bin::{DNBN_FLAG_SINGLE_INPUT, DNBN_FLAG_STEREO_OUT};
 
 use crate::error::TrainError;
-use crate::linalg::cholesky::solve_uplo_u_cholesky;
 use crate::solver::eval::{
     LowerTierStripCache, SonaV5EvalConfig, eval_v5_model_forward_cached,
     extract_v5_basis_matrix_1x_cached,
 };
 use crate::solver::model::{SonaV5ModelF64, StereoTrainingPairs};
 use crate::solver::pooled::op_t_quad::is_op_t_quad_active;
-use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
 
 use super::super::basis::{
     SONA_V5_G_DI_COL, SonaV5BasisMatrix, extract_v5_basis_matrix_1x, filter_basis_by_t_reflections,
     pack_model_readout_weights, unpack_readout_weights_into_model,
 };
 use super::super::weights::{DryGuideZoneWeights, Erb36WhiteningFilter};
+
+use ridge::compute_equivariant_col_ridges;
+pub(super) use ridge::{
+    form_gram_and_rhs_1ch, solve_exact_diag_ridge_1ch, solve_exact_fixed_ridge_1ch,
+    weight_basis_columns,
+};
 
 /// Precomputed `DryGuide` Zone-0..3 + zero-phase `36`-ERB whitening operator and target vectors
 /// cached across outer reduced-manifold iterations for `< 0.5 ms` inner `VarPro` Cholesky solves.
@@ -35,6 +41,15 @@ pub struct PreweightedVarProContext {
     /// Fixed $\boldsymbol{\theta}$-independent `f64` diagonal Cholesky ridge $\lambda_{\text{fixed}}$
     /// preserving the exact Envelope-Theorem identity $\partial_{\boldsymbol{\alpha}} \mathcal{L}_{\mathrm{VP}} \equiv \mathbf{0}$.
     pub fixed_ridge: f64,
+    /// Relative ridge ratio used to compute macro-block-frozen scale-equivariant column ridges
+    /// `s_c = ridge_rel * (||psi_{W,c}(theta_block)||_2^2 + eps_0)`.
+    pub ridge_rel: f64,
+    /// Optional per-column frozen scale-equivariant ridge weights for Left unlocked columns
+    /// (`len == free_dim`), refreshed strictly at `L-BFGS` macro-block boundaries (`0` intra-block
+    /// `theta` dependence -> exact `< 1e-7` Envelope-Theorem FD).
+    pub frozen_col_ridge_l: Option<Vec<f64>>,
+    /// Optional per-column frozen scale-equivariant ridge weights for Right unlocked columns.
+    pub frozen_col_ridge_r: Option<Vec<f64>>,
     /// Precomputed `DryGuide` Zone-0..3 per-frame weights.
     pub zone_weights: DryGuideZoneWeights,
     /// Per-frame `sqrt(w_zone[t])` (`0.0` on `0..warmup_frames`).
@@ -112,13 +127,17 @@ impl PreweightedVarProContext {
         yw_r[..w_start].fill(0.0);
         let active_n = (n - w_start).max(1) as f64;
         let mean_p = (yw_energy / (2.0 * active_n)).max(1.0e-4);
-        let fixed_ridge = (active_n * mean_p * ridge_rel.max(1.0e-9)).max(1.0e-10);
+        let ridge_rel_clamped = ridge_rel.max(1.0e-9);
+        let fixed_ridge = (active_n * mean_p * ridge_rel_clamped).max(1.0e-10);
 
         Ok(Self {
             num_frames: n,
             warmup_frames: w_start,
             unlock_from_col,
             fixed_ridge,
+            ridge_rel: ridge_rel_clamped,
+            frozen_col_ridge_l: None,
+            frozen_col_ridge_r: None,
             zone_weights,
             sqrt_zone,
             erb_filter,
@@ -126,6 +145,69 @@ impl PreweightedVarProContext {
             yw_r,
             lock_g_di_zero: false,
         })
+    }
+
+    /// Freezes scale-equivariant column-energy ridge weights
+    /// `s_c = ridge_rel * (||psi_{W,c}(theta_block)||_2^2 + eps_0)` across unlocked columns at an
+    /// `L-BFGS` macro-block boundary so `s_c` has zero intra-block `theta`-dependence (`< 1e-7`
+    /// Envelope-Theorem FD preserved while making `T_refl` scaling gauge-equivariant).
+    pub fn freeze_equivariant_column_ridge(&mut self, psi_w: &SonaV5BasisMatrix) {
+        if let Some((sl, sr)) = compute_equivariant_col_ridges(
+            psi_w,
+            self.num_frames,
+            self.warmup_frames,
+            self.unlock_from_col,
+            self.fixed_ridge,
+            self.ridge_rel,
+        ) {
+            self.frozen_col_ridge_l = Some(sl);
+            self.frozen_col_ridge_r = Some(sr);
+        } else {
+            self.frozen_col_ridge_l = None;
+            self.frozen_col_ridge_r = None;
+        }
+    }
+
+    /// Extracts `psi_w` at `model` and freezes macro-block scale-equivariant column-energy ridges.
+    pub fn freeze_equivariant_column_ridge_for_model(
+        &mut self,
+        model: &SonaV5ModelF64,
+        dry_l: &[f64],
+        dry_r: &[f64],
+        eval_cfg: &SonaV5EvalConfig,
+        lower_cache: Option<&LowerTierStripCache>,
+    ) -> Result<(), TrainError> {
+        let n = self.num_frames.min(dry_l.len()).min(dry_r.len());
+        let phi = if let Some(cache) = lower_cache {
+            extract_v5_basis_matrix_1x_cached(
+                model,
+                &dry_l[..n],
+                &dry_r[..n],
+                eval_cfg,
+                Some(cache),
+            )?
+        } else {
+            extract_v5_basis_matrix_1x(model, &dry_l[..n], &dry_r[..n], eval_cfg)?
+        };
+        let psi = filter_basis_by_t_reflections(&phi, model, eval_cfg);
+        let psi_w =
+            weight_basis_columns(&psi, &self.sqrt_zone, &self.erb_filter, self.warmup_frames);
+        self.freeze_equivariant_column_ridge(&psi_w);
+        Ok(())
+    }
+
+    /// Clears frozen per-column ridges, reverting to scalar `fixed_ridge`.
+    pub fn clear_frozen_column_ridge(&mut self) {
+        self.frozen_col_ridge_l = None;
+        self.frozen_col_ridge_r = None;
+    }
+
+    #[inline]
+    pub(super) fn active_col_ridges(&self, free_dim: usize) -> Option<(&[f64], &[f64])> {
+        match (&self.frozen_col_ridge_l, &self.frozen_col_ridge_r) {
+            (Some(sl), Some(sr)) if sl.len() == free_dim && sr.len() == free_dim => Some((sl, sr)),
+            _ => None,
+        }
     }
 
     /// Configures whether direct-dry `G_di` (`col = 28`) is locked strictly to `0.0`.
@@ -245,7 +327,7 @@ impl PreweightedVarProContext {
         })
     }
 
-    fn compute_residual_targets(
+    pub(super) fn compute_residual_targets(
         &self,
         model: &SonaV5ModelF64,
         dry_lr: (&[f64], &[f64]),
@@ -315,7 +397,7 @@ impl PreweightedVarProContext {
         Ok((base_yw_l, base_yw_r))
     }
 
-    fn solve_free_readout_channels(
+    pub(super) fn solve_free_readout_channels(
         &self,
         psi_w: &SonaV5BasisMatrix,
         base_yw_l: &[f64],
@@ -330,8 +412,9 @@ impl PreweightedVarProContext {
         if free_dim == 0 {
             return Ok((Vec::new(), Vec::new()));
         }
+        let col_ridges = self.active_col_ridges(free_dim);
         if stereo_out {
-            let wl = solve_exact_fixed_ridge_1ch(
+            let wl = solve_exact_diag_ridge_1ch(
                 &psi_w.cols_l,
                 n,
                 start_col,
@@ -339,8 +422,9 @@ impl PreweightedVarProContext {
                 base_yw_l,
                 self.warmup_frames,
                 self.fixed_ridge,
+                col_ridges.map(|(sl, _)| sl),
             )?;
-            let wr = solve_exact_fixed_ridge_1ch(
+            let wr = solve_exact_diag_ridge_1ch(
                 &psi_w.cols_r,
                 n,
                 start_col,
@@ -348,6 +432,7 @@ impl PreweightedVarProContext {
                 base_yw_r,
                 self.warmup_frames,
                 self.fixed_ridge,
+                col_ridges.map(|(_, sr)| sr),
             )?;
             return Ok((wl, wr));
         }
@@ -357,7 +442,9 @@ impl PreweightedVarProContext {
                 .zip(base_yw_r)
                 .map(|(&a, &b)| 0.5 * (a + b))
                 .collect();
-            let wl = solve_exact_fixed_ridge_1ch(
+            let avg_ridge: Option<Vec<f64>> = col_ridges
+                .map(|(sl, sr)| sl.iter().zip(sr).map(|(&a, &b)| 0.5 * (a + b)).collect());
+            let wl = solve_exact_diag_ridge_1ch(
                 &psi_w.cols_l,
                 n,
                 start_col,
@@ -365,6 +452,7 @@ impl PreweightedVarProContext {
                 &avg_yw,
                 self.warmup_frames,
                 self.fixed_ridge,
+                avg_ridge.as_deref(),
             )?;
             let wr = wl.clone();
             return Ok((wl, wr));
@@ -385,7 +473,13 @@ impl PreweightedVarProContext {
             .zip(base_yw_r)
             .map(|(&a, &b)| FRAC_1_SQRT_2 * (a + b))
             .collect();
-        let w_joint = solve_exact_fixed_ridge_1ch(
+        let joint_ridge: Option<Vec<f64>> = col_ridges.map(|(sl, sr)| {
+            let mut v = Vec::with_capacity(2 * free_dim);
+            v.extend_from_slice(sl);
+            v.extend_from_slice(sr);
+            v
+        });
+        let w_joint = solve_exact_diag_ridge_1ch(
             &joint_cols,
             n,
             0,
@@ -393,6 +487,7 @@ impl PreweightedVarProContext {
             &joint_target,
             self.warmup_frames,
             self.fixed_ridge,
+            joint_ridge.as_deref(),
         )?;
         Ok((w_joint[..free_dim].to_vec(), w_joint[free_dim..].to_vec()))
     }
@@ -418,12 +513,21 @@ impl PreweightedVarProContext {
             let rr = sw * ye_r[i] - self.yw_r[i];
             quad += rl * rl + rr * rr;
         }
-        let reg: f64 = w_free_l
-            .iter()
-            .zip(w_free_r)
-            .map(|(&a, &b)| a * a + b * b)
-            .sum();
-        0.5 * quad + 0.5 * self.fixed_ridge * reg
+        let reg_term = if let Some((sl, sr)) = self.active_col_ridges(w_free_l.len()) {
+            let mut acc = 0.0_f64;
+            for ((&wl, &wr), (&rl, &rr)) in w_free_l.iter().zip(w_free_r).zip(sl.iter().zip(sr)) {
+                acc += rl * wl * wl + rr * wr * wr;
+            }
+            0.5 * acc
+        } else {
+            let reg: f64 = w_free_l
+                .iter()
+                .zip(w_free_r)
+                .map(|(&a, &b)| a * a + b * b)
+                .sum();
+            0.5 * self.fixed_ridge * reg
+        };
+        0.5 * quad + reg_term
     }
 
     /// Computes the exact self-adjoint output sensitivities
@@ -459,12 +563,12 @@ impl PreweightedVarProContext {
 }
 
 #[inline]
-fn slot31_non_unit(c: &SonaV5EvalConfig) -> bool {
+pub(super) fn slot31_non_unit(c: &SonaV5EvalConfig) -> bool {
     (c.slot31_lr[0] - 1.0).abs() > 1.0e-12 || (c.slot31_lr[1] - 1.0).abs() > 1.0e-12
 }
 
 #[inline]
-fn has_active_post_tank_or_q(model: &SonaV5ModelF64, cfg: &SonaV5EvalConfig) -> bool {
+pub(super) fn has_active_post_tank_or_q(model: &SonaV5ModelF64, cfg: &SonaV5EvalConfig) -> bool {
     if model.pooled_q.post_mix > 0.0 || model.pooled_p.crossbar_op_gains[1].abs() > 1.0e-12 {
         return true;
     }
@@ -477,7 +581,7 @@ fn has_active_post_tank_or_q(model: &SonaV5ModelF64, cfg: &SonaV5EvalConfig) -> 
     false
 }
 
-fn apply_unclamped_readout_weights(
+pub(super) fn apply_unclamped_readout_weights(
     model: &mut SonaV5ModelF64,
     tier: dnam_vm::Tier,
     w_l: &[f64],
@@ -499,121 +603,6 @@ fn apply_unclamped_readout_weights(
         model.g_di_lr[0] = w_l[SONA_V5_G_DI_COL];
         model.g_di_lr[1] = w_r[SONA_V5_G_DI_COL];
     }
-}
-
-pub(super) fn weight_basis_columns(
-    psi: &SonaV5BasisMatrix,
-    sqrt_zone: &[f64],
-    erb_filter: &Erb36WhiteningFilter,
-    warmup: usize,
-) -> SonaV5BasisMatrix {
-    let n = psi.num_frames.min(sqrt_zone.len());
-    let d = psi.dim;
-    let w_start = warmup.min(n);
-    let mut cols_l = vec![0.0_f64; d * n];
-    let mut cols_r = vec![0.0_f64; d * n];
-    if erb_filter.is_active {
-        if psi.mono_4lane {
-            let mut c = 0_usize;
-            while c + 2 <= d {
-                let (left, right) = cols_l.split_at_mut((c + 1) * n);
-                erb_filter.apply_pair(
-                    &psi.col_l(c)[..n],
-                    &psi.col_l(c + 1)[..n],
-                    &mut left[c * n..(c + 1) * n],
-                    &mut right[..n],
-                );
-                c += 2;
-            }
-            if c < d {
-                let mut scratch = vec![0.0_f64; n];
-                erb_filter.apply_pair(
-                    &psi.col_l(c)[..n],
-                    &psi.col_l(c)[..n],
-                    &mut cols_l[c * n..(c + 1) * n],
-                    &mut scratch,
-                );
-            }
-            cols_r.copy_from_slice(&cols_l);
-        } else {
-            for c in 0..d {
-                erb_filter.apply_pair(
-                    &psi.col_l(c)[..n],
-                    &psi.col_r(c)[..n],
-                    &mut cols_l[c * n..(c + 1) * n],
-                    &mut cols_r[c * n..(c + 1) * n],
-                );
-            }
-        }
-    } else {
-        for c in 0..d {
-            cols_l[c * n..(c + 1) * n].copy_from_slice(&psi.col_l(c)[..n]);
-            cols_r[c * n..(c + 1) * n].copy_from_slice(&psi.col_r(c)[..n]);
-        }
-    }
-    for c in 0..d {
-        let cl = &mut cols_l[c * n..(c + 1) * n];
-        let cr = &mut cols_r[c * n..(c + 1) * n];
-        cl[..w_start].fill(0.0);
-        cr[..w_start].fill(0.0);
-        for i in w_start..n {
-            let sw = sqrt_zone[i];
-            cl[i] *= sw;
-            cr[i] *= sw;
-        }
-    }
-    SonaV5BasisMatrix {
-        dim: d,
-        num_frames: n,
-        tier: psi.tier,
-        mono_4lane: psi.mono_4lane,
-        cols_l,
-        cols_r,
-    }
-}
-
-pub(super) fn solve_exact_fixed_ridge_1ch(
-    cols: &[f64],
-    n: usize,
-    start_col: usize,
-    free_dim: usize,
-    target: &[f64],
-    warmup: usize,
-    fixed_ridge: f64,
-) -> Result<Vec<f64>, TrainError> {
-    let w_start = warmup.min(n);
-    let mut gram = vec![0.0_f64; uplo_u_packed_len(free_dim)];
-    let mut rhs = vec![0.0_f64; free_dim];
-    let t_slice = &target[w_start..n];
-
-    for c in 0..free_dim {
-        let col_c = &cols[(start_col + c) * n + w_start..(start_col + c) * n + n];
-        let mut r_sum = 0.0_f64;
-        for (&a, &b) in col_c.iter().zip(t_slice) {
-            r_sum += a * b;
-        }
-        rhs[c] = r_sum;
-
-        let col_off = uplo_u_index(0, c);
-        let g_col = &mut gram[col_off..col_off + c + 1];
-        for (r, dst) in g_col.iter_mut().enumerate() {
-            let col_r = &cols[(start_col + r) * n + w_start..(start_col + r) * n + n];
-            let mut sum = 0.0_f64;
-            for (&a, &b) in col_r.iter().zip(col_c) {
-                sum += a * b;
-            }
-            *dst = sum;
-        }
-    }
-    let ridge = fixed_ridge.max(1.0e-12);
-    if let Ok(w) = solve_uplo_u_cholesky(&gram, &rhs, ridge) {
-        return Ok(w);
-    }
-    let mut dmax = 0.0_f64;
-    for c in 0..free_dim {
-        dmax = dmax.max(gram[uplo_u_index(c, c)]);
-    }
-    solve_uplo_u_cholesky(&gram, &rhs, ridge.max(dmax * 1.0e-10))
 }
 
 #[cfg(test)]

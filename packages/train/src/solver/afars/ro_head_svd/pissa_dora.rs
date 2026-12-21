@@ -14,6 +14,7 @@ use dnam_vm::bin::AFARS_Z_HEAD_DIM;
 use crate::error::TrainError;
 use crate::linalg::cholesky::factorize_uplo_u_cholesky_exact_no_ridge;
 use crate::solver::model::SonaV5StripF64;
+use crate::solver::varpro::{babai_nearest_plane_uplo_u_fp16, quantize_wire_fp16};
 use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
 
 use super::super::attention::{SubspaceNoveltyCandidate, extract_subspace_novelty_heads};
@@ -525,6 +526,47 @@ pub(super) fn assemble_pissa_dora_heads(
     empirical_count
 }
 
+/// Quantizes directional readout adapter heads `w_ro_head_fp16` via curvature-ordered backward
+/// Cholesky Babai Nearest-Plane (`GPTQ`, `f64 -> fp16`) under the regularized `28 x 28` channel
+/// audio Gram `\tilde{G}_0`, strictly pinning `Head 0` at `0-ULP` when `pin_head0` is `true` so
+/// `z_head[0] = -1.0` preserves exact linear mute (`ADR-0030`, `REQ-8.5`).
+pub fn quantize_strip_w_ro_head_babai_fp16(
+    strip: &mut SonaV5StripF64,
+    gram_l_raw: &[f64],
+    gram_r_raw: Option<&[f64]>,
+    is_stereo: bool,
+    pin_head0: bool,
+) -> Result<(), TrainError> {
+    let (g_l, _) = regularize_metric_gram_28(gram_l_raw);
+    let g_r = if is_stereo {
+        gram_r_raw
+            .map(|gr| regularize_metric_gram_28(gr).0)
+            .unwrap_or_else(|| g_l.clone())
+    } else {
+        g_l.clone()
+    };
+    let start_head = usize::from(pin_head0);
+    for k in start_head..AFARS_Z_HEAD_DIM {
+        let ql = babai_nearest_plane_uplo_u_fp16(&g_l, &strip.w_ro_head[k][0], 0)?;
+        let qr = if is_stereo {
+            babai_nearest_plane_uplo_u_fp16(&g_r, &strip.w_ro_head[k][1], 0)?
+        } else {
+            ql.clone()
+        };
+        for f in 0..SONA_V5_FEATURES_PER_STRIP {
+            strip.w_ro_head[k][0][f] =
+                ql[f].clamp(-PISSA_DORA_MAX_HEAD_ABS, PISSA_DORA_MAX_HEAD_ABS);
+            strip.w_ro_head[k][1][f] =
+                qr[f].clamp(-PISSA_DORA_MAX_HEAD_ABS, PISSA_DORA_MAX_HEAD_ABS);
+        }
+    }
+    if pin_head0 {
+        // Leave `Head 0` strictly untouched (0-ULP pinned to radial carrier / `w_base` linear mute).
+        let _ = quantize_wire_fp16;
+    }
+    Ok(())
+}
+
 fn orthogonalize_against(cand: &mut [f64], basis: &[Vec<f64>]) {
     // Two-pass modified Gram-Schmidt for machine-precision orthogonality.
     for _pass in 0..2 {
@@ -702,5 +744,58 @@ mod tests {
                 "head {k} physical norm_sq should remain bounded, got {norm_sq:.4}"
             );
         }
+    }
+
+    #[test]
+    fn test_babai_fp16_quantizes_directional_heads_1_to_7_and_pins_head0_0ulp() {
+        let g_raw = make_correlated_gram_28();
+        let (g_tilde, _) = regularize_metric_gram_28(&g_raw);
+        let whitener = MetricWhitener::build(&g_raw, None, false).unwrap();
+
+        let mut strip = SonaV5StripF64::identity();
+        strip.w_ro_lr[0][16] = 0.851_234_567;
+        strip.w_ro_lr[0][20] = -0.351_987_654;
+        strip.w_ro_lr[1] = strip.w_ro_lr[0];
+        let _ = assemble_pissa_dora_heads(&mut strip, &whitener, &[], 0);
+        let head0_before = strip.w_ro_head[0];
+        let before_heads = strip.w_ro_head;
+
+        quantize_strip_w_ro_head_babai_fp16(&mut strip, &g_raw, None, false, true).unwrap();
+
+        // Head 0 remains strictly 0-ULP pinned for exact `z_head[0] = -1.0` linear mute.
+        for ch in 0..2 {
+            for f in 0..SONA_V5_FEATURES_PER_STRIP {
+                assert_eq!(
+                    strip.w_ro_head[0][ch][f].to_bits(),
+                    head0_before[ch][f].to_bits()
+                );
+            }
+        }
+        // Heads 1..8 are exact fp16 wire values with total Gram distortion strictly <= RNE.
+        let mut babai_total = 0.0_f64;
+        let mut rne_total = 0.0_f64;
+        for k in 1..AFARS_Z_HEAD_DIM {
+            let rne: Vec<f64> = before_heads[k][0]
+                .iter()
+                .map(|&v| quantize_wire_fp16(v))
+                .collect();
+            for &v in &strip.w_ro_head[k][0] {
+                assert_eq!(v.to_bits(), quantize_wire_fp16(v).to_bits());
+            }
+            babai_total += crate::solver::varpro::gram_quantization_loss_uplo_u(
+                &g_tilde,
+                &before_heads[k][0],
+                &strip.w_ro_head[k][0],
+            );
+            rne_total += crate::solver::varpro::gram_quantization_loss_uplo_u(
+                &g_tilde,
+                &before_heads[k][0],
+                &rne,
+            );
+        }
+        assert!(
+            babai_total < rne_total,
+            "fp16 Babai on w_ro_head[1..8] must beat RNE: babai={babai_total:.3e} rne={rne_total:.3e}"
+        );
     }
 }

@@ -445,8 +445,10 @@ mod tests {
                 oversample_factor: 2,
                 ..SonaV5EvalConfig::default()
             },
+            uatt_live: None,
             uatt_master: Some(&uatt_master),
             er_pool: &[],
+            multi_rhs_stems: &[],
             warmup: n_per,
             is_stereo: false,
             opt_acoustic: false,
@@ -536,8 +538,10 @@ mod tests {
                 oversample_factor: 1,
                 ..SonaV5EvalConfig::default()
             },
+            uatt_live: None,
             uatt_master: None,
             er_pool: &er_pool,
+            multi_rhs_stems: &[],
             warmup: 64,
             is_stereo: false,
             opt_acoustic: true,

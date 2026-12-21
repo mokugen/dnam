@@ -16,8 +16,10 @@ use crate::solver::model::{NUM_SPARSE_ER_TAPS_ULTRA, SonaV5ModelF64, SparseErTap
 use super::super::basis::{
     SONA_V5_AUX_COL, SONA_V5_G_DI_COL, SonaV5BasisMatrix, pack_model_readout_weights,
 };
+use super::babai::babai_nearest_plane_uplo_u_f32;
 use super::fast_proj::{
-    PreweightedVarProContext, solve_exact_fixed_ridge_1ch, weight_basis_columns,
+    PreweightedVarProContext, form_gram_and_rhs_1ch, solve_exact_fixed_ridge_1ch,
+    weight_basis_columns,
 };
 
 impl PreweightedVarProContext {
@@ -104,6 +106,78 @@ impl PreweightedVarProContext {
         for (k, &r) in active_indices.iter().enumerate() {
             model.t_reflections[r].gain_l = gl[k].clamp(-2.0, 2.0);
             model.t_reflections[r].gain_r = gr[k].clamp(-2.0, 2.0);
+        }
+        Ok(true)
+    }
+
+    /// Snaps unlocked active linear `[16, 32, 48, 64]` `1x` `T` reflection tap gains (`f64 -> f32`)
+    /// via curvature-ordered backward Cholesky Babai Nearest-Plane (`GPTQ`) over the exact
+    /// Zone+ERB reflection-tap Gram, leaving lower-tier taps (`< er_range.start`) `0-ULP` untouched.
+    pub fn snap_active_er_gains_babai_f32(
+        &self,
+        model: &mut SonaV5ModelF64,
+        phi_1x: &SonaV5BasisMatrix,
+        eval_cfg: &SonaV5EvalConfig,
+    ) -> Result<bool, TrainError> {
+        if eval_cfg.t_refl_gain == 0.0 {
+            return Ok(false);
+        }
+        let er_range = if self.unlock_from_col == 0 {
+            0..SonaV5ModelF64::tier_t_refl_count(eval_cfg.tier)
+        } else {
+            tier_new_t_refl_range(eval_cfg.tier)
+        };
+        let active_indices: Vec<usize> = er_range
+            .clone()
+            .filter(|&r| model.t_reflections[r].delay_samples_48k > 0.0)
+            .collect();
+        if active_indices.is_empty() {
+            return Ok(false);
+        }
+
+        let n = self.num_frames.min(phi_1x.num_frames);
+        let y_strips = reconstruct_y_strips_trajectory(model, phi_1x, eval_cfg, n);
+        let (er_basis, _, _) = extract_t_refl_tap_basis(
+            model,
+            phi_1x,
+            &y_strips,
+            &er_range,
+            &active_indices,
+            eval_cfg,
+            n,
+        );
+        let er_w = weight_basis_columns(
+            &er_basis,
+            &self.sqrt_zone,
+            &self.erb_filter,
+            self.warmup_frames,
+        );
+        let m_er = active_indices.len();
+        let zero_tgt = vec![0.0_f64; n];
+        let (gram_l, _) =
+            form_gram_and_rhs_1ch(&er_w.cols_l, n, 0, m_er, &zero_tgt, self.warmup_frames);
+        let cur_l: Vec<f64> = active_indices
+            .iter()
+            .map(|&r| model.t_reflections[r].gain_l.clamp(-2.0, 2.0))
+            .collect();
+        let ql = babai_nearest_plane_uplo_u_f32(&gram_l, &cur_l, 0)?;
+
+        let is_mono = (model.header_flags & DNBN_FLAG_STEREO_OUT) == 0
+            && (model.header_flags & DNBN_FLAG_SINGLE_INPUT) != 0;
+        let qr = if is_mono {
+            ql.clone()
+        } else {
+            let (gram_r, _) =
+                form_gram_and_rhs_1ch(&er_w.cols_r, n, 0, m_er, &zero_tgt, self.warmup_frames);
+            let cur_r: Vec<f64> = active_indices
+                .iter()
+                .map(|&r| model.t_reflections[r].gain_r.clamp(-2.0, 2.0))
+                .collect();
+            babai_nearest_plane_uplo_u_f32(&gram_r, &cur_r, 0)?
+        };
+        for (k, &r) in active_indices.iter().enumerate() {
+            model.t_reflections[r].gain_l = ql[k].clamp(-2.0, 2.0);
+            model.t_reflections[r].gain_r = qr[k].clamp(-2.0, 2.0);
         }
         Ok(true)
     }

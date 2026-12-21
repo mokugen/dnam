@@ -11,9 +11,14 @@ use dnam_vm::Tier;
 use crate::error::TrainError;
 use crate::perceptual::uatt::{UattEvaluator, UattTierSummary, is_uatt_pair_monotone};
 use crate::runner::parallel::{ParallelRunnerConfig, deterministic_map_ordered};
-use crate::solver::eval::{LowerTierStripCache, SonaV5EvalConfig, eval_v5_model_forward_cached};
+use crate::solver::eval::{
+    LowerTierStripCache, SonaV5EvalConfig, eval_v5_model_forward_cached,
+    extract_v5_basis_matrix_1x_cached,
+};
 use crate::solver::model::{SonaV5ModelF64, SparseErTapF64, StereoTrainingPairs, StripDStageF64};
-use crate::solver::varpro::{PreweightedVarProContext, VarProConfig, tier_basis_dim};
+use crate::solver::varpro::{
+    MultiRhsAuxStem, PreweightedVarProContext, VarProConfig, tier_basis_dim,
+};
 
 use super::params::TierParamMask;
 use super::seeding::{
@@ -24,7 +29,7 @@ use super::seeding::{
 };
 use super::wire_snap::{
     enforce_lower_tier_lock, prepare_unfrozen_additive_t_reflections, snap_tier_to_exact_wire,
-    tier_new_strip_range, zero_init_additive_tier,
+    snap_tier_to_exact_wire_babai, tier_new_strip_range, zero_init_additive_tier,
 };
 pub use reduced_opt::{ReducedManifoldOptStats, build_uatt_dual_active_mask};
 use reduced_opt::{
@@ -43,8 +48,10 @@ pub(super) struct TierCandidateCtx<'a> {
     pub target_l: &'a [f64],
     pub target_r: &'a [f64],
     pub eval_cfg: SonaV5EvalConfig,
+    pub uatt_live: Option<&'a UattEvaluator>,
     pub uatt_master: Option<&'a UattEvaluator>,
     pub er_pool: &'a [SparseErTapF64],
+    pub multi_rhs_stems: &'a [MultiRhsAuxStem],
     pub warmup: usize,
     pub is_stereo: bool,
     pub opt_acoustic: bool,
@@ -108,8 +115,10 @@ pub fn optimize_single_tier_reduced_manifold_with_stats(
         target_l: pairs.target_l,
         target_r: pairs.target_r,
         eval_cfg,
+        uatt_live: None,
         uatt_master: None,
         er_pool: &[],
+        multi_rhs_stems: &[],
         warmup,
         is_stereo: mask.is_stereo,
         opt_acoustic: mask.opt_acoustic,
@@ -261,8 +270,15 @@ pub(super) fn optimize_single_tier_candidate_scored(
     )?;
     let mut cand_vp = cand_wire_pre;
     refresh_closed_form_readouts(&mut cand_vp, ctx, &vp_ctx, &vp_cfg)?;
+    let phi_babai = extract_v5_basis_matrix_1x_cached(
+        &cand_vp,
+        ctx.dry_l,
+        ctx.dry_r,
+        &ctx.eval_cfg,
+        ctx.lower_cache,
+    )?;
     snap_tier_to_exact_wire(&mut cand, tier)?;
-    snap_tier_to_exact_wire(&mut cand_vp, tier)?;
+    snap_tier_to_exact_wire_babai(&mut cand_vp, tier, &phi_babai, &vp_ctx, &ctx.eval_cfg)?;
 
     let mut raw_models = vec![cand.clone(), cand_vp];
     if let Some(m) = cand_fin_dual {
