@@ -156,13 +156,15 @@ pub(in crate::solver::booster) fn run_lite_candidate_pool(
                             cfg.sample_rate_hz,
                             cfg.oversample_factor,
                         );
-                    } else if c_idx <= 1 {
+                    } else if c_idx == 0 {
                         seed_strip_l0_from_pre_spectrum(
                             &mut lite_seed.strips[0],
                             &wh.pre_spec,
                             cfg.sample_rate_hz,
                             cfg.oversample_factor,
                         );
+                    } else if c_idx == 1 && pass1_modal_valid {
+                        cand_ctx.lock_post_clip_tail = true;
                     }
                 }
             }
@@ -450,7 +452,7 @@ mod tests {
             opt_acoustic: false,
             lock_g_di_zero: false,
             lock_dynamics_dormant: false,
-            lock_post_clip_tail: false,
+            lock_post_clip_tail: true,
             min_svf_k: 0.05,
             lbfgs_steps: 6,
             ste_polish_steps: 1,

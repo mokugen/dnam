@@ -19,14 +19,19 @@ use crate::solver::seeders::{
     SsmLfoSeed, detect_gcc_phat_cepstrum_peaks, scaled_gcc_max_lag, seed_ssm_lfo_and_shimmer,
 };
 
-pub use deconv::eval_post_modal_and_refl_at_bins;
+pub(crate) use deconv::prune_and_sort_er_taps;
 use deconv::{
-    PostModalFit, deconvolve_er_per_channel, eval_post_modal_only,
-    expand_factored_er_pool_with_cross_terms, extract_er_via_homomorphic_cepstrum,
-    fit_post_modal_and_g0, fit_refined_post_modal, identify_unbiased_er_with_aux_cabinet,
-    inject_short_lag_er_candidates,
+    PostModalFit, clamp_modal_poles_to_grid_floor_and_refit, deconvolve_er_per_channel,
+    eval_post_modal_only, extract_er_via_sfw_with_audio_fallback,
+    finalize_expanded_er_and_modal_fit, fit_post_modal_and_g0, fit_refined_post_modal,
+    identify_unbiased_er_with_aux_cabinet, inject_short_lag_er_candidates,
+    refine_sparse_er_damping_gains_and_lags,
 };
-pub(crate) use deconv::{prune_and_sort_er_taps, refine_sparse_er_damping_and_gains};
+pub use deconv::{
+    SFW_MIN_TAP_SEPARATION_HOST, SFW_NUM_DAMP_TEMPLATES, SfwDeconvConfig,
+    eval_post_modal_and_refl_at_bins, extract_er_via_sliding_frank_wolfe,
+    lock_sfw_taps_to_tier_range,
+};
 use metrics::{complex_fit_metrics, spectrum_has_signal};
 
 pub use erb_grid::{
@@ -179,7 +184,7 @@ pub(crate) fn fit_acoustic_erb_vector_fit_with_audio(
     let detect_er = max_er > 0 && !spec.ir_l.is_empty() && !spec.ir_r.is_empty();
     let er_min_lag = cfg.er_min_lag_samples.max(4);
     let er_taps: Vec<SparseErTapF64> = if detect_er {
-        extract_er_via_homomorphic_cepstrum(
+        extract_er_via_sfw_with_audio_fallback(
             &spec.ir_l,
             &spec.ir_r,
             dry_l,
@@ -266,7 +271,7 @@ pub(crate) fn fit_acoustic_erb_vector_fit_with_audio(
         };
         let (hc_er_l, hc_er_r) =
             eval_post_modal_only(cur_cab.g0_lr, &cur_cab.biquads, freqs, core_sr);
-        refine_sparse_er_damping_and_gains(
+        refine_sparse_er_damping_gains_and_lags(
             &mut cur_er,
             &kautz_map::SparseErErbCtx {
                 freqs_hz: freqs,
@@ -377,23 +382,22 @@ pub(crate) fn fit_acoustic_erb_vector_fit_with_audio(
                         num_iters: 4,
                     },
                 )?;
-                poles_cur = cur_cab
-                    .biquads
-                    .iter()
-                    .map(|b| {
-                        let fc = 2.0_f64.powf(b.log2_fc_hz).clamp(15.0, 0.47 * core_sr);
-                        RelocatedModalPole {
-                            g: (core::f64::consts::PI * fc / core_sr).tan(),
-                            log2_fc_hz: b.log2_fc_hz,
-                            k: b.k,
-                        }
-                    })
-                    .collect();
+                poles_cur = clamp_modal_poles_to_grid_floor_and_refit(
+                    &mut cur_cab,
+                    &cur_er,
+                    freqs,
+                    h_l,
+                    h_r,
+                    weights,
+                    sr,
+                    core_sr,
+                    cfg.ridge_rel,
+                )?;
             }
 
             let (hc_after_l, hc_after_r) =
                 eval_post_modal_only(cur_cab.g0_lr, &cur_cab.biquads, freqs, core_sr);
-            refine_sparse_er_damping_and_gains(
+            refine_sparse_er_damping_gains_and_lags(
                 &mut cur_er,
                 &kautz_map::SparseErErbCtx {
                     freqs_hz: freqs,
@@ -440,6 +444,8 @@ pub(crate) fn fit_acoustic_erb_vector_fit_with_audio(
                 best_err = err_cur;
                 best_cab = cur_cab.clone();
                 best_er = cur_er.clone();
+            } else if err_cur > best_err + 1.0 {
+                break;
             }
             if best_err <= -65.0 {
                 break;
@@ -483,29 +489,22 @@ pub(crate) fn fit_acoustic_erb_vector_fit_with_audio(
         used_aux_er = true;
     }
 
-    prune_and_sort_er_taps(&mut er_taps);
-    let base_er_len = er_taps.len();
-    let er_pool = expand_factored_er_pool_with_cross_terms(&er_taps, sr, NUM_SPARSE_ER_TAPS_ULTRA);
-    er_taps = er_pool[..er_pool.len().min(max_er)].to_vec();
-    if n_modal > 0 && (used_aux_er || er_taps.len() > base_er_len) {
-        let dec_f = deconvolve_er_per_channel(h_l, h_r, &er_taps, freqs, weights, sr);
-        let w_f: Vec<f64> = dec_f
-            .w_l
-            .iter()
-            .zip(&dec_f.w_r)
-            .map(|(&wl, &wr)| 0.5 * (wl + wr))
-            .collect();
-        cab_fit = fit_refined_post_modal(
-            freqs,
-            &dec_f.h_l,
-            &dec_f.h_r,
-            &w_f,
-            core_sr,
-            n_modal,
-            cfg.vf_iters.max(4),
-            cfg.ridge_rel,
-        )?;
-    }
+    let er_pool = finalize_expanded_er_and_modal_fit(
+        &mut cab_fit,
+        &mut er_taps,
+        used_aux_er,
+        freqs,
+        h_l,
+        h_r,
+        weights,
+        sr,
+        core_sr,
+        n_modal,
+        max_er,
+        NUM_SPARSE_ER_TAPS_ULTRA,
+        cfg.vf_iters,
+        cfg.ridge_rel,
+    )?;
 
     let (complex_fit_err_db, ltas_max_err_db, max_mag_err_db) = complex_fit_metrics(
         cab_fit.g0_lr,
@@ -863,6 +862,26 @@ mod tests {
             res.complex_fit_err_db <= -55.0,
             "short stereo ITD taps must survive crowded late ripples: got {:.2} dB",
             res.complex_fit_err_db
+        );
+
+        // Guard short-spectrum error and silent-spectrum `modal_valid == false` path.
+        let tiny = ErbSpectrum2048 {
+            sample_rate_hz: sr,
+            freqs_hz: vec![100.0; 4],
+            h_l: vec![[1.0, 0.0]; 4],
+            h_r: vec![[1.0, 0.0]; 4],
+            weights: vec![1.0; 4],
+            ir_l: Vec::new(),
+            ir_r: Vec::new(),
+        };
+        assert!(fit_acoustic_erb_vector_fit(&tiny, &cfg).is_err());
+        let mut silent = spec;
+        silent.h_l.fill([0.0, 0.0]);
+        silent.h_r.fill([0.0, 0.0]);
+        assert!(
+            !fit_acoustic_erb_vector_fit(&silent, &cfg)
+                .unwrap()
+                .modal_valid
         );
     }
 }

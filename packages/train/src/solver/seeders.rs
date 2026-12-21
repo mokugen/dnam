@@ -10,6 +10,7 @@ pub use gcc_phat::{
     detect_gcc_phat_cepstrum_peaks, scaled_gcc_max_lag,
 };
 pub use ssm_lfo::{
-    OpPProbeSummary, SSM_LFO_MAX_HZ, SSM_QUAD_LFO_COUNT, SSM_SHIMMER_MAX_HZ, SsmLfoSeed,
-    run_cpu_op_p_probe, seed_sparse_er_from_gcc_phat, seed_ssm_lfo_and_shimmer,
+    OpPProbeSummary, SSM_CHIRP_Z_GRID_POINTS, SSM_LFO_MAX_HZ, SSM_QUAD_LFO_COUNT,
+    SSM_SHIMMER_MAX_HZ, SsmLfoSeed, refine_peak_hz_jacobsen_chirp_z, run_cpu_op_p_probe,
+    seed_sparse_er_from_gcc_phat, seed_ssm_lfo_and_shimmer,
 };

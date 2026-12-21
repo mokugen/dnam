@@ -26,6 +26,7 @@ use super::super::sk_solver::{
 };
 use super::{
     deconvolve_er_per_channel, prune_and_sort_er_taps, refine_sparse_er_damping_and_gains,
+    refine_sparse_er_damping_gains_and_lags,
 };
 
 /// Auxiliary rational cabinet order (`20` biquads = `40` real/complex poles) used during Pass-1
@@ -462,19 +463,21 @@ pub(in super::super) fn identify_unbiased_er_with_aux_cabinet(
                     })
                     .collect()
             };
-            refine_sparse_er_damping_and_gains(
-                &mut room_er,
-                &SparseErErbCtx {
-                    freqs_hz: &freqs_hz[..n],
-                    h_cab_l: &ha_eff_l,
-                    h_cab_r: &ha_eff_r,
-                    h_bla_l: &h_bla_l[..n],
-                    h_bla_r: &h_bla_r[..n],
-                    weights: &weights[..n],
-                    sample_rate_hz: sr,
-                    ridge_rel,
-                },
-            )?;
+            let er_ctx = SparseErErbCtx {
+                freqs_hz: &freqs_hz[..n],
+                h_cab_l: &ha_eff_l,
+                h_cab_r: &ha_eff_r,
+                h_bla_l: &h_bla_l[..n],
+                h_bla_r: &h_bla_r[..n],
+                weights: &weights[..n],
+                sample_rate_hz: sr,
+                ridge_rel,
+            };
+            if outer == 3 {
+                refine_sparse_er_damping_gains_and_lags(&mut room_er, &er_ctx)?;
+            } else {
+                refine_sparse_er_damping_and_gains(&mut room_er, &er_ctx)?;
+            }
         }
     }
 

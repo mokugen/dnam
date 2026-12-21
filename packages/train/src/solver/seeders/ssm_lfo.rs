@@ -15,6 +15,175 @@ pub const SSM_LFO_MAX_HZ: f64 = 16.0;
 pub const SSM_SHIMMER_MAX_HZ: f64 = 64.0;
 /// Number of candidate LFO modes returned by [`seed_ssm_lfo_and_shimmer`].
 pub const SSM_QUAD_LFO_COUNT: usize = 4;
+/// Anti-aliasing 4-pole LPF cutoff (`25 Hz`) applied before decimating the `<= 16 Hz` LFO envelope.
+const SSM_LFO_AA_LPF_HZ: f64 = 25.0;
+/// Points per Chirp-Z super-resolution zoom stage (`16` points $\times$ `2` stages).
+pub const SSM_CHIRP_Z_GRID_POINTS: usize = 16;
+
+const _: () = {
+    assert!(SSM_LFO_AA_LPF_HZ > SSM_LFO_MAX_HZ);
+    assert!(SSM_CHIRP_Z_GRID_POINTS == 16);
+};
+
+/// Refines a coarse FFT peak bin `coarse_bin` on a Hann-windowed signal `signal` (at `env_sr` Hz)
+/// to `±0.002 Hz` super-resolution via Hann-corrected Jacobsen complex interpolation followed by a
+/// 2-stage `16`-point Chirp-Z zoom over exact Hann-weighted `[1, cos, sin]` least-squares projections
+/// (`ADR-0030`, `ref[train.pipeline.physics-probe]`).
+#[must_use]
+pub fn refine_peak_hz_jacobsen_chirp_z(
+    signal: &[f64],
+    env_sr: f64,
+    coarse_bin: usize,
+    fft_re: &[f64],
+    fft_im: &[f64],
+    fft_len: usize,
+    hz_bounds: (f64, f64),
+) -> f64 {
+    let (min_hz, max_hz) = hz_bounds;
+    let n = signal.len();
+    if n < 8 || fft_len < 8 || env_sr <= 0.0 || coarse_bin == 0 || coarse_bin + 1 >= fft_len / 2 {
+        return ((coarse_bin as f64) * env_sr / (fft_len.max(1) as f64)).clamp(min_hz, max_hz);
+    }
+    let bin_hz = env_sr / (fft_len as f64);
+
+    // 1. Exact Hann-corrected Jacobsen complex estimator:
+    //    delta = 2 * Re((X[k-1] - X[k+1]) / (2*X[k] - X[k-1] - X[k+1]))
+    let km = coarse_bin - 1;
+    let kp = coarse_bin + 1;
+    let num_r = fft_re[km] - fft_re[kp];
+    let num_i = fft_im[km] - fft_im[kp];
+    let den_r = 2.0 * fft_re[coarse_bin] - fft_re[km] - fft_re[kp];
+    let den_i = 2.0 * fft_im[coarse_bin] - fft_im[km] - fft_im[kp];
+    let den_sq = den_r * den_r + den_i * den_i;
+    let delta_jac = if den_sq > 1.0e-30 {
+        (2.0 * (num_r * den_r + num_i * den_i) / den_sq).clamp(-0.65, 0.65)
+    } else {
+        0.0
+    };
+    let mut center_hz = ((coarse_bin as f64) + delta_jac) * bin_hz;
+    center_hz = center_hz.clamp(min_hz, max_hz);
+
+    // 2. Two-stage 16-point Chirp-Z zoom evaluating exact Hann-weighted [1, cos, sin] LS energy
+    //    (eliminates conjugate-frequency `-f` leakage even at sub-1 Hz rates on short windows).
+    let hann: Vec<f64> = (0..n)
+        .map(|i| 0.5 - 0.5 * (TAU * (i as f64) / (n as f64)).cos())
+        .collect();
+    let eval_score = |f_hz: f64| -> f64 {
+        let w_step = TAU * f_hz / env_sr;
+        let (s_step, c_step) = w_step.sin_cos();
+        let (mut c_cur, mut s_cur) = (1.0_f64, 0.0_f64);
+        let (mut s00, mut s01, mut s02, mut s11, mut s12, mut s22) =
+            (0.0_f64, 0.0, 0.0, 0.0, 0.0, 0.0);
+        let (mut b0, mut b1, mut b2) = (0.0_f64, 0.0, 0.0);
+        for i in 0..n {
+            let w = hann[i];
+            let y = signal[i];
+            let wc = w * c_cur;
+            let ws = w * s_cur;
+            s00 += w;
+            s01 += wc;
+            s02 += ws;
+            s11 += wc * c_cur;
+            s12 += wc * s_cur;
+            s22 += ws * s_cur;
+            b0 += w * y;
+            b1 += wc * y;
+            b2 += ws * y;
+            let cn = c_cur * c_step - s_cur * s_step;
+            let sn = s_cur * c_step + c_cur * s_step;
+            c_cur = cn;
+            s_cur = sn;
+        }
+        // Eliminate DC row `0` via Schur complement into 2x2 [cos, sin] block.
+        let inv00 = 1.0 / s00.max(1.0e-18);
+        let a11 = s11 - s01 * s01 * inv00 + 1.0e-12;
+        let a12 = s12 - s01 * s02 * inv00;
+        let a22 = s22 - s02 * s02 * inv00 + 1.0e-12;
+        let r1 = b1 - s01 * b0 * inv00;
+        let r2 = b2 - s02 * b0 * inv00;
+        let det = a11 * a22 - a12 * a12;
+        if det <= 1.0e-24 {
+            return 0.0;
+        }
+        let inv_det = 1.0 / det;
+        let x1 = (a22 * r1 - a12 * r2) * inv_det;
+        let x2 = (a11 * r2 - a12 * r1) * inv_det;
+        (x1 * r1 + x2 * r2).max(0.0)
+    };
+
+    let mut half_span = 0.55 * bin_hz;
+    let mut best_hz = center_hz;
+    let mut scores = [0.0_f64; SSM_CHIRP_Z_GRID_POINTS];
+    for _stage in 0..2 {
+        let f_lo = (best_hz - half_span).max(min_hz);
+        let f_hi = (best_hz + half_span).min(max_hz);
+        let step = (f_hi - f_lo) / ((SSM_CHIRP_Z_GRID_POINTS - 1) as f64);
+        if step <= 1.0e-9 {
+            break;
+        }
+        let mut best_m = 0_usize;
+        let mut best_sc = -1.0_f64;
+        for (m, dst) in scores.iter_mut().enumerate() {
+            let f = f_lo + (m as f64) * step;
+            let sc = eval_score(f);
+            *dst = sc;
+            if sc > best_sc {
+                best_sc = sc;
+                best_m = m;
+            }
+        }
+        let mut refined = f_lo + (best_m as f64) * step;
+        if best_m > 0 && best_m + 1 < SSM_CHIRP_Z_GRID_POINTS {
+            let y0 = scores[best_m - 1];
+            let y1 = scores[best_m];
+            let y2 = scores[best_m + 1];
+            let denom = y0 - 2.0 * y1 + y2;
+            if denom < -1.0e-24 {
+                let frac = (0.5 * (y0 - y2) / denom).clamp(-0.5, 0.5);
+                refined += frac * step;
+            }
+        }
+        best_hz = refined.clamp(min_hz, max_hz);
+        half_span = 1.5 * step;
+    }
+    best_hz
+}
+
+/// Applies a zero-phase odd-reflected 4-pole (`2` forward + `2` backward) `25 Hz` anti-aliasing
+/// LPF to `env` for `<= 16 Hz` LFO extraction without startup transient or phase pull on short
+/// windows, leaving the wideband `16..64 Hz` shimmer envelope untouched.
+fn apply_4pole_aa_lpf(env: &[f64], env_sr: f64) -> Vec<f64> {
+    let n = env.len();
+    if n < 4 {
+        return env.to_vec();
+    }
+    let alpha = (1.0 - (-TAU * SSM_LFO_AA_LPF_HZ / env_sr.max(60.0)).exp()).clamp(0.01, 1.0);
+    let pad = (n - 1).min(32);
+    let total = n + 2 * pad;
+    let mut buf = Vec::with_capacity(total);
+    for k in (1..=pad).rev() {
+        buf.push(2.0 * env[0] - env[k]);
+    }
+    buf.extend_from_slice(env);
+    for k in 1..=pad {
+        buf.push(2.0 * env[n - 1] - env[n - 1 - k]);
+    }
+    // 2-pole forward pass
+    let (mut s0, mut s1) = (buf[0], buf[0]);
+    for v in &mut buf {
+        s0 += alpha * (*v - s0);
+        s1 += alpha * (s0 - s1);
+        *v = s1;
+    }
+    // 2-pole backward pass (exact zero-phase 4-pole total response)
+    let (mut b0, mut b1) = (buf[total - 1], buf[total - 1]);
+    for v in buf.iter_mut().rev() {
+        b0 += alpha * (*v - b0);
+        b1 += alpha * (b0 - b1);
+        *v = b1;
+    }
+    buf[pad..pad + n].to_vec()
+}
 
 /// Seeded `<= 16 Hz` Quad-LFO and `±64 Hz` shimmer/ramp rates extracted from residual envelope modulation.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -87,65 +256,91 @@ pub fn seed_ssm_lfo_and_shimmer(
     }
 
     let fft_len = m_frames.next_power_of_two().clamp(32, 4_096);
-    let mut re = vec![0.0_f64; fft_len];
-    let mut im = vec![0.0_f64; fft_len];
     let use_len = m_frames.min(fft_len);
-    for (i, &v) in env.iter().take(use_len).enumerate() {
-        let w = 0.5 - 0.5 * (TAU * (i as f64) / (use_len as f64)).cos();
-        re[i] = (v - mean) * w;
-    }
     let Ok(plan) = Radix2FftPlan::new(fft_len) else {
         return SsmLfoSeed::default();
     };
-    plan.fft_in_place(&mut re, &mut im);
+
+    // Apply 4-pole 25 Hz anti-aliasing LPF for <= 16 Hz LFO branch; keep wideband env for 16..64 Hz shimmer.
+    let lfo_env = apply_4pole_aa_lpf(&env[..use_len], env_sr);
+    let lfo_mean = lfo_env.iter().sum::<f64>() / (use_len as f64);
+    let mut lfo_re = vec![0.0_f64; fft_len];
+    let mut lfo_im = vec![0.0_f64; fft_len];
+    let mut shim_re = vec![0.0_f64; fft_len];
+    let mut shim_im = vec![0.0_f64; fft_len];
+    for i in 0..use_len {
+        let w = 0.5 - 0.5 * (TAU * (i as f64) / (use_len as f64)).cos();
+        lfo_re[i] = (lfo_env[i] - lfo_mean) * w;
+        shim_re[i] = (env[i] - mean) * w;
+    }
+    plan.fft_in_place(&mut lfo_re, &mut lfo_im);
+    plan.fft_in_place(&mut shim_re, &mut shim_im);
 
     let bin_hz = env_sr / (fft_len as f64);
     let max_lfo_bin = ((SSM_LFO_MAX_HZ / bin_hz).floor() as usize).min(fft_len / 2 - 1);
     let max_shim_bin = ((SSM_SHIMMER_MAX_HZ / bin_hz).floor() as usize).min(fft_len / 2 - 1);
 
     let mut total_ac_pow = 0.0_f64;
-    let mut lfo_peaks: Vec<(f64, f64)> = Vec::new();
+    let mut lfo_bins: Vec<(usize, f64)> = Vec::new();
     for k in 1..=max_lfo_bin {
-        let p = re[k] * re[k] + im[k] * im[k];
+        let p = lfo_re[k] * lfo_re[k] + lfo_im[k] * lfo_im[k];
         total_ac_pow += p;
         let p_prev = if k > 1 {
-            re[k - 1] * re[k - 1] + im[k - 1] * im[k - 1]
+            lfo_re[k - 1] * lfo_re[k - 1] + lfo_im[k - 1] * lfo_im[k - 1]
         } else {
             0.0
         };
         let p_next = if k + 1 < fft_len / 2 {
-            re[k + 1] * re[k + 1] + im[k + 1] * im[k + 1]
+            lfo_re[k + 1] * lfo_re[k + 1] + lfo_im[k + 1] * lfo_im[k + 1]
         } else {
             0.0
         };
         if p >= p_prev && p >= p_next && p > 0.0 {
-            lfo_peaks.push(((k as f64) * bin_hz, p));
+            lfo_bins.push((k, p));
         }
     }
-    let mut best_shim = (0.0_f64, 0.0_f64);
+    let mut best_shim = (0_usize, 0.0_f64);
     for k in (max_lfo_bin + 1)..=max_shim_bin {
-        let p = re[k] * re[k] + im[k] * im[k];
+        let p = shim_re[k] * shim_re[k] + shim_im[k] * shim_im[k];
         total_ac_pow += p;
         if p > best_shim.1 {
-            best_shim = ((k as f64) * bin_hz, p);
+            best_shim = (k, p);
         }
     }
 
     if total_ac_pow <= 1.0e-18 {
         return SsmLfoSeed::default();
     }
-    lfo_peaks.sort_by(|a, b| b.1.total_cmp(&a.1));
+    lfo_bins.sort_by(|a, b| b.1.total_cmp(&a.1));
 
     let mut out = SsmLfoSeed::default();
-    for (idx, &(hz, pow)) in lfo_peaks.iter().take(SSM_QUAD_LFO_COUNT).enumerate() {
+    for (idx, &(k_bin, pow)) in lfo_bins.iter().take(SSM_QUAD_LFO_COUNT).enumerate() {
+        let hz = refine_peak_hz_jacobsen_chirp_z(
+            &lfo_env,
+            env_sr,
+            k_bin,
+            &lfo_re,
+            &lfo_im,
+            fft_len,
+            (0.05, SSM_LFO_MAX_HZ),
+        );
         out.lfo_freqs_hz[idx] = hz.clamp(0.0, SSM_LFO_MAX_HZ);
         out.lfo_depths[idx] = (pow / total_ac_pow).sqrt().clamp(0.0, 1.0);
     }
     let shim_ratio = best_shim.1 / total_ac_pow;
-    if shim_ratio > 0.15 {
-        out.shimmer_rate_hz = best_shim.0.clamp(-SSM_SHIMMER_MAX_HZ, SSM_SHIMMER_MAX_HZ);
+    if shim_ratio > 0.15 && best_shim.0 > 0 {
+        let shim_hz = refine_peak_hz_jacobsen_chirp_z(
+            &env[..use_len],
+            env_sr,
+            best_shim.0,
+            &shim_re,
+            &shim_im,
+            fft_len,
+            (SSM_LFO_MAX_HZ, SSM_SHIMMER_MAX_HZ),
+        );
+        out.shimmer_rate_hz = shim_hz.clamp(-SSM_SHIMMER_MAX_HZ, SSM_SHIMMER_MAX_HZ);
     }
-    out.modulation_confidence = (lfo_peaks.first().map_or(0.0, |p| p.1) / total_ac_pow)
+    out.modulation_confidence = (lfo_bins.first().map_or(0.0, |p| p.1) / total_ac_pow)
         .sqrt()
         .clamp(0.0, 1.0);
     out
@@ -268,11 +463,29 @@ mod tests {
             .collect();
         let seed = seed_ssm_lfo_and_shimmer(&dry, &wet_lfo, sr);
         assert!(
-            (seed.lfo_freqs_hz[0] - 4.0).abs() < 0.75,
-            "expected ~4 Hz LFO seed, got {:?}",
+            (seed.lfo_freqs_hz[0] - 4.0).abs() < 0.002,
+            "expected 4.000 ± 0.002 Hz LFO super-resolution seed, got {:?}",
             seed
         );
         assert!(seed.modulation_confidence > 0.3);
+
+        // Off-bin fractional LFO rate (3.731 Hz) on 1.0 s window clears ±0.002 Hz.
+        let n_1s = 48_000_usize;
+        let dry_1s: Vec<f64> = (0..n_1s)
+            .map(|t| (TAU * 440.0 * (t as f64) / sr).sin())
+            .collect();
+        let wet_frac: Vec<f64> = (0..n_1s)
+            .map(|t| {
+                let env = 0.65 + 0.35 * (TAU * 3.731 * (t as f64) / sr + 0.4).sin();
+                env * dry_1s[t]
+            })
+            .collect();
+        let seed_frac = seed_ssm_lfo_and_shimmer(&dry_1s, &wet_frac, sr);
+        assert!(
+            (seed_frac.lfo_freqs_hz[0] - 3.731).abs() < 0.002,
+            "expected 3.731 ± 0.002 Hz LFO super-resolution, got {:.6} Hz",
+            seed_frac.lfo_freqs_hz[0]
+        );
 
         // Sub-octave + 2nd harmonic signal for Op-P probe
         let wet_sub: Vec<f64> = (0..2_048)

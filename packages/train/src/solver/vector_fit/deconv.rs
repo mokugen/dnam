@@ -2,30 +2,33 @@
 //! refinement for `[16..64]` `1x` `T` reflection delays and 1-pole HF damping (`ADR-0030`,
 //! `ref[dsp.op-m.kautz.pole-extraction]`, `ref[dsp.op-t.ring.declaration]`).
 
-use core::f64::consts::{PI, TAU};
-
-use dnam_kernels::MAX_PARALRU_R_F32;
+use core::f64::consts::PI;
 
 use crate::error::TrainError;
-use crate::linalg::cholesky::solve_uplo_u_cholesky;
-use crate::losses::fft::Radix2FftPlan;
 use crate::solver::model::SparseErTapF64;
-use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
 
-use super::erb_grid::{
-    eval_single_t_refl_tap_phasor, eval_sparse_er_at_freqs, extract_sparse_er_candidates,
-    hydrate_t_refl_tap_freq_params,
-};
+use super::erb_grid::eval_sparse_er_at_freqs;
 use super::kautz_map::{
     CoupledModalBiquadF64, ModalPoleGnCtx, SparseErErbCtx, eval_coupled_modal_at_freqs,
     refine_coupled_modal_poles_gn, solve_coupled_modal_and_g0_erb,
-    solve_joint_modal_and_er_gains_dual_erb, solve_sparse_er_gains_erb,
+    solve_joint_modal_and_er_gains_dual_erb,
 };
 use super::metrics::complex_fit_metrics;
-use super::sk_solver::{RelocatedModalPole, relocate_poles_vector_fitting_stereo};
+use super::sk_solver::{
+    RelocatedModalPole, local_grid_min_k, relocate_poles_vector_fitting_stereo,
+};
 
 mod aux_er;
+mod erb_gn;
+mod sfw;
 pub(super) use aux_er::identify_unbiased_er_with_aux_cabinet;
+pub(crate) use erb_gn::{
+    pole_to_log2_fc, refine_sparse_er_damping_and_gains, refine_sparse_er_damping_gains_and_lags,
+};
+pub use sfw::{
+    SFW_MIN_TAP_SEPARATION_HOST, SFW_NUM_DAMP_TEMPLATES, SfwDeconvConfig,
+    extract_er_via_sliding_frank_wolfe, lock_sfw_taps_to_tier_range,
+};
 
 /// Intermediate fitted `Strip 0` post-`S_3` modal parameters `[g_0, biquads[0..<=8]]`.
 #[derive(Clone, Debug)]
@@ -155,9 +158,28 @@ pub(super) fn deconvolve_er_per_channel(
 /// despite crowded multisine notch-comb ripples without inducing `(H_modal, C_short)` pole-zero
 /// gauge drift on pure modal+room cabinets (`REQ-5.5`, `ref[dsp.op-t.ring.declaration]`).
 const CROWDED_SHORT_LAG_MIN_DUAL_GAIN_DB: f64 = 6.0;
-const _: () = assert!(
-    CROWDED_SHORT_LAG_MIN_DUAL_GAIN_DB >= 3.0 && CROWDED_SHORT_LAG_MIN_DUAL_GAIN_DB <= 12.0
-);
+/// Minimum dual-rate complex ERB residual reduction (`3.0 dB` = `2x` power reduction) required to
+/// unlock short `1..=6`-sample `1x` reflections when `cur_er` is sparse (`cur_er.len() < max_er`),
+/// preventing unexcited-stopband Nyquist comb blowup (`[-4, +4, -4, ...]`) on pure-modal cabinets.
+const SPARSE_SHORT_LAG_MIN_DUAL_GAIN_DB: f64 = 3.0;
+/// Maximum physically admissible per-tap gain on newly probed short `1..=6`-sample reflections
+/// (rejects rail-to-rail `±4.0` Nyquist checkerboard cancellation polynomials).
+const SHORT_LAG_MAX_TAP_GAIN: f64 = 2.5;
+/// Maximum physically admissible per-channel $\ell_1$ gain sum across newly probed short `1..=6`
+/// reflections.
+const SHORT_LAG_MAX_L1_GAIN: f64 = 6.0;
+
+const _: () = {
+    assert!(
+        CROWDED_SHORT_LAG_MIN_DUAL_GAIN_DB >= 3.0 && CROWDED_SHORT_LAG_MIN_DUAL_GAIN_DB <= 12.0
+    );
+    assert!(
+        SPARSE_SHORT_LAG_MIN_DUAL_GAIN_DB >= 1.5
+            && SPARSE_SHORT_LAG_MIN_DUAL_GAIN_DB <= CROWDED_SHORT_LAG_MIN_DUAL_GAIN_DB
+    );
+    assert!(SHORT_LAG_MAX_TAP_GAIN >= 1.5 && SHORT_LAG_MAX_TAP_GAIN < 4.0);
+    assert!(SHORT_LAG_MAX_L1_GAIN >= SHORT_LAG_MAX_TAP_GAIN && SHORT_LAG_MAX_L1_GAIN <= 10.0);
+};
 
 #[allow(clippy::too_many_arguments)]
 fn dual_rate_complex_fit_err_db(
@@ -198,10 +220,10 @@ fn dual_rate_complex_fit_err_db(
     }
 }
 
-/// Injects `max_er.saturating_sub(cur_er.len()).min(6)` short-lag (`1..=6` host samples) `1x`
-/// reflection candidates by default, and when `cur_er` is crowded (`cur_er.len() >= max_er`),
-/// probes whether adding short lags `1..=max_er.min(6)` reduces the dual-rate ERB complex residual
-/// by at least [`CROWDED_SHORT_LAG_MIN_DUAL_GAIN_DB`].
+/// Probes short-lag (`1..=6` host samples) `1x` reflection candidates under the dual-rate
+/// (`Live 2x` + `Master 4x`) ERB objective and injects them only when they deliver a genuine
+/// dual-rate residual reduction (`>= 3.0 dB` when sparse, `>= 6.0 dB` when `cur_er` is saturated)
+/// with physically well-conditioned gains (zero Nyquist checkerboard rail-to-rail blowup).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn inject_short_lag_er_candidates(
     cur_er: &mut Vec<SparseErTapF64>,
@@ -213,91 +235,118 @@ pub(super) fn inject_short_lag_er_candidates(
     core_sr: f64,
     max_er: usize,
 ) {
+    if max_er == 0 {
+        return;
+    }
     let sr = ctx.sample_rate_hz.max(8_000.0);
     let scale_48k = 48_000.0 / sr;
-    let base_short = max_er.saturating_sub(cur_er.len()).min(6);
-    let n_short_slots = if base_short > 0 || max_er == 0 {
-        base_short
+    let is_crowded = cur_er.len() >= max_er;
+    let cand_short = if is_crowded {
+        max_er.min(6)
     } else {
-        let cand_short = max_er.min(6);
-        let mut base_er = cur_er.clone();
-        let mut aug_er = cur_er.clone();
-        for short_lag in 1..=cand_short {
-            let lag_host = short_lag as f64;
-            let collides = cur_er.iter().any(|t| {
-                t.delay_samples_48k > 0.0
-                    && ((t.delay_samples_48k / scale_48k) - lag_host).abs() < 0.5
-            });
-            if !collides {
-                aug_er.push(SparseErTapF64 {
-                    delay_samples_48k: lag_host * scale_48k,
-                    gain_l: 0.0,
-                    gain_r: 0.0,
-                    damp_log2_fc_hz: 0.0,
-                });
-            }
-        }
-        let base_sol = solve_joint_modal_and_er_gains_dual_erb(
-            poles0,
-            cur_cab.g0_lr,
-            &cur_cab.biquads,
-            ctx.freqs_hz,
-            hc_0_l,
-            hc_0_r,
-            ctx.h_bla_l,
-            ctx.h_bla_r,
-            &mut base_er,
-            ctx.weights,
-            sr,
-            core_sr,
-            ctx.ridge_rel,
-        );
-        let aug_sol = solve_joint_modal_and_er_gains_dual_erb(
-            poles0,
-            cur_cab.g0_lr,
-            &cur_cab.biquads,
-            ctx.freqs_hz,
-            hc_0_l,
-            hc_0_r,
-            ctx.h_bla_l,
-            ctx.h_bla_r,
-            &mut aug_er,
-            ctx.weights,
-            sr,
-            core_sr,
-            ctx.ridge_rel,
-        );
-        if let (Ok(bs), Ok(as_sol)) = (base_sol, aug_sol) {
-            let err_base = dual_rate_complex_fit_err_db(
-                &PostModalFit {
-                    g0_lr: bs.g0_lr,
-                    biquads: bs.biquads,
-                },
-                &base_er,
-                ctx,
-                sr,
-                core_sr,
-            );
-            let err_aug = dual_rate_complex_fit_err_db(
-                &PostModalFit {
-                    g0_lr: as_sol.g0_lr,
-                    biquads: as_sol.biquads,
-                },
-                &aug_er,
-                ctx,
-                sr,
-                core_sr,
-            );
-            if err_aug + CROWDED_SHORT_LAG_MIN_DUAL_GAIN_DB <= err_base {
-                cand_short
-            } else {
-                0
-            }
-        } else {
-            0
-        }
+        max_er.saturating_sub(cur_er.len()).min(6)
     };
-    for short_lag in 1..=n_short_slots {
+    if cand_short == 0 {
+        return;
+    }
+    let min_gain_db = if is_crowded {
+        CROWDED_SHORT_LAG_MIN_DUAL_GAIN_DB
+    } else {
+        SPARSE_SHORT_LAG_MIN_DUAL_GAIN_DB
+    };
+
+    let base_len = cur_er.len();
+    let mut base_er = cur_er.clone();
+    let mut aug_er = cur_er.clone();
+    for short_lag in 1..=cand_short {
+        let lag_host = short_lag as f64;
+        let collides = cur_er.iter().any(|t| {
+            t.delay_samples_48k > 0.0 && ((t.delay_samples_48k / scale_48k) - lag_host).abs() < 0.5
+        });
+        if !collides {
+            aug_er.push(SparseErTapF64 {
+                delay_samples_48k: lag_host * scale_48k,
+                gain_l: 0.0,
+                gain_r: 0.0,
+                damp_log2_fc_hz: 0.0,
+            });
+        }
+    }
+    if aug_er.len() == base_len {
+        return;
+    }
+
+    let base_sol = solve_joint_modal_and_er_gains_dual_erb(
+        poles0,
+        cur_cab.g0_lr,
+        &cur_cab.biquads,
+        ctx.freqs_hz,
+        hc_0_l,
+        hc_0_r,
+        ctx.h_bla_l,
+        ctx.h_bla_r,
+        &mut base_er,
+        ctx.weights,
+        sr,
+        core_sr,
+        ctx.ridge_rel,
+    );
+    let aug_sol = solve_joint_modal_and_er_gains_dual_erb(
+        poles0,
+        cur_cab.g0_lr,
+        &cur_cab.biquads,
+        ctx.freqs_hz,
+        hc_0_l,
+        hc_0_r,
+        ctx.h_bla_l,
+        ctx.h_bla_r,
+        &mut aug_er,
+        ctx.weights,
+        sr,
+        core_sr,
+        ctx.ridge_rel,
+    );
+    let (Ok(bs), Ok(as_sol)) = (base_sol, aug_sol) else {
+        return;
+    };
+    let mut max_abs_g = 0.0_f64;
+    let mut l1_l = 0.0_f64;
+    let mut l1_r = 0.0_f64;
+    for t in &aug_er[base_len..] {
+        let gl = t.gain_l.abs();
+        let gr = t.gain_r.abs();
+        max_abs_g = max_abs_g.max(gl).max(gr);
+        l1_l += gl;
+        l1_r += gr;
+    }
+    if max_abs_g > SHORT_LAG_MAX_TAP_GAIN || l1_l.max(l1_r) > SHORT_LAG_MAX_L1_GAIN {
+        return;
+    }
+    let err_base = dual_rate_complex_fit_err_db(
+        &PostModalFit {
+            g0_lr: bs.g0_lr,
+            biquads: bs.biquads,
+        },
+        &base_er,
+        ctx,
+        sr,
+        core_sr,
+    );
+    let err_aug = dual_rate_complex_fit_err_db(
+        &PostModalFit {
+            g0_lr: as_sol.g0_lr,
+            biquads: as_sol.biquads,
+        },
+        &aug_er,
+        ctx,
+        sr,
+        core_sr,
+    );
+    if err_aug + min_gain_db > err_base {
+        return;
+    }
+
+    for short_lag in 1..=cand_short {
         let lag_host = short_lag as f64;
         let collides = cur_er.iter().any(|t| {
             t.delay_samples_48k > 0.0 && ((t.delay_samples_48k / scale_48k) - lag_host).abs() < 0.5
@@ -460,15 +509,17 @@ pub(super) fn fit_refined_post_modal(
                 num_iters: 6,
             },
         )?;
+        let active_freqs = collect_active_freqs(freqs_hz, weights);
         let refined_poles: Vec<RelocatedModalPole> = fit
             .biquads
             .iter()
             .map(|b| {
                 let fc = 2.0_f64.powf(b.log2_fc_hz).clamp(15.0, 0.47 * core_sr_hz);
+                let min_k = local_grid_min_k(fc, &active_freqs);
                 RelocatedModalPole {
                     g: (PI * fc / core_sr_hz).tan(),
                     log2_fc_hz: b.log2_fc_hz,
-                    k: b.k,
+                    k: b.k.max(min_k),
                 }
             })
             .collect();
@@ -485,9 +536,11 @@ pub(super) fn fit_refined_post_modal(
     Ok(fit)
 }
 
-/// Isolates cascaded `1x` `T` reflections using Oppenheim–Schafer homomorphic causal cepstral liftering.
+/// Isolates cascaded `1x` `T` reflections via off-the-grid Sliding Frank-Wolfe (`SFW`)
+/// continuous-lag deconvolution over `3` damping templates (`0` rahmonic ghosts), optionally
+/// augmenting beyond-IR long lags from `524,288`-pt GCC-PHAT when raw audio is provided.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn extract_er_via_homomorphic_cepstrum(
+pub(super) fn extract_er_via_sfw_with_audio_fallback(
     ir_l: &[f64],
     ir_r: &[f64],
     dry_l: Option<&[f64]>,
@@ -496,315 +549,210 @@ pub(super) fn extract_er_via_homomorphic_cepstrum(
     min_lag: usize,
     max_taps: usize,
 ) -> Vec<SparseErTapF64> {
+    let cfg = SfwDeconvConfig {
+        min_lag_samples: min_lag.max(1),
+        max_taps,
+        ..SfwDeconvConfig::default()
+    };
+    let mut taps = extract_er_via_sliding_frank_wolfe(ir_l, ir_r, sr, &cfg);
     let n = ir_l.len().min(ir_r.len());
-    if n <= min_lag + 8 {
-        return Vec::new();
-    }
-    let n_fft = (2 * n).next_power_of_two().clamp(512, 8_192);
-    let Ok(plan) = Radix2FftPlan::new(n_fft) else {
-        return Vec::new();
-    };
-    let half = n_fft / 2;
-
-    let lifter_ch = |ir: &[f64]| -> Vec<f64> {
-        let mut re = vec![0.0_f64; n_fft];
-        let mut im = vec![0.0_f64; n_fft];
-        re[..n].copy_from_slice(&ir[..n]);
-        plan.fft_in_place(&mut re, &mut im);
-        let mut max_p = 0.0_f64;
-        for k in 0..=half {
-            max_p = max_p.max(re[k] * re[k] + im[k] * im[k]);
-        }
-        let eps = (max_p * 1.0e-10).max(1.0e-20);
-        for k in 0..=half {
-            let p = re[k] * re[k] + im[k] * im[k];
-            let lp = 0.5 * (p + eps).ln();
-            re[k] = lp;
-            im[k] = 0.0;
-            if k > 0 && k < half {
-                re[n_fft - k] = lp;
-                im[n_fft - k] = 0.0;
+    let scale_to_48k = 48_000.0 / sr.max(8_000.0);
+    if taps.len() < max_taps
+        && n > min_lag + 3
+        && let (Some(dl), Some(tl)) = (dry_l, target_l)
+        && dl.len() >= 128
+        && tl.len() >= 128
+    {
+        let (innov_l, innov_r, ar_whitened) =
+            sfw::compute_whitened_er_innovation(ir_l, ir_r, min_lag);
+        let gcc_taps =
+            crate::solver::seeders::seed_sparse_er_from_gcc_phat(dl, dl, tl, tl, sr, max_taps);
+        let max_host_48k = ((super::erb_grid::T_REFL_VF_MAX_DELAY_48K / scale_to_48k).floor()
+            as usize)
+            .max(min_lag)
+            .min(n.saturating_sub(3));
+        for mut t in gcc_taps {
+            if taps.len() >= max_taps {
+                break;
             }
+            let lag_host_f = t.delay_samples_48k / scale_to_48k;
+            let lag_host = lag_host_f.round() as usize;
+            if lag_host < min_lag
+                || lag_host > max_host_48k
+                || taps.iter().any(|existing| {
+                    ((existing.delay_samples_48k / scale_to_48k) - lag_host_f).abs() < 6.0
+                })
+            {
+                continue;
+            }
+            let gl = innov_l[lag_host];
+            let gr = innov_r[lag_host];
+            let e_lag = gl * gl + gr * gr;
+            if gl.abs().max(gr.abs()) < 1.0e-2 {
+                continue;
+            }
+            if ar_whitened {
+                let lo = lag_host.saturating_sub(20).max(min_lag);
+                let hi = (lag_host + 20).min(max_host_48k);
+                let mut bg_sum = 0.0_f64;
+                let mut bg_cnt = 0_usize;
+                for k in lo..=hi {
+                    if k.abs_diff(lag_host) >= 4 {
+                        bg_sum += innov_l[k] * innov_l[k] + innov_r[k] * innov_r[k];
+                        bg_cnt += 1;
+                    }
+                }
+                let bg_mean = if bg_cnt > 0 {
+                    bg_sum / (bg_cnt as f64)
+                } else {
+                    0.0
+                };
+                if e_lag < bg_mean * 12.0 {
+                    continue;
+                }
+            }
+            t.delay_samples_48k = t
+                .delay_samples_48k
+                .clamp(1.0, super::erb_grid::T_REFL_VF_MAX_DELAY_48K);
+            t.gain_l = gl.clamp(-4.0, 4.0);
+            t.gain_r = gr.clamp(-4.0, 4.0);
+            taps.push(t);
         }
-        plan.ifft_in_place(&mut re, &mut im);
-
-        let mut c_re = vec![0.0_f64; n_fft];
-        let mut c_im = vec![0.0_f64; n_fft];
-        let hi_lag = half.min(n);
-        for k in min_lag..hi_lag {
-            c_re[k] = 2.0 * re[k];
-        }
-        plan.fft_in_place(&mut c_re, &mut c_im);
-
-        for k in 0..n_fft {
-            let mag = c_re[k].clamp(-12.0, 12.0).exp();
-            let (s, c) = c_im[k].sin_cos();
-            c_re[k] = mag * c - 1.0;
-            c_im[k] = mag * s;
-        }
-        plan.ifft_in_place(&mut c_re, &mut c_im);
-        c_re[..n].to_vec()
-    };
-
-    let er_l = lifter_ch(ir_l);
-    let er_r = lifter_ch(ir_r);
-    extract_sparse_er_candidates(&er_l, &er_r, dry_l, target_l, sr, min_lag, max_taps)
+    }
+    taps
 }
 
-/// Refines `1x` `T` reflection 1-pole damping `p_r = exp(-2*pi*fc_r/fs)` and stereo gains
-/// `(gain_l, gain_r)` simultaneously via exact analytic coupled Gauss–Newton iterations over all ERB bins.
-pub(crate) fn refine_sparse_er_damping_and_gains(
-    taps: &mut [SparseErTapF64],
-    ctx: &SparseErErbCtx<'_>,
-) -> Result<(), TrainError> {
-    let m = taps.len();
-    if m == 0 {
-        return Ok(());
-    }
-    let sr = ctx.sample_rate_hz.max(8_000.0);
-    let n = ctx
-        .freqs_hz
-        .len()
-        .min(ctx.h_cab_l.len())
-        .min(ctx.h_cab_r.len())
-        .min(ctx.h_bla_l.len())
-        .min(ctx.h_bla_r.len())
-        .min(ctx.weights.len());
-    let max_p = f64::from(MAX_PARALRU_R_F32).min(0.985);
-    let log2_10 = 10.0_f64.log2();
+/// Extracts sorted active/excited frequencies (`weights > 1e-9`) for grid-observability checks.
+fn collect_active_freqs(freqs_hz: &[f64], weights: &[f64]) -> Vec<f64> {
+    let n = freqs_hz.len().min(weights.len());
+    (0..n)
+        .filter(|&i| weights[i].is_finite() && weights[i] > 1.0e-9 && freqs_hz[i].is_finite())
+        .map(|i| freqs_hz[i])
+        .collect()
+}
 
-    let mut p_vec: Vec<f64> = taps
-        .iter()
-        .map(|t| {
-            if t.damp_log2_fc_hz.is_finite() && t.damp_log2_fc_hz > 0.0 {
-                let fc = 2.0_f64.powf(t.damp_log2_fc_hz.clamp(log2_10, 18.0));
-                (-TAU * fc / sr).exp().clamp(0.0, max_p)
-            } else {
-                0.0
+/// Clamps refined coupled modal poles against the active-grid observability floor
+/// [`local_grid_min_k`] and, whenever any `k` is raised, immediately re-solves linear `(g0, w_lp,
+/// w_bp)` weights on the reflection-deconvolved spectrum so `hc_after` remains consistent.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn clamp_modal_poles_to_grid_floor_and_refit(
+    cur_cab: &mut PostModalFit,
+    cur_er: &[SparseErTapF64],
+    freqs: &[f64],
+    h_l: &[[f64; 2]],
+    h_r: &[[f64; 2]],
+    weights: &[f64],
+    sr: f64,
+    core_sr: f64,
+    ridge_rel: f64,
+) -> Result<Vec<RelocatedModalPole>, TrainError> {
+    let active_freqs = collect_active_freqs(freqs, weights);
+    let mut k_clamped = false;
+    let poles_cur: Vec<RelocatedModalPole> = cur_cab
+        .biquads
+        .iter_mut()
+        .map(|b| {
+            let fc = 2.0_f64.powf(b.log2_fc_hz).clamp(15.0, 0.47 * core_sr);
+            let min_k = local_grid_min_k(fc, &active_freqs);
+            if b.k < min_k {
+                b.k = min_k;
+                k_clamped = true;
+            }
+            RelocatedModalPole {
+                g: (PI * fc / core_sr).tan(),
+                log2_fc_hz: b.log2_fc_hz,
+                k: b.k,
             }
         })
         .collect();
-    for (t, &p) in taps.iter_mut().zip(&p_vec) {
-        t.damp_log2_fc_hz = pole_to_log2_fc(p, sr);
-    }
-    solve_sparse_er_gains_erb(taps, ctx)?;
-
-    let mut cos_w = vec![0.0_f64; n];
-    let mut sin_w = vec![0.0_f64; n];
-    let mut sw_wt = vec![0.0_f64; n];
-    for i in 0..n {
-        let (sw, cw) = (TAU * ctx.freqs_hz[i] / sr).sin_cos();
-        cos_w[i] = cw;
-        sin_w[i] = sw;
-        sw_wt[i] = if ctx.weights[i] > 0.0 {
-            ctx.weights[i].sqrt()
-        } else {
-            0.0
-        };
-    }
-    let mut z_re = vec![0.0_f64; m * n];
-    let mut z_im = vec![0.0_f64; m * n];
-    for (r, tap) in taps.iter().enumerate() {
-        let mut undamped = *tap;
-        undamped.damp_log2_fc_hz = 0.0;
-        let Some((d_int, cat_w, _)) = hydrate_t_refl_tap_freq_params(&undamped, sr) else {
-            continue;
-        };
-        let base = r * n;
-        for i in 0..n {
-            let w = TAU * ctx.freqs_hz[i] / sr;
-            let [zr, zi] = eval_single_t_refl_tap_phasor(d_int, cat_w, 0.0, w, sin_w[i], cos_w[i]);
-            z_re[base + i] = zr;
-            z_im[base + i] = zi;
-        }
-    }
-
-    let dim = 3 * m;
-    let mut gl_re = vec![0.0_f64; m * n];
-    let mut gl_im = vec![0.0_f64; m * n];
-    let mut gr_re = vec![0.0_f64; m * n];
-    let mut gr_im = vec![0.0_f64; m * n];
-    let mut pl_re = vec![0.0_f64; m * n];
-    let mut pl_im = vec![0.0_f64; m * n];
-    let mut pr_re = vec![0.0_f64; m * n];
-    let mut pr_im = vec![0.0_f64; m * n];
-    let mut err_l = vec![[0.0_f64; 2]; n];
-    let mut err_r = vec![[0.0_f64; 2]; n];
-
-    for _iter in 0..4 {
-        for i in 0..n {
-            let wt = sw_wt[i];
-            err_l[i] = [
-                (ctx.h_bla_l[i][0] - ctx.h_cab_l[i][0]) * wt,
-                (ctx.h_bla_l[i][1] - ctx.h_cab_l[i][1]) * wt,
-            ];
-            err_r[i] = [
-                (ctx.h_bla_r[i][0] - ctx.h_cab_r[i][0]) * wt,
-                (ctx.h_bla_r[i][1] - ctx.h_cab_r[i][1]) * wt,
-            ];
-        }
-        for (r, tap) in taps.iter().enumerate() {
-            let p = p_vec[r];
-            let one_m_p = 1.0 - p;
-            let base = r * n;
-            for i in 0..n {
-                let cw = cos_w[i];
-                let sw = sin_w[i];
-                let wt = sw_wt[i];
-                let zr = z_re[base + i];
-                let zi = z_im[base + i];
-
-                let dr = 1.0 - p * cw;
-                let di = p * sw;
-                let inv_d2 = 1.0 / (dr * dr + di * di).max(1.0e-24);
-                let id_r = dr * inv_d2;
-                let id_i = -di * inv_d2;
-                let hd_r = one_m_p * id_r;
-                let hd_i = one_m_p * id_i;
-                let tr = zr * hd_r - zi * hd_i;
-                let ti = zr * hd_i + zi * hd_r;
-
-                let [cl_r, cl_i] = ctx.h_cab_l[i];
-                let [cr_r, cr_i] = ctx.h_cab_r[i];
-                let tcl_r = (tr * cl_r - ti * cl_i) * wt;
-                let tcl_i = (tr * cl_i + ti * cl_r) * wt;
-                let tcr_r = (tr * cr_r - ti * cr_i) * wt;
-                let tcr_i = (tr * cr_i + ti * cr_r) * wt;
-                gl_re[base + i] = tcl_r;
-                gl_im[base + i] = tcl_i;
-                gr_re[base + i] = tcr_r;
-                gr_im[base + i] = tcr_i;
-                err_l[i][0] -= tap.gain_l * tcl_r;
-                err_l[i][1] -= tap.gain_l * tcl_i;
-                err_r[i][0] -= tap.gain_r * tcr_r;
-                err_r[i][1] -= tap.gain_r * tcr_i;
-
-                let id2_r = id_r * id_r - id_i * id_i;
-                let id2_i = 2.0 * id_r * id_i;
-                let num_r = cw - 1.0;
-                let num_i = -sw;
-                let dhd_r = num_r * id2_r - num_i * id2_i;
-                let dhd_i = num_r * id2_i + num_i * id2_r;
-                let dtr = zr * dhd_r - zi * dhd_i;
-                let dti = zr * dhd_i + zi * dhd_r;
-                pl_re[base + i] = tap.gain_l * (dtr * cl_r - dti * cl_i) * wt;
-                pl_im[base + i] = tap.gain_l * (dtr * cl_i + dti * cl_r) * wt;
-                pr_re[base + i] = tap.gain_r * (dtr * cr_r - dti * cr_i) * wt;
-                pr_im[base + i] = tap.gain_r * (dtr * cr_i + dti * cr_r) * wt;
-            }
-        }
-
-        let mut gram = vec![0.0_f64; uplo_u_packed_len(dim)];
-        let mut rhs = vec![0.0_f64; dim];
-        for c in 0..m {
-            let bc = c * n;
-            let mut acc_r = 0.0_f64;
-            for i in 0..n {
-                acc_r += gl_re[bc + i] * err_l[i][0] + gl_im[bc + i] * err_l[i][1];
-            }
-            rhs[c] = acc_r;
-            let col_off = uplo_u_index(0, c);
-            for r in 0..=c {
-                let br = r * n;
-                let mut acc = 0.0_f64;
-                for i in 0..n {
-                    acc += gl_re[br + i] * gl_re[bc + i] + gl_im[br + i] * gl_im[bc + i];
-                }
-                gram[col_off + r] = acc;
-            }
-        }
-        for c in 0..m {
-            let bc = c * n;
-            let col = m + c;
-            let mut acc_r = 0.0_f64;
-            for i in 0..n {
-                acc_r += gr_re[bc + i] * err_r[i][0] + gr_im[bc + i] * err_r[i][1];
-            }
-            rhs[col] = acc_r;
-            let col_off = uplo_u_index(0, col);
-            for r in 0..=c {
-                let br = r * n;
-                let mut acc = 0.0_f64;
-                for i in 0..n {
-                    acc += gr_re[br + i] * gr_re[bc + i] + gr_im[br + i] * gr_im[bc + i];
-                }
-                gram[col_off + m + r] = acc;
-            }
-        }
-        for c in 0..m {
-            let bc = c * n;
-            let col = 2 * m + c;
-            let mut acc_r = 0.0_f64;
-            for i in 0..n {
-                acc_r += pl_re[bc + i] * err_l[i][0]
-                    + pl_im[bc + i] * err_l[i][1]
-                    + pr_re[bc + i] * err_r[i][0]
-                    + pr_im[bc + i] * err_r[i][1];
-            }
-            rhs[col] = acc_r;
-            let col_off = uplo_u_index(0, col);
-            for r in 0..m {
-                let br = r * n;
-                let mut acc_l = 0.0_f64;
-                let mut acc_rr = 0.0_f64;
-                for i in 0..n {
-                    acc_l += gl_re[br + i] * pl_re[bc + i] + gl_im[br + i] * pl_im[bc + i];
-                    acc_rr += gr_re[br + i] * pr_re[bc + i] + gr_im[br + i] * pr_im[bc + i];
-                }
-                gram[col_off + r] = acc_l;
-                gram[col_off + m + r] = acc_rr;
-            }
-            for r in 0..=c {
-                let br = r * n;
-                let mut acc = 0.0_f64;
-                for i in 0..n {
-                    acc += pl_re[br + i] * pl_re[bc + i]
-                        + pl_im[br + i] * pl_im[bc + i]
-                        + pr_re[br + i] * pr_re[bc + i]
-                        + pr_im[br + i] * pr_im[bc + i];
-                }
-                gram[col_off + 2 * m + r] = acc;
-            }
-        }
-        for c in 0..dim {
-            let idx = uplo_u_index(c, c);
-            gram[idx] += (gram[idx] * 1.0e-5).max(1.0e-10);
-        }
-        let is_short_cone: Vec<bool> = taps
+    if k_clamped {
+        let dec = deconvolve_er_per_channel(h_l, h_r, cur_er, freqs, weights, sr);
+        let w_dec: Vec<f64> = dec
+            .w_l
             .iter()
-            .map(|t| (t.delay_samples_48k * sr / 48_000.0) < 12.0)
+            .zip(&dec.w_r)
+            .map(|(&wl, &wr)| 0.5 * (wl + wr))
             .collect();
-        if let Ok(delta) = solve_uplo_u_cholesky(&gram, &rhs, 1.0e-12) {
-            let mut max_dp = 0.0_f64;
-            for r in 0..m {
-                if is_short_cone[r] {
-                    p_vec[r] = 0.0;
-                    taps[r].damp_log2_fc_hz = 0.0;
-                } else {
-                    let dp = delta[2 * m + r].clamp(-0.30, 0.30);
-                    max_dp = max_dp.max(dp.abs());
-                    p_vec[r] = (p_vec[r] + dp).clamp(0.0, max_p);
-                    taps[r].damp_log2_fc_hz = pole_to_log2_fc(p_vec[r], sr);
-                }
-                taps[r].gain_l = (taps[r].gain_l + delta[r].clamp(-0.5, 0.5)).clamp(-4.0, 4.0);
-                taps[r].gain_r = (taps[r].gain_r + delta[m + r].clamp(-0.5, 0.5)).clamp(-4.0, 4.0);
-            }
-            if max_dp < 1.0e-5 {
-                break;
-            }
-        } else {
-            break;
-        }
+        *cur_cab = fit_post_modal_and_g0(
+            &poles_cur, freqs, &dec.h_l, &dec.h_r, &w_dec, core_sr, ridge_rel,
+        )?;
     }
-    Ok(())
+    Ok(poles_cur)
 }
 
-fn pole_to_log2_fc(p: f64, sr: f64) -> f64 {
-    if p <= 1.0e-4 {
-        0.0
-    } else {
-        let max_fc = 262_144.0_f64.min(4.0 * sr);
-        let fc = (-sr * p.ln() / TAU).clamp(10.0, max_fc);
-        fc.log2().min(18.0)
+/// Prunes converged `er_taps`, expands bilinear speaker-cone $\times$ room cross-product taps up
+/// to `max_pool_taps`, and refits `cab_fit` whenever auxiliary ER identification ran or cross-term
+/// expansion improves complex fit error (reverting cross-terms if they degrade fit accuracy).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finalize_expanded_er_and_modal_fit(
+    cab_fit: &mut PostModalFit,
+    er_taps: &mut Vec<SparseErTapF64>,
+    used_aux_er: bool,
+    freqs: &[f64],
+    h_l: &[[f64; 2]],
+    h_r: &[[f64; 2]],
+    weights: &[f64],
+    sr: f64,
+    core_sr: f64,
+    n_modal: usize,
+    max_er: usize,
+    max_pool_taps: usize,
+    vf_iters: usize,
+    ridge_rel: f64,
+) -> Result<Vec<SparseErTapF64>, TrainError> {
+    prune_and_sort_er_taps(er_taps);
+    let base_er_len = er_taps.len();
+    let base_er_taps = er_taps.clone();
+    let base_fit_err = complex_fit_metrics(
+        cab_fit.g0_lr,
+        &cab_fit.biquads,
+        &base_er_taps,
+        freqs,
+        h_l,
+        h_r,
+        weights,
+        sr,
+        core_sr,
+    )
+    .0;
+    let mut er_pool = expand_factored_er_pool_with_cross_terms(er_taps, sr, max_pool_taps);
+    *er_taps = er_pool[..er_pool.len().min(max_er)].to_vec();
+    if n_modal > 0 && (used_aux_er || er_taps.len() > base_er_len) {
+        let dec_f = deconvolve_er_per_channel(h_l, h_r, er_taps, freqs, weights, sr);
+        let w_f: Vec<f64> = dec_f
+            .w_l
+            .iter()
+            .zip(&dec_f.w_r)
+            .map(|(&wl, &wr)| 0.5 * (wl + wr))
+            .collect();
+        let cand_cab = fit_refined_post_modal(
+            freqs,
+            &dec_f.h_l,
+            &dec_f.h_r,
+            &w_f,
+            core_sr,
+            n_modal,
+            vf_iters.max(4),
+            ridge_rel,
+        )?;
+        let cand_err = complex_fit_metrics(
+            cand_cab.g0_lr,
+            &cand_cab.biquads,
+            er_taps,
+            freqs,
+            h_l,
+            h_r,
+            weights,
+            sr,
+            core_sr,
+        )
+        .0;
+        if used_aux_er || cand_err <= base_fit_err + 0.1 {
+            *cab_fit = cand_cab;
+        } else {
+            *er_taps = base_er_taps.clone();
+            er_pool = base_er_taps;
+        }
     }
+    Ok(er_pool)
 }

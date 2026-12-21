@@ -2,9 +2,13 @@
 //! quotient-rule VJP) and Separable `64 x 32` Log-Domain `TF-Sinkhorn` Divergence with Unrolled
 //! Reverse-Mode VJP (`ref[train.pipeline.offline-attention]`).
 
+mod spectral_ot;
+
 use crate::error::TrainError;
 use crate::linalg::entmax::logsumexp;
 use crate::perceptual::erblet::N_ERB_BANDS;
+
+pub use spectral_ot::{SPECTRAL_OT_NOISE_FLOOR_REL, SPECTRAL_OT_NUM_BINS, SpectralOtPlan};
 
 /// Separable `TF-Sinkhorn` temporal frame bin count (`T = 64`).
 pub const TF_SINKHORN_T: usize = 64;
@@ -671,5 +675,36 @@ mod tests {
                 worst.3
             );
         }
+
+        // Dimension and finite-input guard checks across 1-D OT, TF-Sinkhorn, and downsampling.
+        assert!(env_ot_band_loss_and_vjp(&[], &[], 1.0, None).is_err());
+        let mut short_g = [0.0_f64; 1];
+        assert!(
+            env_ot_band_loss_and_vjp(&[1.0, 2.0], &[1.0, 2.0], 1.0, Some(&mut short_g)).is_err()
+        );
+        assert!(
+            TfSinkhornPlan::new(&TfSinkhornConfig {
+                eps_schedule: vec![],
+                ..TfSinkhornConfig::default()
+            })
+            .is_err()
+        );
+        assert!(
+            TfSinkhornPlan::new(&TfSinkhornConfig {
+                eps_schedule: vec![-0.1],
+                ..TfSinkhornConfig::default()
+            })
+            .is_err()
+        );
+        let plan = TfSinkhornPlan::new(&TfSinkhornConfig::fast_single_stage()).unwrap();
+        assert!(
+            plan.sinkhorn_divergence_and_vjp(&[1.0; 4], &[1.0; 4], None, None)
+                .is_err()
+        );
+        let mut out_grid = [0.0_f64; TF_SINKHORN_CELLS];
+        assert!(downsample_erblet_to_tf64x32(&[&[1.0_f64; 8][..]], &[8], &mut out_grid).is_err());
+        let mut band0 = [0.0_f64; 8];
+        let mut empty_bands: [&mut [f64]; 1] = [&mut band0[..]];
+        assert!(pullback_tf64x32_to_erblet(&out_grid, &[8], &mut empty_bands).is_err());
     }
 }

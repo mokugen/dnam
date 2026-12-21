@@ -6,6 +6,7 @@
 
 mod coords;
 mod pullback;
+mod spectral_ot;
 mod zoh_lock;
 
 use dnam_vm::Tier;
@@ -22,6 +23,9 @@ use zoh_lock::{
 
 pub use coords::{PooledTpqMask, TpqCoordKind, pack_pooled_tpq_params, unpack_pooled_tpq_params};
 pub use pullback::pack_pooled_tpq_grads;
+pub use spectral_ot::{
+    SpectralOtPrelockResult, is_spectral_ot_gated_on, refine_pooled_tpq_spectral_ot_prelock,
+};
 pub use zoh_lock::detect_bulk_io_lag;
 
 /// Configuration for pooled `{T_mod, P, Q}` continuous coordinate refinement.
@@ -131,6 +135,38 @@ pub fn refine_pooled_tpq_coordinates(
     let mut best_x = x;
     *model = init_eval.1;
     let mut accepted_updates = 0_usize;
+
+    // 0. Cycle-skipping-free 1-D Spectral-OT pre-lock strictly gated on `mod_detected || zoh_detected`.
+    if cfg.lbfgs_steps > 0 && is_spectral_ot_gated_on(mask) {
+        let mut m_sot = model.clone();
+        if let Ok(sot_res) = refine_pooled_tpq_spectral_ot_prelock(
+            &mut m_sot,
+            mask,
+            audio,
+            eval_cfg,
+            cfg.warmup_frames,
+            10,
+        ) && sot_res.accepted_steps > 0
+        {
+            let x_sot = pack_pooled_tpq_params(&m_sot, mask).0;
+            if let Ok((loss_sot, m_eval, _, _)) = eval_tpq_candidate(
+                model,
+                mask,
+                &x_sot,
+                audio,
+                eval_cfg,
+                &vp_ctx,
+                affine_readout,
+            ) && loss_sot.is_finite()
+                && loss_sot < best_loss
+            {
+                best_loss = loss_sot;
+                best_x = x_sot;
+                *model = m_eval;
+                accepted_updates += 1;
+            }
+        }
+    }
 
     // 1. Direct scalar `OpNPreResolved` multi-horizon ZOH clock + staircase bit-depth lock when
     //    `PooledBusQ` is active: evaluates the exact 1-channel ZOH + quantizer operator against

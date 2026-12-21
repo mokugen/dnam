@@ -17,7 +17,7 @@ pub use op_t_quad::{
     has_wet_op_t_output, is_op_t_quad_active, match_op_t_lfo_lanes_to_control_bus,
 };
 pub use refine::{
-    PooledRefineConfig, PooledRefineResult, PooledTpqMask, TpqCoordKind, detect_bulk_io_lag,
-    pack_pooled_tpq_grads, pack_pooled_tpq_params, refine_pooled_tpq_coordinates,
-    unpack_pooled_tpq_params,
+    PooledRefineConfig, PooledRefineResult, PooledTpqMask, SpectralOtPrelockResult, TpqCoordKind,
+    detect_bulk_io_lag, is_spectral_ot_gated_on, pack_pooled_tpq_grads, pack_pooled_tpq_params,
+    refine_pooled_tpq_coordinates, refine_pooled_tpq_spectral_ot_prelock, unpack_pooled_tpq_params,
 };
