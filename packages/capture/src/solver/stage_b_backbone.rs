@@ -535,6 +535,23 @@ pub fn solve_stage_b_backbone_with_pass1(
             &contrastive_stems,
             bla_framing.as_ref(),
         );
+        if !manifest.base.controls_schema.is_empty() && !contrastive_stems.is_empty() {
+            booster_cfg.multi_rhs_stems = contrastive_stems::select_diverse_multi_rhs_stems(
+                &contrastive_stems::MultiRhsSelectionInput {
+                    dry_l: &in_l,
+                    dry_r: &in_r,
+                    pivot_l_phys: &tgt_l_phys,
+                    pivot_r_phys: &tgt_r_phys,
+                    sample_rate_hz: sr_hz,
+                    mono_out,
+                    fit_start,
+                    fit_samples,
+                    warmup,
+                    pdc_samples: TRAIN_CORE_PDC_LIVE_2X,
+                },
+                &contrastive_stems,
+            );
+        }
         if !zero_polish_stop && eval_len >= 512 {
             let (cl, cr, ctl_phys, ctr_phys) =
                 build_stereo_buffers(dry_lr, wet_lr, mono_out, dual_in, eval_len);

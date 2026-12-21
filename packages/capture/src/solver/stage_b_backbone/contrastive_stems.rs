@@ -2,11 +2,15 @@
 #![warn(missing_docs, missing_debug_implementations)]
 //! Data-driven off-center `STMC` stem extraction for Stage B Anchor Co-Training (`REQ-1.6`, `REQ-1.9`).
 
+mod multi_rhs_select;
+
 use std::collections::BTreeMap;
 
 use dnam_train::{
     AfarsControlMeta, AfarsControlStem, SeriesBoardConstraints, probe_series_board_constraints,
 };
+
+pub(super) use multi_rhs_select::{MultiRhsSelectionInput, select_diverse_multi_rhs_stems};
 
 use crate::proj::capsules::verify_proj_stmc_capsule;
 use crate::proj::schema::DnamProjManifest;
