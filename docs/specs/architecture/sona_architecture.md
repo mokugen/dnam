@@ -47,7 +47,7 @@ Every resonant and modal pole—spanning pre-EQ, tone stacks, wah sweeps, speake
 
 A single unified 1× pooled temporal delay bus T pairs 16, 32, 48, or 64 continuous-lag damped reflection taps with 1 to 4 modulated/feedback quads and 0, 8, 12, or 16 Schroeder FDN stages driven by the unified Arena 0 AFARS ControlBus (11,968 B, up to 128 tier-sorted unaliased targets plus dense `z_head[0..8]`).
 
-A unified runtime spans web, desktop, and DAW plugin hosts alongside asynchronous off-main-thread Web Workers and deterministic multi-core CPU/WebGPU training workers (`REQ-4.3`), cleanly decoupled from the lean 4,032 B Lite hot L1D real-time audio-thread VM (`SONA_V5_HOT_L1D_BYTES` = 4,032 / 6,528 / 11,520 / 20,480 B across Lite..Ultra, `REQ-6.1`).
+A unified runtime spans web, desktop, and DAW plugin hosts alongside asynchronous off-main-thread Web Workers and deterministic multi-core CPU/WebGPU training workers (`REQ-4.3`), cleanly decoupled from the lean 4,160 B Lite hot L1D real-time audio-thread VM (`SONA_V5_HOT_L1D_BYTES` = 4,160 / 6,784 / 12,032 / 21,504 B across Lite..Ultra, `REQ-6.1`).
 
 For implementation-agnostic requirements, see [system_goals_and_requirements.md](../../requirements/system_goals_and_requirements.md). For psychoacoustic quality tiers, see [psychoacoustic_quality_and_tiers.md](psychoacoustic_quality_and_tiers.md). For architectural rationales and trade-offs, see [ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md), [ADR-0026](../../adr/0026-core-only-multirate-offline-and-crossbar-latency-invariance.md), [ADR-0027](../../adr/0027-min-phase-erblet-uatt-metrics-and-advisory-fidelity.md), [ADR-0022](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [ADR-0015](../../adr/0015-realtime-host-concurrency-spsc-and-telemetry-seqlock.md), [ADR-0019](../../adr/0019-simd-kernel-architecture-and-realtime-execution-optimizations.md), and [ADR-0020](../../adr/0020-modular-monorepo-and-dnam-proj-container.md).
 
@@ -135,7 +135,7 @@ Rate-bracketed sinc-equalized decimation pairs `HB31_LIVE` up + 47-tap `DECIM47_
 
 Pooled bus P (328 B shared once) clocks post-upsampler at `f_{s,core}` via exact bit-shift `inc_core = inc_1x >> log2(m_core)` with `sub == 0` TSYN beat-phase relock synchronized to 1× T and ControlBus `q2`, delivering 0-ULP Live ↔ Master ↔ 384 kHz LFO phase parity.
 
-Meanwhile, the single-source 32-bit portable operator library compiles identically to CPU vector targets and ahead-of-time GPU compute shaders requiring strictly <= 4,096 B workgroup shared memory (4,096 B fused L+M 2×2 Blelloch scan and 2,064 B fused D+S 1-D scan + pointwise epilogue, 3.75× below the 15,360 B `REQ-4.2` ceiling).
+Meanwhile, the single-source 32-bit portable operator library compiles identically to CPU vector targets and ahead-of-time GPU compute shaders requiring strictly <= 4,096 B workgroup shared memory (4,096 B fused L+M 2×2 Blelloch scan and <= 3,136 B fused D+S 2-step `Quasi-ELK` scan + pointwise epilogue, 3.75× below the 15,360 B `REQ-4.2` ceiling).
 
 #### Dual-Rate (48 kHz Audio vs. 3 kHz Control) SONA Execution Lifecycle
 
@@ -228,8 +228,8 @@ Every analog, digital, and acoustic circuit in the audio production domain is sp
 | :--- | :---: | :--- | :---: | :---: | :--- |
 | **`L`** | Stream | Linear Frequency, Modal & Phase Shaping: passive 2×2 ZDF `TPT-SVF` (`L_0..L_5` = 6 stages per strip; 24, 48, 96, or 192 coupled biquads/ch, including 8, 16, 32, or 64 post-`S_3` coupled modal biquads independently addressed by `AFARS`) | 64 B / stage | 0.000 samp | `O(log₂ N)` 2×2 Blelloch (<= 4,096 B fused `L+M`) |
 | **`M`** | Stream | Spatial / Band Cross-Lane Mixing: stateless contractive 4×4 lane mixer `M_c` (`M_0..M_4` = 5 stages per strip coupling `L_4` into `L_5`) + `ms_couple` stereo cross-feed | 0 B | 0.000 samp | Register epilogue of `L` (0 B extra SRAM) |
-| **`D`** | Stream | Bidirectional Envelope, Flux & Bias Dynamics: 1-pole ballistic/signed-flux `e_c`, `stereo_link ∈ [0, 1]`, 0-FDIV `UnifiedLogKneeVca` (compression `slope > 0` & gating `slope < 0`), `P -> D` AM/ring-mod, zero-at-silence `b_dyn * e`, causal `e_c -> L_{c+1}` `(g_oct, k_damp)`, `D_0 -> q_env[0..4]` | 32 B / cell | 0.000 samp | `O(log₂ N)` 1-D scan (2,064 B fused `D+S`) |
-| **`S`** | Stream | Complete Static Anti-Aliased Waveshaper: clamped `AlgADAA1(4096, NR3)` + `C²` wavefolder (`wf_mix`, 0 cycles when 0) + zero-DC `g_even` + delay-matched `lin_mix` (`b_0 == 0` `[STAB-ZERO-DC]`) | 64 B / cell | +0.25 @ 2×/4× (+0.50 @ 1×) | Pointwise epilogue of `D` (0 barriers) |
+| **`D`** | Stream | Bidirectional Asymmetric Envelope, Flux & Bias Dynamics: branchless C² asymmetric `ParaLRU` (`tau_atk_inv_hz`, `tau_rel_inv_hz`), `stereo_link ∈ [0, 1]`, 0-FDIV `UnifiedLogKneeVca` (compression `slope > 0` & gating `slope < 0`), `P -> D` AM/ring-mod, zero-at-silence `b_dyn * e`, causal `e_c -> L_{c+1}` `(g_oct, k_damp)`, `D_0 -> q_env[0..4]` | 32 B / cell | 0.000 samp | `O(log₂ N)` 2-step `Quasi-ELK` (<= 3,136 B fused `D+S`) |
+| **`S`** | Stream | Complete Hysteretic & Anti-Aliased Waveshaper: rate-independent demagnetized Stop/Play-ADAA1 hysteresis (`hyst_rho_fp16`, `hyst_eta_fp16`, 0 cycles when 0) + clamped `AlgADAA1(4096, NR3)` + `C²` wavefolder (`wf_mix`, 0 cycles when 0) + zero-DC `g_even` + delay-matched `lin_mix` (`b_0 == 0` `[STAB-ZERO-DC]`) | 96 B / cell | +0.25 @ 2×/4× (+0.50 @ 1×) | 2-step `Quasi-ELK` + pointwise epilogue of `D` (<= 3,136 B) |
 | **`T`** | Pooled Bus | Single Unified 1× Pooled Temporal Delay Bus: 16, 32, 48, or 64 continuous-lag damped reflection taps (`tau >= 1` host frame = 0.02..85 ms, O(K) constant MACs across 44.1..384 kHz) + 1 to 4 modulated/feedback quads (`tau >= 4` on `v_T -> Strip` feedback) + `[0, 8, 12, 16]` Schroeder FDN + unitary freeze | <= 856 B Lite | `tau >= 1` out / `tau >= 4` fb | Wavefront / 1× block scan |
 | **`P`** | Pooled Bus | Pooled Phase, Oscillator & Sub-Octave Bus: post-upsampler `H1` Hilbert lattice + `g_trk` LPF + `T1+` sub-octaves + 4× `Q0.32` phasors (`inc_core = inc_1x >> log2(m_core)`, `sub == 0` `TSYN` lock) | 328 B | 0.000 samp | Precomputed 1-D carrier buffer |
 | **`Q`** | Pooled Bus | Pooled Clocked ZOH Track-and-Hold & Staircase Quantizer: 4-FMA `C¹` Hermite quantizer + `Q0.32` phase-wrap ZOH with pre-core blend and post-core delta | 36 B | 0.000 samp | Pointwise / 1-D affine scan |
@@ -242,7 +242,7 @@ Each stream atom has an exact continuous identity (`L = I`, `M = I`, `D = I`, `S
 
 | Operator Group | Audio-Rate Execution (`f_{s,vm}` / `f_{s,core}`) | Control-Plane Execution (`f_{s,vm} / K_ctrl`, 4-Frame Micro-Ramp) | Shared SIMD / GPU Compute Mechanism |
 | :--- | :--- | :--- | :--- |
-| **Stream Atoms `{L, M, D, S}`** | Homogeneous `[L -> M -> D -> S] × 4 + [L_4 -> M_4 -> L_5]` strips over 8-lane stereo (or 4-lane mono fast path) at `f_{s,core}` with causal 3-source `(u_in, s_core_<t, v_T)` ingress, strip-major register-pinned across `4 * m_core` subsamples | Unaliased 3 kHz `AFARS` hydration across `L_0..L_5` (incl. `L_1..L_5.{env_w_g, env_w_k}` and `L_0..L_5.p_w_g`), `S_0..S_3`, `D_0..D_3` (incl. 0-FDIV ZOH ballistics), exponential `log2_g_strip[0..8]`, and `G_di[0..2]` | Fused `L+M` <= 4,096 B 2×2 Blelloch scan (6 `L` / 5 `M` stages) + fused `D+S` 2,064 B 1-D scan + pointwise `AlgADAA1(4096, NR3)` |
+| **Stream Atoms `{L, M, D, S}`** | Homogeneous `[L -> M -> D -> S] × 4 + [L_4 -> M_4 -> L_5]` strips over 8-lane stereo (or 4-lane mono fast path) at `f_{s,core}` with causal 3-source `(u_in, s_core_<t, v_T)` ingress, asymmetric `ParaLRU` (`D_c`), demagnetized `Play-ADAA1` (`S_c`), and cold dormant-strip short-circuiting | Unaliased 3 kHz `AFARS` hydration across `L_0..L_5` (incl. `L_1..L_5.{env_w_g, env_w_k}` and `L_0..L_5.p_w_g`), `S_0..S_3`, `D_0..D_3` (incl. independent 0-FDIV ZOH `log2_tau_atk`/`log2_tau_rel`), exponential `log2_g_strip[0..8]`, and `G_di[0..2]` | Fused `L+M` <= 4,096 B 2×2 hierarchical Blelloch scan + fused `D+S` <= 3,136 B 2-step `Quasi-ELK` scan + pointwise `AlgADAA1(4096, NR3)` |
 | **Unified 1× Temporal Bus `T`** | `[16, 32, 48, 64]` continuous-lag damped reflection taps (`tau >= 1`, O(K) MACs) + `[1, 2, 3, 4]` modulated/feedback quads (`tau >= 4` on `v_T -> Strip`) + `[0, 8, 12, 16]` Schroeder FDN + unitary freeze at 1× (`y = y_strips + y_T + G_di * u_pdc`) | `op_t_q[0..16]`, temporal reflection/wet & `v_T` return gains, `slot31_lr`, 4× `Q0.192` LFOs + `TSYN` | Branchless power-of-two ring masking, continuous-lag damped Catmull-Rom Horner FMA, `SO(4)` Schroeder butterflies |
 | **Pooled Carrier & Quantizer `{P, Q}`** | `P` (`H1` + `g_trk` + `T1+` + 4× `Q0.32` phasors) post-upsampler at `f_{s,core}`; `Q` (4-FMA Hermite quantizer + `Q0.32` ZOH) at pre-core blend and post-core delta | `P` -1/-2 Oct mix, `P -> L` / `P -> D` carrier depth, phasor rate (`sub == 0` `TSYN` lock), `Q` rate & crush bits | Bit-shift `inc_core = inc_1x >> log2(m_core)`, `rsqrt_pos_nr3`, 4-FMA Hermite quantizer |
 
@@ -259,10 +259,10 @@ SONA v5.0 Pure 2x Geometric Strip-Highway Hierarchy ([L -> M -> D -> S] x 4 + [L
 +----------+--------+--------------+------------------+-----------------------+----------------------------+-----------------+
 | Tier     | Strips | Stereo Lanes | Convex VarPro D  | Strip Biquads & 1x T  | Hot L1D vs Ceiling         | .dnam-bin Arena |
 +----------+--------+--------------+------------------+-----------------------+----------------------------+-----------------+
-| Lite     |   1    |  8 (4L + 4R) |  28 + 2 =  30    |  24 Biq, 16 Ref, 1 Qd |  4,032 B <=  4,608 B ( 63) |    15,552 B     |
-| Full     |   2    | 16 (8L + 8R) |  56 + 2 =  58    |  48 Biq, 32 Ref, 2 Qd |  6,528 B <=  8,192 B (102) |    18,624 B     |
-| Pro      |   4    | 32 (16L+16R) | 112 + 2 = 114    |  96 Biq, 48 Ref, 3 Qd | 11,520 B <= 16,384 B (180) |    24,320 B     |
-| Ultra    |   8    | 64 (32L+32R) | 224 + 2 = 226    | 192 Biq, 64 Ref, 4 Qd | 20,480 B <= 32,768 B (320) |    35,264 B     |
+| Lite     |   1    |  8 (4L + 4R) |  28 + 2 =  30    |  24 Biq, 16 Ref, 1 Qd |  4,160 B <=  4,608 B ( 65) |    15,552 B     |
+| Full     |   2    | 16 (8L + 8R) |  56 + 2 =  58    |  48 Biq, 32 Ref, 2 Qd |  6,784 B <=  8,192 B (106) |    18,624 B     |
+| Pro      |   4    | 32 (16L+16R) | 112 + 2 = 114    |  96 Biq, 48 Ref, 3 Qd | 12,032 B <= 16,384 B (188) |    24,320 B     |
+| Ultra    |   8    | 64 (32L+32R) | 224 + 2 = 226    | 192 Biq, 64 Ref, 4 Qd | 21,504 B <= 32,768 B (336) |    35,264 B     |
 +----------+--------+--------------+------------------+-----------------------+----------------------------+-----------------+
 ```
 
@@ -313,7 +313,7 @@ Real-time 48 kHz and 3 kHz paths execute zero hardware divisions, square roots, 
 | Operator | Forward & Backward Parallel / Analytical Formulation |
 | :--- | :--- |
 | **1. Fused `L + M` (2×2 LTV `TPT-SVF` + 4×4 `M`)** | 256-thread Blelloch/Hillis-Steele 2×2 forward and reverse-adjoint suffix scan (<= 4,096 B workgroup SRAM across 6 `L` stages and 5 `M` mixers, plus 3-source M/S highway ingress `(u_in, s_core_<t, v_T)`) supporting causal audio-rate cutoff `g[m] = g_base * exp2_clamped5(w_g * e_{c-1}[m] + w_p * p_carrier[m])` and passive damping `k_eff[m] = k + w_k * max(e_{c-1}[m], 0)`, with `4×4 M_c` + `ms_couple` in the per-thread register epilogue (0 B extra SRAM). |
-| **2. Fused `D + S` (1-D Envelope/Flux + `AlgADAA1`/Wavefolder)** | 256-thread 1-D associative scan (2,064 B workgroup SRAM) over `D_c` (`UnifiedLogKneeVca`, `stereo_link`, `P -> D` AM, `b_dyn * e`) followed by pointwise cancellation-free Gauss-Legendre / Möbius backward of clamped `AlgADAA1(4096, NR3)` (`<= 8.68e-6` error across `[-4096, 4096]²`) + `C²` wavefolder (`wf_mix`) + delay-matched `lin_mix`. |
+| **2. Fused `D + S` (Asymmetric `ParaLRU` + `Play-ADAA1`)** | Single-encoder 256 × 1,024 = 262,144-subsample hierarchical scan with sequential 2-step `Quasi-ELK` parallel scans (<= 3,136 B <= 4,096 B workgroup SRAM, <= 8 bindings) over asymmetric `D_c` (`UnifiedLogKneeVca`, `stereo_link`, `P -> D` AM, `b_dyn * e`) and demagnetized `Play-ADAA1` (`S_c`), followed by Gauss-Legendre / Möbius backward of clamped `AlgADAA1(4096, NR3)` (`<= 8.68e-6` error) + `C²` wavefolder (`wf_mix`) + delay-matched `lin_mix`. |
 | **3. Unified 1× Pooled Temporal Bus `T`** | Frequency-domain 2,048-bin ERB Vector Fitting seeding post-clip `[L_4 -> M_4 -> L_5]` and `[16, 32, 48, 64]` continuous-lag damped reflection taps, paired with Horner Catmull-Rom derivative `∂d(τ)/∂μ` and wavefront scans across `[1, 2, 3, 4]` modulated/feedback quads (`tau >= 4` on tier-causal `v_T -> Strip` feedback) and `[0, 8, 12, 16]` Schroeder FDN rings. |
 | **4. Pooled `P` & `Q`** | Precomputed 1-D `P` carrier buffers (0 B extra scan SRAM) and analytic 4-FMA `C¹` Hermite quantizer -> `Q0.32` ZOH 1-D affine scan (`Q`, zero STE). |
 
@@ -329,7 +329,7 @@ $$(a_{\text{second}}, \tilde{b}_{\text{second}}) \circ (a_{\text{first}}, \tilde
 
 Weights use a four-tier causally nested delta layout across Arena 0..3 stored in fixed-capacity 64-byte-aligned continuous-time binary arenas (`version_major = 5, version_minor = 0`, `"sona"` FourCC).
 
-All four tiers use compile-time fixed capacities (`SONA_V5_HOT_L1D_BYTES` = 4,032 / 6,528 / 11,520 / 20,480 B hot L1D; `ARENA_TIER_BYTES` = 15,552 / 18,624 / 24,320 / 35,264 B cumulative wire arenas) tuned inside the 64 KiB ARM Cortex-A76 L1D cache budget (`REQ-5.1`, `REQ-5.2`).
+All four tiers use compile-time fixed capacities (`SONA_V5_HOT_L1D_BYTES` = 4,160 / 6,784 / 12,032 / 21,504 B hot L1D; `ARENA_TIER_BYTES` = 15,552 / 18,624 / 24,320 / 35,264 B cumulative wire arenas) tuned inside the 64 KiB ARM Cortex-A76 L1D cache budget (`REQ-5.1`, `REQ-5.2`).
 
 Arena 0 (15,552 B = 243 CL) is self-contained for Lite: 512 B metadata and pooled P/Q, 2,624 B Strip 0 (8 stereo lanes, 24 coupled biquads/ch including 8 post-S_3 modal biquads in `[L_4 -> M_4 -> L_5]`, binary32 `W_ro_0` over 28 features), 256 B for 16 continuous-lag damped T reflection taps, 192 B T Quad 0, and 11,968 B unified all-tier AFARS ControlBus.
 
@@ -339,7 +339,7 @@ Arena 1..3 hold strictly additive deltas for Full (+1 strip reading frozen `s_co
 
 | Parameter | Lite (Arena 0) | Full (Arena 0..1) | Pro (Arena 0..2) | Ultra (Arena 0..3) |
 | :--- | :---: | :---: | :---: | :---: |
-| **Active Hot Working Set (`SONA_V5_HOT_L1D_BYTES`)** | 4,032 B <= 4,608 B (63 CL, 16× = 63.0 KiB <= 64 KiB) | 6,528 B <= 8,192 B (102 CL) | 11,520 B <= 16,384 B (180 CL) | 20,480 B <= 32,768 B (320 CL) |
+| **Active Hot Working Set (`SONA_V5_HOT_L1D_BYTES`)** | 4,160 B <= 4,608 B (65 CL, 14× = 56.88 KiB <= 64 KiB) | 6,784 B <= 8,192 B (106 CL) | 12,032 B <= 16,384 B (188 CL) | 21,504 B <= 32,768 B (336 CL) |
 | **Cumulative `.dnam-bin` Arena (`ARENA_TIER_BYTES`)** | 15,552 B (243 CL) | 18,624 B (+3,072 B, 291 CL) | 24,320 B (+5,696 B, 380 CL) | 35,264 B (+10,944 B, 551 CL) |
 | **Homogeneous Strips & Stereo Lanes** | 1 strip (8 lanes: 4L + 4R) | 2 strips (16 lanes, reads tiers < 1) | 4 strips (32 lanes, reads tiers < 2) | 8 strips (64 lanes, reads tiers < 3) |
 | **Coupled Strip `L` Biquads / Post-`S_3` Modal** | 24 biquads/ch (8 post-`S_3`) | 48 biquads/ch (16 post-`S_3`) | 96 biquads/ch (32 post-`S_3`) | 192 biquads/ch (64 post-`S_3`) |
@@ -360,10 +360,10 @@ $$t_{\text{A76+LV2}}(t, B) = \kappa_{\text{cache}} \left(\alpha_{\text{uarch}}(t
 
 | Tier Profile | Target 1× A76 Budget (85–90% Utilization) | Active Hot Working Set vs 64 KiB L1D | Normative Serial Core Budget (1× A76 @ 80% RT Cap) | Safe Serial (2× A76 Cores) | Real-Time Instruction Invariant |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **Lite** (1 strip, 24 biquads/ch, 28 features, 16 `T` reflections, 1 `T` quad @ `HB31_LIVE`/`DECIM47_LIVE` 2×) | <= 1,000 ns/sample (~772 ns stereo / ~434 ns mono) | 4,032 B <= 4,608 B (16× = 64,512 B = 63.0 KiB <= 64 KiB) | **>= 14×** (<= 1,190 ns/sample) | **>= 28×** | Zero FDIV, FSQRT, IDIV/UDIV/SDIV, math-lib, allocs, locks, or syscalls (`REQ-6.2`, `REQ-6.3`) |
-| **Full** (2 strips, 48 biquads/ch, 56 features, 32 `T` reflections, 2 `T` quads) | <= 1,800 ns/sample (~1,258 ns stereo) | 6,528 B <= 8,192 B ceiling | **>= 8×** (<= 2,083 ns/sample) | **>= 16×** | Core-Only `HB31_LIVE`/`DECIM47_LIVE` 2× (`<= 0.023 dB <= 20 kHz`) & `Master` 4× (`HB63+23`/`DECIM63_MASTER` + `Box2`) |
-| **Pro** (4 strips, 96 biquads/ch, 112 features, 48 `T` reflections, 3 `T` quads) | <= 3,600 ns/sample (~2,208 ns stereo) | 11,520 B <= 16,384 B ceiling | **>= 4×** (<= 4,166 ns/sample) | **>= 8×** | Mastering reference capacity (32 post-`S_3` coupled modal biquads/ch, 48 `T` reflections, 12 delay lines + shimmer) |
-| **Ultra** (8 strips, 192 biquads/ch, 224 features, 64 `T` reflections, 4 `T` quads) | <= 7,200 ns/sample (~3,818 ns stereo) | 20,480 B <= 32,768 B ceiling | **>= 2×** (<= 8,333 ns/sample) + Master | **>= 4×** | Dual-rig workstation max (up to 16 serial nonlinear stages) + `Master` 4× + 16 Schroeder stages (44.1..384 kHz) + unitary freeze |
+| **Lite** (1 strip, 24 biquads/ch, 28 features, 16 `T` reflections, 1 `T` quad @ `HB31_LIVE`/`DECIM47_LIVE` 2×) | <= 1,000 ns/sample (~772 ns stereo / ~434 ns mono) | 4,160 B <= 4,608 B (14× = 58,240 B = 56.88 KiB <= 64 KiB; 448 B headroom) | **>= 14×** (<= 1,190 ns/sample) | **>= 28×** | Zero FDIV, FSQRT, IDIV/UDIV/SDIV, math-lib, allocs, locks, or syscalls (`REQ-6.2`, `REQ-6.3`) |
+| **Full** (2 strips, 48 biquads/ch, 56 features, 32 `T` reflections, 2 `T` quads) | <= 1,800 ns/sample (~1,258 ns stereo) | 6,784 B <= 8,192 B ceiling (106 CL) | **>= 8×** (<= 2,083 ns/sample) | **>= 16×** | Core-Only `HB31_LIVE`/`DECIM47_LIVE` 2× (`<= 0.023 dB <= 20 kHz`) & `Master` 4× (`HB63+23`/`DECIM63_MASTER` + `Box2`) |
+| **Pro** (4 strips, 96 biquads/ch, 112 features, 48 `T` reflections, 3 `T` quads) | <= 3,600 ns/sample (~2,208 ns stereo) | 12,032 B <= 16,384 B ceiling (188 CL) | **>= 4×** (<= 4,166 ns/sample) | **>= 8×** | Mastering reference capacity (32 post-`S_3` coupled modal biquads/ch, 48 `T` reflections, 12 delay lines + shimmer) |
+| **Ultra** (8 strips, 192 biquads/ch, 224 features, 64 `T` reflections, 4 `T` quads) | <= 7,200 ns/sample (~3,818 ns stereo) | 21,504 B <= 32,768 B ceiling (336 CL) | **>= 2×** (<= 8,333 ns/sample) + Master | **>= 4×** | Dual-rig workstation max (up to 16 serial nonlinear stages) + `Master` 4× + 16 Schroeder stages (44.1..384 kHz) + unitary freeze |
 
 For prior-art LV2 instance comparisons and architectural trade-offs, see [ADR-0022](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md) and [ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md).
 
@@ -375,7 +375,7 @@ Compiled inference runtimes eliminate register spills and hot-loop bottlenecks v
 
 Satisfying `REQ-5.1` and `REQ-6.1` while verified via timing percentiles and machine disassembly audits, compile-time tier dimensions stay inside each tier's Cortex-A76 WCET budget (<= 1,000 / 1,800 / 3,600 / 7,200 ns/sample vs. 1,190 / 2,083 / 4,166 / 8,333 ns/sample ceilings) and 64 KiB L1D limit.
 
-Operator shapes stay compile-time fixed across all captured models with zero dynamic loop counters or runtime operator scaling. Fixing shapes preserves full compiler loop unrolling and SIMD register pinning, fits 16× serial Lite instances inside 63.0 KiB L1D, locks tier offsets, and keeps GPU compute workgroups branch-free (`<= 4,096 B` SRAM).
+Operator shapes stay compile-time fixed across all captured models with zero dynamic loop counters or runtime operator scaling. Fixing shapes preserves full compiler loop unrolling and SIMD register pinning, fits 14× serial Lite instances inside 56.88 KiB L1D (4,160 B <= 4,608 B), locks tier offsets, and keeps GPU compute workgroups branch-free (`<= 4,096 B` SRAM).
 
 Solver capacity invests solely into perceptual fidelity (`|ΔUATT| < 0.01 dB/epoch`) via center-free SIMO Circuit-Union seeding, parallel per-setting `P = 0` homotopy solves, closed-form pullback-metric `AFARS` assembly, and mode-matched constructive wire-snapped strip boosting (`W_ro,t = 0` step-0 monotonicity), never stopping early at §4 floors (`ref[qual.tiers.floors-not-stopping-criteria]`).
 
@@ -393,14 +393,15 @@ The strip-major hot working-set slab packs hot weights and recursive states cont
 |   1. Hot Header & Scalars + D_0 Sensing + Pooled P (328 B) + Pooled Q (36 B) + Live OS (504 B)    |
 |   2. Strip 0 Hot State & Params ([L -> M -> D -> S] x 4 + [L_4 -> M_4 -> L_5], f32 W_ro[28]=224B) |
 |   3. Unified 1x T Lite: 16 Continuous-Lag Damped Reflections + T Quad 0 (64-fr Inline, 728 B)     |
-|   --- End of Lite 2x Prefix: 4,032 B == 63 CL (16x = 63.0 KiB <= 64 KiB L1D, <= 4,608 B) ---------|
-|   4. Higher-Tier Hot Extensions (6,528 / 11,520 / 20,480 B <= 8,192 / 16,384 / 32,768 B Ceilings): |
-|      - Full Delta (+2,496 B = 6,528 B):   Strip 1 (reads s_core_<1), T Reflections[16..32], Quad 1 |
-|      - Pro Delta  (+4,992 B = 11,520 B):  Strips 2..3 (read s_core_<2), T Reflections[32..48], Q2  |
-|      - Ultra Delta (+8,960 B = 20,480 B): Strips 4..7 (read s_core_<3), T Reflections[48..64], Q3  |
+|   --- End of Lite 2x Prefix: 4,160 B == 65 CL (14x = 56.88 KiB <= 64 KiB L1D, <= 4,608 B) --------|
+|   4. Higher-Tier Hot Extensions (6,784 / 12,032 / 21,504 B <= 8,192 / 16,384 / 32,768 B Ceilings): |
+|      - Full Delta (+2,624 B = 6,784 B):   Strip 1 (reads s_core_<1), T Reflections[16..32], Quad 1 |
+|      - Pro Delta  (+5,248 B = 12,032 B):  Strips 2..3 (read s_core_<2), T Reflections[32..48], Q2  |
+|      - Ultra Delta (+9,472 B = 21,504 B): Strips 4..7 (read s_core_<3), T Reflections[48..64], Q3  |
 +---------------------------------------------------------------------------------------------------+
 | COLD TAIL [ActiveHot..) — Zero L1D Footprint on Hot 48 kHz Audio Loops:                           |
 |   - Master Cold Oversampler (HB63+z^-1+HB23 + DECIM63_MASTER + Box2/L2 regs) + 3/2-Chunk Ctrl Ring|
+|   - Cold Strip Metadata (d_delta_alpha, hyst_rho/eta, alpha_demag) & active_strip_exec_mask: u8   |
 |   - Gated v_T 1x->f_s,core Upsampler (0 Cycles if w_in_t == 0) + Arena 0 AFARS ControlBus/TSYN    |
 |   - Cold fp16 W_ro_head[8][2][28] + Per-Quad Partitioned Schroeder Banks ([0,8,12,16], 44.1..384k)|
 |   - Cold T Reflection & Extended Ring (1x f_host RAM, up to 5.0 s / 2^20 frames) & Ping-Pong Swap |
@@ -410,22 +411,24 @@ The strip-major hot working-set slab packs hot weights and recursive states cont
 | Lite 2× True-Hot State Component | Byte Allocation | Architectural Role |
 | :--- | :---: | :--- |
 | **Hot Header, `D_0` Sensing, `4× Q0.32` Phasors, Scalars & Pad** | 228 B | 48 B `D_0` sensing, 32 B phasors, highway/temporal gains, `G_di`, and 59 B tail pad |
-| **Strip 0 Hot State (`[L -> M -> D -> S] × 4 + [L_4 -> M_4 -> L_5]`)** | 784 B | 8-lane stereo integrators across 6 `L` stages, `D` envelopes, `S` `AlgADAA1` prev samples, `L_2` delay |
-| **Strip 0 Hot Params (incl. `f32` `W_ro_L/R[28]`)** | 1,264 B | Hoisted 6-`L` / 5-`M` / 4-`D` / 4-`S` params, 3-source M/S ingress weights, and 224 B `f32` `W_ro` |
+| **Strip 0 Hot State (`[L -> M -> D -> S] × 4 + [L_4 -> M_4 -> L_5]`)** | 912 B | 8-lane stereo integrators across 6 `L` stages, `D` envelopes, `S` `AlgADAA1` prev samples, 128 B `s_play_prev` hysteresis state, and `L_2` delay |
+| **Strip 0 Hot Params (incl. `f32` `W_ro_L/R[28]`)** | 1,264 B | Hoisted 6-`L` / 5-`M` / 4-`D` / 4-`S` params, 3-source M/S ingress weights, and 224 B `f32` `W_ro` (`d_delta_alpha`, `hyst_rho`/`eta`, `alpha_demag` hoisted in cold tail at +0 B hot params) |
 | **Pooled Atom `P` (`H1` + `g_trk` + `T1+`)** | 328 B | Post-upsampler `f_{s,core}` Hilbert and sub-octave bus shared across all strips |
 | **Pooled Atom `Q` (ZOH + Staircase Quantizer)** | 36 B | Shared pre-core blend and post-core delta 4-FMA Hermite quantizer and `Q0.32` phase-wrap ZOH |
 | **Live 2× Oversampler (`HB31_LIVE` + `DECIM47_LIVE`) + 1× `SHARP3`** | 504 B | 120 B `HB31_LIVE` up + 368 B `DECIM47_LIVE` down + 16 B 3-tap sharpener (252 B in 1Ch mono) |
 | **Unified 1× `T` Damped Reflection Bank (16 taps)** | 160 B | Continuous-lag damped reflection descriptors and 1-pole damping states (`tau >= 1` host frame, O(K)) |
 | **Unified 1× `T` Quad 0 & 64-Frame Inline Ring** | 728 B | 512 B 64-frame binary16 inline ring + 216 B Quad 0 routing/limiter/B-spline/AM registers |
-| **Total Lite 2× Active-Hot Working Set** | **4,032 B** | **63 CL exact (`SONA_V5_HOT_L1D_BYTES` = 4,032 / 6,528 / 11,520 / 20,480 B <= 4,608 / 8,192 / 16,384 / 32,768 B)** |
+| **Total Lite 2× Active-Hot Working Set** | **4,160 B** | **65 CL exact (`SONA_V5_HOT_L1D_BYTES` = 4,160 / 6,784 / 12,032 / 21,504 B <= 4,608 / 8,192 / 16,384 / 32,768 B; 448 B Lite headroom)** |
 
 ### 2.4 Computational Efficiency & Verification
 
 `r[arch.tiers.efficiency]`
 
-Every active SONA tier executes all topological atoms unconditionally on every 4-frame causal micro-chunk (`4 * M_core` subsamples under `CoreOversampler`: 8 in `Live` 2×, 16 in `Master` 4×, 4 at 352.8–384 kHz 1×) with zero operator-bypass flags, zero dynamic resizing, and zero heap allocations or locks.
+Every active SONA tier executes its fixed topological basis across 4-frame causal micro-chunks (`4 * M_core` subsamples under `CoreOversampler`: 8 in Live 2×, 16 in Master 4×, 4 at 352.8–384 kHz 1×) with zero dynamic resizing, zero heap allocations, and zero locks.
 
-Hot loops execute via 8-lane stereo (or 4-lane mono `1 -> 1` fast path when `ms_couple == 0`, ~434 ns/sample at Lite) vector math, strip-major register pinning across all `4 * M_core` subsamples, clamped `AlgADAA1(4096)` with 3-step `NR3` reciprocals, and zero-spill cache-locked working sets. All inline and cold extended delay memory is admitted against the host memory ceiling before activation.
+A cold-maintained 8-bit `active_strip_exec_mask` bitmask (0 B hot L1D overhead, refreshed strictly at cold load and 3 kHz control hydration) short-circuits upper strips whose effective readout is identically zero and that feed no active downstream Strip-Highway reader (`w_ro_eff == 0` and no downstream `hwy_active` consumer), cutting average Ultra CPU load 2×–4× at exact 0 ULP mathematical parity with unconditional stepping.
+
+Hot loops pair 8-lane stereo (or 4-lane mono `1 -> 1` fast path when `ms_couple == 0`) vector math, strip-major register pinning across all `4 * M_core` subsamples, 4-frame SIMD reflection gathering across active 1× T taps, clamped `AlgADAA1(4096)` with 3-step `NR3` reciprocals, and zero-spill cache-locked working sets. All inline and cold extended delay memory is admitted against the host memory ceiling before activation.
 
 ---
 
@@ -490,24 +493,24 @@ Auto-unity leveling anchors at declared default control settings (`leveling` she
 
 `r[arch.tiers.transition-contract]`
 
-Runtime tier changes resolve effective tier `t_eff = min(t_req, t_ceiling, t_avail)` and switch weights in-place on the single active execution slab paired with a 48-frame frozen-output linear crossfade ([router_and_crossbar_topology.md §8.1](../dsp/router_and_crossbar_topology.md#81-canonical-midside-output-head-factorization)), avoiding parallel dual-graph stepping while full-container model reloads run through lock-free ping-pong swaps in the host shell.
+Runtime tier changes resolve effective tier `t_eff = min(t_req, t_ceiling, t_avail)` and switch weights in-place on the single active execution slab without parallel dual-graph stepping (`REQ-5.4`). On upward tier transitions (`from_tier -> to_tier`), only newly activated upper-tier deltas ramp linearly from 0.0 to 1.0 over 64 host frames (`INV_64 = 0.015625`, zero division) so retained lower-tier audio passes through at 0 ULP without muffling, while full-container model reloads run through lock-free ping-pong swaps in the host shell.
 
 ```mermaid
 stateDiagram-v2
     [*] --> Active: Tier T_old Running
     Active --> Admitted: Request T_eff != T_old with Pre-Allocated Cold Storage & WCET Margin
     Active --> Rejected: Insufficient Pre-Allocated Cold Storage or WCET Margin
-    Admitted --> Crossfading: In-Place Prefix/Weight Update (Live/Master CoreOversampler Unchanged, Zero Tail Clear), xfade_rem = 48
-    Crossfading --> Active: 48 Frames Elapsed (xfade_rem == 0) -> Commit T_new & Unfreeze prev Latch
+    Admitted --> Ramping: In-Place Prefix/Weight Update (Live/Master CoreOversampler Unchanged, Zero Tail Clear), 64-fr Upper-Delta Ramp on Upshift
+    Ramping --> Active: Ramp Elapsed -> Commit T_new & Clear Ramp Counter
     Rejected --> Active: Retain T_old & Report Reason
 ```
 
 | Transition Phase | Normative Execution Requirement |
 | :--- | :--- |
 | **1. Request & Admission** | Resolve effective tier `min(t_req, t_ceiling, t_avail)` against hardware ceiling and pre-allocated cold storage capacity (`REQ-5.4`). Reject non-destructively without allocation if cold ring capacity or WCET margin is unavailable. |
-| **2. In-Place Weight & State Transfer** | Update strip (`L_0..L_5`, `M_0..M_4`, `D_0..D_3`, `S_0..S_3`, `W_ro[28]`) and unified 1× temporal bus `T` parameters in-place with zero heap allocations, preserve retained `Strip 0..` state, `P`, `Q`, `ControlBus`, `TSYN`, and `CoreOversampler` delay history seamlessly (0-ULP lower-tier invariance), and zero-fill newly unlocked strips, reflection taps, and temporal quads. Render mode toggles (`Live` ↔ `Master`) execute in-place without heap allocation by re-hydrating only `f_{s,core}` poles and `P` phase increments. |
+| **2. In-Place Weight & State Transfer** | Update strip (`L_0..L_5`, `M_0..M_4`, `D_0..D_3`, `S_0..S_3`, `W_ro[28]`) and unified 1× temporal bus `T` parameters in-place with zero heap allocations, preserve retained `Strip 0..` state, `P`, `Q`, `ControlBus`, `TSYN`, and `CoreOversampler` delay history seamlessly (0-ULP lower-tier invariance), refresh `active_strip_exec_mask`, and zero-fill newly unlocked strips, reflection taps, and temporal quads. Render mode toggles (`Live` ↔ `Master`) execute in-place without heap allocation by re-hydrating only `f_{s,core}` poles and `P` phase increments. |
 | **3. Active Tail & Lock Preservation** | Keep retained `T`, coupled `[L_4 -> M_4 -> L_5]` strip tail, control, continuous `freeze_mix` (`op_t_freeze_mix_delta`), and host write-lock (`bit 2`) state intact across admitted transitions with zero silent buffer wipes. |
-| **4. 48-Frame Frozen-`prev` Linear Crossfade** | Latch `xfade_rem = 48` on transition and freeze the last rendered output `prev` across all 48 frames (`a = f32(xfade_rem) * (1.0 / 48.0)` in unfused `binary32`), guaranteeing 0-ULP split invariance across arbitrary host block sizes. |
+| **4. 64-Frame (`0-FDIV`) Upper-Delta Live Upshift Ramp** | On upward `switch_tier` (`from_tier -> to_tier`), ramp strictly the newly activated delta (`Strips from_s..to_s` and `T` reflection banks `from_b..to_b`) linearly from 0.0 to 1.0 over 64 host frames (`INV_64 = 0.015625`, exact IEEE-754 power-of-two reciprocal, zero hardware division), leaving lower-tier `0..from_s` audio 0 ULP un-muffled while preserving 0 ULP `process(1) == process(16)` block-split invariance via deterministic per-frame counter advancement. Downward switches retain bounded frozen-output crossfade without lower-tier IIR feedback. |
 
 ### 3.4 Spillover Trails State Machine
 
@@ -599,7 +602,7 @@ flowchart TD
 | **Family 1: Bistables & PLL Synths** | Boss OC-2, Mu-Tron Octave Divider, Schumann PLL | Pooled `P` (`g_trk` LPF + 8-feat `T1+` @ `f_{s,core}`) → Strips | Stereo-mid 5 Hz DC blocker, 50 Hz `g_trk` LPF, 32-bit branch-cut guard, `rsqrt_pos_nr3` `T1+` features | Precomputed 1-D `P` carrier buffer with smooth phase-difference tracking | Sub-octave frequency/amplitude tracking and zero DC offset |
 | **Family 2: Carrier Mod & Hilbert SSB** | Moog MF-102 Ring Mod, Bode 735 Frequency Shifter | Pooled `P` (`H1` + 4× `Q0.32` phasors) + `P -> D` / `P -> L` + `M_c -> S_c` | Post-upsampler `H1` (`<= 0.128°`), `P -> D` AM/ring-mod, diode-bridge `(a+b)² - (a-b)² = 4ab` via `M_0 -> S_0`, `slot31_lr` | 8-Domain UATT + coherence-gated PhaseLock + exact `Q0.32` carrier | SSB rejection >= 42.0 dB across 100 Hz–10 kHz, clean audio-rate Ring Mod |
 | **Family 3: Polyphonic & Scale Pitch Shifters** | Eventide H3000, DigiTech Whammy, EHX POG | Unified 1× Pooled `T` (`[1, 2, 3, 4]` quads, `tau >= 4` return, ext up to 5.0 s) | Convex `M_fb`, causal `M_series`, ±64 Hz ramp, 3-phase B-spline, quadrature AM, `eta_even` shimmer, unitary freeze | Continuous Softmax Diatonic Scale Quantizer + Catmull-Rom `∂d/∂μ` | Pitched chord THD+N <= -68 dB and click-free sweep transitions |
-| **Family 4: Hysteretic Dynamics & Ducking** | Boss NS-2, SG-1 Slow Gear, UREI 1176LN, SPL Transient, TC 2290 | Per-cell `D_c` (`UnifiedLogKneeVca` comp/gate + `stereo_link` + `b_dyn * e`) | Bidirectional 0-FDIV `UnifiedLogKneeVca` (`slope > 0` comp, `slope < 0` gate), 2-timescale `D_0 -> S_0 -> L_1 -> D_1`, `e_c -> L_{c+1}` | Fused `D+S` 1-D associative scan (2,064 B SRAM, zero BPTT truncation) | Silence noise floor reduction >= 72 dB; zero gate chatter |
+| **Family 4: Hysteretic Dynamics & Ducking** | Boss NS-2, SG-1 Slow Gear, UREI 1176LN, SPL Transient, TC 2290 | Per-cell asymmetric `D_c` (`ParaLRU` + `UnifiedLogKneeVca` + `stereo_link` + `b_dyn * e`) & `S_c` `Play-ADAA1` | Branchless C² asymmetric `ParaLRU` (`tau_atk != tau_rel`), 0-FDIV `UnifiedLogKneeVca`, demagnetized `Play-ADAA1` hysteresis, `e_c -> L_{c+1}` | Fused `D+S` 2-step `Quasi-ELK` scan (<= 3,136 B SRAM, zero BPTT truncation) | Silence noise floor reduction >= 72 dB; zero gate chatter |
 | **Family 5: Bitcrushers & ZOH Reducers** | E-mu SP-1200, WMD Geiger Counter | Pooled `Q` (36 B, pre/post-core) + `S_c` (`AlgADAA1` + `C²` wavefolder) | 4-FMA `C¹` Hermite quantizer -> `Q0.32` phase-wrap ZOH + `AlgADAA1(4096, NR3)` + `wf_mix` `C²` wavefolder | Analytic `Q` 1-D affine scan & `AlgADAA1` GL/Möbius gradients (zero STE) | Smooth frequency-aliased folddown and full-rate/fractional latch parity |
 | **Family 6: Vocoders, Formants, Cabinets & Rooms** | EMS Vocoder 2000, EHX Talking Pedal, Maestro Stage Phaser, Cabinets | 6-stage `L_0..L_5` + 5-stage `M_0..M_4` (`[L_4 -> M_4 -> L_5]`) + 1× `T` (`[16..64]` reflections) | Passive 2×2 `TPT-SVF` (`L_0..L_5`), coupled modal `[L_4 -> M_4 -> L_5]` (`[8..64]` post-`S_3` biquads), continuous-lag `T` reflections | < 5 ms Schoukens `H_post` Vector Fitting + fused `L+M` 4,096 B Blelloch scan | Vowel formant peaks (`F₁, F₂, F₃`) within ±0.4 dB |
 | **Family 7: Multi-Input Sidechain / 4CM / 7CM / WDW** | Dual-amp 4CM/7CM loops, keyed gates/ducks, WDW rigs | Outer Host-Shell 8-Port Patchbay + Mid/Side strip entry (`w_in_mid/side`) + `DirectDry` WDW | Return-to-send isolation, 1× alignment tracking `PDC`, outer `DirectDry` WDW tap, `R -> L` Aux-Key sidechain in `D_c` | Decoupled dual-target multi-task loss `L_4CM = λ_pre L_pre + λ_post L_post` | Sidechain split stability and isolated send paths |
@@ -626,7 +629,7 @@ Analog and digital archetypes include the Eventide H3000, DigiTech Whammy, and E
 
 `r[arch.families.f4-dynamics]`
 
-Hardware archetypes span the Boss NS-2, Boss SG-1 Slow Gear, UREI 1176LN, SPL Transient Designer, and TC 2290. SONA models these behaviors cleanly with zero white-box gate or VCA special cases using per-cell `D_c` (`stereo_link ∈ [0, 1]`, bidirectional 0-FDIV `UnifiedLogKneeVca` spanning compression `slope > 0` and downward expansion/gating `slope < 0`, zero-at-silence `b_dyn * e`, causal `e_c -> L_{c+1}` modulation, and continuous `freeze_mix`).
+Hardware archetypes span the Boss NS-2, Boss SG-1 Slow Gear, UREI 1176LN, SPL Transient Designer, and TC 2290. SONA models these behaviors cleanly with zero white-box gate or VCA special cases using per-cell dynamic atoms D_c (branchless $C^2$ asymmetric ParaLRU with independent `tau_atk_inv_hz` and `tau_rel_inv_hz`, stereo link in [0, 1], bidirectional 0-FDIV `UnifiedLogKneeVca`, zero-at-silence `b_dyn * e`, and causal `e_c -> L_{c+1}` modulation) paired with demagnetized Stop/Play-ADAA1 hysteresis in S_c and continuous `freeze_mix`.
 
 ### 4.5 Family 5: Sample-Rate Reducers, Bitcrushers & Non-Smooth Digital Quantizers
 
@@ -707,9 +710,9 @@ Seven orthogonal atoms (homogeneous `[L -> M -> D -> S] × 4 + [L_4 -> M_4 -> L_
 
 Continuous-time sample-rate-invariant wire units hydrate once at load (including continuous-lag `[16, 32, 48, 64]` 1× T reflections in `O(K)` MACs and Schroeder scaling through 384 kHz), while strip-major 4-frame micro-chunk register pinning (`tau >= 4` on `v_T -> Strip` returns) guarantees 0-ULP `process(1) == process(4) == process(16)`, 0-ULP lower-tier invariance across Lite..Ultra, and 0-ULP `1 -> 1` mono-to-stereo equivalence.
 
-Compiled GPU compute shaders execute fused L+M (4,096 B SRAM) and D+S (2,064 B SRAM) scans, pre-downsample `W_ro * Phi` contraction, and 32-bit Ozaki reductions inside <= 15.0 KiB SRAM and <= 1.5 GiB WebGPU / <= 512 MiB async WASM Worker Pool budgets (`REQ-4.2`, `REQ-4.3`).
+Compiled GPU compute shaders execute single-encoder 256 × 1,024 = 262,144-subsample hierarchical L+M (4,096 B SRAM) and 2-step `Quasi-ELK` D+S (<= 3,136 B SRAM) scans, pre-downsample `W_ro * Phi` contraction, and 32-bit Ozaki reductions inside <= 15.0 KiB SRAM and <= 1.5 GiB WebGPU / <= 512 MiB async WASM Worker Pool budgets (`REQ-4.2`, `REQ-4.3`).
 
-Execution-ordered cache-locked working sets (`SONA_V5_HOT_L1D_BYTES` = 4,032 / 6,528 / 11,520 / 20,480 B inside 4,608 / 8,192 / 16,384 / 32,768 B ceilings) and 64-byte-aligned v5.0 arenas (`ARENA_TIER_BYTES` = 15,552 / 18,624 / 24,320 / 35,264 B) keep `.dnam-bin` Arena 0 control-complete (D = 16, `REQ-5.6`) with live-carrier Tardos + intra-tier `SO(k)` + `SO(4)`/`SO(8)` buyer watermarking (`REQ-8.5`).
+Execution-ordered cache-locked working sets (`SONA_V5_HOT_L1D_BYTES` = 4,160 / 6,784 / 12,032 / 21,504 B inside 4,608 / 8,192 / 16,384 / 32,768 B ceilings) and 64-byte-aligned v5.0 arenas (`ARENA_TIER_BYTES` = 15,552 / 18,624 / 24,320 / 35,264 B, 2,624 B/strip) keep `.dnam-bin` Arena 0 control-complete (D = 16, `REQ-5.6`) with live-carrier Tardos + intra-tier `SO(k)` + `SO(4)`/`SO(8)` buyer watermarking (`REQ-8.5`).
 
 ### 5.8 Canonical SONA Requirement Realization Matrix (`REQ-1`–`REQ-8.8`)
 
@@ -723,9 +726,9 @@ Execution-ordered cache-locked working sets (`SONA_V5_HOT_L1D_BYTES` = 4,032 / 6
 | **`REQ-2`** | **Quality, Control Bus & Tempo Sync** | 8-Domain UATT (`MinPhaseErbletBank`, coherence-gated `UattScore` + JND monotonicity, non-blocking advisories), Quad-LFO `AFARS` ControlBus, and < 1.5 µs Bernstein convex-box BIBO clamping. | [psychoacoustic_quality_and_tiers.md](psychoacoustic_quality_and_tiers.md), [control_space_audit.md](../training/control_space_audit.md) |
 | **`REQ-2.5`** | **MIDI / Host Tempo Sync** | 20–400 BPM `Q64`/`Q32` physical `PeriodMs`/`FrequencyHz` tempo tracking (`TSYN` rows + `sub == 0` `P`/`T`/`q2` beat-phase relock + 3 anchors, 0-ULP Live↔Master↔384k parity). | [parametric_control_bus.md §7](../dsp/parametric_control_bus.md#7-host-midi-and-tap-tempo-synchronization-req-25) |
 | **`REQ-3`** | **Capture Vault Editing & Capsule Persistence** | Single-file `.dnam-proj` v5.0 (`DNPJ`), 2.0–2.5 s 32-bit float `INPC`/`STMC` capsules, Block-Triangular `[30..226]` `STAT` (< 0.2 ms) + packed `W_s × 7,104 B` `"GRAS"` pullback capsules (< 2 ms Studio re-assembly), HTTP Range sync, and Two-Path Vault editing. | [iterative_resume_and_caching.md](../training/iterative_resume_and_caching.md), [project_container_format.md](../containers/project_container_format.md) |
-| **`REQ-4`** | **Portable 32-Bit WebGPU + 64-Bit Host Training** | Single-source portable kernels + compiled GPU shaders (4,096 B `L+M` / 2,064 B `D+S` SRAM), async WASM Worker Pool + multi-core CPU pool (`REQ-4.3`), and Ozaki + Zone/ERB VarPro. | [webgpu_and_varpro_solver.md §3](../training/webgpu_and_varpro_solver.md#3-wide-significand-gram-contraction--cross-platform-accuracy) |
-| **`REQ-5`** | **Multi-Tier Slimmable Scaling** | Compile-time nested `[1, 2, 4, 8]` strips (8 / 16 / 32 / 64 lanes), progressive cached wire-snapped boosting, zero-mutation `.dnam-bin` truncation, 48-fr crossfade, and Arena 0 `AFARS` `tier_target_end` Lite rank preservation. | [sona_architecture.md §2–§3](#2-4-tier-slimmable-simd-hierarchy-lite--full--pro--ultra), [dnam_binary_format.md](../containers/dnam_binary_format.md) |
-| **`REQ-6`** | **Embedded Real-Time Execution** | `>= 16×` Lite 2× (4,032 / 6,528 / 11,520 / 20,480 B hot L1D inside 4,608 / 8,192 / 16,384 / 32,768 B ceilings) @ 48 kHz on Cortex-A76, 4-frame micro-chunks (0-ULP `1 == 4 == 16`), zero FDIV/FSQRT/IDIV/allocs. | [sona_architecture.md §1–§2](#1-executive-summary--core-architectural-pillars) |
+| **`REQ-4`** | **Portable 32-Bit WebGPU + 64-Bit Host Training** | Single-source portable kernels + compiled GPU shaders (4,096 B `L+M` / <= 3,136 B `D+S` 2-step `Quasi-ELK` SRAM, 262,144-subsample hierarchical scans), async WASM Worker Pool + multi-core CPU pool (`REQ-4.3`), and Ozaki + Zone/ERB VarPro. | [webgpu_and_varpro_solver.md §3](../training/webgpu_and_varpro_solver.md#3-wide-significand-gram-contraction--cross-platform-accuracy) |
+| **`REQ-5`** | **Multi-Tier Slimmable Scaling** | Compile-time nested `[1, 2, 4, 8]` strips (8 / 16 / 32 / 64 lanes), unified progressive `t = 0..3` multi-stem Matryoshka boosting, zero-mutation `.dnam-bin` truncation, 64-frame upper-delta upshift ramp, and Arena 0 `AFARS` `tier_target_end` Lite rank preservation. | [sona_architecture.md §2–§3](#2-4-tier-slimmable-simd-hierarchy-lite--full--pro--ultra), [dnam_binary_format.md](../containers/dnam_binary_format.md) |
+| **`REQ-6`** | **Embedded Real-Time Execution** | `>= 14×` Lite 2× (4,160 / 6,784 / 12,032 / 21,504 B hot L1D inside 4,608 / 8,192 / 16,384 / 32,768 B ceilings; cold `active_strip_exec_mask`) @ 48 kHz on Cortex-A76, 4-frame micro-chunks (0-ULP `1 == 4 == 16`), zero FDIV/FSQRT/IDIV/allocs. | [sona_architecture.md §1–§2](#1-executive-summary--core-architectural-pillars) |
 | **`REQ-7`** | **Unclipped 32-Bit Signal Chain, Topologies & Stability** | ±100.0 (+40 dBFS) certified unclipped envelope, ±1e9 all-finite safety guards, 1→1 (4-lane fast path)/2→1/1→2/2→2 topologies (0-ULP Mid/Side parity), and 3-phase control clamping. | [router_and_crossbar_topology.md](../dsp/router_and_crossbar_topology.md), [control_space_audit.md](../training/control_space_audit.md) |
 | **`REQ-8.1`–`REQ-8.8`** | **Provenance, Enclave DRM, Watermarking & Compact Containers** | RFC 8785 JCS header digest, suite-agile `DAU2`/`DAI2`/`DSA2` RFC 10073 signatures, SLH-DSA-SHAKE-192s OEM roots, ML-KEM-1024 + P-384 HPKE, live-carrier Tardos + intra-tier `SO(k)` + `SO(4)`/`SO(8)` buyer gauge (`<= -110 dB` null), < 0.1 ms `.dnam-prev`, and v5.0 containers. | [provenance_and_enclave_drm.md](../security/provenance_and_enclave_drm.md), [watermarking_and_marketplace.md](../security/watermarking_and_marketplace.md), [dnam_binary_format.md](../containers/dnam_binary_format.md) |
 
@@ -743,7 +746,7 @@ The tables below index every canonical specification and active architectural de
 | **Architecture** | [project_and_documentation_quality.md](project_and_documentation_quality.md) | Repository 5-layer diamond code boundaries, strict typing, modular decomposition, constant evaluation, black-box purity, and documentation guardrails (`r[repo.*]`). |
 | **Real-Time DSP** | [op_t_transport.md](../dsp/op_t_transport.md) | Unified 1× Pooled Temporal Bus `T` (`[16, 32, 48, 64]` continuous-lag damped reflections at `tau >= 1`, `[1, 2, 3, 4]` modulated quads up to 5.0 s with `tau >= 4` tier-causal `v_T -> Strip` returns, `[0, 8, 12, 16]` Schroeder FDN across 44.1..384 kHz, unitary freeze). |
 | **Real-Time DSP** | [op_m_modal_kautz.md](../dsp/op_m_modal_kautz.md) | Passive 2×2 `TPT-SVF` (`L_0..L_5`), coupled zero-delay post-`S_3` modal/Kautz tail `[L_4 -> M_4 -> L_5]` (`[24, 48, 96, 192]` total coupled biquads/ch addressed independently via `AFARS`), and pooled bus `P` (328 B `H1`, `g_trk`, `T1+`, 4× `Q0.32` phasors @ `f_{s,core}`). |
-| **Real-Time DSP** | [op_n_paralru_and_polyadaa.md](../dsp/op_n_paralru_and_polyadaa.md) | Per-cell dynamic atom `D_c` (`UnifiedLogKneeVca`, `stereo_link`, `P -> D` AM, `b_dyn * e`, `e_c -> L_{c+1}`), waveshaper `S_c` (`AlgADAA1(4096, NR3)`, `C²` wavefolder, delay-matched `lin_mix`, `[STAB-ZERO-DC]`), and pooled `Q` (36 B). |
+| **Real-Time DSP** | [op_n_paralru_and_polyadaa.md](../dsp/op_n_paralru_and_polyadaa.md) | Per-cell asymmetric `D_c` (`ParaLRU`, `UnifiedLogKneeVca`, `stereo_link`, `P -> D` AM, `b_dyn * e`, `e_c -> L_{c+1}`), waveshaper `S_c` (demagnetized `Play-ADAA1` hysteresis, `AlgADAA1(4096, NR3)`, `C²` wavefolder, delay-matched `lin_mix`, `[STAB-ZERO-DC]`), and pooled `Q` (36 B). |
 | **Real-Time DSP** | [router_and_crossbar_topology.md](../dsp/router_and_crossbar_topology.md) | Pure 2×2 Strip-Highway VM at `f_{s,vm} == f_{s,host}` (`(u_in, s_core_<t, v_T)` causal ingress, `HB31_LIVE` / Master 4×, `[1, 2, 4, 8]` 28-feature strips, `y = y_strips + y_T + G_di * u_pdc`), outer 1× host 8-Port Patchbay (`DirectDry` WDW via PDC), and continuous-time ZOH hydration. |
 | **Real-Time DSP** | [parametric_control_bus.md](../dsp/parametric_control_bus.md) | Unified Arena 0 `AFARS` ControlBus (11,968 B, up to 128 tier-sorted unaliased targets, 9 ANOVA switch rows, 20 Möbius `Padé-[1/1]` 1D curves, 4 2D/3D cliques, 80 dynamic edges, `SO(8)`-closed dense `z_head[0..8]`, < 1.5 µs Bernstein BIBO), `K_ctrl = 16..128`, 4-frame micro-ramp, `slot31_lr`, and `TSYN` lock. |
 | **Training & Audit** | [webgpu_and_varpro_solver.md](../training/webgpu_and_varpro_solver.md) | Four-stage deterministic Circuit-Union + `AFARS` solver (`ReferencePivot` SIMO board, 8-site offline attention, `PiSSA-DoRA` + Multi-RHS VarPro co-training, dual harmonic-scaling router + Observable Rank-`r <= 24` `PiSSA` `Subspace-LM` over 4-Regime Warm-Carry Multiple-Shooting, < 2 ms Helmert `AFARS` assembly, non-collinear progressive strip boosting + 9×9 Woodbury `w_ro_head[1..7]`, `[30..226]` `STAT`, 4,096 B / 2,064 B GPU scans). |

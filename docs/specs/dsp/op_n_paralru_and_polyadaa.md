@@ -25,8 +25,8 @@ adrs:
 This specification defines the nonlinear and dynamic stream atoms (`D_c` and `S_c`) together with pooled quantizer bus Q and ControlBus algebraic primitives for Dynamic Neural Audio Modeler (DNAM) SONA v5.0 ([sona_architecture.md](../architecture/sona_architecture.md), [REQ-1.1, REQ-6.2](../../requirements/system_goals_and_requirements.md), [ADR-0019](../../adr/0019-simd-kernel-architecture-and-realtime-execution-optimizations.md), [ADR-0022](../../adr/0022-sona-state-space-operator-and-webgpu-architecture.md), [ADR-0026](../../adr/0026-core-only-multirate-offline-and-crossbar-latency-invariance.md), [ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md)), covering four interlocking primitives:
 
 1. CoreOversampler (`HB31_LIVE`/`DECIM47_LIVE` 2×, Master 4× `DECIM63_MASTER` + Box2, 1× `SHARP3`) and homogeneous `[L -> M -> D -> S] × 4 + [L_4 -> M_4 -> L_5]` strips at 1, 2, 4, or 8 strips (28 features/strip).
-2. Per-cell dynamic atom `D_c`: 1-pole ballistic/signed-flux envelope, `stereo_link`, 0-FDIV `UnifiedLogKneeVca`, P -> D AM/ring-mod, dynamic bias `b_dyn * e`, causal `e_c -> L_{c+1}`, and stereo D_0 -> q_env.
-3. Pure static waveshaper `S_c`: clamped `AlgADAA1(4096, NR3)` with GL/Möbius adjoints, C² wavefolder (`wf_mix`), zero-DC g_even, delay-matched `lin_mix`, `rect_sign_mask`, and zero-DC equilibrium.
+2. Per-cell dynamic atom D_c: branchless C² asymmetric ParaLRU (`tau_atk_inv_hz`, `tau_rel_inv_hz`), `stereo_link`, 0-FDIV `UnifiedLogKneeVca`, P -> D AM, `b_dyn * e`, causal e_c -> L_{c+1}, and stereo D_0 -> q_env.
+3. Waveshaper S_c: demagnetized Stop/Play-ADAA1 hysteresis (`hyst_rho_fp16`, `hyst_eta_fp16`), clamped `AlgADAA1(4096, NR3)` with GL/Möbius adjoints, C² wavefolder (`wf_mix`), zero-DC g_even, delay-matched `lin_mix`, and rect_sign_mask.
 4. Pooled bus Q (36 B shared once pre-core and post-core at 1× host rate: 4-FMA Hermite quantizer + `Q0.32` wrap ZOH) and unified Arena 0 AFARS control table (11,968 B) algebraic basis.
 
 ---
@@ -37,7 +37,7 @@ This specification defines the nonlinear and dynamic stream atoms (`D_c` and `S_
 
 `r[dsp.op-n.polyadaa.clamp]`
 
-Inside every SONA v5.0 strip cell, linear signal paths clamp only at the ±1e9 safety boundary (`REQ-7.1`, `REQ-7.2`). `AlgADAA1(0.5)` inside `S_c` clamps `r_curr = clamp(drive * d_c, -4096.0, +4096.0)` (`MAX_ALG_R = 4096.0`, where cubic 4096³ = 6.87e10 << 3.40e38) **before** storing `adaa_prev`, preventing `f32` overflow under ±1e9 inputs.
+Inside every SONA v5.0 strip cell, linear signal paths clamp only at the ±1e9 safety boundary (`REQ-7.1`, `REQ-7.2`). Saturator S_c clamps `r_curr = clamp(drive * d_c, -4096.0, +4096.0)` (`MAX_ALG_R = 4096.0`, where 4096³ = 6.87e10 << 3.40e38), applies optional demagnetized Stop/Play-ADAA1 hysteresis (`hyst_rho_fp16`, `hyst_eta_fp16`) to form `r_eff`, and stores `adaa_prev` after clamping to prevent binary32 overflow under ±1e9 inputs.
 
 Per-cell dynamic atom `D_c` provides bidirectional 0-FDIV `UnifiedLogKneeVca` gain control (compression `slope > 0` and downward expansion/gating `slope < 0`), `P -> D` carrier AM/ring-mod, and zero-at-silence dynamic bias `b_dyn * e_c` ahead of `S_c`.
 
@@ -45,7 +45,7 @@ Lane polarity uses explicit `u16` `rect_sign_mask` (+1.0 / -1.0, never -0.0 in `
 
 | Evaluation Context | Pre-Activation Drive Formula | Parameter Domains & Scaling Semantics |
 | :--- | :--- | :--- |
-| SONA Strip `S_c` (`AlgADAA1(0.5)`) | `r_n = clamp(drive * d_c, -4096.0, +4096.0)` | `drive` in `[-32.0, 32.0]`, zero static bias `b_0 == 0` (`[STAB-ZERO-DC]`) |
+| SONA Strip `S_c` (`Play-ADAA1` + `AlgADAA1(0.5)`) | `r_n = clamp(drive * d_c, -4096.0, +4096.0)`, `r_eff = fma(eta, p - r_n, r_n)` | `drive` in `[-32.0, 32.0]`, `rho` in `{0} U [0.02, 4.0]`, `eta` in `[0.0, 0.85]`, zero static bias `b_0 == 0` (`[STAB-ZERO-DC]`) |
 | Standalone Reference (`PolyADAA1`) | Pre-clamp endpoints `bar_r = clamp(r_n, -1.0, +1.0)` | Drive `(2 / 3) * d` pre-multiplied upstream; standalone 1× kernels evaluate piecewise polynomial ADAA1 directly |
 
 ### 1.2 Pure-`f32` Division-Free Primitives & Midpoint Factorization
@@ -170,11 +170,23 @@ When $\max(|u_{n-1}|, |u_n|) > 1.0$, rail-crossing integration multiplies interi
 
 ---
 
-### 2.2 2D Quadrature Phase-Space Hysteresis
+### 2.2 Rate-Independent Demagnetized Stop/Play-ADAA1 & 2D Quadrature Hysteresis
 
 `r[dsp.op-n.hysteresis.quadrature]`
 
-Magnetic core transformer hysteresis and optocoupler memory evolve over phase-space coordinates $(s_{\text{re}}[n], s_{\text{im}}[n])$:
+Inside every strip saturator `S_c`, rate-independent demagnetized Stop/Play-ADAA1 hysteresis shapes magnetic core, transformer-iron, and tape B-H loops ahead of `AlgADAA1(4096, NR3)`. Per-cell half-precision `hyst_rho_fp16` (32 B) and `hyst_eta_fp16` (32 B) pack inside the fixed 2,624 B strip wire layout at zero arena growth, paired with 128 B per-strip stereo state `s_play_prev`:
+
+$$p_l[m] = r_l[m] - \mathrm{clamp}\big(r_l[m] - \alpha_{\text{demag}} p_l[m-1],\ -\rho_l,\ +\rho_l\big), \qquad r_{\text{eff},l}[m] = \mathrm{fma}\big(\eta_l,\ p_l[m] - r_l[m],\ r_l[m]\big)$$
+
+$$\alpha_{\text{demag}} = \exp\left(\frac{-1}{0.025 f_{s,\text{core}}}\right), \qquad \rho_l \in \lbrace 0 \rbrace \cup [0.02, 4.0], \qquad \eta_l \in [0, 0.85]$$
+
+Evaluating `r_eff = fma(eta_l, p_l - r_l, r_l)` guarantees exact 0 ULP identity `r_eff == r_l` whenever either `hyst_eta_fp16 == 0x0000` or `hyst_rho_fp16 == 0x0000` (spending zero extra runtime cycles when `hyst_active_mask == 0`), while $1 - \eta_l \ge 0.15$ preserves non-vanishing drive gradients.
+
+Inside the active coercive floor $\lvert r_l \rvert < \rho_l$, the clamped play operator yields $r_{\text{eff}} = (1 - \eta_l) r_l$ independent of sample rate and frequency across 44.1–384 kHz and Live 2× / Master 4× (`REQ-5.5` < 0.06 dB parity), while AC-bias demagnetization $\alpha_{\text{demag}}$ decays residual magnetization smoothly to canonical +0.0 DC equilibrium under silence (`[STAB-ZERO-DC]`).
+
+Because symmetric clamping commutes with lane sign negation $s_{c,l} \in \lbrace -1, +1 \rbrace$ to 0 ULP in IEEE-754 binary32, `hyst_rho_fp16` and `hyst_eta_fp16` are sign-even under Mechanism A2 lane flips and permute under `(0, 1) <-> (2, 3)` lane-pair swaps for exact buyer watermark closure (`REQ-8.5`).
+
+Standalone 2D quadrature phase-space hysteresis evolves over coordinates $(s_{\text{re}}[n], s_{\text{im}}[n])$:
 
 $$h_{\text{hyst}}[n] = s_{\text{re}}[n] \cdot \big(s_{\text{re}}[n] - s_{\text{re}}[n-1]\big) + \kappa_{\text{quad}} \cdot s_{\text{re}}[n] s_{\text{im}}[n]$$
 
@@ -288,20 +300,30 @@ With decoupled 1-D `ParaLRU` recurrence using the $C^2$ quartic spline `soft_rec
 
 SONA v5.0 models nonlinear preamps, resonant diode filters, speaker cone breakup, Helmholtz port resonances, magnetic hysteresis, stereo-linked bus compression, crossovers, and sweeps via strictly nested `[1, 2, 4, 8]` homogeneous seven-atom `[L -> M -> D -> S] × 4 + [L_4 -> M_4 -> L_5]` strips (Lite ⊂ Full ⊂ Pro ⊂ Ultra).
 
-Each strip chains linear ZDF TPT-SVF (`L_0..L_5`), stateless 4×4 contractive mixers (`M_0..M_4`, 0 B state), 1-pole ballistic/signed-flux dynamic atom (`D_0..D_3`, stereo_link in [0, 1], bidirectional 0-FDIV `UnifiedLogKneeVca`, P -> D AM/ring-mod, zero-at-silence `b_dyn * e`, causal $e_c \to L_{c+1}$ modulation), and pure static waveshaper (`S_0..S_3`), concluding with the coupled zero-delay post-S_3 `[L_4 -> M_4 -> L_5]` modal tail.
+Each strip chains linear ZDF TPT-SVF (L_0..L_5), stateless 4×4 contractive mixers (M_0..M_4, 0 B state), branchless $C^2$ asymmetric ballistic/signed-flux dynamic atoms (D_0..D_3 with independent `tau_atk_inv_hz` and `tau_rel_inv_hz`, stereo link in [0, 1], bidirectional 0-FDIV `UnifiedLogKneeVca`, P -> D AM/ring-mod, zero-at-silence `b_dyn * e`, causal $e_c \to L_{c+1}$ modulation), and waveshapers S_0..S_3, concluding with the coupled zero-delay post-S_3 `[L_4 -> M_4 -> L_5]` modal tail.
 
-Each static saturator S_c applies clamped AlgADAA1(0.5) (`MAX_ALG_R = 4096.0`, NR3), C² wavefolder (`wf_mix`, 0 cycles when 0, explicit `rect_sign_mask`), drive, zero-DC `g_even`, delay-matched `lin_mix` (chunk bypass via `quad_lin_bypass_mask`), and `b_0 = 0` (`[STAB-ZERO-DC]`):
+Each saturator S_c evaluates optional demagnetized Stop/Play-ADAA1 hysteresis (`hyst_rho_fp16`, `hyst_eta_fp16`), clamped `AlgADAA1(4096, NR3)`, C² wavefolder (`wf_mix`, 0 cycles when 0, explicit `rect_sign_mask`), drive, zero-DC g_even, delay-matched `lin_mix` (chunk bypass via `quad_lin_bypass_mask`), and zero static bias (`[STAB-ZERO-DC]`):
 
 | Tier Profile | Active Strips (`[L -> M -> D -> S] × 4 + [L_4 -> M_4 -> L_5]`) | Core Rate | `TPT-SVF` Stages / Biquads | Unified 1× `T` Reflections | `TransportQuad`s (`Lines`) | Hot L1D Working Set |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Lite | 1 strip (8 stereo / 4 mono lanes, 28 features) | Live 2× / Master 4× | 6 stages (24 biquads/ch, 8 post-`S_3`) | 16 damped taps (`O(K)`) | 1 quad (4 lines, 64-fr inline) | <= 4,032 B <= 4,608 B (<= 63 CL, 16× <= 63.00 KiB <= 64 KiB) |
-| Full | 2 strips (16 stereo lanes, reads tiers < 1, 56 features) | Live 2× / Master 4× | 12 stages (48 biquads/ch, 16 post-`S_3`) | 32 damped taps (`O(K)`) | 2 quads (8 lines + 8 FDN) | <= 8,192 B (8× <= 64 KiB) |
-| Pro | 4 strips (32 stereo lanes, reads tiers < 2, 112 features) | Live 2× / Master 4× | 24 stages (96 biquads/ch, 32 post-`S_3`) | 48 damped taps (`O(K)`) | 3 quads (12 lines + 12 FDN) | <= 16,384 B (4× <= 64 KiB) |
-| Ultra | 8 strips (64 stereo lanes, reads tiers < 3, 224 features) | Live 2× / Master 4× | 48 stages (192 biquads/ch, 64 post-`S_3`) | 64 damped taps (`O(K)`) | 4 quads (16 lines + 16 FDN) | <= 32,768 B (2× <= 64 KiB) |
+| Lite | 1 strip (8 stereo / 4 mono lanes, 28 features) | Live 2× / Master 4× | 6 stages (24 biquads/ch, 8 post-`S_3`) | 16 damped taps (`O(K)`) | 1 quad (4 lines, 64-fr inline) | 4,160 B <= 4,608 B (65 CL, 14× = 56.88 KiB <= 64 KiB) |
+| Full | 2 strips (16 stereo lanes, reads tiers < 1, 56 features) | Live 2× / Master 4× | 12 stages (48 biquads/ch, 16 post-`S_3`) | 32 damped taps (`O(K)`) | 2 quads (8 lines + 8 FDN) | 6,784 B <= 8,192 B (106 CL) |
+| Pro | 4 strips (32 stereo lanes, reads tiers < 2, 112 features) | Live 2× / Master 4× | 24 stages (96 biquads/ch, 32 post-`S_3`) | 48 damped taps (`O(K)`) | 3 quads (12 lines + 12 FDN) | 12,032 B <= 16,384 B (188 CL) |
+| Ultra | 8 strips (64 stereo lanes, reads tiers < 3, 224 features) | Live 2× / Master 4× | 48 stages (192 biquads/ch, 64 post-`S_3`) | 64 damped taps (`O(K)`) | 4 quads (16 lines + 16 FDN) | 21,504 B <= 32,768 B (336 CL) |
 
 The **C² quartic spline `soft_rect`** rectifier (12–14 NEON ops, zero `rsqrt` or `rcp`, zero negative leak, $C^2$ continuous curvature for `L-SSBroyden`) sets $t = \mathrm{clamp}(z / (2\epsilon), 0, 1)$ with `SOFT_RECT_EPS` $\varepsilon = 10^{-3}$:
 
 $$\phi_{\text{rect}}(z) = \epsilon t^3(2 - t) + \max(z - 2\epsilon, 0), \qquad \phi_{\text{rect}}'(z) = t^2(3 - 2t) \in [0, 1]$$
+
+Inside strip dynamic cells `D_0..D_3`, **branchless $C^2$ asymmetric `ParaLRU`** activates independent continuous-time attack and release rates $(\tau_{\text{atk}}^{-1}, \tau_{\text{rel}}^{-1})$ with zero hardware divisions or square roots, hydrating $\alpha_{\text{rel}} = e^{-\tau_{\text{rel}}^{-1}/f_{s,\text{core}}}$, $\alpha_{\text{atk}} = \min(\alpha_{\text{rel}}, e^{-\tau_{\text{atk}}^{-1}/f_{s,\text{core}}})$, and $\delta_\alpha = \max(\alpha_{\text{rel}} - \alpha_{\text{atk}}, 0)$:
+
+$$e_{\text{lin}}[m] = \alpha_{\text{rel}} e[m-1] + (1 - \alpha_{\text{rel}}) u_d[m], \qquad e[m] = \mathrm{fma}\Big(\delta_\alpha,\ \phi_{\text{rect}}\big(u_d[m] - e[m-1]\big),\ e_{\text{lin}}[m]\Big)$$
+
+$$\frac{\partial e[m]}{\partial e[m-1]} = \alpha_{\text{rel}} - \delta_\alpha \phi_{\text{rect}}'\big(u_d[m] - e[m-1]\big) \in [\alpha_{\text{atk}}, \alpha_{\text{rel}}] \subset [0, 1)$$
+
+Whenever $\tau_{\text{atk}}^{-1} = \tau_{\text{rel}}^{-1}$ or $\tau_{\text{atk}}^{-1} = 0$ (and when `tau_rel_inv_hz == 0.0 && tau_atk_inv_hz > 0.0`, which hydrates `alpha_rel = zoh(tau_atk)` and `delta_alpha = 0.0`), $\delta_\alpha = 0$ and the recurrence collapses bit-identically at 0 ULP to a symmetric linear 1-pole.
+
+On rising transients where $u_d[m] > e[m-1]$, $\phi_{\text{rect}}$ engages fast attack pole $\alpha_{\text{atk}}$; on decaying tails where $u_d[m] \le e[m-1]$, $\phi_{\text{rect}} \equiv +0.0$ releases strictly at $\alpha_{\text{rel}}$. The state Jacobian stays unconditionally contractive inside $[\alpha_{\text{atk}}, \alpha_{\text{rel}}] \subset [0, 1)$, remains 0 ULP sign-even under lane sign flips, and supports independent 3 kHz `AFARS` retiming of `log2_tau_atk` and `log2_tau_rel` via `exp2_clamped24_f32` without divisions or math libraries.
 
 Every `ParaLRU` lane clamps $\alpha_{\text{rel}} \in [0.0, r_{\max}]$ (`MAX_PARALRU_R_F32 = 0x3F7F_FFAC`), $\alpha_{\text{atk}} \in [0.0, 1.0]$ in continuous-time log coordinates where ZOH scaling is exact scalar $\lambda \mapsto \rho\lambda$, $\kappa \in [0.0, 1.0]$, stereo link $\lambda \in [0.0, 1.0]$, Duhem gate $\gamma_{\text{duhem}} \in [0.0, 64.0]$, and signed blend $\eta \in [0.0, 1.0]$. The **smooth non-saturating `ParaLRU` ODE** guarantees non-vanishing gradients:
 
@@ -371,14 +393,14 @@ u_mid = 0.5 * (u_L + u_R);  u_side = 0.5 * (u_L - u_R)
 u_entry   = w_in_mid * u_mid ± w_in_side * u_side + w_in_hwy * s_core_<t + w_in_t * v_T + op_p_to_core * T1_feat + phasor_to_core * car_L/R
 y_L       = step_tpt_svf_zdf(u_entry, g_eff(e_{c-1}), k_eff(e_{c-1}))
 y_M       = M_c * y_L                                         // stateless 4x4 contractive mixer (0 B state)
-(y_D,e_c) = step_dynamic_atom_vca(y_M, stereo_link, P_am)     // 1-pole ballistic D_c + 0-FDIV Log-Knee VCA
-y_S       = (1 - mu_lin) * ((1 - mu_wf) * A_odd + mu_wf * wf_odd + g_even * A_even) + mu_lin * y_D
+(y_D,e_c) = step_dynamic_atom_vca(y_M, stereo_link, P_am)     // C2 asymmetric ParaLRU D_c + 0-FDIV Log-Knee VCA
+y_S       = step_shape_s_play_adaa1(y_D, hyst_rho, hyst_eta)  // Demag Play-ADAA1 + AlgADAA1 + C2 WF + lin_mix
 // Post-S_3 Zero-Delay Coupled Modal Tail: L_4 (8 LP/BP taps) -> M_4 -> L_5 (12 LP/BP/HP taps)
 ```
 
-For each strip cell c in 0..4, `[L_c -> M_c -> D_c -> S_c]` executes in fixed homogeneous order across 1, 2, 4, or 8 strips (8..64 stereo lanes), followed immediately by the coupled zero-completion-delay post-S_3 modal tail `[L_4 -> M_4 -> L_5]`. Per-cell `D_c` updates its 1-pole ballistic/signed-flux envelope $e_c$ with stereo_link, applies bidirectional 0-FDIV `UnifiedLogKneeVca` (slope > 0 compression, slope < 0 gating), P -> D AM/ring-mod, and `b_dyn * e_c`, and feeds $e_c$ causally into $L_{c+1}$ while D_0 exports stereo `q_env[0..4]` to Arena 0 ControlBus.
+For each strip cell c in 0..4, `[L_c -> M_c -> D_c -> S_c]` executes in fixed homogeneous order across 1, 2, 4, or 8 strips (8..64 stereo lanes), followed immediately by the coupled zero-completion-delay post-S_3 modal tail `[L_4 -> M_4 -> L_5]`. Per-cell D_c updates its branchless C² asymmetric ParaLRU envelope $e_c$ with `stereo_link`, applies bidirectional 0-FDIV `UnifiedLogKneeVca`, P -> D AM/ring-mod, and `b_dyn * e_c`, and feeds $e_c$ causally into $L_{c+1}$ while D_0 exports stereo `q_env[0..4]` to Arena 0 ControlBus.
 
-Pure static S_c evaluates clamped `AlgADAA1(4096, NR3)`, optional C² wavefolder (`wf_mix`, 0 cycles when 0), zero-DC g_even, and delay-matched `lin_mix` (b_0 == 0, `[STAB-ZERO-DC]`).
+Waveshaper S_c evaluates rate-independent demagnetized Stop/Play-ADAA1 hysteresis (`hyst_rho_fp16`, `hyst_eta_fp16`, 0 cycles when 0), clamped `AlgADAA1(4096, NR3)`, optional C² wavefolder (`wf_mix`, 0 cycles when 0), zero-DC g_even, and delay-matched `lin_mix` (zero static bias, `[STAB-ZERO-DC]`).
 
 Each strip emits 28 orthogonal readout features (8 LP/BP taps from L_2 via binomial `[1, 2, 1]/4` in 1×/2× or `[1, 4, 6, 4, 1]/16` in Master 4×, 8 LP/BP taps from L_4 at 0 completion delay, and 12 LP/BP/HP taps from L_5 at 0 completion delay) through binary32 `W_ro_L/R[28]` and `g_strip[0..8]` into frozen inter-tier `s_core_<t` and CoreOversampler sinc-equalized decimation (`y_strips`).
 
@@ -388,7 +410,7 @@ Each strip emits 28 orthogonal readout features (8 LP/BP taps from L_2 via binom
 
 `r[dsp.op-n.core.stereo-simd]`
 
-Inside each 4-frame micro-chunk (`4 * m_core` subsamples: 8 in Live 2×, 16 in Master 4×), SONA executes strip-major in topological order: pin each strip's hot state and hoisted parameters in 256-bit 8-lane stereo SIMD registers (or interleaved 4-lane 128-bit vector pairs, and 4-lane mono vectors on `1 -> 1` containers when `ms_couple == 0`), fitting Lite inside <= 4,032 B <= 4,608 B hot L1D while stepping all `4 * m_core` subsamples with 3-op subnormal scrubbing and storing state once.
+Inside each 4-frame micro-chunk (`4 * m_core` subsamples: 8 in Live 2×, 16 in Master 4×), SONA executes strip-major in topological order: pin each strip's hot state (912 B including `s_play_prev`) and hoisted parameters (1,264 B) in 256-bit 8-lane stereo SIMD registers (or interleaved 4-lane 128-bit vector pairs, and 4-lane mono vectors on `1 -> 1` containers when `ms_couple == 0`), fitting Lite inside 4,160 B <= 4,608 B hot L1D while stepping all `4 * m_core` subsamples with 3-op subnormal scrubbing and storing state once.
 
 Fixed 4-lane pair reduction trees guarantee 0-ULP parity across same-FMA-class targets (`<= 1.5` ULP/step across FMA vs non-FMA targets per [sona_architecture.md §1.5.3](../architecture/sona_architecture.md#153-single-library-per-architecture-runtime-simd-dispatch--0000000-ulp-parity), [ADR-0019](../../adr/0019-simd-kernel-architecture-and-realtime-execution-optimizations.md), [ADR-0030](../../adr/0030-sona-v5-seven-atom-interleaved-architecture.md)).
 
