@@ -70,6 +70,13 @@ impl DynamicCornerViolation {
     #[inline]
     #[must_use]
     pub const fn is_panama_exclusion(&self) -> bool {
+        self.is_pafa_exclusion()
+    }
+
+    /// Returns `true` when this violation triggers `PAFA` candidate exclusion `(c)`.
+    #[inline]
+    #[must_use]
+    pub const fn is_pafa_exclusion(&self) -> bool {
         matches!(
             self,
             Self::TransportDampPole { .. }

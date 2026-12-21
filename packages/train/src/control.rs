@@ -4,6 +4,7 @@
 
 pub mod afars_bibo;
 pub mod clamp;
+pub mod pafa;
 pub mod panama;
 pub mod stability;
 
@@ -22,6 +23,15 @@ pub use clamp::{
     compute_dynamic_excursion_bounds_afars, compute_dynamic_excursion_bounds_afars_for_tier,
     eval_static_control_bus_targets, evaluate_readout_spectral_magnitudes,
     verify_extreme_corners_zero_dc_256,
+};
+pub use pafa::{
+    PAFA_COND_BOUND_TOL, PAFA_CUSP_FLOOR_SQ, PAFA_CUSP_L0, PAFA_DELTA_TOL, PAFA_ETA_3, PAFA_ETA_GN,
+    PAFA_ETA_NL, PAFA_EXCLUSION_DINF, PAFA_FULL_GRID_MAX_CARTESIAN, PAFA_FULL_GRID_MAX_PVAR,
+    PAFA_GAMMA_INFO_MIN, PAFA_KERNEL_GAMMA_S, PAFA_KERNEL_LU, PAFA_MAX_PRIMARY_DIM,
+    PAFA_MAX_RECOMMENDATIONS, PAFA_MIN_UATT_JND, PAFA_NONLINEAR_SUBUNITS, PAFA_PRIM_RIDGE,
+    PAFA_RAIL_MATCH_DIST, PAFA_RAIL_MUTE_RATIO, PAFA_SIGMA_OBS_FLOOR_SQ, PAFA_SMOOTH_MU,
+    PAFA_TAU_FLOOR_SQ, PAFA_TOP_TRIPLES_COUNT, PafaConfig, PafaControlDesc, PafaControlKind,
+    PafaInput, PafaObservationPose, PafaOutput, PafaProbeScore, recommend_pafa_probes,
 };
 pub use panama::{
     DELAY_VARIANCE_GATE_SAMPLES2, PANAMA_COND_BOUND_TOL, PANAMA_DELTA_TOL, PANAMA_ENSEMBLE_SIZE,
