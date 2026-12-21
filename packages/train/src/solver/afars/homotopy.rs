@@ -13,6 +13,7 @@ mod mst;
 mod muted_setting;
 mod pure_gain_gauge;
 mod single_setting;
+mod subspace_lm;
 mod sweep_curve;
 pub mod sweep_rollout;
 mod wave_dispatch;
@@ -22,7 +23,14 @@ pub use mst::{
     HOMOTOPY_ATTENTION_TAU, anisotropic_pose_dist_sq, compute_control_salience_weights,
     predict_anisotropic_entmax_warm_start,
 };
-pub use single_setting::{afars_target_trust_bounds, solve_single_setting_with_carry};
+pub use single_setting::{
+    afars_target_trust_bounds, solve_single_setting_with_carry, solve_single_setting_with_options,
+};
+pub use subspace_lm::{
+    ObservableSubspaceBasis, SUBSPACE_LM_GROUP_COUNT, SUBSPACE_LM_MAX_RANK, SUBSPACE_LM_MIN_RANK,
+    SubspaceLmSolveOptions, group_weights_active, observable_subspace_rank_cap,
+    split_uatt_four_domain_groups, uatt_four_group_root_residuals,
+};
 pub use z_head_varpro::{
     RADIAL_GATE_LOCK_DB, RADIAL_GATE_UNLOCK_DB, project_z_head_varpro_closed_form,
     project_z_head_varpro_with_radial_gate,
@@ -48,6 +56,7 @@ use mst::{
     predict_mst_child_warm_start, select_homotopy_root,
 };
 use pure_gain_gauge::{predict_additive_multi_control_warm_start, run_phase0_pure_gain_sweeps};
+use single_setting::solve_stationary_batch_with_wave1_tangents;
 use sweep_rollout::SweepDynamicSummary;
 use wave_dispatch::{HomotopyWaveCtx, run_wave1b_sweeps, solve_stationary_batch_parallel};
 
@@ -74,6 +83,8 @@ pub struct AfarsHomotopyConfig {
     pub pool_cfg: ParallelRunnerConfig,
     /// Optional host-frame cap per stem during per-setting optimization (`0` = full clip).
     pub max_eval_frames: usize,
+    /// Control count `P` hint used by `Subspace-LM` to compute `r = min(D, max(12, 2P + 6)) <= 24`.
+    pub num_controls_hint: usize,
 }
 
 impl Default for AfarsHomotopyConfig {
@@ -91,6 +102,7 @@ impl Default for AfarsHomotopyConfig {
             uatt_weights: w,
             pool_cfg: ParallelRunnerConfig::default(),
             max_eval_frames: 65_536,
+            num_controls_hint: 0,
         }
     }
 }
@@ -274,6 +286,12 @@ pub fn solve_stems_two_wave_homotopy(
     let zero_theta = vec![0.0_f64; n_coords];
     let zero_z = [0.0_f64; AFARS_Z_HEAD_DIM];
 
+    let mut effective_cfg = *cfg;
+    if effective_cfg.num_controls_hint == 0 {
+        effective_cfg.num_controls_hint = meta.num_controls;
+    }
+    let cfg = &effective_cfg;
+
     let mut stationary_idxs = Vec::new();
     let mut sweep_idxs = Vec::new();
     for (idx, s) in stems.iter().enumerate() {
@@ -453,7 +471,9 @@ pub fn solve_stems_two_wave_homotopy(
                     (idx, 2_usize, is_sw, pred_th, pred_z)
                 })
                 .collect();
-            for (idx, res) in solve_stationary_batch_parallel(&wctx, &jobs)? {
+            for (idx, res) in
+                solve_stationary_batch_with_wave1_tangents(&wctx, &jobs, &wave1_axis_curves)?
+            {
                 solved_by_idx[idx] = Some(res);
             }
         } else if let Some(ridx) = root_idx {

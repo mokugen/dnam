@@ -1,20 +1,24 @@
-//! Single-setting `P = 0` natural-coordinate optimizer (`8-Domain UATT`, `w_mse == 0.0`),
-//! closed-form `8 x 8` `VarPro` `z_head[0..8]` readout projection, nullspace-projected proximal
-//! gauge anchoring, and rank-`<= 8` Gauss-Newton pullback factor construction (`ADR-0030`).
+//! Single-setting `P = 0` observable rank-$r$ `PiSSA` `Subspace-LM` natural-coordinate optimizer
+//! (`8-Domain UATT`, `w_mse == 0.0`), `iter = 0` `Ultra`-tier `AdaptiveDualWeights` calibration,
+//! closed-form directional `z_head[1..8]` `VarPro` readout projection (preserving `-12 dB`
+//! `PiSSA-DoRA` Head `0` absorption), `(I - U_r U_r^T)` nullspace prior projection, and direct
+//! rank-`<= 8` `"GRAS"` pullback factor export (`ADR-0030`,
+//! `ref[train.pipeline.control-projection-fit]`).
 
-use dnam_kernels::{
-    MAX_DYN_D_B_DYN, MAX_DYN_D_BETA, MAX_DYN_D_W_P, MAX_LTV_OCT_WEIGHT, MAX_LTV_TPT_K_BASE,
-    MAX_LTV_TPT_W_K, MAX_SHAPE_S_G_EVEN, OP_N_PRE_MAX_BETA_Q, OP_N_PRE_V4_MAX_ZOH_HOLD_DEPTH,
-    SONA_V5_MAX_STRIPS,
-};
-use dnam_vm::bin::{
-    AFARS_MAX_TARGETS, AFARS_Z_HEAD_DIM, AfarsTargetId, AfarsTargetKind, OpTQuadParam,
-    PooledQParam, ReflTapParam, StripDParam, StripLParam, StripSParam,
-};
+mod bounds;
+mod pullback;
+
+pub use bounds::afars_target_trust_bounds;
+pub(super) use bounds::solve_stationary_batch_with_wave1_tangents;
+pub(super) use pullback::build_uatt_pullback_factors;
+
+use dnam_kernels::SONA_V5_MAX_STRIPS;
+use dnam_vm::Tier;
+use dnam_vm::bin::{AFARS_MAX_TARGETS, AFARS_Z_HEAD_DIM, AfarsTargetId, AfarsTargetKind};
 
 use crate::error::TrainError;
 use crate::perceptual::loss::{
-    UattLossConfig, UattLossEvaluator, UattLossWeights, build_dry_guide_signal,
+    AdaptiveDualWeights, UattLossConfig, UattLossEvaluator, build_dry_guide_signal,
 };
 use crate::solver::eval::{
     SonaV5CarryState, SonaV5EvalConfig, eval_v5_model_chunked_bptt_carrying_state,
@@ -22,230 +26,29 @@ use crate::solver::eval::{
 };
 use crate::solver::model::SonaV5ModelF64;
 
-use super::super::ctrl_latch::{
-    AppliedAfarsModelF64, apply_afars_targets_to_model_f64, pullback_afars_targets_f64,
-};
-use super::super::gras_capsule::GRAS_MAX_RANK;
+use super::super::ctrl_latch::{apply_afars_targets_to_model_f64, pullback_afars_targets_f64};
 use super::super::stem::AfarsControlStem;
+use super::muted_setting::{MUTED_SETTING_RMS_THRESHOLD, try_solve_muted_setting_closed_form};
+use super::subspace_lm::{
+    ObservableSubspaceBasis, SubspaceLmSolveOptions, SubspaceLmState,
+    uatt_four_group_root_residuals,
+};
 use super::z_head_varpro::{polish_strip_l_log2_fc_for_master4x, try_damped_z_head_varpro_update};
 use super::{AfarsHomotopyConfig, PerSettingSolveResult};
+use bounds::{pack_subspace_grad, should_lock_dora_head0, stereo_rms};
+use pullback::{
+    calibrate_iter0_ultra_dual_weights, eval_four_group_uatt_pullback, intersect_active_dual_mask,
+};
 
 const MAX_Z_HEAD_ABS_F64: f64 = 15.5;
-const MIN_STEP_SCALE: f64 = 1.0e-4;
-const MAX_STEP_NORM: f64 = 4.0;
-const LBFGS_HISTORY: usize = 10;
-
-/// Returns physical trust-region delta bounds `(min_delta, max_delta)` for one [`AfarsTargetKind`].
-#[must_use]
-pub fn afars_target_trust_bounds(kind: AfarsTargetKind) -> (f64, f64) {
-    match kind {
-        AfarsTargetKind::StripL { param, .. } => match param {
-            StripLParam::Log2Fc => (-3.5, 3.5),
-            StripLParam::K => (
-                -f64::from(MAX_LTV_TPT_K_BASE),
-                f64::from(MAX_LTV_TPT_K_BASE),
-            ),
-            StripLParam::CLp | StripLParam::CBp | StripLParam::CU => (-8.0, 8.0),
-            StripLParam::EnvWG | StripLParam::PWG => (
-                -f64::from(MAX_LTV_OCT_WEIGHT),
-                f64::from(MAX_LTV_OCT_WEIGHT),
-            ),
-            StripLParam::EnvWK => (-f64::from(MAX_LTV_TPT_W_K), f64::from(MAX_LTV_TPT_W_K)),
-        },
-        AfarsTargetKind::StripS { param, .. } => match param {
-            StripSParam::Log2Drive => (-3.0, 3.0),
-            StripSParam::GEven => (
-                -f64::from(MAX_SHAPE_S_G_EVEN),
-                f64::from(MAX_SHAPE_S_G_EVEN),
-            ),
-            StripSParam::WfMix | StripSParam::LinMix => (-1.0, 1.0),
-        },
-        AfarsTargetKind::StripD { param, .. } => match param {
-            StripDParam::Log2TauAtk | StripDParam::Log2TauRel => (-3.5, 3.5),
-            StripDParam::VcaThreshold | StripDParam::VcaBMakeup => (-6.0, 6.0),
-            StripDParam::VcaSlope => (-3.5, 3.5),
-            StripDParam::BDyn => (-f64::from(MAX_DYN_D_B_DYN), f64::from(MAX_DYN_D_B_DYN)),
-            StripDParam::WP => (-f64::from(MAX_DYN_D_W_P), f64::from(MAX_DYN_D_W_P)),
-            StripDParam::BetaSigned | StripDParam::BetaRect => {
-                (-f64::from(MAX_DYN_D_BETA), f64::from(MAX_DYN_D_BETA))
-            }
-            StripDParam::StereoLink => (-1.0, 1.0),
-        },
-        AfarsTargetKind::StripLog2Gain { .. }
-        | AfarsTargetKind::GlobalReflGainMod
-        | AfarsTargetKind::ReflBankGain { .. }
-        | AfarsTargetKind::Slot31 { .. }
-        | AfarsTargetKind::PooledPPhasorRateOct
-        | AfarsTargetKind::D0SenseVcaLogBias => (-3.0, 3.0),
-        AfarsTargetKind::OpTQuad { param, .. } => match param {
-            OpTQuadParam::DelayOct | OpTQuadParam::InputGainOct | OpTQuadParam::LfoDepthOct => {
-                (-2.5, 2.5)
-            }
-            OpTQuadParam::DelaySamp => (-512.0, 512.0),
-            OpTQuadParam::GLoop | OpTQuadParam::FbPsi | OpTQuadParam::AllpassG => (-0.95, 0.95),
-            OpTQuadParam::WetScale => (-2.0, 2.0),
-            OpTQuadParam::DampPole => (-0.95, 0.95),
-            OpTQuadParam::FreezeMix => (-1.0, 1.0),
-            OpTQuadParam::LfoRateHz => (-8.0, 8.0),
-            OpTQuadParam::WindowDepth => (-0.5, 0.5),
-            OpTQuadParam::RampRateHz | OpTQuadParam::RampSpanOct => (-4.0, 4.0),
-            OpTQuadParam::MTap(_) => (-2.0, 2.0),
-        },
-        AfarsTargetKind::PooledQ { param } => match param {
-            PooledQParam::GammaBc => (-2.0, 2.0),
-            PooledQParam::ZohHoldDepth => (
-                -f64::from(OP_N_PRE_V4_MAX_ZOH_HOLD_DEPTH),
-                f64::from(OP_N_PRE_V4_MAX_ZOH_HOLD_DEPTH),
-            ),
-            PooledQParam::BetaQ => (
-                -f64::from(OP_N_PRE_MAX_BETA_Q),
-                f64::from(OP_N_PRE_MAX_BETA_Q),
-            ),
-        },
-        AfarsTargetKind::GDi { .. } => (-4.0, 4.0),
-        AfarsTargetKind::ReflTap { param, .. } => match param {
-            ReflTapParam::GainL | ReflTapParam::GainR => (-2.0, 2.0),
-            ReflTapParam::DampLog2Fc => (-3.0, 3.0),
-        },
-        AfarsTargetKind::LfoRateDelta { .. } => (-8.0, 8.0),
-        AfarsTargetKind::LfoSkewDelta { .. } => (-1.0, 1.0),
-        AfarsTargetKind::DynGateCh { .. } => (-2.0, 2.0),
-        AfarsTargetKind::GlobalHighwayIntertier
-        | AfarsTargetKind::GlobalHighwayVtReturn
-        | AfarsTargetKind::StripHighwayIntertier { .. }
-        | AfarsTargetKind::StripHighwayVtReturn { .. } => (-2.5, 2.5),
-    }
-}
-
-fn project_nullspace(v: &[f64], q_basis: &[Vec<f64>]) -> Vec<f64> {
-    let mut out = v.to_vec();
-    for q in q_basis {
-        let dot: f64 = out.iter().zip(q).map(|(&a, &b)| a * b).sum();
-        for (o, &qi) in out.iter_mut().zip(q) {
-            *o -= dot * qi;
-        }
-    }
-    out
-}
-
-fn push_orthonormal_dir(q_basis: &mut Vec<Vec<f64>>, vec: &[f64], max_rank: usize) {
-    if q_basis.len() >= max_rank || vec.is_empty() {
-        return;
-    }
-    let mut w = project_nullspace(vec, q_basis);
-    let norm = w.iter().map(|&x| x * x).sum::<f64>().sqrt();
-    if norm > 1.0e-8 && norm.is_finite() {
-        for x in &mut w {
-            *x /= norm;
-        }
-        q_basis.push(w);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn build_uatt_pullback_factors(
-    board_model: &SonaV5ModelF64,
-    applied: &AppliedAfarsModelF64,
-    dry_l: &[f64],
-    dry_r: &[f64],
-    out_l: &[f64],
-    out_r: &[f64],
-    uatt_eval: &mut UattLossEvaluator,
-    base_weights: &UattLossWeights,
-    target_kinds: &[AfarsTargetKind],
-    theta: &[f64],
-    carry_in: Option<&SonaV5CarryState>,
-    secant_rows: &[Vec<f32>],
-) -> (Vec<f64>, Vec<Vec<f32>>) {
-    let n_coords = target_kinds.len();
-    let n = dry_l.len().min(dry_r.len());
-    let mut hess_diag = vec![1.0e-4_f64; n_coords];
-    let mut b_rows: Vec<Vec<f32>> = Vec::with_capacity(GRAS_MAX_RANK);
-
-    let domain_groups: [UattLossWeights; 2] = [
-        UattLossWeights {
-            w_ltas_erb: base_weights.w_ltas_erb,
-            w_harm_fine: base_weights.w_harm_fine,
-            w_skew_5view: base_weights.w_skew_5view,
-            w_rba: base_weights.w_rba,
-            ..UattLossWeights::zero()
-        },
-        UattLossWeights {
-            w_phase_lock: base_weights.w_phase_lock,
-            w_oob: base_weights.w_oob,
-            w_dyn_env: base_weights.w_dyn_env,
-            w_env_ot: base_weights.w_env_ot,
-            w_mod_am: base_weights.w_mod_am,
-            w_fm_spin: base_weights.w_fm_spin,
-            w_stereo: base_weights.w_stereo,
-            ..UattLossWeights::zero()
-        },
-    ];
-
-    let mut adj_l = vec![0.0_f64; n];
-    let mut adj_r = vec![0.0_f64; n];
-    for grp_w in &domain_groups {
-        if b_rows.len() >= GRAS_MAX_RANK {
-            break;
-        }
-        adj_l.fill(0.0);
-        adj_r.fill(0.0);
-        let Ok(bd) =
-            uatt_eval.eval_and_adjoint(out_l, out_r, grp_w, Some(&mut adj_l), Some(&mut adj_r))
-        else {
-            continue;
-        };
-        if !bd.total.is_finite() || bd.total <= 1.0e-12 {
-            continue;
-        }
-        let Ok((bptt, _)) = eval_v5_model_chunked_bptt_carrying_state(
-            &applied.model,
-            dry_l,
-            dry_r,
-            &adj_l,
-            &adj_r,
-            &applied.eval_cfg,
-            carry_in,
-        ) else {
-            continue;
-        };
-        let (g_theta, _) =
-            pullback_afars_targets_f64(board_model, applied, &bptt.grads, target_kinds, theta);
-        let inv_scale = 1.0 / (2.0 * bd.total).sqrt().max(1.0e-6);
-        let mut row = vec![0.0_f32; n_coords];
-        let mut row_norm_sq = 0.0_f64;
-        for i in 0..n_coords {
-            let v = (g_theta[i] * inv_scale).clamp(-1.0e4, 1.0e4);
-            let vf = if v.is_finite() { v } else { 0.0 };
-            row[i] = vf as f32;
-            row_norm_sq += vf * vf;
-            hess_diag[i] += vf * vf;
-        }
-        if row_norm_sq > 1.0e-10 {
-            b_rows.push(row);
-        }
-    }
-
-    for srow in secant_rows {
-        if b_rows.len() >= GRAS_MAX_RANK {
-            break;
-        }
-        if srow.len() == n_coords {
-            for (h, &v) in hess_diag.iter_mut().zip(srow) {
-                *h += f64::from(v) * f64::from(v);
-            }
-            b_rows.push(srow.clone());
-        }
-    }
-
-    (hess_diag, b_rows)
-}
-
-use super::muted_setting::{MUTED_SETTING_RMS_THRESHOLD, try_solve_muted_setting_closed_form};
+const EXACT_JACOBIAN_REFRESH_CADENCE: usize = 4;
+const MAX_LM_TRIAL_RETRIES: usize = 10;
+const NULLSPACE_DRIFT_GUARD_TOL: f64 = 1.0e-10;
 
 /// Solves one control setting on frozen `Theta_board` directly against `8-Domain UATT`
-/// (`w_mse == 0.0`) with optional warm-state carry, returning both the converged
-/// [`PerSettingSolveResult`] and the post-window [`SonaV5CarryState`].
+/// (`w_mse == 0.0`) with optional warm-state carry using the Observable Rank-$r$ `PiSSA`
+/// `Subspace-LM` trust-region solver, returning both the converged [`PerSettingSolveResult`] and
+/// the post-window [`SonaV5CarryState`].
 #[allow(clippy::too_many_arguments)]
 pub fn solve_single_setting_with_carry(
     board_model: &SonaV5ModelF64,
@@ -257,6 +60,36 @@ pub fn solve_single_setting_with_carry(
     carry_in: Option<SonaV5CarryState>,
     is_switch_flip: bool,
     cfg: &AfarsHomotopyConfig,
+) -> Result<(PerSettingSolveResult, SonaV5CarryState), TrainError> {
+    solve_single_setting_with_options(
+        board_model,
+        stem,
+        target_ids,
+        target_kinds,
+        theta_pred,
+        z_head_pred,
+        carry_in,
+        is_switch_flip,
+        cfg,
+        &SubspaceLmSolveOptions::default(),
+    )
+}
+
+/// Solves one control setting via Observable Rank-$r$ `PiSSA` `Subspace-LM` with explicit Wave-1
+/// sweep tangents and optional `(theta_prior, lambda_nullspace)` `(I - U_r U_r^T)` nullspace prior
+/// projection (`ADR-0030`, `ref[train.pipeline.control-projection-fit]`).
+#[allow(clippy::too_many_arguments)]
+pub fn solve_single_setting_with_options(
+    board_model: &SonaV5ModelF64,
+    stem: &AfarsControlStem<'_>,
+    target_ids: &[AfarsTargetId],
+    target_kinds: &[AfarsTargetKind],
+    theta_pred: &[f64],
+    z_head_pred: &[f64; AFARS_Z_HEAD_DIM],
+    carry_in: Option<SonaV5CarryState>,
+    is_switch_flip: bool,
+    cfg: &AfarsHomotopyConfig,
+    opts: &SubspaceLmSolveOptions<'_>,
 ) -> Result<(PerSettingSolveResult, SonaV5CarryState), TrainError> {
     let n_coords = target_ids
         .len()
@@ -281,8 +114,8 @@ pub fn solve_single_setting_with_carry(
     let tgt_l = &stem.target_l[..n];
     let tgt_r = &stem.target_r[..n];
 
-    let mut uatt_weights = cfg.uatt_weights;
-    uatt_weights.w_mse = 0.0;
+    let mut cfg_weights = cfg.uatt_weights;
+    cfg_weights.w_mse = 0.0;
     let warmup = cfg.warmup_frames.min(n.saturating_sub(64));
     let dry_guide = build_dry_guide_signal(dry_l, dry_r, !cfg.is_stereo);
     let mut uatt_eval = UattLossEvaluator::new(
@@ -293,7 +126,7 @@ pub fn solve_single_setting_with_carry(
             sample_rate_hz: cfg.sample_rate_hz,
             warmup,
             is_stereo: cfg.is_stereo,
-            weights: uatt_weights,
+            weights: cfg_weights,
             ..UattLossConfig::default()
         },
     )?;
@@ -305,87 +138,77 @@ pub fn solve_single_setting_with_carry(
         ..SonaV5EvalConfig::default()
     };
 
-    let bounds: Vec<(f64, f64)> = target_kinds[..n_coords]
+    let trust_bounds: Vec<(f64, f64)> = target_kinds[..n_coords]
         .iter()
         .map(|&k| afars_target_trust_bounds(k))
         .collect();
     let mut theta = vec![0.0_f64; n_coords];
-    let mut anchor = vec![0.0_f64; n_coords];
     for i in 0..n_coords {
         let p = theta_pred.get(i).copied().unwrap_or(0.0);
-        let clamped = if p.is_finite() {
-            p.clamp(bounds[i].0, bounds[i].1)
+        theta[i] = if p.is_finite() {
+            p.clamp(trust_bounds[i].0, trust_bounds[i].1)
         } else {
             0.0
         };
-        theta[i] = clamped;
-        anchor[i] = clamped;
     }
 
     let lock_z_head_zero = n_coords > 0
         && target_kinds[..n_coords]
             .iter()
             .all(|k| matches!(k, AfarsTargetKind::Slot31 { .. }));
-    if !lock_z_head_zero {
-        let act = n.saturating_sub(warmup).max(1);
-        let tgt_rms = (tgt_l[warmup..n]
-            .iter()
-            .zip(&tgt_r[warmup..n])
-            .map(|(&l, &r)| {
-                if cfg.is_stereo {
-                    0.5 * (l * l + r * r)
-                } else {
-                    l * l
-                }
-            })
-            .sum::<f64>()
-            / (act as f64))
-            .sqrt();
-        if tgt_rms < MUTED_SETTING_RMS_THRESHOLD
-            && let Some(muted_sol) = try_solve_muted_setting_closed_form(
-                board_model,
-                &base_eval_cfg,
-                stem,
-                &target_ids[..n_coords],
-                &target_kinds[..n_coords],
-                dry_l,
-                dry_r,
-                warmup,
-                carry_in.as_ref(),
-                is_switch_flip,
-            )
-        {
-            return Ok(muted_sol);
-        }
+    let tgt_rms = stereo_rms(&tgt_l[warmup..n], &tgt_r[warmup..n], cfg.is_stereo);
+    if !lock_z_head_zero
+        && tgt_rms < MUTED_SETTING_RMS_THRESHOLD
+        && let Some(muted_sol) = try_solve_muted_setting_closed_form(
+            board_model,
+            &base_eval_cfg,
+            stem,
+            &target_ids[..n_coords],
+            &target_kinds[..n_coords],
+            dry_l,
+            dry_r,
+            warmup,
+            carry_in.as_ref(),
+            is_switch_flip,
+        )
+    {
+        return Ok(muted_sol);
     }
+
     let mut z_head = if lock_z_head_zero {
         [0.0; AFARS_Z_HEAD_DIM]
     } else {
         *z_head_pred
     };
+
+    // Iter-0 `AdaptiveDualWeights::new(Tier::Ultra, active_mask)` stepped once on warm-start
+    // residual `bd_0`, then held strictly fixed across convergence and `"GRAS"` export.
+    let app_init = apply_afars_targets_to_model_f64(
+        board_model,
+        &base_eval_cfg,
+        &target_kinds[..n_coords],
+        &theta,
+        &z_head,
+    );
+    let (fwd_init, _) = eval_v5_model_forward_carrying_state(
+        &app_init.model,
+        dry_l,
+        dry_r,
+        &app_init.eval_cfg,
+        carry_in.as_ref(),
+    )?;
+    let init_mask = intersect_active_dual_mask(uatt_eval.active_domain_mask(), &cfg_weights);
+    let init_dual_w = AdaptiveDualWeights::new(Tier::Ultra, init_mask).to_uatt_weights();
+    let bd_0 =
+        uatt_eval.eval_and_adjoint(&fwd_init.out_l, &fwd_init.out_r, &init_dual_w, None, None)?;
+    let uatt_weights =
+        calibrate_iter0_ultra_dual_weights(uatt_eval.active_domain_mask(), &cfg_weights, &bd_0.raw);
+
     let mut z_head_prec = [1.0_f32; AFARS_Z_HEAD_DIM];
     if !lock_z_head_zero {
-        let app_pred = apply_afars_targets_to_model_f64(
-            board_model,
-            &base_eval_cfg,
-            &target_kinds[..n_coords],
-            &theta,
-            &z_head,
-        );
-        let l_pred = eval_v5_model_forward_carrying_state(
-            &app_pred.model,
-            dry_l,
-            dry_r,
-            &app_pred.eval_cfg,
-            carry_in.as_ref(),
-        )
-        .ok()
-        .and_then(|(f, _)| {
-            uatt_eval
-                .eval_and_adjoint(&f.out_l, &f.out_r, &uatt_weights, None, None)
-                .ok()
-        })
-        .map_or(f64::INFINITY, |b| b.total);
+        let l_pred = uatt_eval
+            .eval_and_adjoint(&fwd_init.out_l, &fwd_init.out_r, &uatt_weights, None, None)
+            .map_or(f64::INFINITY, |b| b.total);
         let (prec0, damped0) = try_damped_z_head_varpro_update(
             board_model,
             &base_eval_cfg,
@@ -410,16 +233,22 @@ pub fn solve_single_setting_with_carry(
         }
     }
 
-    let mut adj_l = vec![0.0_f64; n];
-    let mut adj_r = vec![0.0_f64; n];
-    let mut q_basis: Vec<Vec<f64>> = Vec::with_capacity(GRAS_MAX_RANK);
-    let mut secant_rows: Vec<Vec<f32>> = Vec::with_capacity(6);
-    let dim_all = n_coords + AFARS_Z_HEAD_DIM;
-    let mut lbfgs_s: Vec<Vec<f64>> = Vec::with_capacity(LBFGS_HISTORY);
-    let mut lbfgs_y: Vec<Vec<f64>> = Vec::with_capacity(LBFGS_HISTORY);
-    let mut lbfgs_rho: Vec<f64> = Vec::with_capacity(LBFGS_HISTORY);
-    let mut prev_x: Option<Vec<f64>> = None;
-    let mut prev_g: Option<Vec<f64>> = None;
+    let z_indices: Vec<usize> = if lock_z_head_zero {
+        Vec::new()
+    } else if should_lock_dora_head0(
+        board_model,
+        &base_eval_cfg,
+        &target_kinds[..n_coords],
+        dry_l,
+        dry_r,
+        tgt_rms,
+        warmup,
+        cfg.is_stereo,
+    ) {
+        (1..AFARS_Z_HEAD_DIM).collect()
+    } else {
+        (0..AFARS_Z_HEAD_DIM).collect()
+    };
 
     let mut applied = apply_afars_targets_to_model_f64(
         board_model,
@@ -435,234 +264,274 @@ pub fn solve_single_setting_with_carry(
         &applied.eval_cfg,
         carry_in.as_ref(),
     )?;
-    let mut bd = uatt_eval.eval_and_adjoint(
+    let mut bd = uatt_eval.eval_and_adjoint(&fwd.out_l, &fwd.out_r, &uatt_weights, None, None)?;
+    let mut best_uatt = bd.total;
+    let mut cur_r_groups = uatt_four_group_root_residuals(&bd);
+
+    let mut pb = eval_four_group_uatt_pullback(
+        board_model,
+        &applied,
+        dry_l,
+        dry_r,
         &fwd.out_l,
         &fwd.out_r,
+        &mut uatt_eval,
         &uatt_weights,
-        Some(&mut adj_l),
-        Some(&mut adj_r),
-    )?;
-    let mut best_uatt = bd.total;
+        &target_kinds[..n_coords],
+        &theta,
+        carry_in.as_ref(),
+    );
+    let num_controls = opts.num_controls_hint.unwrap_or(cfg.num_controls_hint);
+    let basis = ObservableSubspaceBasis::build(
+        n_coords,
+        num_controls,
+        opts.sweep_tangents,
+        &theta,
+        &pb.b_theta,
+        &pb.total_g_theta,
+        &trust_bounds,
+    );
 
-    for iter in 0..cfg.max_iters_per_setting {
-        let (bptt, _) = eval_v5_model_chunked_bptt_carrying_state(
+    let anchor = basis.apply_nullspace_prior(
+        &theta,
+        opts.theta_prior,
+        opts.lambda_nullspace,
+        &trust_bounds,
+    );
+    let nullspace_shifted = anchor
+        .iter()
+        .zip(&theta)
+        .any(|(&a, &b)| (a - b).abs() > 1.0e-14);
+    if nullspace_shifted {
+        theta.clone_from(&anchor);
+        applied = apply_afars_targets_to_model_f64(
+            board_model,
+            &base_eval_cfg,
+            &target_kinds[..n_coords],
+            &theta,
+            &z_head,
+        );
+        let (nf, nc) = eval_v5_model_forward_carrying_state(
             &applied.model,
             dry_l,
             dry_r,
-            &adj_l,
-            &adj_r,
             &applied.eval_cfg,
             carry_in.as_ref(),
         )?;
-        let (mut g_theta, mut g_z) = pullback_afars_targets_f64(
+        fwd = nf;
+        final_carry = nc;
+        bd = uatt_eval.eval_and_adjoint(&fwd.out_l, &fwd.out_r, &uatt_weights, None, None)?;
+        best_uatt = bd.total;
+        cur_r_groups = uatt_four_group_root_residuals(&bd);
+        pb = eval_four_group_uatt_pullback(
             board_model,
             &applied,
-            &bptt.grads,
+            dry_l,
+            dry_r,
+            &fwd.out_l,
+            &fwd.out_r,
+            &mut uatt_eval,
+            &uatt_weights,
             &target_kinds[..n_coords],
             &theta,
+            carry_in.as_ref(),
         );
-        if lock_z_head_zero {
-            g_z = [0.0; AFARS_Z_HEAD_DIM];
+    }
+
+    let mut cur_g_theta = pb.total_g_theta;
+    let mut cur_g_z = if lock_z_head_zero {
+        [0.0; AFARS_Z_HEAD_DIM]
+    } else {
+        pb.total_g_z
+    };
+    let mut last_exact_b_theta = pb.b_theta;
+    let mut exact_b_is_fresh = true;
+    let mut lm = SubspaceLmState::new(
+        &basis,
+        z_indices,
+        &z_head_prec,
+        &last_exact_b_theta,
+        &pb.b_z,
+    );
+    let mut xi = vec![0.0_f64; basis.rank()];
+    let mut adj_l = vec![0.0_f64; n];
+    let mut adj_r = vec![0.0_f64; n];
+    let mut accepted_steps = 0_usize;
+
+    for iter in 0..cfg.max_iters_per_setting {
+        if lm.dim == 0 {
+            break;
         }
-
-        push_orthonormal_dir(&mut q_basis, &g_theta, GRAS_MAX_RANK);
-        if cfg.proximal_lambda > 0.0 && n_coords > 0 {
-            let diff: Vec<f64> = theta.iter().zip(&anchor).map(|(&t, &a)| t - a).collect();
-            let null_diff = project_nullspace(&diff, &q_basis);
-            for i in 0..n_coords {
-                g_theta[i] += cfg.proximal_lambda * null_diff[i];
-            }
-        }
-
-        let mut cur_x = Vec::with_capacity(dim_all);
-        cur_x.extend_from_slice(&theta);
-        cur_x.extend_from_slice(&z_head);
-        let mut cur_g = Vec::with_capacity(dim_all);
-        cur_g.extend_from_slice(&g_theta);
-        cur_g.extend_from_slice(&g_z);
-
-        let g_norm: f64 = cur_g.iter().map(|&g| g * g).sum::<f64>().sqrt();
+        let grad_sub = pack_subspace_grad(&basis, &cur_g_theta, &cur_g_z, &lm.z_indices);
+        let g_norm = grad_sub.iter().map(|&g| g * g).sum::<f64>().sqrt();
         if !g_norm.is_finite() || g_norm < 1.0e-7 {
             break;
         }
 
-        if let (Some(px), Some(pg)) = (&prev_x, &prev_g) {
-            let s_vec: Vec<f64> = cur_x.iter().zip(px).map(|(&a, &b)| a - b).collect();
-            let y_vec: Vec<f64> = cur_g.iter().zip(pg).map(|(&a, &b)| a - b).collect();
-            let sy: f64 = s_vec.iter().zip(&y_vec).map(|(&a, &b)| a * b).sum();
-            let yy: f64 = y_vec.iter().map(|&v| v * v).sum();
-            if sy > 1.0e-12 && yy > 1.0e-16 {
-                if lbfgs_s.len() >= LBFGS_HISTORY {
-                    lbfgs_s.remove(0);
-                    lbfgs_y.remove(0);
-                    lbfgs_rho.remove(0);
-                }
-                if secant_rows.len() < 6 && n_coords > 0 {
-                    let inv_root_sy = 1.0 / sy.sqrt();
-                    let row: Vec<f32> = (0..n_coords)
-                        .map(|i| (y_vec[i] * inv_root_sy).clamp(-1.0e4, 1.0e4) as f32)
-                        .collect();
-                    secant_rows.push(row);
-                }
-                lbfgs_s.push(s_vec);
-                lbfgs_y.push(y_vec);
-                lbfgs_rho.push(1.0 / sy);
-            }
-        }
-
-        let build_steepest_dir = |grad: &[f64]| -> Vec<f64> {
-            let mut max_g_span = 1.0e-12_f64;
-            for (i, &g) in grad.iter().enumerate() {
-                let sp = if i < n_coords {
-                    0.25 * (bounds[i].1 - bounds[i].0).abs().clamp(0.25, 2.0)
-                } else {
-                    let pr = f64::from(z_head_prec[(i - n_coords).min(AFARS_Z_HEAD_DIM - 1)]);
-                    0.5 / (1.0 + pr).sqrt()
-                };
-                max_g_span = max_g_span.max(g.abs() * sp);
-            }
-            let scale = (0.35 / max_g_span).min(2.0);
-            grad.iter()
-                .enumerate()
-                .map(|(i, &g)| {
-                    let sp = if i < n_coords {
-                        0.25 * (bounds[i].1 - bounds[i].0).abs().clamp(0.25, 2.0)
-                    } else {
-                        let pr = f64::from(z_head_prec[(i - n_coords).min(AFARS_Z_HEAD_DIM - 1)]);
-                        0.5 / (1.0 + pr).sqrt()
-                    };
-                    -scale * sp * sp * g
-                })
-                .collect()
-        };
-
-        // L-BFGS two-loop search direction with trust-normalized steepest descent on iter 0.
-        let mut dir = if lbfgs_s.is_empty() {
-            build_steepest_dir(&cur_g)
-        } else {
-            let mut q = cur_g.clone();
-            let m = lbfgs_s.len();
-            let mut alphas = vec![0.0_f64; m];
-            for k in (0..m).rev() {
-                let a = lbfgs_rho[k]
-                    * lbfgs_s[k]
-                        .iter()
-                        .zip(&q)
-                        .map(|(&s, &qv)| s * qv)
-                        .sum::<f64>();
-                alphas[k] = a;
-                for (qv, &yv) in q.iter_mut().zip(&lbfgs_y[k]) {
-                    *qv -= a * yv;
-                }
-            }
-            let last_sy: f64 = 1.0 / lbfgs_rho[m - 1];
-            let last_yy: f64 = lbfgs_y[m - 1]
-                .iter()
-                .map(|&v| v * v)
-                .sum::<f64>()
-                .max(1.0e-12);
-            let gamma = (last_sy / last_yy).clamp(1.0e-3, 64.0);
-            let mut r: Vec<f64> = q.iter().map(|&qv| gamma * qv).collect();
-            for k in 0..m {
-                let beta = lbfgs_rho[k]
-                    * lbfgs_y[k]
-                        .iter()
-                        .zip(&r)
-                        .map(|(&yv, &rv)| yv * rv)
-                        .sum::<f64>();
-                let diff = alphas[k] - beta;
-                for (rv, &sv) in r.iter_mut().zip(&lbfgs_s[k]) {
-                    *rv += sv * diff;
-                }
-            }
-            r.into_iter().map(|v| -v).collect::<Vec<f64>>()
-        };
-
-        let dg: f64 = dir.iter().zip(&cur_g).map(|(&d, &g)| d * g).sum();
-        if !dg.is_finite() || dg >= 0.0 {
-            lbfgs_s.clear();
-            lbfgs_y.clear();
-            lbfgs_rho.clear();
-            dir = build_steepest_dir(&cur_g);
-        }
-        let d_norm: f64 = dir.iter().map(|&d| d * d).sum::<f64>().sqrt();
-        if d_norm > MAX_STEP_NORM && d_norm.is_finite() {
-            let sc = MAX_STEP_NORM / d_norm;
-            for d in &mut dir {
-                *d *= sc;
-            }
-        }
-
         let mut accepted = false;
-        let had_lbfgs = !lbfgs_s.is_empty();
-        'search: for attempt in 0..=usize::from(had_lbfgs) {
-            if attempt == 1 {
-                lbfgs_s.clear();
-                lbfgs_y.clear();
-                lbfgs_rho.clear();
-                dir = build_steepest_dir(&cur_g);
+        for _tr in 0..MAX_LM_TRIAL_RETRIES {
+            let Some((delta_sub, _raw_q_pred)) = lm.solve_trust_step(&grad_sub) else {
+                lm.update_lambda(false, 0.0);
+                continue;
+            };
+            let (tau_box, step_xi, cand_xi, cand_theta) = basis.project_box_feasible_step(
+                &anchor,
+                &theta,
+                &xi,
+                &delta_sub[..lm.r_theta],
+                &grad_sub[..lm.r_theta],
+                &trust_bounds,
+            );
+            let z_scale = if lm.r_theta > 0 && tau_box > 1.0e-3 {
+                tau_box
+            } else {
+                1.0
+            };
+            let mut cand_z = z_head;
+            for (pos, &zk) in lm.z_indices.iter().enumerate() {
+                cand_z[zk] = (z_head[zk] + z_scale * delta_sub[lm.r_theta + pos])
+                    .clamp(-MAX_Z_HEAD_ABS_F64, MAX_Z_HEAD_ABS_F64);
             }
-            let mut alpha = 1.0_f64;
-            for _bt in 0..8 {
-                let mut cand_theta = vec![0.0_f64; n_coords];
-                for i in 0..n_coords {
-                    cand_theta[i] = (theta[i] + alpha * dir[i]).clamp(bounds[i].0, bounds[i].1);
-                }
-                let mut cand_z = [0.0_f64; AFARS_Z_HEAD_DIM];
-                if !lock_z_head_zero {
-                    for k in 0..AFARS_Z_HEAD_DIM {
-                        cand_z[k] = (z_head[k] + alpha * dir[n_coords + k])
-                            .clamp(-MAX_Z_HEAD_ABS_F64, MAX_Z_HEAD_ABS_F64);
-                    }
-                }
-                let cand_applied = apply_afars_targets_to_model_f64(
-                    board_model,
-                    &base_eval_cfg,
-                    &target_kinds[..n_coords],
-                    &cand_theta,
-                    &cand_z,
-                );
-                let (cand_fwd, cand_carry) = eval_v5_model_forward_carrying_state(
-                    &cand_applied.model,
-                    dry_l,
-                    dry_r,
-                    &cand_applied.eval_cfg,
-                    carry_in.as_ref(),
-                )?;
-                let mut cand_adj_l = vec![0.0_f64; n];
-                let mut cand_adj_r = vec![0.0_f64; n];
-                let cand_bd = uatt_eval.eval_and_adjoint(
-                    &cand_fwd.out_l,
-                    &cand_fwd.out_r,
-                    &uatt_weights,
-                    Some(&mut cand_adj_l),
-                    Some(&mut cand_adj_r),
-                )?;
-                if cand_bd.total.is_finite() && cand_bd.total < best_uatt {
-                    prev_x = Some(cur_x);
-                    prev_g = Some(cur_g);
-                    theta = cand_theta;
-                    z_head = cand_z;
-                    applied = cand_applied;
-                    fwd = cand_fwd;
-                    final_carry = cand_carry;
-                    adj_l = cand_adj_l;
-                    adj_r = cand_adj_r;
-                    bd = cand_bd;
-                    best_uatt = bd.total;
-                    accepted = true;
-                    break 'search;
-                }
-                alpha *= 0.35;
-                if alpha < MIN_STEP_SCALE * 0.1 {
-                    break;
-                }
+            let mut actual_step = Vec::with_capacity(lm.dim);
+            actual_step.extend_from_slice(&step_xi);
+            for &zk in &lm.z_indices {
+                actual_step.push(cand_z[zk] - z_head[zk]);
             }
+            let step_norm_sq: f64 = actual_step.iter().map(|&v| v * v).sum();
+            if !step_norm_sq.is_finite() || step_norm_sq <= 1.0e-24 {
+                break;
+            }
+            let q_pred = lm.predicted_reduction(&actual_step, &grad_sub);
+            let cand_applied = apply_afars_targets_to_model_f64(
+                board_model,
+                &base_eval_cfg,
+                &target_kinds[..n_coords],
+                &cand_theta,
+                &cand_z,
+            );
+            let (cand_fwd, cand_carry) = eval_v5_model_forward_carrying_state(
+                &cand_applied.model,
+                dry_l,
+                dry_r,
+                &cand_applied.eval_cfg,
+                carry_in.as_ref(),
+            )?;
+            let cand_bd = uatt_eval.eval_and_adjoint(
+                &cand_fwd.out_l,
+                &cand_fwd.out_r,
+                &uatt_weights,
+                None,
+                None,
+            )?;
+            if cand_bd.total.is_finite() && cand_bd.total < best_uatt {
+                let rho_tr = (best_uatt - cand_bd.total) / q_pred;
+                lm.update_lambda(true, rho_tr);
+
+                let new_r_groups = uatt_four_group_root_residuals(&cand_bd);
+                let prev_r_groups = cur_r_groups;
+                let delta_r = core::array::from_fn(|g| new_r_groups[g] - prev_r_groups[g]);
+
+                xi = cand_xi;
+                theta = cand_theta;
+                z_head = cand_z;
+                applied = cand_applied;
+                fwd = cand_fwd;
+                final_carry = cand_carry;
+                best_uatt = cand_bd.total;
+                cur_r_groups = new_r_groups;
+                accepted_steps += 1;
+                accepted = true;
+
+                let do_exact_refresh = accepted_steps
+                    .is_multiple_of(EXACT_JACOBIAN_REFRESH_CADENCE)
+                    && iter + 1 < cfg.max_iters_per_setting;
+                if do_exact_refresh {
+                    let pb_ref = eval_four_group_uatt_pullback(
+                        board_model,
+                        &applied,
+                        dry_l,
+                        dry_r,
+                        &fwd.out_l,
+                        &fwd.out_r,
+                        &mut uatt_eval,
+                        &uatt_weights,
+                        &target_kinds[..n_coords],
+                        &theta,
+                        carry_in.as_ref(),
+                    );
+                    let new_g_z = if lock_z_head_zero {
+                        [0.0; AFARS_Z_HEAD_DIM]
+                    } else {
+                        pb_ref.total_g_z
+                    };
+                    let new_grad_sub =
+                        pack_subspace_grad(&basis, &pb_ref.total_g_theta, &new_g_z, &lm.z_indices);
+                    let delta_g: Vec<f64> = new_grad_sub
+                        .iter()
+                        .zip(&grad_sub)
+                        .map(|(&a, &b)| a - b)
+                        .collect();
+                    lm.update_broyden_and_secant(&actual_step, &prev_r_groups, &delta_r, &delta_g);
+                    lm.refresh_group_rows(&basis, &pb_ref.b_theta, &pb_ref.b_z);
+                    cur_g_theta = pb_ref.total_g_theta;
+                    cur_g_z = new_g_z;
+                    last_exact_b_theta = pb_ref.b_theta;
+                    exact_b_is_fresh = true;
+                } else {
+                    adj_l.fill(0.0);
+                    adj_r.fill(0.0);
+                    let _ = uatt_eval.eval_and_adjoint(
+                        &fwd.out_l,
+                        &fwd.out_r,
+                        &uatt_weights,
+                        Some(&mut adj_l),
+                        Some(&mut adj_r),
+                    )?;
+                    let (bptt, _) = eval_v5_model_chunked_bptt_carrying_state(
+                        &applied.model,
+                        dry_l,
+                        dry_r,
+                        &adj_l,
+                        &adj_r,
+                        &applied.eval_cfg,
+                        carry_in.as_ref(),
+                    )?;
+                    let (new_g_th, new_g_z_raw) = pullback_afars_targets_f64(
+                        board_model,
+                        &applied,
+                        &bptt.grads,
+                        &target_kinds[..n_coords],
+                        &theta,
+                    );
+                    let new_g_z = if lock_z_head_zero {
+                        [0.0; AFARS_Z_HEAD_DIM]
+                    } else {
+                        new_g_z_raw
+                    };
+                    let new_grad_sub =
+                        pack_subspace_grad(&basis, &new_g_th, &new_g_z, &lm.z_indices);
+                    let delta_g: Vec<f64> = new_grad_sub
+                        .iter()
+                        .zip(&grad_sub)
+                        .map(|(&a, &b)| a - b)
+                        .collect();
+                    lm.update_broyden_and_secant(&actual_step, &prev_r_groups, &delta_r, &delta_g);
+                    cur_g_theta = new_g_th;
+                    cur_g_z = new_g_z;
+                    exact_b_is_fresh = false;
+                }
+                break;
+            }
+            lm.update_lambda(false, 0.0);
         }
         if !accepted {
             break;
         }
-        if !lock_z_head_zero && iter + 1 == cfg.max_iters_per_setting / 2 {
+
+        if !lock_z_head_zero
+            && cfg.max_iters_per_setting >= 4
+            && iter + 1 == cfg.max_iters_per_setting / 2
+        {
             let (prec_vp, damped_mid) = try_damped_z_head_varpro_update(
                 board_model,
                 &base_eval_cfg,
@@ -682,71 +551,105 @@ pub fn solve_single_setting_with_carry(
             );
             z_head_prec = prec_vp;
             if let Some(upd) = damped_mid {
-                let mut cand_adj_l = vec![0.0_f64; n];
-                let mut cand_adj_r = vec![0.0_f64; n];
-                if uatt_eval
-                    .eval_and_adjoint(
-                        &upd.fwd.out_l,
-                        &upd.fwd.out_r,
-                        &uatt_weights,
-                        Some(&mut cand_adj_l),
-                        Some(&mut cand_adj_r),
-                    )
-                    .is_ok()
-                {
+                let d_anc: Vec<f64> = upd
+                    .theta
+                    .iter()
+                    .zip(&anchor)
+                    .map(|(&a, &b)| a - b)
+                    .collect();
+                let null_err = basis
+                    .project_nullspace(&d_anc)
+                    .iter()
+                    .map(|&v| v * v)
+                    .sum::<f64>()
+                    .sqrt();
+                if null_err <= NULLSPACE_DRIFT_GUARD_TOL {
                     theta = upd.theta;
                     z_head = upd.z_head;
+                    xi = basis.project_vector(&d_anc);
                     applied = upd.applied;
                     fwd = upd.fwd;
                     final_carry = upd.carry;
-                    adj_l = cand_adj_l;
-                    adj_r = cand_adj_r;
                     best_uatt = upd.uatt_total;
-                    lbfgs_s.clear();
-                    lbfgs_y.clear();
-                    lbfgs_rho.clear();
-                    prev_x = None;
-                    prev_g = None;
+                    if let Ok(mid_bd) = uatt_eval.eval_and_adjoint(
+                        &fwd.out_l,
+                        &fwd.out_r,
+                        &uatt_weights,
+                        Some(&mut adj_l),
+                        Some(&mut adj_r),
+                    ) && let Ok((bptt, _)) = eval_v5_model_chunked_bptt_carrying_state(
+                        &applied.model,
+                        dry_l,
+                        dry_r,
+                        &adj_l,
+                        &adj_r,
+                        &applied.eval_cfg,
+                        carry_in.as_ref(),
+                    ) {
+                        let (g_th, g_z) = pullback_afars_targets_f64(
+                            board_model,
+                            &applied,
+                            &bptt.grads,
+                            &target_kinds[..n_coords],
+                            &theta,
+                        );
+                        cur_g_theta = g_th;
+                        cur_g_z = g_z;
+                        cur_r_groups = uatt_four_group_root_residuals(&mid_bd);
+                        lm.reset_secant_history();
+                        exact_b_is_fresh = false;
+                    }
                 }
             }
         }
     }
 
-    // Compensate `Live 2x` -> `Master 4x` bilinear tangent pre-warping on multi-kHz `StripL`
-    // cutoffs before the terminal dual-mode `z_head` VarPro refresh (`REQ-5.5`).
     let dual_mode_slack = cfg.oversample_factor >= 2 && cfg.sample_rate_hz <= 100_000.0;
-    if dual_mode_slack
-        && let Some((pol_app, pol_live)) = polish_strip_l_log2_fc_for_master4x(
+    if dual_mode_slack {
+        let mut pol_theta = theta.clone();
+        if let Some((pol_app, pol_live)) = polish_strip_l_log2_fc_for_master4x(
             board_model,
             &base_eval_cfg,
             &target_kinds[..n_coords],
-            &bounds,
-            &mut theta,
+            &trust_bounds,
+            &mut pol_theta,
             &z_head,
             dry_l,
             dry_r,
             carry_in.as_ref(),
             &mut uatt_eval,
             &uatt_weights,
-        )
-    {
-        applied = pol_app;
-        best_uatt = pol_live;
-        if let Ok((pf, pc)) = eval_v5_model_forward_carrying_state(
-            &applied.model,
-            dry_l,
-            dry_r,
-            &applied.eval_cfg,
-            carry_in.as_ref(),
         ) {
-            fwd = pf;
-            final_carry = pc;
+            let d_anc: Vec<f64> = pol_theta
+                .iter()
+                .zip(&anchor)
+                .map(|(&a, &b)| a - b)
+                .collect();
+            let null_err = basis
+                .project_nullspace(&d_anc)
+                .iter()
+                .map(|&v| v * v)
+                .sum::<f64>()
+                .sqrt();
+            if null_err <= NULLSPACE_DRIFT_GUARD_TOL {
+                theta = pol_theta;
+                applied = pol_app;
+                best_uatt = pol_live;
+                exact_b_is_fresh = false;
+                if let Ok((pf, pc)) = eval_v5_model_forward_carrying_state(
+                    &applied.model,
+                    dry_l,
+                    dry_r,
+                    &applied.eval_cfg,
+                    carry_in.as_ref(),
+                ) {
+                    fwd = pf;
+                    final_carry = pc;
+                }
+            }
         }
     }
 
-    // End-of-solve damped `z_head` VarPro refresh (using dual-mode `0.15 * Live 2x + 0.85 *
-    // Master 4x` normal equations at `sr <= 96 kHz` so `Pro@Master4x` stays aligned with
-    // `Full@Live2x`, `REQ-5.5`, while backtracking strictly under `UATT`).
     if !lock_z_head_zero {
         let (prec_vp, damped_end) = try_damped_z_head_varpro_update(
             board_model,
@@ -766,30 +669,49 @@ pub fn solve_single_setting_with_carry(
             dual_mode_slack,
         );
         if let Some(upd) = damped_end {
-            theta = upd.theta;
-            z_head = upd.z_head;
-            z_head_prec = prec_vp;
-            applied = upd.applied;
-            fwd = upd.fwd;
-            final_carry = upd.carry;
-            best_uatt = upd.uatt_total;
+            let d_anc: Vec<f64> = upd
+                .theta
+                .iter()
+                .zip(&anchor)
+                .map(|(&a, &b)| a - b)
+                .collect();
+            let null_err = basis
+                .project_nullspace(&d_anc)
+                .iter()
+                .map(|&v| v * v)
+                .sum::<f64>()
+                .sqrt();
+            if null_err <= NULLSPACE_DRIFT_GUARD_TOL {
+                theta = upd.theta;
+                z_head = upd.z_head;
+                z_head_prec = prec_vp;
+                applied = upd.applied;
+                fwd = upd.fwd;
+                final_carry = upd.carry;
+                best_uatt = upd.uatt_total;
+                exact_b_is_fresh = false;
+            }
         }
     }
 
-    let (hess_diag, pullback_b_rows) = build_uatt_pullback_factors(
-        board_model,
-        &applied,
-        dry_l,
-        dry_r,
-        &fwd.out_l,
-        &fwd.out_r,
-        &mut uatt_eval,
-        &uatt_weights,
-        &target_kinds[..n_coords],
-        &theta,
-        carry_in.as_ref(),
-        &secant_rows,
-    );
+    if !exact_b_is_fresh && n_coords > 0 {
+        let pb_end = eval_four_group_uatt_pullback(
+            board_model,
+            &applied,
+            dry_l,
+            dry_r,
+            &fwd.out_l,
+            &fwd.out_r,
+            &mut uatt_eval,
+            &uatt_weights,
+            &target_kinds[..n_coords],
+            &theta,
+            carry_in.as_ref(),
+        );
+        lm.refresh_group_rows(&basis, &pb_end.b_theta, &pb_end.b_z);
+        last_exact_b_theta = pb_end.b_theta;
+    }
+    let (hess_diag, pullback_b_rows) = lm.export_gras_pullback(&basis, Some(&last_exact_b_theta));
 
     let mut z_head_hat_per_strip = [[0.0_f32; AFARS_Z_HEAD_DIM]; SONA_V5_MAX_STRIPS];
     let mut z_head_prec_all = [[0.0_f32; AFARS_Z_HEAD_DIM]; SONA_V5_MAX_STRIPS];
