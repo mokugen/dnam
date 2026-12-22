@@ -22,23 +22,17 @@ use super::super::super::params::{
 use super::super::super::wire_snap::{enforce_lower_tier_lock, snap_tier_to_exact_wire};
 use super::super::TierCandidateCtx;
 
-pub(in crate::solver::booster::tier_stage) fn refresh_closed_form_readouts(
+pub(in crate::solver::booster::tier_stage) fn refresh_closed_form_readouts_with_phi(
     cand: &mut SonaV5ModelF64,
+    phi: &crate::solver::varpro::SonaV5BasisMatrix,
     ctx: &TierCandidateCtx<'_>,
     vp_ctx: &PreweightedVarProContext,
     vp_cfg: &VarProConfig,
 ) -> Result<(), TrainError> {
     let tier = ctx.eval_cfg.tier;
-    let phi = extract_v5_basis_matrix_1x_cached(
-        cand,
-        ctx.dry_l,
-        ctx.dry_r,
-        &ctx.eval_cfg,
-        ctx.lower_cache,
-    )?;
     let _ = solve_alternating_monic_varpro(
         cand,
-        &phi,
+        phi,
         StereoTrainingPairs {
             in_l: ctx.dry_l,
             in_r: ctx.dry_r,
@@ -49,10 +43,10 @@ pub(in crate::solver::booster::tier_stage) fn refresh_closed_form_readouts(
         vp_cfg,
         false,
     )?;
-    if ctx.opt_acoustic && vp_ctx.project_active_er_gains_uplo_u(cand, &phi, &ctx.eval_cfg)? {
+    if ctx.opt_acoustic && vp_ctx.project_active_er_gains_uplo_u(cand, phi, &ctx.eval_cfg)? {
         let _ = solve_alternating_monic_varpro(
             cand,
-            &phi,
+            phi,
             StereoTrainingPairs {
                 in_l: ctx.dry_l,
                 in_r: ctx.dry_r,
@@ -66,6 +60,22 @@ pub(in crate::solver::booster::tier_stage) fn refresh_closed_form_readouts(
     }
     enforce_lower_tier_lock(cand, ctx.locked_base, tier);
     Ok(())
+}
+
+pub(in crate::solver::booster::tier_stage) fn refresh_closed_form_readouts(
+    cand: &mut SonaV5ModelF64,
+    ctx: &TierCandidateCtx<'_>,
+    vp_ctx: &PreweightedVarProContext,
+    vp_cfg: &VarProConfig,
+) -> Result<(), TrainError> {
+    let phi = extract_v5_basis_matrix_1x_cached(
+        cand,
+        ctx.dry_l,
+        ctx.dry_r,
+        &ctx.eval_cfg,
+        ctx.lower_cache,
+    )?;
+    refresh_closed_form_readouts_with_phi(cand, &phi, ctx, vp_ctx, vp_cfg)
 }
 
 /// Refreshes unlocked readouts directly under the active `UATT` composite objective via
@@ -259,6 +269,29 @@ pub(super) fn eval_uatt_fwd(
     Ok((m_tmp, eval_m, fwd.out_l, fwd.out_r))
 }
 
+pub(super) fn eval_uatt_bptt_from_adjoints(
+    m_shadow: &SonaV5ModelF64,
+    eval_m: &SonaV5ModelF64,
+    ctx: &TierCandidateCtx<'_>,
+    mask: TierParamMask,
+    gl: &[f64],
+    gr: &[f64],
+) -> Result<Vec<f64>, TrainError> {
+    // True STE(Theta_t): evaluate reverse-mode BPTT trajectory on the exact wire-snapped `eval_m`
+    // (`0-ULP` aligned with `out_lr`) and pull gradients straight through (`I`) into `m_shadow`'s
+    // continuous manifold coordinates.
+    let bptt = eval_v5_model_chunked_bptt_cached(
+        eval_m,
+        ctx.dry_l,
+        ctx.dry_r,
+        gl,
+        gr,
+        &ctx.eval_cfg,
+        ctx.lower_cache,
+    )?;
+    Ok(pack_tier_grads(m_shadow, &bptt.grads, mask))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn eval_uatt_grad(
     m_shadow: &SonaV5ModelF64,
@@ -273,19 +306,7 @@ pub(super) fn eval_uatt_grad(
     let (out_l, out_r) = out_lr;
     let (gl, gr) = g_lr;
     let bd = loss_ev.eval_and_adjoint(out_l, out_r, w_cur, Some(gl), Some(gr))?;
-    // True STE(Theta_t): evaluate reverse-mode BPTT trajectory on the exact wire-snapped `eval_m`
-    // (`0-ULP` aligned with `out_lr`) and pull gradients straight through (`I`) into `m_shadow`'s
-    // continuous manifold coordinates.
-    let bptt = eval_v5_model_chunked_bptt_cached(
-        eval_m,
-        ctx.dry_l,
-        ctx.dry_r,
-        gl,
-        gr,
-        &ctx.eval_cfg,
-        ctx.lower_cache,
-    )?;
-    let grad = pack_tier_grads(m_shadow, &bptt.grads, mask);
+    let grad = eval_uatt_bptt_from_adjoints(m_shadow, eval_m, ctx, mask, gl, gr)?;
     Ok((bd.total, grad, bd.raw))
 }
 

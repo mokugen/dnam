@@ -26,8 +26,13 @@ use super::super::params::{
 };
 use super::super::wire_snap::enforce_lower_tier_lock;
 use super::TierCandidateCtx;
-pub(super) use eval_helpers::refresh_closed_form_readouts;
-use eval_helpers::{eval_uatt_fwd, eval_uatt_grad, refresh_perceptual_gn_vpro_readouts};
+use eval_helpers::{
+    eval_uatt_bptt_from_adjoints, eval_uatt_fwd, eval_uatt_grad,
+    refresh_perceptual_gn_vpro_readouts,
+};
+pub(super) use eval_helpers::{
+    refresh_closed_form_readouts, refresh_closed_form_readouts_with_phi,
+};
 use phase1_vp::run_phase1_varpro_lbfgs;
 
 /// Periodic closed-form `VarPro` readout refresh cadence during continuous `UATT` `L-BFGS` (`4` steps).
@@ -291,7 +296,7 @@ pub(super) fn run_reduced_manifold_candidate_opt_with_stats(
         let mut alpha = if ste { 0.35 } else { 1.0 };
         let mut accepted = false;
         let mut x_next = vec![0.0_f64; dim];
-        for _ls in 0..8 {
+        for ls in 0..8 {
             for k in 0..dim {
                 x_next[k] = (x[k] + alpha * dir[k]).clamp(lo[k], hi[k]);
             }
@@ -305,20 +310,36 @@ pub(super) fn run_reduced_manifold_candidate_opt_with_stats(
             };
             let (m_tr, eval_mtr, ol_tr, or_tr) =
                 eval_uatt_fwd(&ro_template, ctx, mask, &x_next, ste)?;
-            let trial = loss_eval
-                .eval_and_adjoint(&ol_tr, &or_tr, &full_weights, None, None)?
-                .total;
-            if trial.is_finite() && trial < cur_loss {
-                let (new_loss, new_grad, new_raw) = eval_uatt_grad(
-                    &m_tr,
-                    &eval_mtr,
-                    (&ol_tr, &or_tr),
+            let bd = if ls == 0 {
+                loss_eval.eval_and_adjoint(
+                    &ol_tr,
+                    &or_tr,
                     &full_weights,
-                    ctx,
-                    mask,
-                    &mut loss_eval,
-                    (&mut gl_buf, &mut gr_buf),
-                )?;
+                    Some(&mut gl_buf),
+                    Some(&mut gr_buf),
+                )?
+            } else {
+                loss_eval.eval_and_adjoint(&ol_tr, &or_tr, &full_weights, None, None)?
+            };
+            let trial = bd.total;
+            if trial.is_finite() && trial < cur_loss {
+                let (new_loss, new_grad, new_raw) = if ls == 0 {
+                    let g = eval_uatt_bptt_from_adjoints(
+                        &m_tr, &eval_mtr, ctx, mask, &gl_buf, &gr_buf,
+                    )?;
+                    (bd.total, g, bd.raw)
+                } else {
+                    eval_uatt_grad(
+                        &m_tr,
+                        &eval_mtr,
+                        (&ol_tr, &or_tr),
+                        &full_weights,
+                        ctx,
+                        mask,
+                        &mut loss_eval,
+                        (&mut gl_buf, &mut gr_buf),
+                    )?
+                };
                 let s_vec: Vec<f64> = (0..dim).map(|k| x_next[k] - x[k]).collect();
                 let y_vec: Vec<f64> = (0..dim).map(|k| new_grad[k] - cur_grad[k]).collect();
                 opt.record_curvature(s_vec, y_vec);

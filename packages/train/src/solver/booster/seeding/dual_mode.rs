@@ -26,14 +26,18 @@ use dnam_vm::{SonaVm, Tier};
 use crate::error::TrainError;
 use crate::math::DefaultMathBackend;
 use crate::perceptual::uatt::{UattEvaluator, UattTierSummary};
-use crate::solver::eval::SonaV5EvalConfig;
 use crate::solver::eval::hb31::CORE_PDC_LIVE_2X;
+use crate::solver::eval::{
+    LowerTierStripCache, SonaV5EvalConfig, extract_v5_basis_matrix_1x_cached,
+};
 use crate::solver::model::{SonaV5ModelF64, StereoTrainingPairs, encode_v5_model_to_dnam_bin};
+#[cfg(test)]
+use crate::solver::varpro::solve_alternating_monic_varpro;
 use crate::solver::varpro::{
     DryGuideZoneWeights, Erb36WhiteningFilter, SonaV5BasisMatrix, VarProConfig,
     apply_zone_and_erb_weighting, extract_v5_basis_matrix_1x, extract_v5_basis_matrix_master4x,
-    filter_basis_by_t_reflections, pack_model_readout_weights, solve_alternating_monic_varpro,
-    solve_preweighted_varpro_uplo_u, unpack_readout_weights_into_model,
+    filter_basis_by_t_reflections, pack_model_readout_weights, solve_preweighted_varpro_uplo_u,
+    unpack_readout_weights_into_model,
 };
 
 use super::super::wire_snap::{enforce_lower_tier_lock, snap_tier_to_exact_wire};
@@ -203,10 +207,21 @@ pub(in crate::solver::booster) fn signal_rms_db_slice(
     }
 }
 
+/// Joint dual-mode (`0.30 * Live 2x + 0.70 * Master 4x`), optional parity-regularized dual-mode,
+/// and pure `Master 4x` `VarPro` readout candidates solved from a single `Live 2x` + `Master 4x`
+/// basis extraction pair (`REQ-5.5`, `REQ-5.6`).
+pub(in crate::solver::booster) struct DualModeVarProBundle {
+    pub dual_unreg: Option<SonaV5ModelF64>,
+    pub dual_ss: Option<SonaV5ModelF64>,
+    pub master4x: Option<SonaV5ModelF64>,
+    pub phi_live: Option<SonaV5BasisMatrix>,
+}
+
 /// Projects `src`'s newly unlocked linear readouts (`unlock_from_col..`) onto the exact
 /// `Master 4x` (`DECIM63_MASTER + z^-1@2x + HB23 + Box2`, `PDC = 38`) basis via `VarPro`,
 /// time-aligned to `Live 2x`-PDC training targets (`delta_pdc = 38 - 20 = 18`), then enforces
 /// lower-tier lock and exact wire-snapping (`REQ-5.5`, `REQ-5.6`).
+#[cfg(test)]
 pub(in crate::solver::booster) fn solve_master4x_varpro_readout(
     src: &SonaV5ModelF64,
     locked_base: &SonaV5ModelF64,
@@ -254,25 +269,36 @@ pub(in crate::solver::booster) fn solve_master4x_varpro_readout(
 
 /// Projects `src`'s newly unlocked linear readouts (`unlock_from_col..`) jointly across the
 /// stacked `Live 2x` (`PDC = 20`) and `Master 4x` (`PDC = 38`) pre-weighted Zone+ERB bases via a
-/// single `f64` `uplo='U'` Cholesky solve (`0.30 * G_live + 0.70 * G_m4`), returning
-/// `(unregularized, optional_ss_regularized)` so `tier_stage` evaluates the `40 Hz..19.5 kHz`
-/// small-signal (`1e-6`) parity-regularized candidate strictly when unregularized parity exceeds
-/// `0.055 dB` (`REQ-5.5`, `REQ-5.6`).
-pub(in crate::solver::booster) fn solve_dual_mode_varpro_readout_pair(
+/// single `f64` `uplo='U'` Cholesky solve (`0.30 * Live 2x + 0.70 * Master 4x`), returning
+/// `DualModeVarProBundle` (`dual_unreg`, optional `dual_ss`, pure `master4x` solved from the exact
+/// same `Master 4x` basis without duplicate extraction, and reusable `Live 2x` `phi_live`;
+/// `REQ-5.5`, `REQ-5.6`).
+pub(in crate::solver::booster) fn solve_dual_mode_varpro_readout_bundle(
     src: &SonaV5ModelF64,
     locked_base: &SonaV5ModelF64,
     audio: StereoTrainingPairs<'_>,
     eval_cfg: &SonaV5EvalConfig,
     vp_cfg: &VarProConfig,
-) -> Result<(Option<SonaV5ModelF64>, Option<SonaV5ModelF64>), TrainError> {
+    lower_cache: Option<&LowerTierStripCache>,
+) -> Result<DualModeVarProBundle, TrainError> {
     if eval_cfg.oversample_factor < 2 || eval_cfg.sample_rate_hz > 100_000.0 {
-        return Ok((None, None));
+        return Ok(DualModeVarProBundle {
+            dual_unreg: None,
+            dual_ss: None,
+            master4x: None,
+            phi_live: None,
+        });
     }
     let delta_pdc = SONA_V5_MASTER_4X_PDC.saturating_sub(CORE_PDC_LIVE_2X);
     let n = audio.aligned_len();
     let warmup_m4 = vp_cfg.warmup_frames + delta_pdc;
     if n <= warmup_m4 + 64 {
-        return Ok((None, None));
+        return Ok(DualModeVarProBundle {
+            dual_unreg: None,
+            dual_ss: None,
+            master4x: None,
+            phi_live: None,
+        });
     }
 
     let mut out = src.clone();
@@ -281,7 +307,13 @@ pub(in crate::solver::booster) fn solve_dual_mode_varpro_readout_pair(
 
     let mut live_cfg = *eval_cfg;
     live_cfg.pss_period_frames = None;
-    let phi_live = extract_v5_basis_matrix_1x(&out, &audio.in_l[..n], &audio.in_r[..n], &live_cfg)?;
+    let phi_live = extract_v5_basis_matrix_1x_cached(
+        &out,
+        &audio.in_l[..n],
+        &audio.in_r[..n],
+        &live_cfg,
+        lower_cache,
+    )?;
     let phi_m4 =
         extract_v5_basis_matrix_master4x(&out, &audio.in_l[..n], &audio.in_r[..n], &live_cfg)?;
     let psi_live = filter_basis_by_t_reflections(&phi_live, &out, &live_cfg);
@@ -438,6 +470,7 @@ pub(in crate::solver::booster) fn solve_dual_mode_varpro_readout_pair(
         Ok(cand)
     };
 
+    let master4x = Some(solve_from_dual(&pw_m4, &ywl_m4, &ywr_m4)?);
     let (psi_dual_base, yw_l_base, yw_r_base) = build_stacked(None);
     let unreg = solve_from_dual(&psi_dual_base, &yw_l_base, &yw_r_base)?;
     let unreg_ss = eval_small_signal_live_master_parity_db(
@@ -449,7 +482,12 @@ pub(in crate::solver::booster) fn solve_dual_mode_varpro_readout_pair(
     )
     .unwrap_or(0.0);
     if unreg_ss <= 0.055 {
-        return Ok((Some(unreg), None));
+        return Ok(DualModeVarProBundle {
+            dual_unreg: Some(unreg),
+            dual_ss: None,
+            master4x,
+            phi_live: Some(phi_live),
+        });
     }
 
     // Try fast `~15 us` analytical `64`-bin `H_diff` regularization directly on the dual-rate
@@ -466,7 +504,12 @@ pub(in crate::solver::booster) fn solve_dual_mode_varpro_readout_pair(
         is_stereo_ss,
         unreg_ss,
     ) {
-        return Ok((Some(unreg), Some(hdiff_reg)));
+        return Ok(DualModeVarProBundle {
+            dual_unreg: Some(unreg),
+            dual_ss: Some(hdiff_reg),
+            master4x,
+            phi_live: Some(phi_live),
+        });
     }
 
     let (ss_l, ss_r) = build_deterministic_small_signal_1e6_probe(
@@ -508,7 +551,12 @@ pub(in crate::solver::booster) fn solve_dual_mode_varpro_readout_pair(
     } else {
         None
     };
-    Ok((Some(unreg), ss_reg))
+    Ok(DualModeVarProBundle {
+        dual_unreg: Some(unreg),
+        dual_ss: ss_reg,
+        master4x,
+        phi_live: Some(phi_live),
+    })
 }
 
 /// Solves a single locked `[W_ro, G_di]` readout across both `Live 2x` (`PDC = 20`) and
@@ -522,9 +570,9 @@ pub(in crate::solver::booster) fn solve_dual_mode_varpro_readout(
     eval_cfg: &SonaV5EvalConfig,
     vp_cfg: &VarProConfig,
 ) -> Result<Option<SonaV5ModelF64>, TrainError> {
-    let (unreg, ss_reg) =
-        solve_dual_mode_varpro_readout_pair(src, locked_base, audio, eval_cfg, vp_cfg)?;
-    Ok(ss_reg.or(unreg))
+    let bundle =
+        solve_dual_mode_varpro_readout_bundle(src, locked_base, audio, eval_cfg, vp_cfg, None)?;
+    Ok(bundle.dual_ss.or(bundle.dual_unreg))
 }
 
 /// Combined dual-mode (`Live 2x` + `Master 4x`, `REQ-5.5`) UATT composite score preventing
@@ -746,6 +794,37 @@ mod tests {
             ss_damp < 0.055,
             "damped dual-mode VarPro must clear REQ-5.5 < 0.06 dB (got {ss_damp:.4} dB)"
         );
+        let damp_pairs = StereoTrainingPairs {
+            in_l: &dry,
+            in_r: &dry,
+            target_l: &y_damp.out_l,
+            target_r: &y_damp.out_r,
+        };
+        let damp_vp = VarProConfig {
+            lock_g_di_zero: true,
+            ..vp_cfg
+        };
+        let m4_ref = solve_master4x_varpro_readout(
+            &damp_probe,
+            &damp_probe,
+            damp_pairs,
+            &eval_cfg,
+            &damp_vp,
+        )
+        .unwrap()
+        .expect("ref master4x");
+        let bundle = solve_dual_mode_varpro_readout_bundle(
+            &damp_probe,
+            &damp_probe,
+            damp_pairs,
+            &eval_cfg,
+            &damp_vp,
+            None,
+        )
+        .unwrap();
+        let m4_bundle = bundle.master4x.expect("bundle master4x");
+        assert_eq!(m4_bundle.strips[0].w_ro_lr, m4_ref.strips[0].w_ro_lr);
+        assert_eq!(m4_bundle.g_di_lr, m4_ref.g_di_lr);
 
         // Verify `dual_mode_score_with_rms_guard` is strictly monotonic in base UATT score
         // (so a poor unconverged candidate can never outscore a converged candidate via a

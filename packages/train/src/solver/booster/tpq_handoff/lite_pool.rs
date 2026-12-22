@@ -125,24 +125,28 @@ pub(in crate::solver::booster) fn run_lite_candidate_pool(
     let cfg = inp.cfg;
     let uatt_eval = inp.uatt_eval;
     let k_lite = cfg.candidates_per_tier.clamp(1, 4);
+    let compact_pool = k_lite <= 2;
     let wh_active = wh_split.is_some_and(|w| w.split_active);
     let has_controls = !base_model.controls.is_empty();
 
-    let add_unseeded_post = !zero_direct_tap && cfg.run_erb_vector_fit && !tpq.has_active_tpq;
+    let add_unseeded_post =
+        !compact_pool && !zero_direct_tap && cfg.run_erb_vector_fit && !tpq.has_active_tpq;
     let cross_stem_wh = wh_active && !cfg.anchor_bla_spectra.is_empty();
     let add_broadband_mod =
         has_controls && !zero_direct_tap && cfg.run_erb_vector_fit && !cross_stem_wh;
     let add_pre_broadband_mod =
-        has_controls && !zero_direct_tap && cfg.run_erb_vector_fit && wh_active;
+        !compact_pool && has_controls && !zero_direct_tap && cfg.run_erb_vector_fit && wh_active;
     let add_tpq_carrier = tpq.carrier_strip0_seed.is_some();
-    let add_allpass_seed =
-        wh_split.is_some_and(|w| w.split_active && !w.pre_allpass_sections.is_empty());
-    let add_parafac_seed = wh_split.is_some_and(|w| {
-        w.parafac
-            .as_ref()
-            .is_some_and(|pf| pf.rank >= 2 || pf.faraday.detected)
-    });
-    let cell_seed_opt = if !zero_direct_tap
+    let add_allpass_seed = !compact_pool
+        && wh_split.is_some_and(|w| w.split_active && !w.pre_allpass_sections.is_empty());
+    let add_parafac_seed = !compact_pool
+        && wh_split.is_some_and(|w| {
+            w.parafac
+                .as_ref()
+                .is_some_and(|pf| pf.rank >= 2 || pf.faraday.detected)
+        });
+    let cell_seed_opt = if (!compact_pool || k_lite >= 2)
+        && !zero_direct_tap
         && !tpq.has_active_tpq
         && (!has_controls || !cfg.multi_rhs_stems.is_empty())
     {
@@ -169,7 +173,8 @@ pub(in crate::solver::booster) fn run_lite_candidate_pool(
     } else {
         None
     };
-    let add_cell_seed = cell_seed_opt.is_some();
+    let inline_cell_into_slot1 = compact_pool && k_lite >= 2 && cell_seed_opt.is_some();
+    let add_cell_seed = !inline_cell_into_slot1 && cell_seed_opt.is_some();
 
     let idx_unseeded_post = k_lite;
     let idx_broadband = idx_unseeded_post + usize::from(add_unseeded_post);
@@ -287,8 +292,8 @@ pub(in crate::solver::booster) fn run_lite_candidate_pool(
                         pf.bypass_gain_est.clamp(-2.0, 2.0),
                     ];
                 }
-            } else if add_cell_seed
-                && c_idx == idx_cell_seed
+            } else if ((add_cell_seed && c_idx == idx_cell_seed)
+                || (inline_cell_into_slot1 && c_idx == 1))
                 && let Some(seeded) = cell_seed_opt.as_ref()
             {
                 lite_seed = seeded.clone();

@@ -32,7 +32,7 @@ use super::seeding::{
     dual_mode_score, dual_mode_score_with_rms_guard, eval_master4x_aligned_uatt,
     eval_master4x_aligned_uatt_and_rms, eval_small_signal_live_master_parity_db,
     find_top_erb_residual_peaks, seed_strip_at_erb_peak, signal_rms_db_slice,
-    solve_dual_mode_varpro_readout_pair, solve_master4x_varpro_readout,
+    solve_dual_mode_varpro_readout_bundle,
 };
 use super::wire_snap::{
     enforce_lower_tier_lock, prepare_unfrozen_additive_t_reflections, snap_tier_to_exact_wire,
@@ -40,8 +40,8 @@ use super::wire_snap::{
 };
 pub use reduced_opt::{ReducedManifoldOptStats, build_uatt_dual_active_mask};
 use reduced_opt::{
-    refresh_closed_form_readouts, run_reduced_manifold_candidate_opt,
-    run_reduced_manifold_candidate_opt_with_stats,
+    refresh_closed_form_readouts, refresh_closed_form_readouts_with_phi,
+    run_reduced_manifold_candidate_opt, run_reduced_manifold_candidate_opt_with_stats,
 };
 
 /// Context passed into single-candidate Empirical-Fisher `L-BFGS` + STE wire polish.
@@ -237,19 +237,28 @@ pub(super) fn optimize_single_tier_candidate_scored(
         lock_g_di_zero: ctx.lock_g_di_zero,
     };
     refresh_closed_form_readouts(&mut cand, ctx, &vp_ctx, &vp_cfg)?;
-    // When Multi-RHS shared-backbone co-training is active on `Lite`, skip pre-optimization
-    // single-stem `cand_init_*` snapshots so single-stem `ReferencePivot` ranking cannot silently
-    // discard co-trained `M_0..M_4` and `L/D/S` weights.
-    let retain_pre_opt_snapshots = !(tier == Tier::Lite && !ctx.multi_rhs_stems.is_empty());
-    let (cand_init_dual, cand_init_dual_ss) = if retain_pre_opt_snapshots {
-        solve_dual_mode_varpro_readout_pair(&cand, ctx.locked_base, pairs, &ctx.eval_cfg, &vp_cfg)?
+    // When Multi-RHS shared-backbone co-training is active on `Lite`, or in compact fast-stop
+    // runs (`lbfgs_steps <= 4 && ste_polish_steps <= 1`), skip pre-optimization single-stem
+    // `cand_init_*` snapshots so ranking uses the post-optimization candidates directly.
+    let fast_compact = ctx.lbfgs_steps <= 4 && ctx.ste_polish_steps <= 1;
+    let retain_pre_opt_snapshots =
+        !fast_compact && !(tier == Tier::Lite && !ctx.multi_rhs_stems.is_empty());
+    let (cand_init_dual, cand_init_dual_ss, cand_init_m4) = if retain_pre_opt_snapshots {
+        let init_bundle = solve_dual_mode_varpro_readout_bundle(
+            &cand,
+            ctx.locked_base,
+            pairs,
+            &ctx.eval_cfg,
+            &vp_cfg,
+            ctx.lower_cache,
+        )?;
+        (
+            init_bundle.dual_unreg,
+            init_bundle.dual_ss,
+            init_bundle.master4x,
+        )
     } else {
-        (None, None)
-    };
-    let cand_init_m4 = if retain_pre_opt_snapshots {
-        solve_master4x_varpro_readout(&cand, ctx.locked_base, pairs, &ctx.eval_cfg, &vp_cfg)?
-    } else {
-        None
+        (None, None, None)
     };
 
     // 2. Reduced-manifold Envelope-Theorem VarPro + 8-Domain UATT L-BFGS + STE wire polish.
@@ -268,29 +277,40 @@ pub(super) fn optimize_single_tier_candidate_scored(
     //    Live 2x, Master 4x, and joint dual-mode (`0.5 * Live 2x + 0.5 * Master 4x`, `REQ-5.5`).
     let mut cand_wire_pre = cand.clone();
     snap_tier_to_exact_wire(&mut cand_wire_pre, tier)?;
-    let (cand_fin_dual, cand_fin_dual_ss) = solve_dual_mode_varpro_readout_pair(
+    let fin_bundle = solve_dual_mode_varpro_readout_bundle(
         &cand_wire_pre,
         ctx.locked_base,
         pairs,
         &ctx.eval_cfg,
         &vp_cfg,
-    )?;
-    let cand_fin_m4 = solve_master4x_varpro_readout(
-        &cand_wire_pre,
-        ctx.locked_base,
-        pairs,
-        &ctx.eval_cfg,
-        &vp_cfg,
-    )?;
-    let mut cand_vp = cand_wire_pre;
-    refresh_closed_form_readouts(&mut cand_vp, ctx, &vp_ctx, &vp_cfg)?;
-    let phi_babai = extract_v5_basis_matrix_1x_cached(
-        &cand_vp,
-        ctx.dry_l,
-        ctx.dry_r,
-        &ctx.eval_cfg,
         ctx.lower_cache,
     )?;
+    let cand_fin_dual = fin_bundle.dual_unreg;
+    let cand_fin_dual_ss = fin_bundle.dual_ss;
+    let cand_fin_m4 = fin_bundle.master4x;
+    let mut cand_vp = cand_wire_pre;
+    let phi_babai = match (fin_bundle.phi_live, ctx.eval_cfg.pss_period_frames) {
+        (Some(phi_reused), None) => {
+            refresh_closed_form_readouts_with_phi(
+                &mut cand_vp,
+                &phi_reused,
+                ctx,
+                &vp_ctx,
+                &vp_cfg,
+            )?;
+            phi_reused
+        }
+        _ => {
+            refresh_closed_form_readouts(&mut cand_vp, ctx, &vp_ctx, &vp_cfg)?;
+            extract_v5_basis_matrix_1x_cached(
+                &cand_vp,
+                ctx.dry_l,
+                ctx.dry_r,
+                &ctx.eval_cfg,
+                ctx.lower_cache,
+            )?
+        }
+    };
     snap_tier_to_exact_wire(&mut cand, tier)?;
     snap_tier_to_exact_wire_babai(&mut cand_vp, tier, &phi_babai, &vp_ctx, &ctx.eval_cfg)?;
 
