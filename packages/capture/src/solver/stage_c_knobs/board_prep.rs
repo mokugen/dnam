@@ -225,6 +225,7 @@ pub(super) fn build_sweep_window_slices(
         (span_len / 10).max(win_w)
     };
     let step = (win_w / 4).max(64);
+    let active_min_rms = 1.0e-3_f64.min(0.1 * peak_rms);
     let mut chosen_starts: Vec<usize> = Vec::with_capacity(targets.len());
     for (idx, &tgt) in targets.iter().enumerate() {
         let min_s = chosen_starts
@@ -232,32 +233,59 @@ pub(super) fn build_sweep_window_slices(
             .map_or(0, |&prev| (prev + win_w / 2).min(max_s));
         let lo = tgt.saturating_sub(search_rad).max(min_s);
         let hi = tgt.saturating_add(search_rad).min(max_s);
-        let mut best_s = tgt.clamp(min_s, max_s);
-        let mut best_ok = false;
-        let mut best_dist = usize::MAX;
-        let mut best_rms = -1.0_f64;
-        let mut cand = lo;
-        while cand <= hi {
-            let (rms, _) = tail_energy_and_centroid(dry_lr, cand, cand + win_w);
-            let dist = cand.abs_diff(tgt);
-            let ok = rms >= rms_floor;
-            let better = if ok && !best_ok {
-                true
-            } else if ok == best_ok {
-                if ok { dist < best_dist } else { rms > best_rms }
+        let search_range = |r_lo: usize, r_hi: usize| -> (usize, bool, usize, f64) {
+            let mut b_s = tgt.clamp(r_lo, r_hi);
+            let mut b_ok = false;
+            let mut b_dist = usize::MAX;
+            let mut b_rms = -1.0_f64;
+            let mut cand = r_lo;
+            while cand <= r_hi {
+                let (rms, _) = tail_energy_and_centroid(dry_lr, cand, cand + win_w);
+                let dist = cand.abs_diff(tgt);
+                let ok = rms >= rms_floor;
+                let better = if ok && !b_ok {
+                    true
+                } else if ok == b_ok {
+                    if ok { dist < b_dist } else { rms > b_rms }
+                } else {
+                    false
+                };
+                if better {
+                    b_s = cand;
+                    b_ok = ok;
+                    b_dist = dist;
+                    b_rms = rms;
+                }
+                if cand == r_hi {
+                    break;
+                }
+                cand = (cand + step).min(r_hi);
+            }
+            (b_s, b_ok, b_dist, b_rms)
+        };
+        let (mut best_s, _best_ok, _best_dist, mut best_rms) = search_range(lo, hi);
+        if active_min_rms > 0.0 && best_rms < active_min_rms {
+            // Widen outward from silent decay gaps (e.g., Schoukens R2 tail pauses) to the
+            // nearest active dry window while preserving monotonic room for subsequent knots.
+            let wide_hi = if idx + 1 < targets.len() {
+                targets[idx + 1]
+                    .saturating_sub(win_w / 2)
+                    .max(hi)
+                    .min(max_s)
             } else {
-                false
+                max_s
             };
-            if better {
-                best_s = cand;
-                best_ok = ok;
-                best_dist = dist;
-                best_rms = rms;
+            let (w_s, _, _, w_rms) = search_range(min_s, wide_hi);
+            if w_rms > best_rms {
+                best_s = w_s;
+                best_rms = w_rms;
             }
-            if cand == hi {
-                break;
+            if best_rms < active_min_rms && wide_hi < max_s {
+                let (f_s, _, _, f_rms) = search_range(min_s, max_s);
+                if f_rms > best_rms {
+                    best_s = f_s;
+                }
             }
-            cand = (cand + step).min(hi);
         }
         if idx + 1 == targets.len() && best_s < min_s {
             continue;
@@ -614,5 +642,57 @@ mod tests {
             stage_c_stationary_stem_cap(false, true, true, true, 96_000, 1_536),
             96_000
         );
+    }
+
+    #[test]
+    fn test_build_sweep_window_slices_escapes_schoukens_r2_silent_decay_gap() {
+        // 2.0 s (`96_000` frames at 48 kHz) Schoukens coreset has a 12,000-sample literal-zero R2
+        // decay gap `[40_384..52_384]` right across the `u = +1.0` V-fold midpoint (`~47_232`);
+        // every placed window must still land on active dry audio (`rms >= 1e-2`) while spanning
+        // both negative and positive knots.
+        let n_s = 96_000_usize;
+        let dry_lr: Vec<[f32; 2]> = (0..n_s)
+            .map(|i| {
+                if (40_384..52_384).contains(&i) {
+                    [0.0, 0.0]
+                } else {
+                    let t = (i as f64) / 48_000.0;
+                    let s = (0.35 * (core::f64::consts::TAU * 310.0 * t).sin()) as f32;
+                    [s, s]
+                }
+            })
+            .collect();
+        let vfold = [0.0_f32, 0.25, 0.5, 0.75, 1.0, 0.75, 0.5, 0.25, 0.0];
+        let windows: Vec<StmcTrajectoryWindow> = vfold
+            .iter()
+            .map(|&val| StmcTrajectoryWindow {
+                control_id: 0,
+                ctrl_kind: 0,
+                active_opt: 0,
+                u_phys: val,
+                window_weight: 1.0,
+                emr_velocity: 0.0,
+            })
+            .collect();
+        let desc = ControlClampDescriptor::range(0.0, 1.0, 0.5, 0, [0.0; 3]);
+        let wire_desc = desc.to_wire();
+        let meta = AfarsControlMeta::from_descriptors(&[wire_desc]);
+        let slices = build_sweep_window_slices(&windows, &[0.5], &dry_lr, n_s, &[desc], &meta);
+        assert_eq!(slices.len(), 9);
+        let mut u_min = f32::INFINITY;
+        let mut u_max = f32::NEG_INFINITY;
+        for (idx, s) in slices.iter().enumerate() {
+            let (rms, _) = tail_energy_and_centroid(&dry_lr, s.start_frame, s.end_frame);
+            assert!(
+                rms >= 1.0e-2,
+                "window {idx} [{}, {}) landed in silent gap: dry_rms={rms:.4e}",
+                s.start_frame,
+                s.end_frame
+            );
+            u_min = u_min.min(s.u_norm[0]);
+            u_max = u_max.max(s.u_norm[0]);
+        }
+        assert!(u_min <= -0.80, "expected negative sweep span, got {u_min}");
+        assert!(u_max >= 0.70, "expected positive apex span, got {u_max}");
     }
 }
