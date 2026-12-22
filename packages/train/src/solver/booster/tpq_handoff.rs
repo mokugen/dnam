@@ -367,7 +367,10 @@ pub(super) fn run_pass1_non_tpq_acoustic_bootstrap(
         };
         let fwd_l = eval_v5_model_forward(&seq_probe, dl, dr, &eval_l_cfg)?;
         let sum_l = uatt_eval.evaluate(Tier::Lite, &fwd_l.out_l, &fwd_l.out_r, false)?;
-        is_pure_lti = sum_l.domains.phase_lock_db <= -30.0;
+        is_pure_lti = sum_l.domains.phase_lock_db <= -30.0
+            && sum_l.domains.am_slow_db <= 0.25
+            && sum_l.domains.fm_vib_cents <= 3.5
+            && sum_l.domains.spin_2d_db <= 0.12;
     }
     Ok(Pass1AcousticBootstrap {
         acoustic_spec: Some(spec),

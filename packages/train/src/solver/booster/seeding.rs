@@ -288,13 +288,15 @@ pub(super) fn seed_strip_at_erb_peak(
 }
 
 /// Initializes a broadband modulatable `Strip 0` (`c_u = 1.0, c_lp = 0.0, c_bp = 0.0` flat
-/// pass-through at `ReferencePivot` with octave-spaced `L_0..L_5` SVF basis poles and active
-/// `lin_mix = 0.0` multi-regime `PolyADAA1` `S_0` drives `[0.15, 0.45, 1.15, 2.60]`).
+/// pass-through at `ReferencePivot` with octave-spaced `L_0..L_5` SVF basis poles, descending
+/// nonlinear `PolyADAA1` `S_0` drives `[2.60, 1.15, 0.45]` on Lanes `0..2`, and an exact linear
+/// (`lin_mix = 1.0`) Lane `3` paired with the highest `L_5` pole).
 ///
-/// Paired with Pass-1 `[L_4 -> M_4 -> L_5]` decoupled low-mid / mid-high Butterworth or modal
-/// poles on parametric (`P > 0`) models, this preserves step-0 multi-drive waveshaper fidelity
-/// while giving every active drive lane both low-mid (`L_4`) and high-frequency (`L_5`) post-clip
-/// SVF taps for `Stage C` `AFARS` modulation (`ADR-0030`, `REQ-1.6`).
+/// Pairing the highest-frequency `L_5` tap (`Lane 3`) with an exact distortion-free linear lane
+/// lets `VarPro` compensate `DECIM47_LIVE` `12..20 kHz` passband roll-off without injecting
+/// high-drive intermodulation into upper ERB bands while keeping three graded saturation lanes
+/// `[2.60, 1.15, 0.45]` for multi-regime nonlinear and `AFARS` modulation (`ADR-0030`, `REQ-1.6`,
+/// `REQ-5.5`).
 pub(super) fn seed_broadband_modulatable_strip(strip: &mut SonaV5StripF64, sample_rate_hz: f64) {
     *strip = SonaV5StripF64::identity();
     seed_strip_staggered_m_and_d(strip);
@@ -320,12 +322,13 @@ pub(super) fn seed_broadband_modulatable_strip(strip: &mut SonaV5StripF64, sampl
         }
     }
 
-    let s0_drives = [0.15_f64, 0.45, 1.15, 2.60];
+    let s0_drives = [2.60_f64, 1.15, 0.45, 1.0];
+    let s0_lin_mix = [0.0_f64, 0.0, 0.0, 1.0];
     for l in 0..4 {
         strip.stages_s[0].drive[l] = s0_drives[l];
         strip.stages_s[0].g_even[l] = 0.0;
         strip.stages_s[0].wf_mix[l] = 0.0;
-        strip.stages_s[0].lin_mix[l] = 0.0;
+        strip.stages_s[0].lin_mix[l] = s0_lin_mix[l];
         for stage in &mut strip.stages_s[1..4] {
             stage.drive[l] = 1.0;
             stage.g_even[l] = 0.0;
@@ -732,12 +735,11 @@ mod tests {
         seed_broadband_modulatable_strip(&mut strip, 48_000.0);
         assert_eq!(strip.w_in_mid, [1.0; 4]);
         assert_eq!(strip.w_in_side, [1.0; 4]);
-        assert_eq!(strip.stages_s[0].lin_mix, [0.0; 4]);
+        assert_eq!(strip.stages_s[0].lin_mix, [0.0, 0.0, 0.0, 1.0]);
         assert!(
-            strip.stages_s[0]
-                .drive
+            strip.stages_s[0].drive[..3]
                 .windows(2)
-                .all(|w| w[0] > 0.0 && w[0] < w[1])
+                .all(|w| w[0] > w[1] && w[1] > 0.0)
         );
         for st in &strip.stages_l {
             assert_eq!(st.c_u, [1.0; 4]);
@@ -745,6 +747,111 @@ mod tests {
             assert_eq!(st.c_bp, [0.0; 4]);
             assert!(st.log2_fc_hz.windows(2).all(|w| w[0] < w[1]));
         }
+
+        // Verify linear Lane 3 + OCTAVE_BUTTERWORTH L_4/L_5 clears Ultra spin_2d_db <= 0.15
+        // under dual-mode VarPro with lock_g_di_zero=true on a mild cubic broadband target.
+        let sr = 48_000.0;
+        let n = 8_192;
+        let dry: Vec<f64> = (0..n)
+            .map(|i| {
+                let t = (i as f64) / sr;
+                let amp = [0.75, 0.15, 0.55, 0.35][(i * 4) / n];
+                let s: f64 = (0..16)
+                    .map(|k| {
+                        let f = 70.0 * (16_000.0 / 70.0_f64).powf((k as f64) / 15.0);
+                        (TAU * f * t + (k as f64) * 1.13).sin()
+                    })
+                    .sum();
+                amp * (s / 8.0)
+            })
+            .collect();
+        let pdc = CORE_PDC_LIVE_2X;
+        let mut tgt = vec![0.0_f64; n];
+        for i in pdc..n {
+            let d = 0.65 * dry[i - pdc];
+            tgt[i] = 0.85 * (0.88 * d + 0.12 * d.tanh());
+        }
+        let mut model = SonaV5ModelF64::new(sr);
+        model.oversample_factor = 2;
+        model.header_flags = DNBN_FLAG_SINGLE_INPUT;
+        seed_broadband_modulatable_strip(&mut model.strips[0], sr);
+        crate::solver::vector_fit::kautz_map::seed_octave_butterworth_strip_l45(
+            &mut model.strips[0],
+            [0.55, 0.55],
+        );
+        let eval_cfg = SonaV5EvalConfig {
+            tier: Tier::Lite,
+            sample_rate_hz: sr,
+            oversample_factor: 2,
+            ..SonaV5EvalConfig::default()
+        };
+        let vp_cfg = crate::solver::varpro::VarProConfig {
+            warmup_frames: 64 + pdc,
+            lock_g_di_zero: true,
+            ..crate::solver::varpro::VarProConfig::default()
+        };
+        let solved = dual_mode::solve_dual_mode_varpro_readout_bundle(
+            &model,
+            &model,
+            StereoTrainingPairs {
+                in_l: &dry,
+                in_r: &dry,
+                target_l: &tgt,
+                target_r: &tgt,
+            },
+            &eval_cfg,
+            &vp_cfg,
+            None,
+        )
+        .unwrap()
+        .dual_unreg
+        .expect("dual-mode solved model");
+        let fwd_l = eval_v5_model_forward(&solved, &dry, &dry, &eval_cfg).unwrap();
+        let guide = crate::perceptual::loss::build_dry_guide_signal(&dry, &dry, true);
+        let ev_l = crate::perceptual::uatt::UattEvaluator::new(
+            &guide[pdc + 64..],
+            &tgt[pdc + 64..],
+            &tgt[pdc + 64..],
+            sr,
+            0.0,
+            false,
+        )
+        .unwrap();
+        let sum_l = ev_l
+            .evaluate(
+                Tier::Ultra,
+                &fwd_l.out_l[pdc + 64..],
+                &fwd_l.out_r[pdc + 64..],
+                false,
+            )
+            .unwrap();
+        let ev_m4 =
+            dual_mode::build_aligned_master4x_uatt_evaluator(&guide, &tgt, &tgt, sr, 2, false)
+                .unwrap()
+                .unwrap();
+        let (sum_m4, _) = dual_mode::eval_master4x_aligned_uatt_and_rms(
+            &solved,
+            Tier::Lite,
+            (&dry, &dry),
+            sr,
+            2,
+            Some(&ev_m4),
+            false,
+        )
+        .unwrap();
+        assert!(
+            sum_l.domains.spin_2d_db <= 0.15
+                && sum_m4.domains.spin_2d_db <= 0.15
+                && sum_l.domains.am_slow_db <= 0.30
+                && sum_m4.domains.am_slow_db <= 0.30,
+            "Lane-3 linear broadband seed must clear Ultra spin/amS: L(pl={:.2},amS={:.3},spin={:.3}) M4(pl={:.2},amS={:.3},spin={:.3})",
+            sum_l.domains.phase_lock_db,
+            sum_l.domains.am_slow_db,
+            sum_l.domains.spin_2d_db,
+            sum_m4.domains.phase_lock_db,
+            sum_m4.domains.am_slow_db,
+            sum_m4.domains.spin_2d_db
+        );
 
         // Cover `find_top_erb_residual_peaks` short fallback and `seed_linear_svf_strip_from_spectrum`.
         let fallback_peaks = find_top_erb_residual_peaks(&[0.1; 16], &[0.1; 16], 48_000.0, 0);
