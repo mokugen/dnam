@@ -33,7 +33,9 @@ use axis::{
     build_canonical_knots, estimate_closed_form_slot31_windows, prepare_sweep_windows,
     seed_slot31_knots_from_windows,
 };
-use linear_amp_seed::seed_linear_amplitude_pass_a;
+use linear_amp_seed::{
+    dora_concave_gain_knot_delta, is_dora_scalar_gain_coord, seed_linear_amplitude_pass_a,
+};
 use pass_a::solve_sweep_pass_a_tangent;
 
 const MAX_Z_HEAD_ABS_F64: f64 = 15.5;
@@ -153,6 +155,7 @@ pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
     }
     let mut lin_c1 = vec![0.0_f64; per_knot_dim];
     let mut lock_dora_head0 = false;
+    let mut dora_concave_taper: Option<(f64, f64, f64, f64)> = None;
     let mut closed_form_slot31_wins = if lock_z_head_zero {
         estimate_closed_form_slot31_windows(
             board_model,
@@ -177,6 +180,7 @@ pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
                 &mut lin_c1,
             );
             lock_dora_head0 = outcome.lock_dora_head0;
+            dora_concave_taper = outcome.dora_concave_taper;
         }
         Vec::new()
     };
@@ -199,6 +203,7 @@ pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
             uatt_weights,
             z_dim,
             lock_dora_head0,
+            dora_concave_taper,
             pin_anchor_zero,
             &lin_c0,
             &lin_c1,
@@ -220,7 +225,13 @@ pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
         let du_k = knots[ki] - axis.anchor_u;
         let base = fi * per_knot_dim;
         for i in 0..n_coords {
-            let v = (lin_c0[i] + lin_c1[i] * du_k).clamp(bounds[i].0, bounds[i].1);
+            let delta = dora_concave_gain_knot_delta(
+                &target_kinds[..n_coords],
+                i,
+                du_k,
+                dora_concave_taper,
+            );
+            let v = (lin_c0[i] + lin_c1[i] * du_k + delta).clamp(bounds[i].0, bounds[i].1);
             sp_x[base + i] = v;
             sp_anchor[base + i] = v;
             sp_lo.push(bounds[i].0);
@@ -378,7 +389,13 @@ pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
                             } else {
                                 curv_hf
                             }
-                        } else if lock_z_head_zero {
+                        } else if lock_z_head_zero
+                            || is_dora_scalar_gain_coord(
+                                &target_kinds[..n_coords],
+                                off,
+                                lock_dora_head0,
+                            )
+                        {
                             SPLINE_CURV_LAMBDA * 0.25
                         } else {
                             SPLINE_CURV_LAMBDA
@@ -412,7 +429,13 @@ pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
                             );
                         let anc_lam = if hf_sens {
                             anc_hf
-                        } else if lock_z_head_zero {
+                        } else if lock_z_head_zero
+                            || is_dora_scalar_gain_coord(
+                                &target_kinds[..n_coords],
+                                off,
+                                lock_dora_head0,
+                            )
+                        {
                             SPLINE_ANCHOR_LAMBDA * 0.1
                         } else {
                             SPLINE_ANCHOR_LAMBDA

@@ -503,7 +503,7 @@ pub(super) fn estimate_closed_form_slot31_windows(
 
 /// Normalized linear-fit RMSE of `(u_i, y_i)` used to choose data-driven linear-amplitude vs.
 /// log2-octave interpolation/extrapolation for pure `Slot31` gain tapers (`REQ-1.6`).
-fn normalized_linear_fit_rmse(pts: &[(f64, f64)]) -> f64 {
+pub(super) fn normalized_linear_fit_rmse(pts: &[(f64, f64)]) -> f64 {
     let n = pts.len() as f64;
     if pts.len() < 3 {
         return 0.0;

@@ -20,13 +20,13 @@ use super::super::z_head_varpro::{
     RADIAL_GATE_LOCK_DB, find_strip0_log2_gain_index, has_scalar_gain_target,
     head0_base_alignment_ratio,
 };
-use super::axis::PreparedSweepWindow;
+use super::axis::{PreparedSweepWindow, normalized_linear_fit_rmse};
 
 const MAX_Z_HEAD_ABS_F64: f64 = 15.5;
 const MIN_MSE_REDUCTION_RATIO: f64 = 0.50;
 
 /// Outcome of [`seed_linear_amplitude_pass_a`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct LinearAmpSeedOutcome {
     /// True when `PiSSA-DoRA` Head `0` must be pinned to `0.0` across Pass A and Pass B so radial
     /// gain rides multiplicative `StripLog2Gain` / `Slot31` instead of colliding additively with
@@ -35,6 +35,49 @@ pub(super) struct LinearAmpSeedOutcome {
     /// True when closed-form linear-amplitude regression reduced multi-window MSE by `>= 50%`
     /// and wrote initial values into `(lin_c0, lin_c1)`.
     pub seeded: bool,
+    /// When `lock_dora_head0 && seeded` and the observed sweep taper is closer to linear amplitude
+    /// than log2-linear, holds `(a0, a1, o0, o1)` so Pass B initializes scalar-gain knots along
+    /// the exact concave `log2(1 + a0 + a1 * du)` curve instead of Pass A's straight-line tangent.
+    pub dora_concave_taper: Option<(f64, f64, f64, f64)>,
+}
+
+/// Adjusts Pass B's scalar-gain free-knot initialization and anchor from Pass A's straight-line
+/// log2 tangent onto the exact concave `log2(1 + a0 + a1 * du)` taper curve when `PiSSA-DoRA`
+/// Head-0 radial locking maps a linear-amplitude sweep onto multiplicative log2 gain (`ADR-0030`).
+#[inline]
+pub(super) fn dora_concave_gain_knot_delta(
+    target_kinds: &[AfarsTargetKind],
+    coord_idx: usize,
+    du_k: f64,
+    taper: Option<(f64, f64, f64, f64)>,
+) -> f64 {
+    let Some((a0, a1, o0, o1)) = taper else {
+        return 0.0;
+    };
+    let is_gain_coord = find_strip0_log2_gain_index(target_kinds).map_or(
+        matches!(target_kinds[coord_idx], AfarsTargetKind::Slot31 { .. }),
+        |g0| coord_idx == g0,
+    );
+    if !is_gain_coord {
+        return 0.0;
+    }
+    (1.0 + a0 + a1 * du_k).max(0.125).log2() - (o0 + o1 * du_k)
+}
+
+/// Returns `true` when `coord_idx` is a frequency-flat scalar gain target whose curvature/anchor
+/// stiffness should match `Slot31` sweeps under `PiSSA-DoRA` Head-0 locking.
+#[inline]
+pub(super) fn is_dora_scalar_gain_coord(
+    target_kinds: &[AfarsTargetKind],
+    coord_idx: usize,
+    lock_dora_head0: bool,
+) -> bool {
+    lock_dora_head0
+        && coord_idx < target_kinds.len()
+        && matches!(
+            target_kinds[coord_idx],
+            AfarsTargetKind::StripLog2Gain { .. } | AfarsTargetKind::Slot31 { .. }
+        )
 }
 
 /// Solves `W_head^T W_head * z = W_head^T * w_ro_lr` on `Strip 0` (`< 0.02 ms`). Returns `Some(z)`
@@ -150,6 +193,7 @@ pub(super) fn seed_linear_amplitude_pass_a(
         return LinearAmpSeedOutcome {
             lock_dora_head0: false,
             seeded: false,
+            dora_concave_taper: None,
         };
     }
 
@@ -239,6 +283,7 @@ pub(super) fn seed_linear_amplitude_pass_a(
         return LinearAmpSeedOutcome {
             lock_dora_head0,
             seeded: false,
+            dora_concave_taper: None,
         };
     }
 
@@ -249,6 +294,7 @@ pub(super) fn seed_linear_amplitude_pass_a(
             return LinearAmpSeedOutcome {
                 lock_dora_head0: false,
                 seeded: false,
+                dora_concave_taper: None,
             };
         };
         Some(z_dir)
@@ -263,12 +309,14 @@ pub(super) fn seed_linear_amplitude_pass_a(
         return LinearAmpSeedOutcome {
             lock_dora_head0,
             seeded: false,
+            dora_concave_taper: None,
         };
     };
     if a0.abs() + a1.abs() < 0.05 {
         return LinearAmpSeedOutcome {
             lock_dora_head0,
             seeded: false,
+            dora_concave_taper: None,
         };
     }
 
@@ -289,6 +337,7 @@ pub(super) fn seed_linear_amplitude_pass_a(
         return LinearAmpSeedOutcome {
             lock_dora_head0,
             seeded: false,
+            dora_concave_taper: None,
         };
     }
 
@@ -328,9 +377,17 @@ pub(super) fn seed_linear_amplitude_pass_a(
                 }
             }
         }
+        let pts_r: Vec<(f64, f64)> = samples.iter().map(|&(du, _, a, _, _, _)| (du, a)).collect();
+        let pts_o: Vec<(f64, f64)> = samples
+            .iter()
+            .map(|&(du, _, a, _, _, _)| (du, a.max(0.125).log2()))
+            .collect();
+        let is_linear_amp_taper = samples.len() < 3
+            || normalized_linear_fit_rmse(&pts_r) <= normalized_linear_fit_rmse(&pts_o);
         return LinearAmpSeedOutcome {
             lock_dora_head0: true,
             seeded: true,
+            dora_concave_taper: is_linear_amp_taper.then_some((a0, a1, o0, o1)),
         };
     }
 
@@ -358,6 +415,7 @@ pub(super) fn seed_linear_amplitude_pass_a(
     LinearAmpSeedOutcome {
         lock_dora_head0: false,
         seeded: true,
+        dora_concave_taper: None,
     }
 }
 
@@ -573,6 +631,33 @@ mod tests {
             "expected StripLog2Gain slope, got {}",
             c1_dora[0]
         );
+        let taper = out_dora
+            .dora_concave_taper
+            .expect("linear-amplitude DoRA sweep must emit concave taper correction");
+        let (a0, a1, o0, o1) = taper;
+        for du in [-1.0_f64, 0.0, 1.0] {
+            let d_g0 = dora_concave_gain_knot_delta(&kinds_dora, 0, du, Some(taper));
+            let expected_oct = (1.0 + a0 + a1 * du).max(0.125).log2();
+            assert!(
+                ((o0 + o1 * du + d_g0) - expected_oct).abs() < 1.0e-12,
+                "concave taper must reconstruct exact log2(1 + a0 + a1 * du)"
+            );
+            assert_eq!(
+                dora_concave_gain_knot_delta(&kinds_dora, 1, du, Some(taper)),
+                0.0
+            );
+            assert_eq!(dora_concave_gain_knot_delta(&kinds_dora, 0, du, None), 0.0);
+        }
+        let slot_kinds = [
+            AfarsTargetKind::Slot31 { ch: 0 },
+            AfarsTargetKind::GDi { ch: 0 },
+        ];
+        assert!(dora_concave_gain_knot_delta(&slot_kinds, 0, 1.0, Some(taper)).abs() > 1.0e-4);
+        assert!(is_dora_scalar_gain_coord(&kinds_dora, 0, true));
+        assert!(is_dora_scalar_gain_coord(&slot_kinds, 0, true));
+        assert!(!is_dora_scalar_gain_coord(&kinds_dora, 1, true));
+        assert!(!is_dora_scalar_gain_coord(&kinds_dora, 0, false));
+        assert!(!is_dora_scalar_gain_coord(&kinds_dora, 9, true));
 
         // Silent dry-gap sweep windows (e.g., R2 decay pauses) are excluded by `prepare_sweep_windows`
         // so they never trigger false `is_muted` flags or unlock DoRA Head 0.

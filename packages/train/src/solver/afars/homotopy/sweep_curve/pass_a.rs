@@ -20,6 +20,7 @@ use super::super::super::ctrl_latch::{
 };
 use super::super::lbfgs::run_lbfgs_coupled;
 use super::axis::PreparedSweepWindow;
+use super::linear_amp_seed::dora_concave_gain_knot_delta;
 
 const MAX_Z_HEAD_ABS_F64: f64 = 15.5;
 const LINEAR_L2_LAMBDA: f64 = 1.0e-4;
@@ -44,6 +45,7 @@ pub(super) fn solve_sweep_pass_a_tangent(
     uatt_weights: &UattLossWeights,
     z_dim: usize,
     lock_dora_head0: bool,
+    dora_concave_taper: Option<(f64, f64, f64, f64)>,
     pin_anchor_zero: bool,
     init_c0: &[f64],
     init_c1: &[f64],
@@ -89,7 +91,13 @@ pub(super) fn solve_sweep_pass_a_tangent(
                 let mut z_w = [0.0_f64; AFARS_Z_HEAD_DIM];
                 for pw in prep_windows.iter_mut() {
                     for i in 0..n_coords {
-                        theta_w[i] = (x_cur[i] * pw.du).clamp(bounds[i].0, bounds[i].1);
+                        let d_conc = dora_concave_gain_knot_delta(
+                            target_kinds,
+                            i,
+                            pw.du,
+                            dora_concave_taper,
+                        );
+                        theta_w[i] = (x_cur[i] * pw.du + d_conc).clamp(bounds[i].0, bounds[i].1);
                     }
                     for m in 0..z_dim {
                         z_w[m] = (x_cur[n_coords + m] * pw.du)
@@ -192,8 +200,10 @@ pub(super) fn solve_sweep_pass_a_tangent(
         let mut z_w = [0.0_f64; AFARS_Z_HEAD_DIM];
         for pw in prep_windows.iter_mut() {
             for i in 0..n_coords {
-                theta_w[i] =
-                    (x_cur[i] + x_cur[per_knot_dim + i] * pw.du).clamp(bounds[i].0, bounds[i].1);
+                let d_conc =
+                    dora_concave_gain_knot_delta(target_kinds, i, pw.du, dora_concave_taper);
+                theta_w[i] = (x_cur[i] + x_cur[per_knot_dim + i] * pw.du + d_conc)
+                    .clamp(bounds[i].0, bounds[i].1);
             }
             for m in 0..z_dim {
                 let off = n_coords + m;
@@ -400,6 +410,7 @@ mod tests {
             &UattLossWeights::default(),
             AFARS_Z_HEAD_DIM,
             false,
+            None,
             false,
             &init_c0,
             &init_c1,
