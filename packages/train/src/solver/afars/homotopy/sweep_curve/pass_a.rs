@@ -43,6 +43,7 @@ pub(super) fn solve_sweep_pass_a_tangent(
     bounds: &[(f64, f64)],
     uatt_weights: &UattLossWeights,
     z_dim: usize,
+    lock_dora_head0: bool,
     pin_anchor_zero: bool,
     init_c0: &[f64],
     init_c1: &[f64],
@@ -58,14 +59,23 @@ pub(super) fn solve_sweep_pass_a_tangent(
         single_hi.push(hi);
         single_sp.push(0.25 * (hi - lo).abs().clamp(0.25, 2.0));
     }
-    for _ in 0..z_dim {
-        single_lo.push(-MAX_Z_HEAD_ABS_F64);
-        single_hi.push(MAX_Z_HEAD_ABS_F64);
-        single_sp.push(0.5);
+    for m in 0..z_dim {
+        if lock_dora_head0 && m == 0 {
+            single_lo.push(0.0);
+            single_hi.push(0.0);
+            single_sp.push(0.0);
+        } else {
+            single_lo.push(-MAX_Z_HEAD_ABS_F64);
+            single_hi.push(MAX_Z_HEAD_ABS_F64);
+            single_sp.push(0.5);
+        }
     }
 
     if pin_anchor_zero {
         let mut x = init_c1[..per_knot_dim].to_vec();
+        if lock_dora_head0 && z_dim > 0 {
+            x[n_coords] = 0.0;
+        }
         let _ = run_lbfgs_coupled(
             &mut x,
             &single_lo,
@@ -137,6 +147,9 @@ pub(super) fn solve_sweep_pass_a_tangent(
                 for i in 0..per_knot_dim {
                     total_loss += 0.5 * LINEAR_L2_LAMBDA * x_cur[i] * x_cur[i];
                     grad_out[i] += LINEAR_L2_LAMBDA * x_cur[i];
+                }
+                if lock_dora_head0 && z_dim > 0 {
+                    grad_out[n_coords] = 0.0;
                 }
                 Ok(total_loss)
             },
@@ -247,6 +260,10 @@ pub(super) fn solve_sweep_pass_a_tangent(
             let c1 = x_cur[per_knot_dim + i];
             total_loss += 0.5 * LINEAR_L2_LAMBDA * c1 * c1;
             grad_out[per_knot_dim + i] += LINEAR_L2_LAMBDA * c1;
+        }
+        if lock_dora_head0 && z_dim > 0 {
+            grad_out[n_coords] = 0.0;
+            grad_out[per_knot_dim + n_coords] = 0.0;
         }
         Ok(total_loss)
     })?;
@@ -382,6 +399,7 @@ mod tests {
             &bounds,
             &UattLossWeights::default(),
             AFARS_Z_HEAD_DIM,
+            false,
             false,
             &init_c0,
             &init_c1,

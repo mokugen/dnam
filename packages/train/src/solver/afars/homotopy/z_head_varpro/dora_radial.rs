@@ -24,7 +24,7 @@ const _: () = assert!(
     MIN_POSITIVE_RADIAL_SCALE > 0.0 && MIN_STRIP0_LOG2_GAIN < 0.0 && MAX_STRIP0_LOG2_GAIN <= 2.0
 );
 
-pub(super) fn has_scalar_gain_target(target_kinds: &[AfarsTargetKind]) -> bool {
+pub(in super::super) fn has_scalar_gain_target(target_kinds: &[AfarsTargetKind]) -> bool {
     target_kinds.iter().any(|k| {
         matches!(
             k,
@@ -33,7 +33,9 @@ pub(super) fn has_scalar_gain_target(target_kinds: &[AfarsTargetKind]) -> bool {
     })
 }
 
-pub(super) fn find_strip0_log2_gain_index(target_kinds: &[AfarsTargetKind]) -> Option<usize> {
+pub(in super::super) fn find_strip0_log2_gain_index(
+    target_kinds: &[AfarsTargetKind],
+) -> Option<usize> {
     target_kinds
         .iter()
         .position(|k| matches!(k, AfarsTargetKind::StripLog2Gain { strip: 0 }))
@@ -41,7 +43,7 @@ pub(super) fn find_strip0_log2_gain_index(target_kinds: &[AfarsTargetKind]) -> O
 
 /// Returns the positive scalar alignment ratio `beta = <b_0, w_base> / ||w_base||^2` when `Strip 0`
 /// Head `0` is collinear with `w_base` (`cos >= 0.99`), or `None` otherwise.
-pub(super) fn head0_base_alignment_ratio(model: &SonaV5ModelF64) -> Option<f64> {
+pub(in super::super) fn head0_base_alignment_ratio(model: &SonaV5ModelF64) -> Option<f64> {
     let strip0 = &model.strips[0];
     let mut dot = 0.0_f64;
     let mut nb = 0.0_f64;

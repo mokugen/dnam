@@ -24,9 +24,9 @@ use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
 use super::super::ctrl_latch::{AppliedAfarsModelF64, apply_afars_targets_to_model_f64};
 
 pub use dora_radial::{RADIAL_GATE_LOCK_DB, RADIAL_GATE_UNLOCK_DB};
-use dora_radial::{
-    absorb_radial_z0_into_strip0_gain, find_strip0_log2_gain_index, has_scalar_gain_target,
-    head0_base_alignment_ratio, relative_target_db, stereo_slice_rms,
+use dora_radial::{absorb_radial_z0_into_strip0_gain, relative_target_db, stereo_slice_rms};
+pub(super) use dora_radial::{
+    find_strip0_log2_gain_index, has_scalar_gain_target, head0_base_alignment_ratio,
 };
 pub(super) use master4x_polish::{
     eval_applied_master4x_uatt_total, polish_strip_l_log2_fc_for_master4x,

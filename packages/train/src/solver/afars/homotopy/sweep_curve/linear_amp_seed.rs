@@ -16,10 +16,26 @@ use crate::solver::eval::{SonaV5EvalConfig, eval_v5_model_forward_carrying_state
 use crate::solver::model::SonaV5ModelF64;
 use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
 
+use super::super::z_head_varpro::{
+    RADIAL_GATE_LOCK_DB, find_strip0_log2_gain_index, has_scalar_gain_target,
+    head0_base_alignment_ratio,
+};
 use super::axis::PreparedSweepWindow;
 
 const MAX_Z_HEAD_ABS_F64: f64 = 15.5;
 const MIN_MSE_REDUCTION_RATIO: f64 = 0.50;
+
+/// Outcome of [`seed_linear_amplitude_pass_a`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LinearAmpSeedOutcome {
+    /// True when `PiSSA-DoRA` Head `0` must be pinned to `0.0` across Pass A and Pass B so radial
+    /// gain rides multiplicative `StripLog2Gain` / `Slot31` instead of colliding additively with
+    /// spectral switch voicings (`ADR-0030`).
+    pub lock_dora_head0: bool,
+    /// True when closed-form linear-amplitude regression reduced multi-window MSE by `>= 50%`
+    /// and wrote initial values into `(lin_c0, lin_c1)`.
+    pub seeded: bool,
+}
 
 /// Solves `W_head^T W_head * z = W_head^T * w_ro_lr` on `Strip 0` (`< 0.02 ms`). Returns `Some(z)`
 /// when `w_ro_lr` lies accurately inside `span(w_ro_head)` (`relative residual <= 15%`).
@@ -78,9 +94,45 @@ fn solve_strip0_unit_scale_z_dir(board_model: &SonaV5ModelF64) -> Option<[f64; A
     (err_sq <= 0.0225 * base_sq).then_some(z_dir)
 }
 
-/// Seeds Pass A's `(lin_c0, lin_c1)` along the exact `Strip 0` linear-amplitude direction in
-/// `z_head[0..8]` and `GDi[0..2]` whenever a linear-amplitude affine model `alpha(u) = 1 + a0 + a1 * du`
-/// explains at least `50%` of the multi-window board-to-target waveform MSE (`< 1 ms`).
+/// Regresses weighted linear `(c0, c1)` for `y(du) = c0 + c1 * du` (`c0 = 0` when pinned).
+fn fit_weighted_line(pts: &[(f64, f64, f64)], pin_anchor_zero: bool) -> Option<(f64, f64)> {
+    if pin_anchor_zero {
+        let mut s_dd = 0.0_f64;
+        let mut s_dy = 0.0_f64;
+        for &(du, wt, y) in pts {
+            s_dd += wt * du * du;
+            s_dy += wt * du * y;
+        }
+        if s_dd <= 1.0e-8 {
+            return None;
+        }
+        Some((0.0, (s_dy / s_dd).clamp(-4.0, 4.0)))
+    } else {
+        let (mut s00, mut s01, mut s11, mut r0, mut r1) = (0.0_f64, 0.0, 0.0, 0.0, 0.0);
+        for &(du, wt, y) in pts {
+            s00 += wt;
+            s01 += wt * du;
+            s11 += wt * du * du;
+            r0 += wt * y;
+            r1 += wt * du * y;
+        }
+        let det = s00 * s11 - s01 * s01;
+        if det.abs() <= 1.0e-10 {
+            return None;
+        }
+        let c0 = ((s11 * r0 - s01 * r1) / det).clamp(-4.0, 4.0);
+        let c1 = ((s00 * r1 - s01 * r0) / det).clamp(-4.0, 4.0);
+        Some((c0, c1))
+    }
+}
+
+/// Evaluates `PiSSA-DoRA` Head-`0` radial-lock eligibility across all sweep windows and seeds
+/// Pass A's `(lin_c0, lin_c1)` along the exact `Strip 0` amplitude direction whenever a
+/// linear-amplitude affine model explains `>= 50%` of the multi-window waveform MSE (`< 1 ms`).
+///
+/// On unmuted non-inverting sweeps (`>= -12 dB` vs board on every window) with `PiSSA-DoRA`
+/// Head `0` and `StripLog2Gain { strip: 0 }` / `Slot31` routed, seeds multiplicative log2 gain
+/// directly and returns `lock_dora_head0 = true` so `z_head[0]` remains pinned at `0.0`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn seed_linear_amplitude_pass_a(
     board_model: &SonaV5ModelF64,
@@ -92,18 +144,28 @@ pub(super) fn seed_linear_amplitude_pass_a(
     is_stereo: bool,
     lin_c0: &mut [f64],
     lin_c1: &mut [f64],
-) -> bool {
+) -> LinearAmpSeedOutcome {
     let n_coords = target_kinds.len().min(bounds.len());
     if lin_c0.len() < n_coords + AFARS_Z_HEAD_DIM || lin_c1.len() < n_coords + AFARS_Z_HEAD_DIM {
-        return false;
+        return LinearAmpSeedOutcome {
+            lock_dora_head0: false,
+            seeded: false,
+        };
     }
-    let Some(z_dir) = solve_strip0_unit_scale_z_dir(board_model) else {
-        return false;
-    };
+
+    let companion_z0_active = !pin_anchor_zero && lin_c0[n_coords].abs() > 1.0e-6;
+    let dora_eligible = !prep_windows.is_empty()
+        && !companion_z0_active
+        && has_scalar_gain_target(&target_kinds[..n_coords])
+        && head0_base_alignment_ratio(board_model).is_some();
+    let mut all_windows_dora_safe = dora_eligible;
 
     let mut samples: Vec<(f64, f64, f64, f64, f64, f64)> = Vec::with_capacity(prep_windows.len());
-    // Each entry: (du, norm_weight, delta_alpha, num_yb_yt, den_yb_yb, err0_sq)
+    // Each entry: (du, norm_weight, alpha, num_yb_yt, den_yb_yb, err0_sq)
     for pw in prep_windows {
+        if pw.is_muted {
+            all_windows_dora_safe = false;
+        }
         let Ok((fwd0, _)) = eval_v5_model_forward_carrying_state(
             board_model,
             pw.dry_l,
@@ -111,11 +173,13 @@ pub(super) fn seed_linear_amplitude_pass_a(
             base_eval_cfg,
             pw.carry_in.as_ref(),
         ) else {
+            all_windows_dora_safe = false;
             continue;
         };
         let n_out = fwd0.out_l.len().min(pw.tgt_l.len());
         let w = pw.warmup.min(n_out);
         if n_out.saturating_sub(w) < 64 {
+            all_windows_dora_safe = false;
             continue;
         }
         let mut num = 0.0_f64;
@@ -139,7 +203,18 @@ pub(super) fn seed_linear_amplitude_pass_a(
             }
         }
         if den <= 1.0e-12 {
+            all_windows_dora_safe = false;
             continue;
+        }
+        if all_windows_dora_safe {
+            let rel_db = if yt_sq > 1.0e-18 {
+                10.0 * (yt_sq / den).log10()
+            } else {
+                -120.0
+            };
+            if !rel_db.is_finite() || rel_db < RADIAL_GATE_LOCK_DB || num < 0.0 {
+                all_windows_dora_safe = false;
+            }
         }
         let alpha = if pw.is_muted {
             0.0
@@ -154,48 +229,48 @@ pub(super) fn seed_linear_amplitude_pass_a(
         if !pw.is_muted && corr < 0.45 {
             continue;
         }
-        samples.push((pw.du, pw.norm_weight, alpha - 1.0, num, den, err0));
+        samples.push((pw.du, pw.norm_weight, alpha, num, den, err0));
+    }
+    let lock_dora_head0 = all_windows_dora_safe;
+    if lock_dora_head0 {
+        lin_c0[n_coords] = 0.0;
+        lin_c1[n_coords] = 0.0;
     }
     if samples.len() < 2 {
-        return false;
+        return LinearAmpSeedOutcome {
+            lock_dora_head0,
+            seeded: false,
+        };
     }
 
-    // Weighted linear regression: `delta_alpha(du) = a0 + a1 * du` (with `a0 = 0` if pinned).
-    let (a0, a1) = if pin_anchor_zero {
-        let mut s_dd = 0.0_f64;
-        let mut s_dy = 0.0_f64;
-        for &(du, wt, da, _, _, _) in &samples {
-            s_dd += wt * du * du;
-            s_dy += wt * du * da;
-        }
-        if s_dd <= 1.0e-8 {
-            return false;
-        }
-        (0.0, (s_dy / s_dd).clamp(-4.0, 4.0))
+    let z_dir_opt = if lock_dora_head0 {
+        None
     } else {
-        let mut s00 = 0.0_f64;
-        let mut s01 = 0.0_f64;
-        let mut s11 = 0.0_f64;
-        let mut r0 = 0.0_f64;
-        let mut r1 = 0.0_f64;
-        for &(du, wt, da, _, _, _) in &samples {
-            s00 += wt;
-            s01 += wt * du;
-            s11 += wt * du * du;
-            r0 += wt * da;
-            r1 += wt * du * da;
-        }
-        let det = s00 * s11 - s01 * s01;
-        if det.abs() <= 1.0e-10 {
-            return false;
-        }
-        let c0 = ((s11 * r0 - s01 * r1) / det).clamp(-4.0, 4.0);
-        let c1 = ((s00 * r1 - s01 * r0) / det).clamp(-4.0, 4.0);
-        (c0, c1)
+        let Some(z_dir) = solve_strip0_unit_scale_z_dir(board_model) else {
+            return LinearAmpSeedOutcome {
+                lock_dora_head0: false,
+                seeded: false,
+            };
+        };
+        Some(z_dir)
     };
 
+    // Weighted linear regression: `delta_alpha(du) = a0 + a1 * du` (with `a0 = 0` if pinned).
+    let lin_pts: Vec<(f64, f64, f64)> = samples
+        .iter()
+        .map(|&(du, wt, alpha, _, _, _)| (du, wt, alpha - 1.0))
+        .collect();
+    let Some((a0, a1)) = fit_weighted_line(&lin_pts, pin_anchor_zero) else {
+        return LinearAmpSeedOutcome {
+            lock_dora_head0,
+            seeded: false,
+        };
+    };
     if a0.abs() + a1.abs() < 0.05 {
-        return false;
+        return LinearAmpSeedOutcome {
+            lock_dora_head0,
+            seeded: false,
+        };
     }
 
     // Accept the closed-form linear-amplitude seed strictly when it reduces weighted waveform MSE
@@ -212,14 +287,62 @@ pub(super) fn seed_linear_amplitude_pass_a(
     }
     if err_base_total <= 1.0e-12 || err_fit_total > (1.0 - MIN_MSE_REDUCTION_RATIO) * err_base_total
     {
-        return false;
+        return LinearAmpSeedOutcome {
+            lock_dora_head0,
+            seeded: false,
+        };
     }
 
-    for m in 0..AFARS_Z_HEAD_DIM {
-        if !pin_anchor_zero {
-            lin_c0[n_coords + m] = (a0 * z_dir[m]).clamp(-MAX_Z_HEAD_ABS_F64, MAX_Z_HEAD_ABS_F64);
+    if lock_dora_head0 {
+        // Seed multiplicative octave gain (`StripLog2Gain { strip: 0 }`, or `Slot31` if absent)
+        // while keeping `z_head[0] === 0.0` so radial gain commutes with spectral switch voicings.
+        let oct_pts: Vec<(f64, f64, f64)> = samples
+            .iter()
+            .map(|&(du, wt, alpha, _, _, _)| (du, wt, alpha.max(0.125).log2()))
+            .collect();
+        let (o0, o1) = fit_weighted_line(&oct_pts, pin_anchor_zero)
+            .unwrap_or_else(|| ((1.0 + a0).max(0.125).log2(), a1 / core::f64::consts::LN_2));
+        if let Some(g0_idx) = find_strip0_log2_gain_index(&target_kinds[..n_coords]) {
+            if !pin_anchor_zero {
+                lin_c0[g0_idx] = o0.clamp(bounds[g0_idx].0, bounds[g0_idx].1);
+            }
+            lin_c1[g0_idx] = o1.clamp(bounds[g0_idx].0, bounds[g0_idx].1);
+            for (i, &kind) in target_kinds.iter().enumerate().take(n_coords) {
+                if let AfarsTargetKind::GDi { ch } = kind
+                    && usize::from(ch) < 2
+                    && board_model.g_di_lr[usize::from(ch)].abs() > 1.0e-6
+                {
+                    let g_base = board_model.g_di_lr[usize::from(ch)];
+                    if !pin_anchor_zero {
+                        lin_c0[i] = (a0 * g_base).clamp(bounds[i].0, bounds[i].1);
+                    }
+                    lin_c1[i] = (a1 * g_base).clamp(bounds[i].0, bounds[i].1);
+                }
+            }
+        } else {
+            for (i, &kind) in target_kinds.iter().enumerate().take(n_coords) {
+                if matches!(kind, AfarsTargetKind::Slot31 { .. }) {
+                    if !pin_anchor_zero {
+                        lin_c0[i] = o0.clamp(bounds[i].0, bounds[i].1);
+                    }
+                    lin_c1[i] = o1.clamp(bounds[i].0, bounds[i].1);
+                }
+            }
         }
-        lin_c1[n_coords + m] = (a1 * z_dir[m]).clamp(-MAX_Z_HEAD_ABS_F64, MAX_Z_HEAD_ABS_F64);
+        return LinearAmpSeedOutcome {
+            lock_dora_head0: true,
+            seeded: true,
+        };
+    }
+
+    if let Some(z_dir) = z_dir_opt {
+        for m in 0..AFARS_Z_HEAD_DIM {
+            if !pin_anchor_zero {
+                lin_c0[n_coords + m] =
+                    (a0 * z_dir[m]).clamp(-MAX_Z_HEAD_ABS_F64, MAX_Z_HEAD_ABS_F64);
+            }
+            lin_c1[n_coords + m] = (a1 * z_dir[m]).clamp(-MAX_Z_HEAD_ABS_F64, MAX_Z_HEAD_ABS_F64);
+        }
     }
     for (i, &kind) in target_kinds.iter().enumerate().take(n_coords) {
         if let AfarsTargetKind::GDi { ch } = kind
@@ -233,7 +356,10 @@ pub(super) fn seed_linear_amplitude_pass_a(
             lin_c1[i] = (a1 * g_base).clamp(bounds[i].0, bounds[i].1);
         }
     }
-    true
+    LinearAmpSeedOutcome {
+        lock_dora_head0: false,
+        seeded: true,
+    }
 }
 
 #[cfg(test)]
@@ -376,14 +502,15 @@ mod tests {
         let bounds = [(-2.0, 2.0), (-2.0, 2.0)];
         let mut c0 = vec![0.0; 2 + AFARS_Z_HEAD_DIM];
         let mut c1 = vec![0.0; 2 + AFARS_Z_HEAD_DIM];
-        assert!(seed_linear_amplitude_pass_a(
+        let out_mute = seed_linear_amplitude_pass_a(
             &board, &pws, &eval_cfg, &kinds, &bounds, true, true, &mut c0, &mut c1,
-        ));
+        );
+        assert!(out_mute.seeded && !out_mute.lock_dora_head0);
         assert!(c1[2] > 0.25 && c1[0] > 0.05);
 
         let mut c0_aff = vec![0.0; 2 + AFARS_Z_HEAD_DIM];
         let mut c1_aff = vec![0.0; 2 + AFARS_Z_HEAD_DIM];
-        assert!(seed_linear_amplitude_pass_a(
+        let out_aff = seed_linear_amplitude_pass_a(
             &board,
             &pws,
             &eval_cfg,
@@ -393,14 +520,67 @@ mod tests {
             false,
             &mut c0_aff,
             &mut c1_aff,
-        ));
+        );
+        assert!(out_aff.seeded && !out_aff.lock_dora_head0);
         assert!(c1_aff[2] > 0.25);
+
+        // Unmuted sweep (>= -12 dB) with `StripLog2Gain { strip: 0 }` locks DoRA Head 0 at 0.0
+        // and seeds multiplicative octave gain instead of `z_head[0]`.
+        let tgt_unmuted: Vec<f64> = base_fwd
+            .out_l
+            .iter()
+            .enumerate()
+            .map(|(i, &y)| (1.0 + 0.35 * u_of(i)) * y)
+            .collect();
+        let stem_unmuted = AfarsControlStem {
+            target_l: &tgt_unmuted,
+            target_r: &tgt_unmuted,
+            ..stem
+        };
+        let pws_unmuted = prepare_sweep_windows(
+            &board,
+            &stem_unmuted,
+            &wins,
+            &axis,
+            &knots,
+            &eval_cfg,
+            &UattLossWeights::default(),
+            &cfg,
+        )
+        .unwrap();
+        let kinds_dora = [
+            AfarsTargetKind::StripLog2Gain { strip: 0 },
+            AfarsTargetKind::GDi { ch: 0 },
+        ];
+        let bounds_dora = [(-3.0, 3.0), (-2.0, 2.0)];
+        let mut c0_dora = vec![0.0; 2 + AFARS_Z_HEAD_DIM];
+        let mut c1_dora = vec![0.0; 2 + AFARS_Z_HEAD_DIM];
+        let out_dora = seed_linear_amplitude_pass_a(
+            &board,
+            &pws_unmuted,
+            &eval_cfg,
+            &kinds_dora,
+            &bounds_dora,
+            true,
+            false,
+            &mut c0_dora,
+            &mut c1_dora,
+        );
+        assert!(out_dora.seeded && out_dora.lock_dora_head0);
+        assert_eq!(c0_dora[2], 0.0);
+        assert_eq!(c1_dora[2], 0.0);
+        assert!(
+            c1_dora[0] > 0.30,
+            "expected StripLog2Gain slope, got {}",
+            c1_dora[0]
+        );
 
         // Unspanned board (`w_ro_head = 0`) cleanly declines seeding.
         let mut zero_head = board;
         zero_head.strips[0].w_ro_head = [[[0.0; 28]; 2]; 8];
-        assert!(!seed_linear_amplitude_pass_a(
+        let out_zero = seed_linear_amplitude_pass_a(
             &zero_head, &pws, &eval_cfg, &kinds, &bounds, true, false, &mut c0, &mut c1,
-        ));
+        );
+        assert!(!out_zero.seeded && !out_zero.lock_dora_head0);
     }
 }

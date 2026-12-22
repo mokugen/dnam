@@ -152,6 +152,7 @@ pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
         lin_c0[n_coords..(n_coords + z_dim)].copy_from_slice(&initial_z_head[..z_dim]);
     }
     let mut lin_c1 = vec![0.0_f64; per_knot_dim];
+    let mut lock_dora_head0 = false;
     let mut closed_form_slot31_wins = if lock_z_head_zero {
         estimate_closed_form_slot31_windows(
             board_model,
@@ -164,7 +165,7 @@ pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
         )
     } else {
         if z_dim == AFARS_Z_HEAD_DIM {
-            let _ = seed_linear_amplitude_pass_a(
+            let outcome = seed_linear_amplitude_pass_a(
                 board_model,
                 &prep_windows,
                 &base_eval_cfg,
@@ -175,6 +176,7 @@ pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
                 &mut lin_c0,
                 &mut lin_c1,
             );
+            lock_dora_head0 = outcome.lock_dora_head0;
         }
         Vec::new()
     };
@@ -196,6 +198,7 @@ pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
             &bounds,
             uatt_weights,
             z_dim,
+            lock_dora_head0,
             pin_anchor_zero,
             &lin_c0,
             &lin_c1,
@@ -225,13 +228,21 @@ pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
             sp_spans.push(lin_sp[i]);
         }
         for m in 0..z_dim {
-            let v = (lin_c0[n_coords + m] + lin_c1[n_coords + m] * du_k)
-                .clamp(-MAX_Z_HEAD_ABS_F64, MAX_Z_HEAD_ABS_F64);
-            sp_x[base + n_coords + m] = v;
-            sp_anchor[base + n_coords + m] = v;
-            sp_lo.push(-MAX_Z_HEAD_ABS_F64);
-            sp_hi.push(MAX_Z_HEAD_ABS_F64);
-            sp_spans.push(0.5);
+            if lock_dora_head0 && m == 0 {
+                sp_x[base + n_coords] = 0.0;
+                sp_anchor[base + n_coords] = 0.0;
+                sp_lo.push(0.0);
+                sp_hi.push(0.0);
+                sp_spans.push(0.0);
+            } else {
+                let v = (lin_c0[n_coords + m] + lin_c1[n_coords + m] * du_k)
+                    .clamp(-MAX_Z_HEAD_ABS_F64, MAX_Z_HEAD_ABS_F64);
+                sp_x[base + n_coords + m] = v;
+                sp_anchor[base + n_coords + m] = v;
+                sp_lo.push(-MAX_Z_HEAD_ABS_F64);
+                sp_hi.push(MAX_Z_HEAD_ABS_F64);
+                sp_spans.push(0.5);
+            }
         }
     }
 
@@ -410,6 +421,11 @@ pub(super) fn solve_mode_a_sweep_coupled_1d_curve(
                         let d = x_cur[i] - sp_anchor[i];
                         total_loss += 0.5 * anc_lam * d * d;
                         grad_out[i] += anc_lam * d;
+                    }
+                }
+                if lock_dora_head0 && z_dim > 0 {
+                    for fi in 0..n_free {
+                        grad_out[fi * per_knot_dim + n_coords] = 0.0;
                     }
                 }
                 Ok(total_loss)
@@ -822,6 +838,7 @@ mod tests {
             ("l3_switch_1", 0.0, 0.0, 1, -23.0),
             ("l6_same", 1.0, 1.0, 0, -24.0),
             ("l6_opposed", 1.0, -1.0, 0, -24.0),
+            ("l6_switch_drive_trim", 0.62, 0.62, 1, -23.0),
         ];
         let mut summary = String::new();
         let mut any_fail = false;
