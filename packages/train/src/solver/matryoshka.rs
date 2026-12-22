@@ -38,7 +38,10 @@ use crate::solver::afars::ro_head_svd::{SpinQuantGaugeConfig, SpinQuantGaugeRepo
 use crate::solver::afars::stem::{AfarsControlMeta, AfarsControlStem};
 use crate::solver::booster::cert_gate::FullCoresetCertGate;
 use crate::solver::booster::lite_stage::{BoosterLiteStageOutput, run_booster_lite_stage};
-use crate::solver::booster::{ConstructiveBoosterConfig, find_top_erb_residual_peaks};
+use crate::solver::booster::{
+    ConstructiveBoosterConfig, find_top_erb_residual_peaks, snap_tier_to_exact_wire,
+    zero_init_additive_tier,
+};
 use crate::solver::eval::{SonaV5EvalConfig, eval_v5_model_forward};
 use crate::solver::model::{SonaV5ModelF64, StereoTrainingPairs, encode_v5_model_to_dnam_bin};
 use crate::solver::stat::{BlockTriangularStatPayload, contract_v5_stat_from_basis};
@@ -335,7 +338,20 @@ pub fn run_unified_matryoshka_circuit_board_solver(
                 (Vec::new(), Vec::new(), peaks)
             };
 
-        let (cand_strips_model, mut next_sum) =
+        // When parametric controls are active and ReferencePivot is already deeply converged at
+        // `prev_tier` (<= -42 dB phase lock, <= 0.10 dB LTAS), skip redundant pivot-only Live-2x
+        // L-BFGS and let upper-tier AFARS seed non-collinear attended strips for mode-matched
+        // Live-2x / Master-4x VarPro and `w_ro_head[s]` solving (`REQ-5.5`).
+        let skip_pivot_strip_lbfgs = parametric_active
+            && !pass1_is_pure_lti
+            && prev_sum.domains.phase_lock_db <= -42.0
+            && prev_sum.domains.tone_ltas_db <= 0.10;
+        let (cand_strips_model, mut next_sum) = if skip_pivot_strip_lbfgs {
+            let mut zero_cand = cur_model.clone();
+            zero_init_additive_tier(&mut zero_cand, tier);
+            snap_tier_to_exact_wire(&mut zero_cand, tier)?;
+            (zero_cand, prev_sum.clone())
+        } else {
             optimize_matryoshka_tier_strips(&TierStripsInput {
                 cur_model: &cur_model,
                 prev_tier,
@@ -361,7 +377,8 @@ pub fn run_unified_matryoshka_circuit_board_solver(
                 uatt_master,
                 cert_gate: cert_gate.as_ref(),
                 cfg: &cfg.booster,
-            })?;
+            })?
+        };
 
         if let (Some(astate), Some(pcache)) = (afars_state.as_mut(), prefix_cache.as_mut()) {
             let outcome = solve_upper_tier_afars_and_gate(

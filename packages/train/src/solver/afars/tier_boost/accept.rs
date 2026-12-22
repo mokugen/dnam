@@ -60,13 +60,25 @@ pub(crate) fn all_stems_monotone_and_non_regressing(
         }
         match (tier, p.master.as_ref(), c.master.as_ref()) {
             (Tier::Full, pm_opt, Some(cm)) => {
-                if !cross_mode_pro_margin_ok(&c.live, cm) {
-                    return false;
+                let prev_cross_ok = pm_opt.is_none_or(|pm| cross_mode_pro_margin_ok(&p.live, pm));
+                if prev_cross_ok {
+                    if !cross_mode_pro_margin_ok(&c.live, cm) {
+                        return false;
+                    }
+                } else if let Some(pm) = pm_opt {
+                    let prev_gap = pm.domains.phase_lock_db - p.live.domains.phase_lock_db;
+                    let cand_gap = cm.domains.phase_lock_db - c.live.domains.phase_lock_db;
+                    if cand_gap > prev_gap + 0.02 {
+                        return false;
+                    }
                 }
-                if let Some(c_m_rms) = c.rms_db_master
-                    && (c_m_rms - c.rms_db_live).abs() > MAX_TIER_RMS_STEP_DB
-                {
-                    return false;
+                if let Some(c_m_rms) = c.rms_db_master {
+                    let rms_lim = p.rms_db_master.map_or(MAX_TIER_RMS_STEP_DB, |pm_rms| {
+                        (pm_rms - p.rms_db_live).abs().max(MAX_TIER_RMS_STEP_DB) + 0.002
+                    });
+                    if (c_m_rms - c.rms_db_live).abs() > rms_lim {
+                        return false;
+                    }
                 }
                 if let Some(pm) = pm_opt
                     && (!is_uatt_pair_monotone(pm, cm)
@@ -76,17 +88,21 @@ pub(crate) fn all_stems_monotone_and_non_regressing(
                     return false;
                 }
             }
-            (Tier::Pro, _, Some(cm)) => {
+            (Tier::Pro, pm_opt, Some(cm)) => {
                 if !is_uatt_pair_monotone(&p.live, cm) {
                     return false;
                 }
-                if let Some(c_m_rms) = c.rms_db_master
-                    && ((c_m_rms - p.rms_db_live).abs() > MAX_TIER_RMS_STEP_DB
-                        || (c_m_rms - c.rms_db_live).abs() > MAX_TIER_RMS_STEP_DB)
-                {
-                    return false;
+                if let Some(c_m_rms) = c.rms_db_master {
+                    let rms_lim = p.rms_db_master.map_or(MAX_TIER_RMS_STEP_DB, |pm_rms| {
+                        (pm_rms - p.rms_db_live).abs().max(MAX_TIER_RMS_STEP_DB) + 0.002
+                    });
+                    if (c_m_rms - p.rms_db_live).abs() > rms_lim
+                        || (c_m_rms - c.rms_db_live).abs() > rms_lim
+                    {
+                        return false;
+                    }
                 }
-                if let Some(pm) = p.master.as_ref()
+                if let Some(pm) = pm_opt
                     && (!is_uatt_pair_monotone(pm, cm)
                         || cm.composite_score(is_stereo, false)
                             > pm.composite_score(is_stereo, false) + 0.03)
@@ -101,11 +117,14 @@ pub(crate) fn all_stems_monotone_and_non_regressing(
                 {
                     return false;
                 }
-                if let (Some(p_m_rms), Some(c_m_rms)) = (p.rms_db_master, c.rms_db_master)
-                    && ((c_m_rms - p_m_rms).abs() > MAX_TIER_RMS_STEP_DB
-                        || (c_m_rms - c.rms_db_live).abs() > MAX_TIER_RMS_STEP_DB)
-                {
-                    return false;
+                if let (Some(p_m_rms), Some(c_m_rms)) = (p.rms_db_master, c.rms_db_master) {
+                    let live_lim =
+                        (p_m_rms - p.rms_db_live).abs().max(MAX_TIER_RMS_STEP_DB) + 0.002;
+                    if (c_m_rms - p_m_rms).abs() > MAX_TIER_RMS_STEP_DB
+                        || (c_m_rms - c.rms_db_live).abs() > live_lim
+                    {
+                        return false;
+                    }
                 }
             }
             _ => {}
@@ -199,5 +218,39 @@ mod tests {
             star_tier_boost_improves(&prev, &cand, Tier::Pro, false),
             "Pro boost closing -51.85 -> -52.25 dB cross-mode lag must be accepted"
         );
+
+        // Pre-existing cross-mode lag (+1.2 dB) must not veto an improving Full candidate
+        // that shrinks the gap without regressing either mode, while Pro requires full
+        // cross-mode JND monotonicity against `Full@Live2x`.
+        let lagged_prev = StemModeScores {
+            live: mk_sum(Tier::Lite, -46.0, 0.15),
+            master: Some(mk_sum(Tier::Lite, -44.8, 0.22)),
+            rms_db_live: -14.0,
+            rms_db_master: Some(-14.0),
+        };
+        let improving_full = StemModeScores {
+            live: mk_sum(Tier::Full, -46.5, 0.14),
+            master: Some(mk_sum(Tier::Full, -45.5, 0.17)),
+            rms_db_live: -14.0,
+            rms_db_master: Some(-14.0),
+        };
+        assert!(all_stems_monotone_and_non_regressing(
+            core::slice::from_ref(&lagged_prev),
+            core::slice::from_ref(&improving_full),
+            Tier::Full,
+            false,
+        ));
+        let widening_full = StemModeScores {
+            live: mk_sum(Tier::Full, -46.5, 0.14),
+            master: Some(mk_sum(Tier::Full, -44.8, 0.22)),
+            rms_db_live: -14.0,
+            rms_db_master: Some(-14.0),
+        };
+        assert!(!all_stems_monotone_and_non_regressing(
+            core::slice::from_ref(&lagged_prev),
+            core::slice::from_ref(&widening_full),
+            Tier::Full,
+            false,
+        ));
     }
 }

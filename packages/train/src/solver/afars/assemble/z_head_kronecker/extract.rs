@@ -2,25 +2,46 @@
 //! `z_head` functional-`VarPro` polish (`ADR-0030`, `REQ-5.6`,
 //! `ref[train.pipeline.control-projection-fit]`).
 
-use dnam_kernels::SONA_V5_FEATURES_PER_STRIP;
-use dnam_vm::bin::{AFARS_Z_HEAD_DIM, AfarsTargetId, AfarsTargetKind, ControlBusAfarsV5Wire};
+use dnam_kernels::{SONA_V5_FEATURES_PER_STRIP, SONA_V5_MASTER_4X_PDC};
+use dnam_vm::bin::{
+    AFARS_Z_HEAD_DIM, AfarsTargetId, AfarsTargetKind, ControlBusAfarsV5Wire, DNBN_FLAG_STEREO_OUT,
+};
 use dnam_vm::control::afars::eval_afars_wire_point_f32;
 
 use crate::error::TrainError;
-use crate::solver::eval::{SonaV5EvalConfig, eval_v5_model_forward};
+use crate::solver::eval::{CORE_PDC_LIVE_2X, SonaV5EvalConfig, eval_v5_model_forward};
 use crate::solver::model::SonaV5ModelF64;
+use crate::solver::pooled::is_op_t_quad_active;
 use crate::solver::varpro::{
-    DryGuideZoneWeights, Erb36WhiteningFilter, extract_v5_basis_matrix_1x,
-    filter_basis_by_t_reflections,
+    DryGuideZoneWeights, Erb36WhiteningFilter, SonaV5BasisMatrix, extract_v5_basis_matrix_1x,
+    extract_v5_basis_matrix_master4x, filter_basis_by_t_reflections,
 };
 use crate::wide_gram::uplo_u_index;
 
-use super::super::super::ctrl_latch::apply_afars_targets_to_model_f64;
+use super::super::super::ctrl_latch::{AppliedAfarsModelF64, apply_afars_targets_to_model_f64};
 use super::super::super::stem::{AfarsControlMeta, AfarsControlStem};
 use super::{
     KRONECKER_SWEEP_BLOCK_FRAMES, KroneckerAudioBlock, KroneckerZHeadPolishConfig,
     MAX_KRONECKER_BLOCKS,
 };
+
+const DUAL_LIVE_WEIGHT: f64 = 0.15;
+const DUAL_MASTER_WEIGHT: f64 = 0.85;
+const _: () = assert!((DUAL_LIVE_WEIGHT + DUAL_MASTER_WEIGHT) == 1.0);
+
+#[inline]
+fn has_active_post_nl_for_m4_stack(model: &SonaV5ModelF64, cfg: &SonaV5EvalConfig) -> bool {
+    if model.pooled_q.post_mix > 0.0 || model.pooled_p.crossbar_op_gains[1].abs() > 1.0e-12 {
+        return true;
+    }
+    if cfg.wet_scale != 0.0 {
+        let n_q = SonaV5ModelF64::tier_transport_quad_count(cfg.tier);
+        if (0..n_q).any(|q| is_op_t_quad_active(&model.transport_quads[q])) {
+            return true;
+        }
+    }
+    false
+}
 
 #[inline]
 fn stereo_rms(l: &[f64], r: &[f64], is_stereo: bool) -> f64 {
@@ -118,6 +139,129 @@ struct BlockPoseMeta {
     u_norm: [f32; 16],
     weight: f64,
     rel_rms_db: Option<f64>,
+}
+
+struct OwnedBlockAudioBuffers {
+    h_l: Vec<f64>,
+    h_r: Vec<f64>,
+    res_l: Vec<f64>,
+    res_r: Vec<f64>,
+    tw_l: Vec<f64>,
+    tw_r: Vec<f64>,
+    total_n: usize,
+    is_stereo: bool,
+}
+
+impl OwnedBlockAudioBuffers {
+    fn as_view(&self) -> BlockAudioBuffers<'_> {
+        BlockAudioBuffers {
+            h_l: &self.h_l,
+            h_r: &self.h_r,
+            res_l: &self.res_l,
+            res_r: &self.res_r,
+            tw_l: &self.tw_l,
+            tw_r: &self.tw_r,
+            total_n: self.total_n,
+            is_stereo: self.is_stereo,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_projected_mode_buffers(
+    phi: &SonaV5BasisMatrix,
+    applied: &AppliedAfarsModelF64,
+    base_l: &[f64],
+    base_r: &[f64],
+    target_l: &[f64],
+    target_r: &[f64],
+    zone: &DryGuideZoneWeights,
+    erb: Option<&Erb36WhiteningFilter>,
+    n: usize,
+    z_start: usize,
+    z_end: usize,
+    is_stereo: bool,
+) -> OwnedBlockAudioBuffers {
+    let strip0 = &applied.model.strips[0];
+    let s31_l = applied.eval_cfg.slot31_lr[0];
+    let s31_r = applied.eval_cfg.slot31_lr[1];
+    let mut h_l = vec![0.0_f64; AFARS_Z_HEAD_DIM * n];
+    let mut h_r = vec![0.0_f64; AFARS_Z_HEAD_DIM * n];
+    for k in 0..AFARS_Z_HEAD_DIM {
+        let hl_k = &mut h_l[k * n..(k + 1) * n];
+        let hr_k = &mut h_r[k * n..(k + 1) * n];
+        for f in 0..SONA_V5_FEATURES_PER_STRIP {
+            let wl = strip0.w_ro_head[k][0][f] * s31_l;
+            let wr = strip0.w_ro_head[k][1][f] * s31_r;
+            if wl == 0.0 && wr == 0.0 {
+                continue;
+            }
+            let col_l = &phi.cols_l[f * phi.num_frames..f * phi.num_frames + n];
+            let col_r = &phi.cols_r[f * phi.num_frames..f * phi.num_frames + n];
+            for i in 0..n {
+                hl_k[i] += wl * col_l[i];
+                hr_k[i] += wr * col_r[i];
+            }
+        }
+    }
+    let mut res_l: Vec<f64> = (0..n).map(|i| target_l[i] - base_l[i]).collect();
+    let mut res_r: Vec<f64> = (0..n).map(|i| target_r[i] - base_r[i]).collect();
+    let mut tw_l = target_l[..n].to_vec();
+    let mut tw_r = target_r[..n].to_vec();
+    if let Some(ef) = erb.filter(|e| e.is_active) {
+        let mut tmp_l = vec![0.0_f64; n];
+        let mut tmp_r = vec![0.0_f64; n];
+        ef.apply_pair(&res_l, &res_r, &mut tmp_l, &mut tmp_r);
+        res_l.copy_from_slice(&tmp_l);
+        res_r.copy_from_slice(&tmp_r);
+        ef.apply_pair(&target_l[..n], &target_r[..n], &mut tw_l, &mut tw_r);
+        for k in 0..AFARS_Z_HEAD_DIM {
+            let hl_k = &mut h_l[k * n..(k + 1) * n];
+            let hr_k = &mut h_r[k * n..(k + 1) * n];
+            ef.apply_pair(hl_k, hr_k, &mut tmp_l, &mut tmp_r);
+            hl_k.copy_from_slice(&tmp_l);
+            hr_k.copy_from_slice(&tmp_r);
+        }
+    }
+    for i in z_start..z_end.min(n) {
+        let sw = zone.frame_weights[i].max(0.0).sqrt();
+        res_l[i] *= sw;
+        res_r[i] *= sw;
+        tw_l[i] *= sw;
+        tw_r[i] *= sw;
+        for k in 0..AFARS_Z_HEAD_DIM {
+            h_l[k * n + i] *= sw;
+            h_r[k * n + i] *= sw;
+        }
+    }
+    OwnedBlockAudioBuffers {
+        h_l,
+        h_r,
+        res_l,
+        res_r,
+        tw_l,
+        tw_r,
+        total_n: n,
+        is_stereo,
+    }
+}
+
+fn blend_live_and_master_blocks(
+    mut live_blk: KroneckerAudioBlock,
+    m4_blk: &KroneckerAudioBlock,
+) -> KroneckerAudioBlock {
+    for (g, &gm) in live_blk.gram_uplo.iter_mut().zip(&m4_blk.gram_uplo) {
+        *g = DUAL_LIVE_WEIGHT * *g + DUAL_MASTER_WEIGHT * gm;
+    }
+    for (r, &rm) in live_blk.rhs.iter_mut().zip(&m4_blk.rhs) {
+        *r = DUAL_LIVE_WEIGHT * *r + DUAL_MASTER_WEIGHT * rm;
+    }
+    live_blk.base_residual_energy = DUAL_LIVE_WEIGHT * live_blk.base_residual_energy
+        + DUAL_MASTER_WEIGHT * m4_blk.base_residual_energy;
+    live_blk.target_energy = (DUAL_LIVE_WEIGHT * live_blk.target_energy
+        + DUAL_MASTER_WEIGHT * m4_blk.target_energy)
+        .max(1.0e-12);
+    live_blk
 }
 
 /// Accumulates one `8 x 8` `uplo='U'` audio Gram block `A_b = H_b^T W_b H_b` and RHS
@@ -316,66 +460,82 @@ pub fn extract_kronecker_audio_blocks(
             )?;
             let phi = filter_basis_by_t_reflections(&phi_raw, &applied.model, &applied.eval_cfg);
 
-            // Project 28-feature `Strip 0` readout basis onto `w_ro_head[0..8]`.
-            let strip0 = &applied.model.strips[0];
-            let s31_l = applied.eval_cfg.slot31_lr[0];
-            let s31_r = applied.eval_cfg.slot31_lr[1];
-            let mut h_l = vec![0.0_f64; AFARS_Z_HEAD_DIM * n];
-            let mut h_r = vec![0.0_f64; AFARS_Z_HEAD_DIM * n];
-            for k in 0..AFARS_Z_HEAD_DIM {
-                let hl_k = &mut h_l[k * n..(k + 1) * n];
-                let hr_k = &mut h_r[k * n..(k + 1) * n];
-                for f in 0..SONA_V5_FEATURES_PER_STRIP {
-                    let wl = strip0.w_ro_head[k][0][f] * s31_l;
-                    let wr = strip0.w_ro_head[k][1][f] * s31_r;
-                    if wl == 0.0 && wr == 0.0 {
-                        continue;
-                    }
-                    let col_l = &phi.cols_l[f * phi.num_frames..f * phi.num_frames + n];
-                    let col_r = &phi.cols_r[f * phi.num_frames..f * phi.num_frames + n];
+            // Project 28-feature `Strip 0` readout basis onto `w_ro_head[0..8]` in `Live 2x`, and
+            // stack `0.15 * Live 2x + 0.85 * Master 4x` when `oversample_factor >= 2` and
+            // `sr <= 100 kHz` so Kronecker polish preserves `REQ-5.5` dual-mode parity.
+            let live_owned = build_projected_mode_buffers(
+                &phi,
+                &applied,
+                &fwd.out_l,
+                &fwd.out_r,
+                &stem.target_l[..n],
+                &stem.target_r[..n],
+                &zone,
+                erb.as_ref(),
+                n,
+                p_start,
+                p_end,
+                cfg.is_stereo,
+            );
+            let delta_pdc = SONA_V5_MASTER_4X_PDC.saturating_sub(CORE_PDC_LIVE_2X);
+            let can_stack_m4 = applied.eval_cfg.oversample_factor >= 2
+                && applied.eval_cfg.sample_rate_hz <= 100_000.0
+                && n > w_start + delta_pdc + 64
+                && !has_active_post_nl_for_m4_stack(&applied.model, &applied.eval_cfg);
+            let m4_owned = if can_stack_m4
+                && let Ok(phi_m4_raw) = extract_v5_basis_matrix_master4x(
+                    &applied.model,
+                    &stem.dry_l[..n],
+                    &stem.dry_r[..n],
+                    &applied.eval_cfg,
+                ) {
+                let phi_m4 =
+                    filter_basis_by_t_reflections(&phi_m4_raw, &applied.model, &applied.eval_cfg);
+                let (mut bl_m4, mut br_m4) = phi_m4.contract_model_readout(&applied.model);
+                let s31 = applied.eval_cfg.slot31_lr;
+                for i in 0..n {
+                    bl_m4[i] *= s31[0];
+                    br_m4[i] *= s31[1];
+                }
+                if (applied.model.header_flags & DNBN_FLAG_STEREO_OUT) == 0 {
                     for i in 0..n {
-                        hl_k[i] += wl * col_l[i];
-                        hr_k[i] += wr * col_r[i];
+                        let avg = 0.5 * (bl_m4[i] + br_m4[i]);
+                        bl_m4[i] = avg;
+                        br_m4[i] = avg;
                     }
                 }
-            }
-            let mut res_l: Vec<f64> = (0..n).map(|i| stem.target_l[i] - fwd.out_l[i]).collect();
-            let mut res_r: Vec<f64> = (0..n).map(|i| stem.target_r[i] - fwd.out_r[i]).collect();
-            let mut tw_l = stem.target_l[..n].to_vec();
-            let mut tw_r = stem.target_r[..n].to_vec();
-            if let Some(ref ef) = erb
-                && ef.is_active
-            {
-                let mut tmp_l = vec![0.0_f64; n];
-                let mut tmp_r = vec![0.0_f64; n];
-                ef.apply_pair(&res_l, &res_r, &mut tmp_l, &mut tmp_r);
-                res_l.copy_from_slice(&tmp_l);
-                res_r.copy_from_slice(&tmp_r);
-                ef.apply_pair(
-                    &stem.target_l[..n],
-                    &stem.target_r[..n],
-                    &mut tw_l,
-                    &mut tw_r,
-                );
-                for k in 0..AFARS_Z_HEAD_DIM {
-                    let hl_k = &mut h_l[k * n..(k + 1) * n];
-                    let hr_k = &mut h_r[k * n..(k + 1) * n];
-                    ef.apply_pair(hl_k, hr_k, &mut tmp_l, &mut tmp_r);
-                    hl_k.copy_from_slice(&tmp_l);
-                    hr_k.copy_from_slice(&tmp_r);
-                }
-            }
-            for i in p_start..p_end {
-                let sw = zone.frame_weights[i].max(0.0).sqrt();
-                res_l[i] *= sw;
-                res_r[i] *= sw;
-                tw_l[i] *= sw;
-                tw_r[i] *= sw;
-                for k in 0..AFARS_Z_HEAD_DIM {
-                    h_l[k * n + i] *= sw;
-                    h_r[k * n + i] *= sw;
-                }
-            }
+                let mut tl_sh = vec![0.0_f64; n];
+                let mut tr_sh = vec![0.0_f64; n];
+                tl_sh[delta_pdc..n].copy_from_slice(&stem.target_l[..n - delta_pdc]);
+                tr_sh[delta_pdc..n].copy_from_slice(&stem.target_r[..n - delta_pdc]);
+                let mut dl_sh = vec![0.0_f64; n];
+                let mut dr_sh = vec![0.0_f64; n];
+                dl_sh[delta_pdc..n].copy_from_slice(&stem.dry_l[..n - delta_pdc]);
+                dr_sh[delta_pdc..n].copy_from_slice(&stem.dry_r[..n - delta_pdc]);
+                let w_m4 = w_start + delta_pdc;
+                let zone_m4 = DryGuideZoneWeights::build(&dl_sh, &dr_sh, &tl_sh, &tr_sh, w_m4, sr);
+                let erb_m4 =
+                    Erb36WhiteningFilter::build(&tl_sh[w_m4..n], &tr_sh[w_m4..n], None, 1.0, sr)
+                        .ok();
+                let m4_s = (p_start + delta_pdc).min(n);
+                let m4_e = (p_end + delta_pdc).min(n);
+                Some(build_projected_mode_buffers(
+                    &phi_m4,
+                    &applied,
+                    &bl_m4,
+                    &br_m4,
+                    &tl_sh,
+                    &tr_sh,
+                    &zone_m4,
+                    erb_m4.as_ref(),
+                    n,
+                    m4_s,
+                    m4_e,
+                    cfg.is_stereo,
+                ))
+            } else {
+                None
+            };
 
             let pose_rms = stereo_rms(
                 &stem.target_l[p_start..p_end],
@@ -391,15 +551,25 @@ pub fn extract_kronecker_audio_blocks(
                 weight: p_weight,
                 rel_rms_db: rdb,
             };
-            let bufs = BlockAudioBuffers {
-                h_l: &h_l,
-                h_r: &h_r,
-                res_l: &res_l,
-                res_r: &res_r,
-                tw_l: &tw_l,
-                tw_r: &tw_r,
-                total_n: n,
-                is_stereo: cfg.is_stereo,
+            let live_view = live_owned.as_view();
+            let m4_view = m4_owned.as_ref().map(OwnedBlockAudioBuffers::as_view);
+
+            let push_blended = |blocks: &mut Vec<KroneckerAudioBlock>, s: usize, e: usize| {
+                let Some(live_blk) = accumulate_single_audio_block(&pose_meta, &live_view, s, e)
+                else {
+                    return;
+                };
+                if let Some(ref mv) = m4_view {
+                    let ms = (s + delta_pdc).min(n);
+                    let me = (e + delta_pdc).min(n);
+                    if me > ms + 8
+                        && let Some(m4_blk) = accumulate_single_audio_block(&pose_meta, mv, ms, me)
+                    {
+                        blocks.push(blend_live_and_master_blocks(live_blk, &m4_blk));
+                        return;
+                    }
+                }
+                blocks.push(live_blk);
             };
 
             if !stem.sweep_windows.is_empty() {
@@ -407,15 +577,11 @@ pub fn extract_kronecker_audio_blocks(
                 let mut cur = p_start;
                 while cur < p_end {
                     let nxt = (cur + KRONECKER_SWEEP_BLOCK_FRAMES).min(p_end);
-                    if let Some(blk) = accumulate_single_audio_block(&pose_meta, &bufs, cur, nxt) {
-                        blocks.push(blk);
-                    }
+                    push_blended(&mut blocks, cur, nxt);
                     cur = nxt;
                 }
-            } else if let Some(blk) =
-                accumulate_single_audio_block(&pose_meta, &bufs, p_start, p_end)
-            {
-                blocks.push(blk);
+            } else {
+                push_blended(&mut blocks, p_start, p_end);
             }
         }
     }

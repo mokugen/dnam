@@ -65,6 +65,9 @@ pub struct SubspaceLmSolveOptions<'a> {
     pub num_controls_hint: Option<usize>,
     /// Optional explicit override enabling or disabling `>= 32,768`-frame macro-horizon polish.
     pub force_macro_polish: Option<bool>,
+    /// Lock `Strip 0` `z_head[0..8]` to zero and skip `z_head_varpro` (used when `Arena 0`
+    /// `z_head` is already `0-ULP` locked during upper-tier exclusive `AFARS` slice solves).
+    pub lock_z_head_zero: bool,
 }
 
 impl Default for SubspaceLmSolveOptions<'_> {
@@ -75,6 +78,7 @@ impl Default for SubspaceLmSolveOptions<'_> {
             lambda_nullspace: 0.0,
             num_controls_hint: None,
             force_macro_polish: None,
+            lock_z_head_zero: false,
         }
     }
 }

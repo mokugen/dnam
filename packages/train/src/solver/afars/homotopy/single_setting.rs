@@ -190,10 +190,11 @@ pub fn solve_single_setting_with_options(
         };
     }
 
-    let lock_z_head_zero = n_coords > 0
-        && target_kinds[..n_coords]
-            .iter()
-            .all(|k| matches!(k, AfarsTargetKind::Slot31 { .. }));
+    let lock_z_head_zero = opts.lock_z_head_zero
+        || (n_coords > 0
+            && target_kinds[..n_coords]
+                .iter()
+                .all(|k| matches!(k, AfarsTargetKind::Slot31 { .. })));
     let tgt_rms = stereo_rms(&tgt_l[warmup..n], &tgt_r[warmup..n], cfg.is_stereo);
     if !lock_z_head_zero
         && tgt_rms < MUTED_SETTING_RMS_THRESHOLD
