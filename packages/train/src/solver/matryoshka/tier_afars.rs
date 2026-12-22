@@ -3,7 +3,7 @@
 //! wire-snap, upper-strip `w_ro_head[s]` regression, exclusive tier-`t` `AFARS` slice solving,
 //! and cross-stem JND monotonicity gating (`ADR-0030`, `REQ-5.3`, `REQ-5.5`, `REQ-5.6`).
 
-use dnam_kernels::{SONA_V5_FEATURES_PER_STRIP, SONA_V5_MAX_STRIPS};
+use dnam_kernels::{SONA_V5_CELLS_PER_STRIP, SONA_V5_FEATURES_PER_STRIP, SONA_V5_MAX_STRIPS};
 use dnam_vm::Tier;
 use dnam_vm::bin::{AFARS_MAX_TARGETS, AFARS_Z_HEAD_DIM, AfarsTargetId, ControlBusAfarsV5Wire};
 use dnam_vm::control::afars::eval_afars_wire_point_f32;
@@ -71,32 +71,84 @@ pub(crate) struct UpperTierGateOutcome {
 }
 
 /// Preserves `ReferencePivot`'s `Lite` physical strip backbone while adopting Circuit-Union
-/// off-center `w_ro_head`, dormant operator wakes, and `G_di` only when needed.
+/// off-center `w_ro_head[0..8]` on `Strip 0` and performing `0-ULP`-safe wakes for dormant
+/// operators needed by off-center stems. Returns `(board_model, needs_star_origin_shift)`, where
+/// `needs_star_origin_shift` is `true` strictly when waking dormant `Op-T Quad 0` alters the
+/// default pose response (`REQ-5.3`, `REQ-5.6`).
 fn prepare_pivot_preserving_board(
     pivot_model: &SonaV5ModelF64,
     board_res: &CircuitUnionBoardResult,
 ) -> (SonaV5ModelF64, bool) {
     let mut b = pivot_model.clone();
+    // Keep `w_ro_head[0..8]` exclusively on Arena 0 (`Strip 0`) so broadcast `z_head[0..8]`
+    // delivers identical `0-ULP` control response across `Lite ⊂ Full ⊂ Pro ⊂ Ultra` (`REQ-5.5`).
     b.strips[0].w_ro_head = board_res.board_model.strips[0].w_ro_head;
-    let mut needs_shift = false;
-    if board_res.needs_parallel_gdi && b.g_di_lr.iter().all(|&g| g.abs() < 1.0e-6) {
-        b.g_di_lr = board_res.board_model.g_di_lr;
-        needs_shift = true;
+    for st in b.strips.iter_mut().skip(1) {
+        st.w_ro_head = [[[0.0; SONA_V5_FEATURES_PER_STRIP]; 2]; AFARS_Z_HEAD_DIM];
     }
+
+    // Wake S_c drive on pure-linear bypass lanes (`lin_mix >= 0.999` -> 0-ULP at ReferencePivot).
+    if board_res.has_active_nonlinear {
+        for c in 0..SONA_V5_CELLS_PER_STRIP {
+            for l in 0..4 {
+                if b.strips[0].stages_s[c].drive[l] <= 1.0e-6
+                    && b.strips[0].stages_s[c].lin_mix[l] >= 0.999
+                {
+                    b.strips[0].stages_s[c].drive[l] =
+                        board_res.board_model.strips[0].stages_s[c].drive[l];
+                }
+            }
+        }
+    }
+
+    // Wake D_c ballistics on dormant modulation lanes (0-ULP when all D_c gains are 0).
+    if board_res.has_active_dynamics {
+        for c in 0..SONA_V5_CELLS_PER_STRIP {
+            let ds = &mut b.strips[0].stages_d[c];
+            let src = &board_res.board_model.strips[0].stages_d[c];
+            for l in 0..4 {
+                let gain_zero = ds.b_dyn[l] == 0.0
+                    && ds.beta_signed[l] == 0.0
+                    && ds.beta_rect[l] == 0.0
+                    && ds.vca_slope[l] == 0.0
+                    && ds.w_p[l] == 0.0;
+                if gain_zero && ds.tau_atk_inv_hz[l] <= 0.0 && ds.tau_rel_inv_hz[l] <= 0.0 {
+                    ds.tau_atk_inv_hz[l] = src.tau_atk_inv_hz[l];
+                    ds.tau_rel_inv_hz[l] = src.tau_rel_inv_hz[l];
+                }
+            }
+        }
+    }
+
+    // Wake Pooled Q routing at zero crush depth (0-ULP at ReferencePivot while gamma_bc == zoh == 0).
+    if board_res.has_active_quantizer && b.pooled_q.pre_mix <= 0.0 && b.pooled_q.post_mix <= 0.0 {
+        b.pooled_q.post_mix = board_res.board_model.pooled_q.post_mix;
+        b.pooled_q.beta_q = board_res.board_model.pooled_q.beta_q;
+    }
+
+    // Wake Pooled P carrier phasor when completely dormant (0-ULP when carrier gains are 0).
+    if board_res.has_active_pooled_p
+        && b.pooled_p.phasor_freq_hz.iter().all(|&f| f.abs() <= 1.0e-6)
+        && b.pooled_p
+            .carrier_basis_w
+            .iter()
+            .flatten()
+            .all(|&w| w.abs() <= 1.0e-6)
+    {
+        b.pooled_p.phasor_freq_hz = board_res.board_model.pooled_p.phasor_freq_hz;
+        b.pooled_p.carrier_basis_w = board_res.board_model.pooled_p.carrier_basis_w;
+    }
+
+    // Wake dormant Op-T Quad 0 only when ReferencePivot was dry and off-center stems have transport.
+    let mut needs_shift = false;
     if board_res.has_active_transport
         && !crate::solver::pooled::op_t_quad::is_op_t_quad_active(&b.transport_quads[0])
     {
         b.transport_quads[0] = board_res.board_model.transport_quads[0];
-        b.temporal_route = board_res.board_model.temporal_route;
-        needs_shift = true;
-    }
-    if board_res.has_active_pooled_p && b.pooled_p.phasor_freq_hz.iter().all(|&f| f <= 1.0e-6) {
-        b.pooled_p = board_res.board_model.pooled_p;
-        needs_shift = true;
-    }
-    if board_res.board_model.pooled_q.gamma_bc.abs() > 1.0e-6 && b.pooled_q.gamma_bc.abs() < 1.0e-6
-    {
-        b.pooled_q = board_res.board_model.pooled_q;
+        b.pooled_p.crossbar_op_gains[1] = board_res.board_model.pooled_p.crossbar_op_gains[1];
+        for k in 0..4 {
+            b.temporal_route.opt_to_lr[k] = board_res.board_model.temporal_route.opt_to_lr[k];
+        }
         needs_shift = true;
     }
     (b, needs_shift)
@@ -694,4 +746,87 @@ pub(crate) fn solve_upper_tier_afars_and_gate(
         added_afars_targets: 0,
         stems_checked: prev_scores.len(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::solver::afars::ro_head_svd::RoHeadSvdSeedReport;
+    use crate::solver::eval::eval_v5_model_forward;
+
+    #[test]
+    fn test_prepare_pivot_preserving_board_0ulp_dormant_wakes_and_no_false_gdi_shift() {
+        let sr = 48_000.0;
+        let mut pivot = SonaV5ModelF64::new(sr);
+        pivot.oversample_factor = 1;
+        pivot.g_di_lr = [0.0, 0.0];
+        pivot.strips[0].w_in_mid = [0.8, 0.6, 0.4, 0.2];
+        pivot.strips[0].w_ro_lr[0][16] = 0.7;
+        pivot.strips[0].w_ro_lr[1][16] = 0.7;
+        for c in 0..SONA_V5_CELLS_PER_STRIP {
+            pivot.strips[0].stages_s[c].drive = [0.0; 4];
+            pivot.strips[0].stages_s[c].lin_mix = [1.0; 4];
+        }
+
+        let mut union_m = pivot.clone();
+        union_m.strips[0].w_ro_head[0][0][16] = 0.5;
+        union_m.strips[0].stages_s[0].drive = [0.75; 4];
+        union_m.strips[0].stages_d[0].tau_atk_inv_hz = [12.0, 40.0, 0.0, 0.0];
+        union_m.strips[0].stages_d[0].tau_rel_inv_hz = [0.0, 0.0, 8.0, 24.0];
+        union_m.pooled_q.post_mix = 1.0;
+        union_m.pooled_q.beta_q = 4.0;
+        union_m.pooled_p.phasor_freq_hz[0] = 2.0;
+        union_m.pooled_p.carrier_basis_w[0] = [0.5; 4];
+
+        let mut board_res = CircuitUnionBoardResult {
+            board_model: union_m.clone(),
+            board_digest: [0; 32],
+            stem_profiles: Vec::new(),
+            star_idx: 0,
+            needs_parallel_gdi: true,
+            has_active_nonlinear: true,
+            has_active_dynamics: true,
+            has_active_transport: false,
+            has_active_quantizer: true,
+            has_active_pooled_p: true,
+            ro_head_report: RoHeadSvdSeedReport::default(),
+        };
+
+        let (prepared, needs_shift) = prepare_pivot_preserving_board(&pivot, &board_res);
+        assert!(
+            !needs_shift,
+            "needs_parallel_gdi and 0-ULP dormant wakes must not force ReferencePivot origin shift"
+        );
+        assert_eq!(prepared.strips[0].stages_s[0].drive, [0.75; 4]);
+        assert_eq!(prepared.strips[0].stages_d[0].tau_atk_inv_hz[0], 12.0);
+        assert_eq!(prepared.pooled_q.post_mix, 1.0);
+        assert_eq!(prepared.pooled_p.phasor_freq_hz[0], 2.0);
+
+        let dry: Vec<f64> = (0..256).map(|i| 0.3 * ((i as f64) * 0.1).sin()).collect();
+        let cfg = SonaV5EvalConfig {
+            tier: Tier::Lite,
+            sample_rate_hz: sr,
+            oversample_factor: 1,
+            ..SonaV5EvalConfig::default()
+        };
+        let y0 = eval_v5_model_forward(&pivot, &dry, &dry, &cfg).unwrap();
+        let y1 = eval_v5_model_forward(&prepared, &dry, &dry, &cfg).unwrap();
+        for i in 0..dry.len() {
+            assert_eq!(y0.out_l[i].to_bits(), y1.out_l[i].to_bits());
+            assert_eq!(y0.out_r[i].to_bits(), y1.out_r[i].to_bits());
+        }
+
+        // Waking dormant Op-T Quad 0 MUST set needs_shift and preserve sense_vca_params.
+        pivot.temporal_route.sense_vca_params[4] = 1.25;
+        board_res.has_active_transport = true;
+        board_res.board_model.transport_quads[0].delay_samples = [600.0; 4];
+        board_res.board_model.transport_quads[0].input_gains = [0.25; 4];
+        board_res.board_model.pooled_p.crossbar_op_gains[1] = 0.5;
+        board_res.board_model.temporal_route.opt_to_lr[0] = [0.25, 0.25];
+        board_res.board_model.temporal_route.sense_vca_params[4] = 0.0;
+        let (prepared_t, needs_shift_t) = prepare_pivot_preserving_board(&pivot, &board_res);
+        assert!(needs_shift_t);
+        assert_eq!(prepared_t.temporal_route.sense_vca_params[4], 1.25);
+        assert_eq!(prepared_t.pooled_p.crossbar_op_gains[1], 0.5);
+    }
 }
