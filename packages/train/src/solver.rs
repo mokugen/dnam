@@ -4,6 +4,7 @@
 pub mod afars;
 pub mod booster;
 pub mod eval;
+pub mod matryoshka;
 pub mod model;
 pub mod pooled;
 pub mod progress;
@@ -110,6 +111,10 @@ pub use afars::{
     select_z_head_leverage_observations, shift_board_origin_to_default_pose,
     solve_mode_a_sweep_stem_warm_state, solve_single_setting_with_carry,
     solve_stems_two_wave_homotopy, upper_strip_stagger_params, writeback_afars_z_head_to_settings,
+};
+pub use matryoshka::{
+    MatryoshkaSolverConfig, MatryoshkaSolverResult, MatryoshkaTierDecision,
+    run_unified_matryoshka_circuit_board_solver,
 };
 pub use model::{
     DEFAULT_LOG2_FC_1KHZ, MAX_LOG2_FC_HZ, MIN_LOG2_FC_HZ, NUM_SPARSE_ER_TAPS_ULTRA,
