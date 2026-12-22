@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! `SONA v5.0` Block-Triangular `STAT` (`uplo='U'`, `< 0.2 ms`) and Per-Stem `7,104 B` `"GRAS"`
+//! `SONA v5.0` Block-Triangular `STAT` (`uplo='U'`, `< 0.2 ms`) and Per-Stem `7,104 B` `"CTLC"`
 //! (`< 2 ms`) Zero-WAV `AFARS` Vault Sufficiency Verifiers & Re-Solvers (`proj::capsules::stat`).
 //!
 //! Canonical References:
@@ -9,10 +9,10 @@
 use dnam_engine::Tier;
 use dnam_engine::schema::DnamError;
 use dnam_train::{
-    AfarsAssemblyConfig, AfarsAssemblyResult, AfarsControlMeta, AfarsGrasCapsuleWire,
+    AfarsAssemblyConfig, AfarsAssemblyResult, AfarsControlMeta, AfarsCtlcCapsuleWire,
     BlockTriangularStatPayload, STAT_SONA_V5_BLOCK_DIMS, StatStemSufficientStats,
     apply_block_triangular_stat_to_model, decode_dnam_bin_to_v5_model, encode_v5_model_to_arenas,
-    merge_stat_stems_and_solve, resolve_afars_from_vault_gras_zero_wav, stat_block_dims_for_tier,
+    merge_stat_stems_and_solve, resolve_afars_from_vault_ctlc_zero_wav, stat_block_dims_for_tier,
     unpack_readout_weights_into_model, uplo_u_index, uplo_u_packed_len,
 };
 use dnam_vm::bin::{DnamBinBuildInput, DnamBinView, encode_dnam_bin};
@@ -28,18 +28,18 @@ fn map_train_err(err: impl core::fmt::Display) -> DnamError {
     DnamError::SchemaValidationError(format!("{err}"))
 }
 
-/// Validates a single `64 B`-aligned `7,104 B` (`111 × 64 B`) `"GRAS"` per-stem `AFARS` pullback
+/// Validates a single `64 B`-aligned `7,104 B` (`111 × 64 B`) `"CTLC"` per-stem `AFARS` pullback
 /// sufficiency capsule (`ref[container.proj.stat-uplo-u]`), returning a zero-copy reference to
-/// [`AfarsGrasCapsuleWire`].
-pub fn verify_proj_gras_chunk(bytes: &[u8]) -> Result<&AfarsGrasCapsuleWire, DnamError> {
-    AfarsGrasCapsuleWire::parse_and_validate(bytes).map_err(map_train_err)
+/// [`AfarsCtlcCapsuleWire`].
+pub fn verify_proj_ctlc_chunk(bytes: &[u8]) -> Result<&AfarsCtlcCapsuleWire, DnamError> {
+    AfarsCtlcCapsuleWire::parse_and_validate(bytes).map_err(map_train_err)
 }
 
-/// Validates a packed multi-record `64 B`-aligned `W_s × 7,104 B` (`W_s >= 1`) `"GRAS"` slice
+/// Validates a packed multi-record `64 B`-aligned `W_s × 7,104 B` (`W_s >= 1`) `"CTLC"` slice
 /// (`W_s = 1` for stationary stems, `W_s = 5` merged canonical knots for symmetric V-fold sweeps),
-/// returning a zero-copy slice `&[AfarsGrasCapsuleWire]` (`ref[container.proj.stat-uplo-u]`).
-pub fn verify_proj_gras_slice(bytes: &[u8]) -> Result<&[AfarsGrasCapsuleWire], DnamError> {
-    AfarsGrasCapsuleWire::parse_and_validate_slice(bytes).map_err(map_train_err)
+/// returning a zero-copy slice `&[AfarsCtlcCapsuleWire]` (`ref[container.proj.stat-uplo-u]`).
+pub fn verify_proj_ctlc_slice(bytes: &[u8]) -> Result<&[AfarsCtlcCapsuleWire], DnamError> {
+    AfarsCtlcCapsuleWire::parse_and_validate_slice(bytes).map_err(map_train_err)
 }
 
 const fn tier_for_stat_dim(stat_dim: usize) -> Option<Tier> {
@@ -244,26 +244,26 @@ pub fn resolve_proj_stat_stems_zero_wav(
     Ok((merged_bytes, updated_dbin))
 }
 
-/// Re-solves unified Arena 0 `ControlBusAfarsV5Wire` directly from cached `7,104 B` `"GRAS"`
+/// Re-solves unified Arena 0 `ControlBusAfarsV5Wire` directly from cached `7,104 B` `"CTLC"`
 /// Vault capsules under updated `(enabled, weight)` overrides in `< 2 ms` with **zero WAV access**
 /// and **0-ULP** invariance on all nonlinear strip, `1x` `T` reflection, and `Op-T` arenas
 /// (`REQ-5.3`, `ref[train.resume.two-tier-execution]`, `ref[container.proj.stat-uplo-u]`).
-pub fn resolve_proj_gras_zero_wav(
-    gras_chunks: &[(&[u8], bool, f64)],
+pub fn resolve_proj_ctlc_zero_wav(
+    ctlc_chunks: &[(&[u8], bool, f64)],
     dnam_bin_bytes: &[u8],
     config: &AfarsAssemblyConfig,
 ) -> Result<(Vec<u8>, AfarsAssemblyResult), DnamError> {
     let view = DnamBinView::parse(dnam_bin_bytes).map_err(map_train_err)?;
-    let mut capsules = Vec::with_capacity(gras_chunks.len());
-    let mut overrides = Vec::with_capacity(gras_chunks.len());
-    for &(raw, enabled, weight) in gras_chunks {
-        let slice = verify_proj_gras_slice(raw)?;
+    let mut capsules = Vec::with_capacity(ctlc_chunks.len());
+    let mut overrides = Vec::with_capacity(ctlc_chunks.len());
+    for &(raw, enabled, weight) in ctlc_chunks {
+        let slice = verify_proj_ctlc_slice(raw)?;
         let stem_idx = slice[0].stem_index.get();
         overrides.push((stem_idx, enabled, weight.max(0.0)));
         for cap in slice {
             if cap.stem_index.get() != stem_idx {
                 return Err(DnamError::SchemaValidationError(format!(
-                    "packed GRAS chunk mixes stem_index {} and {}",
+                    "packed CTLC chunk mixes stem_index {} and {}",
                     cap.stem_index.get(),
                     stem_idx
                 )));
@@ -275,10 +275,10 @@ pub fn resolve_proj_gras_zero_wav(
     let meta = AfarsControlMeta::from_descriptors(view.control_descriptors);
     let mut resolve_cfg = *config;
     resolve_cfg.tier = view.retained_tier;
-    // Persisted GRAS capsules are already origin-shifted relative to WGHT, keeping ReferencePivot
+    // Persisted CTLC capsules are already origin-shifted relative to WGHT, keeping ReferencePivot
     // arenas 0-ULP invariant across Path-1 Studio stem toggles.
     resolve_cfg.enable_origin_shift = false;
-    let resolved = resolve_afars_from_vault_gras_zero_wav(
+    let resolved = resolve_afars_from_vault_ctlc_zero_wav(
         &model,
         &capsules,
         Some(&overrides),
@@ -322,7 +322,7 @@ const _: () = assert!(
 mod tests {
     use super::*;
     use dnam_train::{
-        AfarsGrasBuildInput, GRAS_FLAG_ENABLED, SonaV5ModelF64, compute_board_digest,
+        AfarsCtlcBuildInput, CTLC_FLAG_ENABLED, SonaV5ModelF64, compute_board_digest,
         encode_v5_model_to_dnam_bin,
     };
     use dnam_vm::bin::{AFARS_Z_HEAD_DIM, AfarsTargetId, AfarsTargetKind, StripLParam};
@@ -400,7 +400,7 @@ mod tests {
     }
 
     #[test]
-    fn test_gras_zero_wav_stem_toggle_preserves_reference_pivot_bit_exact() {
+    fn test_ctlc_zero_wav_stem_toggle_preserves_reference_pivot_bit_exact() {
         let mut model = SonaV5ModelF64::new(48_000.0);
         model.controls = vec![
             dnam_vm::control::ControlClampDescriptor::range(0.0, 10.0, 5.0, 3, [0.0, -1.0, 1.0])
@@ -425,9 +425,9 @@ mod tests {
         u2[0] = -1.0;
         let row1 = [1.0_f32, 0.5];
         let row2 = [0.8_f32, 0.6];
-        let g1 = AfarsGrasCapsuleWire::from_components(&AfarsGrasBuildInput {
+        let g1 = AfarsCtlcCapsuleWire::from_components(&AfarsCtlcBuildInput {
             stem_index: 1,
-            flags: GRAS_FLAG_ENABLED,
+            flags: CTLC_FLAG_ENABLED,
             num_controls: 1,
             active_tier: Tier::Ultra.index() as u8,
             switch_opts: [0; 16],
@@ -443,9 +443,9 @@ mod tests {
             pullback_b_rows: &[&row1],
         })
         .unwrap();
-        let g2 = AfarsGrasCapsuleWire::from_components(&AfarsGrasBuildInput {
+        let g2 = AfarsCtlcCapsuleWire::from_components(&AfarsCtlcBuildInput {
             stem_index: 2,
-            flags: GRAS_FLAG_ENABLED,
+            flags: CTLC_FLAG_ENABLED,
             num_controls: 1,
             active_tier: Tier::Ultra.index() as u8,
             switch_opts: [0; 16],
@@ -462,7 +462,7 @@ mod tests {
         })
         .unwrap();
 
-        let (updated_all, res_all) = resolve_proj_gras_zero_wav(
+        let (updated_all, res_all) = resolve_proj_ctlc_zero_wav(
             &[(g1.as_bytes(), true, 1.0), (g2.as_bytes(), true, 1.0)],
             &dbin,
             &AfarsAssemblyConfig::default(),
@@ -471,7 +471,7 @@ mod tests {
         assert_eq!(res_all.num_active_settings, 2);
         assert!(res_all.bibo_report.vm_report.is_bibo_safe);
 
-        let (updated_toggled, res_toggled) = resolve_proj_gras_zero_wav(
+        let (updated_toggled, res_toggled) = resolve_proj_ctlc_zero_wav(
             &[(g1.as_bytes(), true, 1.0), (g2.as_bytes(), false, 1.0)],
             &dbin,
             &AfarsAssemblyConfig::default(),
@@ -495,15 +495,15 @@ mod tests {
         assert_eq!(view_toggled.arena2, orig_view.arena2);
         assert_eq!(view_toggled.arena3, orig_view.arena3);
 
-        // Multi-record packed `W_s = 5` `"GRAS"` sweep chunk (`5 x 7,104 = 35,520 B`) roundtrip &
+        // Multi-record packed `W_s = 5` `"CTLC"` sweep chunk (`5 x 7,104 = 35,520 B`) roundtrip &
         // `0-ULP` reversible Studio stem toggle.
-        let mut packed_sweep = Vec::with_capacity(5 * dnam_train::GRAS_WIRE_BYTES);
+        let mut packed_sweep = Vec::with_capacity(5 * dnam_train::CTLC_WIRE_BYTES);
         for &u_val in &[-1.0_f32, -0.5, 0.0, 0.5, 1.0] {
             let mut u_arr = [0.0_f32; 16];
             u_arr[0] = u_val;
-            let rec = AfarsGrasCapsuleWire::from_components(&AfarsGrasBuildInput {
+            let rec = AfarsCtlcCapsuleWire::from_components(&AfarsCtlcBuildInput {
                 stem_index: 3,
-                flags: GRAS_FLAG_ENABLED | dnam_train::GRAS_FLAG_MODE_A_SWEEP,
+                flags: CTLC_FLAG_ENABLED | dnam_train::CTLC_FLAG_MODE_A_SWEEP,
                 num_controls: 1,
                 active_tier: Tier::Ultra.index() as u8,
                 switch_opts: [0; 16],
@@ -521,25 +521,25 @@ mod tests {
             .unwrap();
             packed_sweep.extend_from_slice(rec.as_bytes());
         }
-        assert_eq!(packed_sweep.len(), 5 * dnam_train::GRAS_WIRE_BYTES);
-        let parsed_slice = verify_proj_gras_slice(&packed_sweep).unwrap();
+        assert_eq!(packed_sweep.len(), 5 * dnam_train::CTLC_WIRE_BYTES);
+        let parsed_slice = verify_proj_ctlc_slice(&packed_sweep).unwrap();
         assert_eq!(parsed_slice.len(), 5);
 
-        let (dbin_on_1, res_on_1) = resolve_proj_gras_zero_wav(
+        let (dbin_on_1, res_on_1) = resolve_proj_ctlc_zero_wav(
             &[(packed_sweep.as_slice(), true, 1.0)],
             &dbin,
             &AfarsAssemblyConfig::default(),
         )
         .unwrap();
         assert_eq!(res_on_1.num_active_settings, 5);
-        let (dbin_off, res_off) = resolve_proj_gras_zero_wav(
+        let (dbin_off, res_off) = resolve_proj_ctlc_zero_wav(
             &[(packed_sweep.as_slice(), false, 1.0)],
             &dbin_on_1,
             &AfarsAssemblyConfig::default(),
         )
         .unwrap();
         assert_eq!(res_off.num_active_settings, 0);
-        let (dbin_on_2, _) = resolve_proj_gras_zero_wav(
+        let (dbin_on_2, _) = resolve_proj_ctlc_zero_wav(
             &[(packed_sweep.as_slice(), true, 1.0)],
             &dbin_off,
             &AfarsAssemblyConfig::default(),
@@ -547,7 +547,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             dbin_on_1, dbin_on_2,
-            "Path-1 zero-WAV packed GRAS disable -> re-enable must be 0-ULP reversible"
+            "Path-1 zero-WAV packed CTLC disable -> re-enable must be 0-ULP reversible"
         );
     }
 }

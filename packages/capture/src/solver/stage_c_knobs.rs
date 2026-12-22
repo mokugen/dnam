@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Stage C (SIMO Multi-Port Circuit-Union Board, Label-Free Harmonic-Scaling Router, 2-Batch
 //! Parallel Star-Ray `P = 0` Homotopy + Warm-State `MODE_A_SWEEP`, `< 10 ms` Closed-Form `AFARS`
-//! Assembly, and `7,104 B` `"GRAS"` Pullback Sufficiency Capsule Emission, `solver::stage_c_knobs`).
+//! Assembly, and `7,104 B` `"CTLC"` Pullback Sufficiency Capsule Emission, `solver::stage_c_knobs`).
 //!
 //! Canonical References:
 //! - `docs/specs/training/webgpu_and_varpro_solver.md` (`ref[train.pipeline.control-projection-fit]`)
@@ -29,7 +29,7 @@ use dnam_vm::bin::AFARS_Z_HEAD_DIM;
 
 use self::board_prep::{
     build_sweep_window_slices, extract_coreset_regime_offsets, normalize_phys_controls_to_sw_and_u,
-    prepare_board_preserving_reference_pivot, serialize_gras_capsules_by_chunk_id,
+    prepare_board_preserving_reference_pivot, serialize_ctlc_capsules_by_chunk_id,
     stage_c_stationary_stem_cap,
 };
 use self::bus_helpers::apply_extracted_lfo_physics_to_control_bus;
@@ -47,8 +47,8 @@ use crate::proj::{STMC_FLAG_MODE_A_SWEEP, STMC_FLAG_STEREO};
 pub struct StageCKnobsOutput {
     /// Wall-clock Stage C duration in milliseconds.
     pub elapsed_ms: f32,
-    /// Per-stem `64 B`-aligned `7,104 B` `"GRAS"` pullback sufficiency capsules keyed by `stem.chunk_id`.
-    pub gras_chunks_by_id: BTreeMap<u32, Vec<u8>>,
+    /// Per-stem `64 B`-aligned `7,104 B` `"CTLC"` pullback sufficiency capsules keyed by `stem.chunk_id`.
+    pub ctlc_chunks_by_id: BTreeMap<u32, Vec<u8>>,
 }
 
 /// Options controlling [`solve_stage_c_knobs_with_options`].
@@ -95,7 +95,7 @@ struct OwnedAfarsStem {
 }
 
 /// Runs Stage C (SIMO Circuit-Union board + 2-batch ray-homotopy solver + `< 10 ms` closed-form
-/// `AFARS` assembly + `7,104 B` `"GRAS"` capsule emission), guaranteeing `0-ULP` invariance at
+/// `AFARS` assembly + `7,104 B` `"CTLC"` capsule emission), guaranteeing `0-ULP` invariance at
 /// `DefaultOrigin` (`AFARS(s_0, u_0) === 0`) and `< 1.5 µs` cubic-Bernstein BIBO safety (`REQ-4.2`,
 /// `REQ-5.3`, `REQ-5.6`).
 pub fn solve_stage_c_knobs(
@@ -140,7 +140,7 @@ pub(crate) fn solve_stage_c_knobs_with_options(
         }
         return Ok(StageCKnobsOutput {
             elapsed_ms: elapsed_ms_since(timer),
-            gras_chunks_by_id: BTreeMap::new(),
+            ctlc_chunks_by_id: BTreeMap::new(),
         });
     }
 
@@ -176,7 +176,7 @@ pub(crate) fn solve_stage_c_knobs_with_options(
         *dnam_bin = encode_v5_model_to_dnam_bin(&model, Tier::Ultra).map_err(map_stage_err)?;
         return Ok(StageCKnobsOutput {
             elapsed_ms: elapsed_ms_since(timer),
-            gras_chunks_by_id: BTreeMap::new(),
+            ctlc_chunks_by_id: BTreeMap::new(),
         });
     }
 
@@ -321,7 +321,7 @@ pub(crate) fn solve_stage_c_knobs_with_options(
         .collect();
 
     let has_non_star = owned_stems.iter().any(|s| !s.is_reference_pivot);
-    let mut gras_chunks_by_id = BTreeMap::new();
+    let mut ctlc_chunks_by_id = BTreeMap::new();
 
     if has_non_star {
         let afars_stems: Vec<AfarsControlStem<'_>> = owned_stems
@@ -473,7 +473,7 @@ pub(crate) fn solve_stage_c_knobs_with_options(
         *dnam_bin = encode_v5_model_to_dnam_bin(&model, Tier::Ultra).map_err(map_stage_err)?;
         let decoded_persisted = decode_dnam_bin_to_v5_model(dnam_bin).map_err(map_stage_err)?;
         let persisted_board_digest = compute_board_digest(&decoded_persisted, Tier::Ultra);
-        gras_chunks_by_id = serialize_gras_capsules_by_chunk_id(
+        ctlc_chunks_by_id = serialize_ctlc_capsules_by_chunk_id(
             &homotopy_res.settings,
             &meta,
             Tier::Ultra,
@@ -489,7 +489,7 @@ pub(crate) fn solve_stage_c_knobs_with_options(
 
     Ok(StageCKnobsOutput {
         elapsed_ms: elapsed_ms_since(timer),
-        gras_chunks_by_id,
+        ctlc_chunks_by_id,
     })
 }
 
@@ -499,8 +499,8 @@ mod tests {
 
     use dnam_engine::schema::ControlSchemaDef;
     use dnam_train::{
-        AfarsAssemblyConfig, GRAS_FLAG_ENABLED, GRAS_FLAG_MODE_A_SWEEP, GRAS_FLAG_REFERENCE_PIVOT,
-        GRAS_WIRE_BYTES, SonaV5ModelF64, set_strip_unity_passthrough,
+        AfarsAssemblyConfig, CTLC_FLAG_ENABLED, CTLC_FLAG_MODE_A_SWEEP, CTLC_FLAG_REFERENCE_PIVOT,
+        CTLC_WIRE_BYTES, SonaV5ModelF64, set_strip_unity_passthrough,
     };
     use dnam_vm::SonaVm;
     use dnam_vm::math::DefaultMathBackend;
@@ -513,7 +513,7 @@ mod tests {
     use crate::proj::STMC_FLAG_REFERENCE_PIVOT;
     use crate::proj::capsules::build_proj_stmc_capsule;
     use crate::proj::capsules::stat::{
-        resolve_proj_gras_zero_wav, verify_proj_gras_chunk, verify_proj_gras_slice,
+        resolve_proj_ctlc_zero_wav, verify_proj_ctlc_chunk, verify_proj_ctlc_slice,
     };
     use crate::proj::directory::StmcTrajectoryWindow;
     use crate::proj::schema::{StemProvenance, StemRegistryEntry};
@@ -552,7 +552,7 @@ mod tests {
     }
 
     #[test]
-    fn test_stage_c_mode_a_sweep_fits_full_trajectory_beyond_4096_prefix_and_gras_resolves() {
+    fn test_stage_c_mode_a_sweep_fits_full_trajectory_beyond_4096_prefix_and_ctlc_resolves() {
         let n_frames = CORESET_FP32_MIN_FRAMES_PER_STEM;
         let active_sweep_frames = 8_192_usize;
         assert!(n_frames >= 24_576 && active_sweep_frames > 4_096);
@@ -752,35 +752,35 @@ mod tests {
             "Upper sweep half u=+1.0 must recover boost beyond 4,096-frame prefix, got {g_hi:.4}"
         );
 
-        // Verify mismatched-INPC dry stem was excluded and packed `W_s x 7,104 B` `"GRAS"` verified.
-        assert!(!out.gras_chunks_by_id.contains_key(&12));
-        let star_gras_raw = out.gras_chunks_by_id.get(&10).expect("star GRAS chunk");
-        let sweep_gras_raw = out.gras_chunks_by_id.get(&11).expect("sweep GRAS chunk");
-        assert_eq!(star_gras_raw.len(), GRAS_WIRE_BYTES);
+        // Verify mismatched-INPC dry stem was excluded and packed `W_s x 7,104 B` `"CTLC"` verified.
+        assert!(!out.ctlc_chunks_by_id.contains_key(&12));
+        let star_ctlc_raw = out.ctlc_chunks_by_id.get(&10).expect("star CTLC chunk");
+        let sweep_ctlc_raw = out.ctlc_chunks_by_id.get(&11).expect("sweep CTLC chunk");
+        assert_eq!(star_ctlc_raw.len(), CTLC_WIRE_BYTES);
         assert!(
-            sweep_gras_raw.len() >= GRAS_WIRE_BYTES
-                && sweep_gras_raw.len().is_multiple_of(GRAS_WIRE_BYTES)
+            sweep_ctlc_raw.len() >= CTLC_WIRE_BYTES
+                && sweep_ctlc_raw.len().is_multiple_of(CTLC_WIRE_BYTES)
         );
-        let star_gras = verify_proj_gras_chunk(star_gras_raw).expect("valid star GRAS");
-        let sweep_gras_slice =
-            verify_proj_gras_slice(sweep_gras_raw).expect("valid sweep GRAS slice");
-        assert_ne!(star_gras.flags.get() & GRAS_FLAG_REFERENCE_PIVOT, 0);
-        let max_th_energy = sweep_gras_slice
+        let star_ctlc = verify_proj_ctlc_chunk(star_ctlc_raw).expect("valid star CTLC");
+        let sweep_ctlc_slice =
+            verify_proj_ctlc_slice(sweep_ctlc_raw).expect("valid sweep CTLC slice");
+        assert_ne!(star_ctlc.flags.get() & CTLC_FLAG_REFERENCE_PIVOT, 0);
+        let max_th_energy = sweep_ctlc_slice
             .iter()
-            .map(|sweep_gras| {
+            .map(|sweep_ctlc| {
                 assert_eq!(
-                    sweep_gras.flags.get() & (GRAS_FLAG_ENABLED | GRAS_FLAG_MODE_A_SWEEP),
-                    GRAS_FLAG_ENABLED | GRAS_FLAG_MODE_A_SWEEP
+                    sweep_ctlc.flags.get() & (CTLC_FLAG_ENABLED | CTLC_FLAG_MODE_A_SWEEP),
+                    CTLC_FLAG_ENABLED | CTLC_FLAG_MODE_A_SWEEP
                 );
-                let nc = usize::from(sweep_gras.num_coords);
+                let nc = usize::from(sweep_ctlc.num_coords);
                 for i in 0..nc {
-                    let h_ii = sweep_gras.hess_diag[i].get();
+                    let h_ii = sweep_ctlc.hess_diag[i].get();
                     assert!(
                         h_ii.is_finite() && h_ii >= 0.0,
-                        "Sweep GRAS diagonal H[{i}]={h_ii}"
+                        "Sweep CTLC diagonal H[{i}]={h_ii}"
                     );
                 }
-                sweep_gras.theta_hat_delta[..nc]
+                sweep_ctlc.theta_hat_delta[..nc]
                     .iter()
                     .map(|v| v.get().powi(2))
                     .sum::<f64>()
@@ -788,19 +788,19 @@ mod tests {
             .fold(0.0_f64, f64::max);
         assert!(
             max_th_energy > 1.0e-3,
-            "Sweep GRAS slice must carry non-zero solved delta, got max_th_energy={max_th_energy}"
+            "Sweep CTLC slice must carry non-zero solved delta, got max_th_energy={max_th_energy}"
         );
 
-        // Mute sweep via `< 10 ms` zero-WAV AFARS GRAS re-solve, then re-enable from neutral bus.
+        // Mute sweep via `< 10 ms` zero-WAV AFARS CTLC re-solve, then re-enable from neutral bus.
         let max_resolve_ms = if cfg!(debug_assertions) { 50.0 } else { 10.0 };
         let mut mute_ms = f64::INFINITY;
         let mut muted_pair = None;
         for _ in 0..3 {
             let t0 = std::time::Instant::now();
-            let res = resolve_proj_gras_zero_wav(
+            let res = resolve_proj_ctlc_zero_wav(
                 &[
-                    (star_gras_raw.as_slice(), true, 1.0),
-                    (sweep_gras_raw.as_slice(), false, 1.0),
+                    (star_ctlc_raw.as_slice(), true, 1.0),
+                    (sweep_ctlc_raw.as_slice(), false, 1.0),
                 ],
                 &dnam_bin,
                 &AfarsAssemblyConfig::default(),
@@ -827,10 +827,10 @@ mod tests {
         let mut reenabled_pair = None;
         for _ in 0..3 {
             let t1 = std::time::Instant::now();
-            let res = resolve_proj_gras_zero_wav(
+            let res = resolve_proj_ctlc_zero_wav(
                 &[
-                    (star_gras_raw.as_slice(), true, 1.0),
-                    (sweep_gras_raw.as_slice(), true, 1.0),
+                    (star_ctlc_raw.as_slice(), true, 1.0),
+                    (sweep_ctlc_raw.as_slice(), true, 1.0),
                 ],
                 &cleared_dbin,
                 &AfarsAssemblyConfig::default(),
@@ -847,12 +847,12 @@ mod tests {
         assert!(reenabled_res.bibo_report.vm_report.is_bibo_safe);
         assert_eq!(
             reenabled_res.num_active_settings,
-            1 + sweep_gras_slice.len()
+            1 + sweep_ctlc_slice.len()
         );
         let g_hi_reenabled = measure_vm_rms_gain(&reenabled_dbin, eval_dry, 1.0);
         assert!(
             g_hi_reenabled > 1.35,
-            "re-enabling sweep via zero-WAV AFARS GRAS must restore +1.0 boost, got {g_hi_reenabled:.4}"
+            "re-enabling sweep via zero-WAV AFARS CTLC must restore +1.0 boost, got {g_hi_reenabled:.4}"
         );
     }
 }

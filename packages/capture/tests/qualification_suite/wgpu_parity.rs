@@ -261,8 +261,8 @@ fn verify_bounded_cpu_vs_wgpu_e2e_parity<M: BlackBoxModel>(
         }
     } else {
         assert!(cpu_out.report.num_controls > 0);
-        assert!(cpu_out.report.structural.gras_resolve_ms.is_some());
-        assert!(gpu_out.report.structural.gras_resolve_ms.is_some());
+        assert!(cpu_out.report.structural.ctlc_resolve_ms.is_some());
+        assert!(gpu_out.report.structural.ctlc_resolve_ms.is_some());
     }
 
     assert_level_backend_parity(

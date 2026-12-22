@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs, missing_debug_implementations)]
 //! Deterministic `< 1.5 ms` `PAFA` (`uatt_jnd`) audit-time probe prescription generator consuming
-//! packed `7,104 B` `"GRAS"` pullback capsules (`dnam_capture::audit::dynamic_and_pafa::pafa`).
+//! packed `7,104 B` `"CTLC"` pullback capsules (`dnam_capture::audit::dynamic_and_pafa::pafa`).
 
 use dnam_engine::schema::{ControlKind, DnamError};
 use dnam_train::{
-    AfarsGrasCapsuleWire, PafaConfig, PafaControlDesc, PafaControlKind, PafaInput, PafaOutput,
+    AfarsCtlcCapsuleWire, PafaConfig, PafaControlDesc, PafaControlKind, PafaInput, PafaOutput,
     recommend_pafa_probes,
 };
 use dnam_vm::bin::DnamBinView;
@@ -16,17 +16,17 @@ use super::map_err;
 use crate::proj::schema::DnamProjManifest;
 
 /// Evaluates deterministic `< 1.5 ms` `PAFA` (`uatt_jnd`) probe recommendations directly over
-/// packed `"GRAS"` pullback capsules, replacing any stale `[AFARS-PROBE]` entries in
+/// packed `"CTLC"` pullback capsules, replacing any stale `[AFARS-PROBE]` entries in
 /// `manifest.audit_report.prescriptions` (`ref[train.audit.report.prescription]`).
 pub fn append_pafa_prescriptions(
     manifest: &mut DnamProjManifest,
     dnam_bin: &[u8],
-    gras_capsules: &[&AfarsGrasCapsuleWire],
+    ctlc_capsules: &[&AfarsCtlcCapsuleWire],
 ) -> Result<Option<PafaOutput>, DnamError> {
     if let Some(ar) = manifest.audit_report.as_mut() {
         ar.prescriptions.retain(|p| !p.starts_with("[AFARS-PROBE]"));
     }
-    if gras_capsules.is_empty() || manifest.base.controls_schema.is_empty() {
+    if ctlc_capsules.is_empty() || manifest.base.controls_schema.is_empty() {
         return Ok(None);
     }
 
@@ -123,7 +123,7 @@ pub fn append_pafa_prescriptions(
     let out = recommend_pafa_probes(&PafaInput {
         view: Some(&view),
         controls: &controls,
-        gras_capsules,
+        ctlc_capsules,
         open_loop_poses: &[],
         config: PafaConfig::vault_prescriptions(),
     })
@@ -146,7 +146,7 @@ mod tests {
     use crate::proj::vault::initialize_backbone_dnam_bin_if_needed;
     use dnam_engine::schema::{ControlSchemaDef, ControlUiHints};
     use dnam_kernels::SONA_V5_MAX_STRIPS;
-    use dnam_train::{AfarsGrasBuildInput, GRAS_FLAG_ENABLED};
+    use dnam_train::{AfarsCtlcBuildInput, CTLC_FLAG_ENABLED};
     use dnam_vm::bin::{
         AFARS_Z_HEAD_DIM, AfarsTargetId, AfarsTargetKind, ControlClampDescriptorWire,
         DnamBinBuildInput, StripLParam, StripSParam, encode_dnam_bin,
@@ -265,9 +265,9 @@ mod tests {
             u[0] = u0;
             u[1] = u1;
             caps.push(
-                AfarsGrasCapsuleWire::from_components(&AfarsGrasBuildInput {
+                AfarsCtlcCapsuleWire::from_components(&AfarsCtlcBuildInput {
                     stem_index: idx as u16,
-                    flags: GRAS_FLAG_ENABLED,
+                    flags: CTLC_FLAG_ENABLED,
                     num_controls: 2,
                     active_tier: 0,
                     switch_opts: [0; 16],
@@ -285,7 +285,7 @@ mod tests {
                 .unwrap(),
             );
         }
-        let cap_refs: Vec<&AfarsGrasCapsuleWire> = caps.iter().map(Box::as_ref).collect();
+        let cap_refs: Vec<&AfarsCtlcCapsuleWire> = caps.iter().map(Box::as_ref).collect();
 
         let out = append_pafa_prescriptions(&mut manifest, &dbin, &cap_refs)
             .unwrap()

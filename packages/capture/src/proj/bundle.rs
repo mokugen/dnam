@@ -25,7 +25,7 @@ use dnam_engine::provenance::{
 };
 use dnam_engine::schema::DnamError;
 
-use super::capsules::stat::verify_proj_gras_slice;
+use super::capsules::stat::verify_proj_ctlc_slice;
 use super::directory::{
     CalbChunk64B, DnamProjPreamble, ProjAuthRecord, ProjChunkDirEntry, ProjChunkKind,
     build_proj_auth_signing_message, compute_proj_header_crc32c, parse_proj_manifest_range,
@@ -35,7 +35,7 @@ use super::directory::{
 use super::schema::DnamProjManifest;
 use super::{
     DNPJ_MAGIC, MAX_PROJ_CHUNKS, PROJ_FLAG_COMPACTED_CAPSULES, PROJ_FLAG_HAS_AUTH,
-    PROJ_FLAG_HAS_CALIBRATION, PROJ_FLAG_HAS_CAPSULES, PROJ_FLAG_HAS_GRAS, PROJ_FLAG_HAS_RAW_STEMS,
+    PROJ_FLAG_HAS_CALIBRATION, PROJ_FLAG_HAS_CAPSULES, PROJ_FLAG_HAS_CTLC, PROJ_FLAG_HAS_RAW_STEMS,
     PROJ_FLAG_HAS_STAT, PROJ_FLAG_HAS_WGHT, PROJ_FLAG_STEREO_OUT, PROJ_PREAMBLE_SIZE,
     PROJ_VERSION_MAJOR, PROJ_VERSION_MINOR,
 };
@@ -126,7 +126,7 @@ impl<'a> DnamProjView<'a> {
         let mut has_inpc = false;
         let mut has_stmc = false;
         let mut has_stat = false;
-        let mut has_gras = false;
+        let mut has_ctlc = false;
         let mut wght_view_opt: Option<ValidatedWghtPair<'a>> = None;
         let mut auth_bytes_opt: Option<&'a [u8]> = None;
         let mut stmc_flags_by_id = BTreeMap::new();
@@ -194,18 +194,18 @@ impl<'a> DnamProjView<'a> {
                     let _ = verify_proj_stat_uplo_u(payload)?;
                     has_stat = true;
                 }
-                ProjChunkKind::Gras => {
-                    let gras_slice = verify_proj_gras_slice(payload)?;
-                    for gras in gras_slice {
-                        if u32::from(gras.stem_index.get()) != entry.chunk_id {
+                ProjChunkKind::Ctlc => {
+                    let ctlc_slice = verify_proj_ctlc_slice(payload)?;
+                    for ctlc in ctlc_slice {
+                        if u32::from(ctlc.stem_index.get()) != entry.chunk_id {
                             return Err(DnamError::SchemaValidationError(format!(
-                                "GRAS stem_index ({}) != chunk directory chunk_id ({})",
-                                gras.stem_index.get(),
+                                "CTLC stem_index ({}) != chunk directory chunk_id ({})",
+                                ctlc.stem_index.get(),
                                 entry.chunk_id
                             )));
                         }
                     }
-                    has_gras = true;
+                    has_ctlc = true;
                 }
                 ProjChunkKind::Wght => {
                     let rt_view = DnamContainerView::from_bytes(payload, crypto)?;
@@ -227,7 +227,7 @@ impl<'a> DnamProjView<'a> {
             && ((fl & PROJ_FLAG_HAS_RAW_STEMS != 0) == has_spcm)
             && ((fl & PROJ_FLAG_HAS_CAPSULES != 0) == (has_inpc && has_stmc))
             && ((fl & PROJ_FLAG_HAS_STAT != 0) == has_stat)
-            && ((fl & PROJ_FLAG_HAS_GRAS != 0) == has_gras)
+            && ((fl & PROJ_FLAG_HAS_CTLC != 0) == has_ctlc)
             && ((fl & PROJ_FLAG_HAS_WGHT != 0) == has_wght)
             && ((fl & PROJ_FLAG_HAS_AUTH != 0) == auth_bytes_opt.is_some())
             && !(has_spcm && (fl & PROJ_FLAG_COMPACTED_CAPSULES != 0));
@@ -375,7 +375,7 @@ fn assemble_proj_bytes_with_digests(
             ProjChunkKind::Inpc => has_inpc = true,
             ProjChunkKind::Stmc => has_stmc = true,
             ProjChunkKind::Stat => lifecycle_flags |= PROJ_FLAG_HAS_STAT,
-            ProjChunkKind::Gras => lifecycle_flags |= PROJ_FLAG_HAS_GRAS,
+            ProjChunkKind::Ctlc => lifecycle_flags |= PROJ_FLAG_HAS_CTLC,
             ProjChunkKind::Wght => lifecycle_flags |= PROJ_FLAG_HAS_WGHT,
             ProjChunkKind::Auth => lifecycle_flags |= PROJ_FLAG_HAS_AUTH,
         }

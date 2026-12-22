@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Non-Destructive `.dnam-proj` (`DNPJ`, `v5.0`) Capture Vault Editing (`proj::vault`):
 //! `add_capture`, `remove_capture`, `replace_capture`, `set_capture_enabled`,
-//! `solve_captures_batch_into_proj`, and Two-Path (`Path 1` `0-ULP` `< 10 ms` Zero-WAV `GRAS`
+//! `solve_captures_batch_into_proj`, and Two-Path (`Path 1` `0-ULP` `< 10 ms` Zero-WAV `CTLC`
 //! Incremental vs. `Path 2` Deterministic Full Re-Pool) `SONA v5.0` Solve.
 //!
 //! Canonical References:
@@ -26,12 +26,12 @@ pub use crate::audit::{
 use crate::solver::{
     SolverOptions, SolverQualityMode, StageBBackboneSpec, StageBSolveConfig, StageDAuditOptions,
     StageDFinalizeInputs, TrainerProgressHandle, TrainerProgressSnapshot, TrainingPhase,
-    TrainingStatus, decode_coreset_lr, finalize_stage_d_and_audit_with_gras,
+    TrainingStatus, decode_coreset_lr, finalize_stage_d_and_audit_with_ctlc,
     run_stage_a_physics_probe_with_result, solve_stage_b_backbone_with_pass1,
 };
 
 use super::bundle::{VaultChunkInput, build_dnam_proj_container_from_vault_dbin};
-use super::capsules::stat::{resolve_proj_gras_zero_wav, verify_proj_gras_slice};
+use super::capsules::stat::{resolve_proj_ctlc_zero_wav, verify_proj_ctlc_slice};
 use super::directory::{
     InpcHeader64BWire, ProjChunkKind, StmcHeader128BWire, StmcTrajectoryWindow,
     build_proj_stmc_capsule, verify_proj_inpc_capsule, verify_proj_stmc_capsule,
@@ -149,7 +149,7 @@ pub(super) struct VaultState {
     pub stmc_by_id: BTreeMap<u32, Vec<u8>>,
     pub stmc_digests: BTreeMap<u32, ChunkDigest>,
     pub stat: Option<(Vec<u8>, Option<ChunkDigest>)>,
-    pub gras_by_id: BTreeMap<u32, (Vec<u8>, Option<ChunkDigest>)>,
+    pub ctlc_by_id: BTreeMap<u32, (Vec<u8>, Option<ChunkDigest>)>,
     pub wght_dnam_bin: Option<Vec<u8>>,
     pub compacted: bool,
 }
@@ -470,14 +470,14 @@ pub(super) fn rebuild_vault_container_with_progress(
             star_wet_opt = Some(wet_lr);
         } else {
             stat_out = None;
-            state.gras_by_id.clear();
+            state.ctlc_by_id.clear();
             if !options.stage_a.preserve_existing_backbone {
                 dnam_bin = initialize_backbone_dnam_bin_if_needed(None)?;
             }
         }
     }
 
-    // Stage C: Unified Arena 0 GRA(u) Hypernetwork & `< 10 ms` Zero-WAV GRAS Incremental Resume
+    // Stage C: Unified Arena 0 GRA(u) Hypernetwork & `< 10 ms` Zero-WAV CTLC Incremental Resume
     emit_vault_phase(
         progress,
         TrainingPhase::StageCKnobs,
@@ -492,28 +492,28 @@ pub(super) fn rebuild_vault_container_with_progress(
         .filter(|s| s.enabled && !s.is_reference_pivot)
         .map(|s| s.chunk_id)
         .collect();
-    let can_zero_wav_gras_resume = !need_path2
+    let can_zero_wav_ctlc_resume = !need_path2
         && !state.manifest.base.controls_schema.is_empty()
-        && !state.gras_by_id.is_empty()
+        && !state.ctlc_by_id.is_empty()
         && enabled_non_star
             .iter()
-            .all(|cid| state.gras_by_id.contains_key(cid));
+            .all(|cid| state.ctlc_by_id.contains_key(cid));
 
-    if can_zero_wav_gras_resume {
+    if can_zero_wav_ctlc_resume {
         #[cfg(not(target_arch = "wasm32"))]
-        let t_gras = std::time::Instant::now();
-        let mut gras_inputs: Vec<(&[u8], bool, f64)> = Vec::new();
+        let t_ctlc = std::time::Instant::now();
+        let mut ctlc_inputs: Vec<(&[u8], bool, f64)> = Vec::new();
         for stem in &state.manifest.stems_registry {
-            if let Some((raw, _)) = state.gras_by_id.get(&stem.chunk_id) {
-                gras_inputs.push((raw.as_slice(), stem.enabled, 1.0));
+            if let Some((raw, _)) = state.ctlc_by_id.get(&stem.chunk_id) {
+                ctlc_inputs.push((raw.as_slice(), stem.enabled, 1.0));
             }
         }
         let (updated_dbin, resolved) =
-            resolve_proj_gras_zero_wav(&gras_inputs, &dnam_bin, &AfarsAssemblyConfig::default())?;
+            resolve_proj_ctlc_zero_wav(&ctlc_inputs, &dnam_bin, &AfarsAssemblyConfig::default())?;
         dnam_bin = updated_dbin;
         #[cfg(not(target_arch = "wasm32"))]
         {
-            accum_solve_ms += t_gras.elapsed().as_secs_f32() * 1_000.0;
+            accum_solve_ms += t_ctlc.elapsed().as_secs_f32() * 1_000.0;
         }
         let _ = resolved;
     } else {
@@ -538,10 +538,10 @@ pub(super) fn rebuild_vault_container_with_progress(
         )?;
         accum_solve_ms += stage_c.elapsed_ms;
         if need_path2 {
-            state.gras_by_id.clear();
+            state.ctlc_by_id.clear();
         }
-        for (cid, raw_gras) in stage_c.gras_chunks_by_id {
-            state.gras_by_id.insert(cid, (raw_gras, None));
+        for (cid, raw_ctlc) in stage_c.ctlc_chunks_by_id {
+            state.ctlc_by_id.insert(cid, (raw_ctlc, None));
         }
     }
 
@@ -574,16 +574,16 @@ pub(super) fn rebuild_vault_container_with_progress(
     let eval_end = star_wet_opt
         .as_deref()
         .map_or(active_end, |w| active_end.min(w.len()));
-    let mut live_gras_refs: Vec<&dnam_train::AfarsGrasCapsuleWire> = Vec::new();
+    let mut live_ctlc_refs: Vec<&dnam_train::AfarsCtlcCapsuleWire> = Vec::new();
     for stem in &state.manifest.stems_registry {
         if stem.enabled
-            && let Some((raw, _)) = state.gras_by_id.get(&stem.chunk_id)
-            && let Ok(caps) = verify_proj_gras_slice(raw)
+            && let Some((raw, _)) = state.ctlc_by_id.get(&stem.chunk_id)
+            && let Ok(caps) = verify_proj_ctlc_slice(raw)
         {
-            live_gras_refs.extend(caps.iter());
+            live_ctlc_refs.extend(caps.iter());
         }
     }
-    let _stage_d = finalize_stage_d_and_audit_with_gras(
+    let _stage_d = finalize_stage_d_and_audit_with_ctlc(
         &mut state.manifest,
         &mut dnam_bin,
         StageDFinalizeInputs {
@@ -592,18 +592,18 @@ pub(super) fn rebuild_vault_container_with_progress(
             fallback_phase_lock,
             prior_solve_ms: accum_solve_ms,
             audit_opts,
-            gras_capsules: &live_gras_refs,
+            ctlc_capsules: &live_ctlc_refs,
         },
     )?;
-    if !can_zero_wav_gras_resume
-        && !state.gras_by_id.is_empty()
+    if !can_zero_wav_ctlc_resume
+        && !state.ctlc_by_id.is_empty()
         && let Ok(final_model) = dnam_train::decode_dnam_bin_to_v5_model(&dnam_bin)
     {
         let final_digest = dnam_train::compute_board_digest(&final_model, Tier::Ultra);
-        for (raw_gras, cached_dig) in state.gras_by_id.values_mut() {
+        for (raw_ctlc, cached_dig) in state.ctlc_by_id.values_mut() {
             if let Ok(caps) =
-                <[dnam_train::AfarsGrasCapsuleWire] as zerocopy::FromBytes>::mut_from_bytes(
-                    raw_gras.as_mut_slice(),
+                <[dnam_train::AfarsCtlcCapsuleWire] as zerocopy::FromBytes>::mut_from_bytes(
+                    raw_ctlc.as_mut_slice(),
                 )
             {
                 let mut changed = false;
@@ -664,12 +664,12 @@ pub(super) fn rebuild_vault_container_with_progress(
         });
     }
     for stem in &state.manifest.stems_registry {
-        if let Some((gras, gras_dig)) = state.gras_by_id.get(&stem.chunk_id) {
+        if let Some((ctlc, ctlc_dig)) = state.ctlc_by_id.get(&stem.chunk_id) {
             chunks.push(VaultChunkInput {
-                kind: ProjChunkKind::Gras,
+                kind: ProjChunkKind::Ctlc,
                 chunk_id: stem.chunk_id,
-                payload: gras.clone(),
-                cached_digest: *gras_dig,
+                payload: ctlc.clone(),
+                cached_digest: *ctlc_dig,
             });
         }
     }

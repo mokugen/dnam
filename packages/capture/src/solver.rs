@@ -13,12 +13,12 @@ pub use crate::stimulus::pipeline::{
 };
 pub use dnam_train::{
     AfarsAssemblyConfig, AfarsAssemblyResult, AfarsControlMeta, AfarsControlStem,
-    AfarsGrasCapsuleWire, AfarsHomotopyConfig, BlockTriangularStatPayload, CircuitUnionBoardConfig,
+    AfarsCtlcCapsuleWire, AfarsHomotopyConfig, BlockTriangularStatPayload, CircuitUnionBoardConfig,
     ConstructiveBoosterConfig, ConstructiveBoosterResult, CpuRunner, SonaV5ModelF64, TrainRunner,
     Wide192Accum, accumulate_uplo_u_wide192, assemble_afars_from_solved_settings,
     boost_afars_upper_tiers_monotone, build_simo_circuit_union_board,
     contract_256d_gram_tiled_wide192, decode_dnam_bin_to_v5_model, encode_v5_model_to_dnam_bin,
-    resolve_afars_from_vault_gras_zero_wav, route_controls_from_audio_observables,
+    resolve_afars_from_vault_ctlc_zero_wav, route_controls_from_audio_observables,
     run_constructive_strip_booster, solve_stems_two_wave_homotopy, solve_uplo_u_cholesky,
     solve_uplo_u_cholesky_2ch, uplo_u_index, uplo_u_packed_len,
 };
@@ -44,7 +44,7 @@ pub use stage_d_audit::{
     compute_integrated_lufs, derive_buyer_gauge_params, derive_buyer_phase_seed,
     derive_buyer_so8_gauge, derive_buyer_tardos_codebook, export_runtime_dnam_preview,
     export_runtime_dnam_watermarked, extract_arena_pole_angles_16, extract_arena_pole_angles_32,
-    extract_arena_pole_angles_34, finalize_stage_d_and_audit, finalize_stage_d_and_audit_with_gras,
+    extract_arena_pole_angles_34, finalize_stage_d_and_audit, finalize_stage_d_and_audit_with_ctlc,
     identify_pole_angles_blackbox_from_audio, measure_live_master_passband_parity_db,
     render_blackbox_probe_response,
 };

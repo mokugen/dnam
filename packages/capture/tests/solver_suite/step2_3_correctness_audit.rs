@@ -411,7 +411,7 @@ fn test_mode0_shortcut_wdw_binary_flag_and_b_head_guards() {
         StageDAuditOptions::PATH1_HEAD_ONLY,
     )
     .unwrap();
-    assert!(sc.gras_chunks_by_id.is_empty());
+    assert!(sc.ctlc_chunks_by_id.is_empty());
     assert!(verify_dnam_bin_zero_dc(&dbin).is_ok());
     assert!(
         !manifest

@@ -12,7 +12,7 @@ use dnam_capture::proj::capsules::{
     verify_proj_stmc_capsule,
 };
 use dnam_capture::proj::directory::ProjChunkKind;
-use dnam_capture::proj::verify_proj_gras_slice;
+use dnam_capture::proj::verify_proj_ctlc_slice;
 use dnam_capture::solver::{ComputeBackendPreference, SolverQualityMode, canonical_eval_warmup};
 use dnam_capture::stimulus::TopologyProbeMode;
 use dnam_capture::{
@@ -635,7 +635,7 @@ fn test_sona_v5_unified_single_capture_l1_to_l6_plumbing_and_structural_contract
     assert!(out.report.structural.zero_wav_vault_ok);
     assert!(out.report.structural.pqc_auth_and_dau2_ok);
     assert!(out.report.structural.gra_bibo_81_ok);
-    assert!(out.report.structural.gras_resolve_ms.is_some());
+    assert!(out.report.structural.ctlc_resolve_ms.is_some());
 
     let crypto = DefaultCryptoProvider::default();
     let view = DnamProjView::from_bytes(&out.proj_bytes, &crypto).expect("valid .dnam-proj v5.0");
@@ -704,15 +704,15 @@ fn test_sona_v5_unified_single_capture_l1_to_l6_plumbing_and_structural_contract
     .unwrap();
     assert_eq!(stat_dim, 256);
 
-    let gras_entries: Vec<_> = view
+    let ctlc_entries: Vec<_> = view
         .directory
         .iter()
-        .filter(|e| e.kind() == Ok(ProjChunkKind::Gras))
+        .filter(|e| e.kind() == Ok(ProjChunkKind::Ctlc))
         .collect();
-    assert!(!gras_entries.is_empty());
-    for gras_entry in gras_entries {
-        let _ = verify_proj_gras_slice(
-            view.chunk_slice(ProjChunkKind::Gras, gras_entry.chunk_id)
+    assert!(!ctlc_entries.is_empty());
+    for ctlc_entry in ctlc_entries {
+        let _ = verify_proj_ctlc_slice(
+            view.chunk_slice(ProjChunkKind::Ctlc, ctlc_entry.chunk_id)
                 .unwrap(),
         )
         .unwrap();

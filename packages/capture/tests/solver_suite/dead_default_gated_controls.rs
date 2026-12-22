@@ -16,7 +16,7 @@
 //!    and clear active control response on unseen single-knob perturbations around `w*`.
 //! 6. Unseen active multi-control poses (`Master=80%, Mix=60%, Tone=70%, Drive=75%`) beat frozen
 //!    pivot on BOTH `Ultra` and `REQ-5.6` `Lite`-stripped `.dnam`.
-//! 7. Path-1 zero-WAV packed `"GRAS"` (`W_s <= 5`) stem toggle runs fast and is `0-ULP` reversible.
+//! 7. Path-1 zero-WAV packed `"CTLC"` (`W_s <= 5`) stem toggle runs fast and is `0-ULP` reversible.
 
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;
@@ -24,9 +24,9 @@ use std::time::Instant;
 
 use dnam_capture::proj::capsules::{decode_proj_inpc_f32, decode_proj_stmc_f32};
 use dnam_capture::proj::{
-    DnamProjManifest, DnamProjView, GRAS_WIRE_BYTES, ProjChunkKind,
-    STMC_FLAG_WET_POLARITY_INVERTED, export_runtime_dnam, resolve_proj_gras_zero_wav,
-    verify_proj_gras_slice, verify_proj_inpc_capsule, verify_proj_stmc_capsule,
+    CTLC_WIRE_BYTES, DnamProjManifest, DnamProjView, ProjChunkKind,
+    STMC_FLAG_WET_POLARITY_INVERTED, export_runtime_dnam, resolve_proj_ctlc_zero_wav,
+    verify_proj_ctlc_slice, verify_proj_inpc_capsule, verify_proj_stmc_capsule,
 };
 use dnam_capture::solver::{
     ComputeBackendPreference, SolverQualityMode, canonical_eval_warmup,
@@ -182,7 +182,7 @@ fn rel_err_db(target: &[f64], pred: &[f64], warmup: usize) -> f64 {
 }
 
 #[test]
-fn test_hub_free_dead_default_gated_controls_alignment_mute_wake_and_gras_reversibility() {
+fn test_hub_free_dead_default_gated_controls_alignment_mute_wake_and_ctlc_reversibility() {
     let mut manifest = DnamProjManifest::default_reference();
     manifest.base.io_config.inputs = 1;
     manifest.base.io_config.output_mode = "mono".to_string();
@@ -362,49 +362,49 @@ fn test_hub_free_dead_default_gated_controls_alignment_mute_wake_and_gras_revers
         "unseen active L6 pose must beat frozen pivot: ultra({err_active_u:.2}<{err_frozen_u:.2}), lite({err_active_l:.2}<{err_frozen_l:.2})"
     );
 
-    // 7. Packed multi-record `"GRAS"` (`W_s <= 5`) Path-1 zero-WAV toggle is fast and `0-ULP` reversible!
-    let gras_slices: Vec<(u32, &[u8])> = view
+    // 7. Packed multi-record `"CTLC"` (`W_s <= 5`) Path-1 zero-WAV toggle is fast and `0-ULP` reversible!
+    let ctlc_slices: Vec<(u32, &[u8])> = view
         .directory
         .iter()
         .zip(&view.chunk_slices)
-        .filter_map(|(e, &sl)| (e.kind() == Ok(ProjChunkKind::Gras)).then_some((e.chunk_id, sl)))
+        .filter_map(|(e, &sl)| (e.kind() == Ok(ProjChunkKind::Ctlc)).then_some((e.chunk_id, sl)))
         .collect();
-    assert!(!gras_slices.is_empty());
+    assert!(!ctlc_slices.is_empty());
     let mut saw_packed_multi = false;
-    for &(_, raw) in &gras_slices {
-        let recs = verify_proj_gras_slice(raw).expect("valid packed GRAS slice");
-        assert_eq!(raw.len(), recs.len() * GRAS_WIRE_BYTES);
+    for &(_, raw) in &ctlc_slices {
+        let recs = verify_proj_ctlc_slice(raw).expect("valid packed CTLC slice");
+        assert_eq!(raw.len(), recs.len() * CTLC_WIRE_BYTES);
         if recs.len() > 1 {
             saw_packed_multi = true;
         }
     }
     assert!(
         saw_packed_multi,
-        "expected multi-record packed GRAS sweep chunk"
+        "expected multi-record packed CTLC sweep chunk"
     );
 
     let dbin = extract_dnam_bin(&ultra_dnam).unwrap();
     let cfg = AfarsAssemblyConfig::default();
     let all_on: Vec<(&[u8], bool, f64)> =
-        gras_slices.iter().map(|&(_, r)| (r, true, 1.0)).collect();
-    let toggle_cid = gras_slices.last().unwrap().0;
-    let one_off: Vec<(&[u8], bool, f64)> = gras_slices
+        ctlc_slices.iter().map(|&(_, r)| (r, true, 1.0)).collect();
+    let toggle_cid = ctlc_slices.last().unwrap().0;
+    let one_off: Vec<(&[u8], bool, f64)> = ctlc_slices
         .iter()
         .map(|&(cid, r)| (r, cid != toggle_cid, 1.0))
         .collect();
 
-    let (dbin_on_1, _) = resolve_proj_gras_zero_wav(&all_on, dbin, &cfg).unwrap();
+    let (dbin_on_1, _) = resolve_proj_ctlc_zero_wav(&all_on, dbin, &cfg).unwrap();
     let t0 = Instant::now();
-    let (dbin_off, _) = resolve_proj_gras_zero_wav(&one_off, &dbin_on_1, &cfg).unwrap();
+    let (dbin_off, _) = resolve_proj_ctlc_zero_wav(&one_off, &dbin_on_1, &cfg).unwrap();
     let toggle_ms = t0.elapsed().as_secs_f64() * 1_000.0;
     let max_ms = if cfg!(debug_assertions) { 60.0 } else { 2.0 };
     assert!(
         toggle_ms < max_ms,
-        "Path-1 zero-WAV packed GRAS toggle took {toggle_ms:.2} ms >= {max_ms:.1} ms"
+        "Path-1 zero-WAV packed CTLC toggle took {toggle_ms:.2} ms >= {max_ms:.1} ms"
     );
-    let (dbin_on_2, _) = resolve_proj_gras_zero_wav(&all_on, &dbin_off, &cfg).unwrap();
+    let (dbin_on_2, _) = resolve_proj_ctlc_zero_wav(&all_on, &dbin_off, &cfg).unwrap();
     assert_eq!(
         dbin_on_1, dbin_on_2,
-        "Path-1 zero-WAV packed GRAS disable -> re-enable must be 0-ULP reversible"
+        "Path-1 zero-WAV packed CTLC disable -> re-enable must be 0-ULP reversible"
     );
 }

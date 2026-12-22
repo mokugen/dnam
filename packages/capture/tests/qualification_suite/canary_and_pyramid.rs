@@ -32,7 +32,7 @@ use dnam_train::perceptual::{
     RBA_CELLS, RbaConfig, RbaWorkspace, TfSinkhornConfig, TfSinkhornPlan,
     check_uatt_adjacent_monotone, compute_rba_weights, env_ot_band_loss_and_vjp,
 };
-use dnam_train::{AfarsGrasBuildInput, AfarsGrasCapsuleWire, GRAS_FLAG_ENABLED};
+use dnam_train::{AfarsCtlcBuildInput, AfarsCtlcCapsuleWire, CTLC_FLAG_ENABLED};
 use dnam_train::{
     CORE_PDC_LIVE_2X, GCC_MAX_FFT_LEN, GCC_MAX_LAG_48K, SSM_LFO_MAX_HZ, SSM_SHIMMER_MAX_HZ,
     SonaV5ModelF64, detect_gcc_phat_cepstrum_peaks, encode_v5_model_to_dnam_bin,
@@ -140,7 +140,7 @@ fn test_offline_attention_seeders_contract() {
         .expect("TF-Sinkhorn");
     assert!(s_div.is_finite() && s_div > 0.0 && g_tf.iter().any(|&v| v.abs() > 1.0e-9));
 
-    // 4. < 1.5 ms PAFA (uatt_jnd) acquisition over packed 7,104 B GRAS capsules.
+    // 4. < 1.5 ms PAFA (uatt_jnd) acquisition over packed 7,104 B CTLC capsules.
     assert!((PAFA_MIN_UATT_JND - 0.15).abs() < 1.0e-12);
     let mut manifest = DnamProjManifest::default_reference();
     manifest.base.controls_schema = vec![make_range_ctrl("drive"), make_range_ctrl("tone")];
@@ -208,9 +208,9 @@ fn test_offline_attention_seeders_contract() {
         u[0] = u0;
         u[1] = u1;
         caps.push(
-            AfarsGrasCapsuleWire::from_components(&AfarsGrasBuildInput {
+            AfarsCtlcCapsuleWire::from_components(&AfarsCtlcBuildInput {
                 stem_index: idx as u16,
-                flags: GRAS_FLAG_ENABLED,
+                flags: CTLC_FLAG_ENABLED,
                 num_controls: 2,
                 active_tier: 0,
                 switch_opts: [0; 16],
@@ -228,11 +228,11 @@ fn test_offline_attention_seeders_contract() {
             .unwrap(),
         );
     }
-    let cap_refs: Vec<&AfarsGrasCapsuleWire> = caps.iter().map(Box::as_ref).collect();
+    let cap_refs: Vec<&AfarsCtlcCapsuleWire> = caps.iter().map(Box::as_ref).collect();
     let pafa_out = recommend_pafa_probes(&PafaInput {
         view: Some(&view),
         controls: &ctrl_descs,
-        gras_capsules: &cap_refs,
+        ctlc_capsules: &cap_refs,
         open_loop_poses: &[],
         config: PafaConfig::vault_prescriptions(),
     })
@@ -357,9 +357,9 @@ fn test_capture_attention_and_qualification_bridge_contract() {
         u[0] = u0;
         u[1] = u1;
         caps.push(
-            AfarsGrasCapsuleWire::from_components(&AfarsGrasBuildInput {
+            AfarsCtlcCapsuleWire::from_components(&AfarsCtlcBuildInput {
                 stem_index: idx as u16,
-                flags: GRAS_FLAG_ENABLED,
+                flags: CTLC_FLAG_ENABLED,
                 num_controls: 2,
                 active_tier: 0,
                 switch_opts: [0; 16],
@@ -377,7 +377,7 @@ fn test_capture_attention_and_qualification_bridge_contract() {
             .unwrap(),
         );
     }
-    let cap_refs: Vec<&AfarsGrasCapsuleWire> = caps.iter().map(Box::as_ref).collect();
+    let cap_refs: Vec<&AfarsCtlcCapsuleWire> = caps.iter().map(Box::as_ref).collect();
     let _ = append_pafa_prescriptions(&mut manifest, &dbin, &cap_refs).expect("PAFA bridge");
     let dry_lr: Vec<[f32; 2]> = dry[..4_096].iter().map(|&x| [x, x]).collect();
     let bad_wet: Vec<[f32; 2]> = dry_lr.iter().map(|&[l, r]| [-0.5 * l, -0.5 * r]).collect();

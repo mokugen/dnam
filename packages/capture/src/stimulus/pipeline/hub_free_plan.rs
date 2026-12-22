@@ -286,7 +286,7 @@ pub(crate) fn ctrls_to_pafa_pose(
 }
 
 /// Selects `1..=2` mutually orthogonal `±0.75` interior 2D/3D active probes using `dnam-train`'s
-/// unified `PAFA` acquisition engine in open-loop isotropic prior mode (`W_gras == 0`,
+/// unified `PAFA` acquisition engine in open-loop isotropic prior mode (`W_ctlc == 0`,
 /// `interior_only = true`, `ref[train.capture.planner.schedule]`, `ref[train.audit.report.prescription]`).
 #[must_use]
 pub(crate) fn select_pafa_open_loop_probes(
@@ -367,7 +367,7 @@ pub(crate) fn select_pafa_open_loop_probes(
     let Ok(pafa_out) = recommend_pafa_probes(&PafaInput {
         view: None,
         controls: &pafa_controls,
-        gras_capsules: &[],
+        ctlc_capsules: &[],
         open_loop_poses: obs_poses,
         config: PafaConfig::open_loop_planner(n_probes),
     }) else {

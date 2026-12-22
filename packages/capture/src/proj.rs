@@ -6,10 +6,10 @@
 //! - Front-loaded `64 B` Preamble + `64 B * N` Chunk Directory (`crc32c` + `sha256`) + RFC 8785 JCS
 //!   `DnamProjManifest` at byte `0` for `HTTP Range: bytes=0-65535` inspection (`parse_proj_manifest_range`).
 //! - `CALB`, `SPCM`, `INPC` (`384,640 B` / `768,640 B`), `STMC` (`388,800 B` / `772,800 B`), `STAT`
-//!   (`267,264 B` `ReferencePivot` `uplo='U'` Block-Triangular), `GRAS` (`7,104 B` per-stem `AFARS`
+//!   (`267,264 B` `ReferencePivot` `uplo='U'` Block-Triangular), `CTLC` (`7,104 B` per-stem `AFARS`
 //!   pullback sufficiency capsule), `WGHT` (`v5.0` `"sona"` `.dnam` wrapping `.dnam-bin`), and `AUTH` chunks.
 //! - `< 1 ms` `compact_to_capsules`, `< 0.2 ms` `export_runtime_dnam` & zero-WAV `STAT` re-solve,
-//!   `< 2 ms` zero-WAV `GRAS` stem-toggle / corner-append re-solve, and Two-Path Capture Vault
+//!   `< 2 ms` zero-WAV `CTLC` stem-toggle / corner-append re-solve, and Two-Path Capture Vault
 //!   editing (`add_capture`, `remove_capture`, `replace_capture`, `set_capture_enabled`).
 //!
 //! Canonical Reference: `docs/specs/containers/project_container_format.md` (`ref[container.proj.preamble-and-directory]`).
@@ -28,9 +28,9 @@ pub use bundle::{
     verify_wght_zero_dc,
 };
 pub use capsules::stat::{
-    pack_block_triangular_stat_uplo_u, resolve_proj_gras_zero_wav,
+    pack_block_triangular_stat_uplo_u, resolve_proj_ctlc_zero_wav,
     resolve_proj_stat_stems_zero_wav, resolve_proj_stat_zero_wav,
-    unpack_block_triangular_stat_uplo_u, verify_proj_gras_chunk, verify_proj_gras_slice,
+    unpack_block_triangular_stat_uplo_u, verify_proj_ctlc_chunk, verify_proj_ctlc_slice,
 };
 pub use directory::{
     CalbChunk64B, DnamProjPreamble, InpcCapsuleView, ParsedProjManifestRange, ProjAuthHeaderWire,
@@ -41,7 +41,7 @@ pub use directory::{
     set_stmc_capsule_reference_pivot_flag, verify_proj_auth_chunk, verify_proj_inpc_capsule,
     verify_proj_stat_uplo_u, verify_proj_stmc_capsule,
 };
-pub use dnam_train::{AfarsGrasCapsuleWire, GRAS_CHUNK_MAGIC, GRAS_WIRE_BYTES};
+pub use dnam_train::{AfarsCtlcCapsuleWire, CTLC_CHUNK_MAGIC, CTLC_WIRE_BYTES};
 pub use schema::{
     AuditReport, CalibrationBiquad, CalibrationSummary, DnamProjManifest, ExtractedPhysics,
     LoopbackInverseFilter, ProjectMeta, RigRoutingConfig, SolverTelemetrySummary, StemProvenance,
@@ -124,8 +124,8 @@ pub const PROJ_FLAG_HAS_AUTH: u32 = 1 << 5;
 pub const PROJ_FLAG_STEREO_OUT: u32 = 1 << 6;
 /// Bit 7: Project was compacted via [`compact_to_capsules`] (`0` `SPCM` chunks retained).
 pub const PROJ_FLAG_COMPACTED_CAPSULES: u32 = 1 << 7;
-/// Bit 8: Per-stem `64 B`-aligned `81-D` Gauss-Newton `"GRAS"` summaries are present.
-pub const PROJ_FLAG_HAS_GRAS: u32 = 1 << 8;
+/// Bit 8: Per-stem `64 B`-aligned `81-D` Gauss-Newton `"CTLC"` summaries are present.
+pub const PROJ_FLAG_HAS_CTLC: u32 = 1 << 8;
 
 /// Bitmask of all defined `PROJ_FLAG_*` bits in `v5.0` (`0x01FF`).
 pub const PROJ_FLAG_KNOWN_MASK: u32 = PROJ_FLAG_HAS_CALIBRATION
@@ -136,7 +136,7 @@ pub const PROJ_FLAG_KNOWN_MASK: u32 = PROJ_FLAG_HAS_CALIBRATION
     | PROJ_FLAG_HAS_AUTH
     | PROJ_FLAG_STEREO_OUT
     | PROJ_FLAG_COMPACTED_CAPSULES
-    | PROJ_FLAG_HAS_GRAS;
+    | PROJ_FLAG_HAS_CTLC;
 
 const _: () = assert!(PROJ_FLAG_KNOWN_MASK == 0x01FF);
 

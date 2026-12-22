@@ -2,7 +2,7 @@
 //! Per-container `< 20 ms` SONA v5.0 structural assertions:
 //! 1. `REQ-5.5` `< 0.06 dB` (`40 Hz..20 kHz` `1e-6` linear small-signal broadband probe)
 //!    single-weight `Live 2x <-> Master 4x` active-strip passband parity,
-//! 2. `REQ-5.3` `< 0.2 ms` `STAT` & (`P > 0`) `< 10 ms` `GRAS` zero-WAV `.dnam-proj` v5.0
+//! 2. `REQ-5.3` `< 0.2 ms` `STAT` & (`P > 0`) `< 10 ms` `CTLC` zero-WAV `.dnam-proj` v5.0
 //!    vault stem-toggle re-solve (`0-ULP` lower-tier nonlinear strip preservation),
 //! 3. Suite-agile PQC `DAU2` & `.dnam-proj` `AUTH` (`MLDSA87-ECDSA-P384-SHA384`) signature
 //!    verification + `REQ-5.6` `Ultra -> Lite` tier slimming,
@@ -20,8 +20,8 @@ use bibo_and_clamps::check_gra_bibo_81_and_corners;
 use dnam_capture::proj::{
     DnamProjView, PROJ_FLAG_HAS_AUTH, PROJ_VERSION_MAJOR, ProjChunkKind,
     attach_proj_auth_signature, export_runtime_dnam, export_runtime_dnam_bin,
-    export_runtime_dnam_with_crypto, resolve_proj_gras_zero_wav, resolve_proj_stat_stems_zero_wav,
-    resolve_proj_stat_zero_wav, unpack_block_triangular_stat_uplo_u, verify_proj_gras_slice,
+    export_runtime_dnam_with_crypto, resolve_proj_ctlc_zero_wav, resolve_proj_stat_stems_zero_wav,
+    resolve_proj_stat_zero_wav, unpack_block_triangular_stat_uplo_u, verify_proj_ctlc_slice,
     verify_proj_stat_uplo_u,
 };
 use dnam_capture::solver::{
@@ -54,7 +54,7 @@ static PQC_CREATOR_PUBKEY: LazyLock<Vec<u8>> = LazyLock::new(|| {
 });
 
 const STAT_MAX_RESOLVE_MS: f64 = if cfg!(debug_assertions) { 10.0 } else { 0.20 };
-const GRAS_MAX_RESOLVE_MS: f64 = if cfg!(debug_assertions) { 100.0 } else { 10.0 };
+const CTLC_MAX_RESOLVE_MS: f64 = if cfg!(debug_assertions) { 100.0 } else { 10.0 };
 
 /// Summary of per-container SONA v5.0 structural invariant checks.
 #[derive(Clone, Debug)]
@@ -65,9 +65,9 @@ pub(crate) struct ContainerStructuralReport {
     pub req_5_5_passband_parity_ok: bool,
     /// Measured zero-WAV `STAT` stem-toggle re-solve latency in milliseconds.
     pub stat_resolve_ms: f64,
-    /// Measured zero-WAV `GRAS` stem-toggle re-solve latency in milliseconds (`Some` when `P > 0`).
-    pub gras_resolve_ms: Option<f64>,
-    /// True iff zero-WAV `STAT` (and `GRAS` when `P > 0`) re-solves pass latency & `0-ULP` strip locks.
+    /// Measured zero-WAV `CTLC` stem-toggle re-solve latency in milliseconds (`Some` when `P > 0`).
+    pub ctlc_resolve_ms: Option<f64>,
+    /// True iff zero-WAV `STAT` (and `CTLC` when `P > 0`) re-solves pass latency & `0-ULP` strip locks.
     pub zero_wav_vault_ok: bool,
     /// True iff suite-agile PQC `.dnam-proj` `AUTH` and `.dnam` `DAU2` (+ `Lite` slimming) verify.
     pub pqc_auth_and_dau2_ok: bool,
@@ -98,7 +98,7 @@ fn build_small_signal_1e6_probe(num_frames: usize, dual_in: bool) -> Vec<[f32; 2
         .collect()
 }
 
-fn check_stat_and_gras_zero_wav(
+fn check_stat_and_ctlc_zero_wav(
     proj_view: &DnamProjView<'_>,
     dbin_bytes: &[u8],
     num_controls: usize,
@@ -214,24 +214,24 @@ fn check_stat_and_gras_zero_wav(
         return (stat_ms, None, ok);
     }
 
-    let gras_slices: Vec<(u32, &[u8])> = proj_view
+    let ctlc_slices: Vec<(u32, &[u8])> = proj_view
         .directory
         .iter()
         .zip(&proj_view.chunk_slices)
         .filter_map(|(entry, &slice)| {
-            (entry.kind() == Ok(ProjChunkKind::Gras)).then_some((entry.chunk_id, slice))
+            (entry.kind() == Ok(ProjChunkKind::Ctlc)).then_some((entry.chunk_id, slice))
         })
         .collect();
-    if gras_slices.is_empty() {
+    if ctlc_slices.is_empty() {
         ok = false;
-        failures.push("structural REQ-5.3: P > 0 .dnam-proj missing GRAS vault summaries".into());
+        failures.push("structural REQ-5.3: P > 0 .dnam-proj missing CTLC vault summaries".into());
         return (stat_ms, None, ok);
     }
-    for &(cid, raw) in &gras_slices {
-        if let Err(e) = verify_proj_gras_slice(raw) {
+    for &(cid, raw) in &ctlc_slices {
+        if let Err(e) = verify_proj_ctlc_slice(raw) {
             ok = false;
             failures.push(format!(
-                "structural REQ-5.3: invalid packed GRAS chunk {cid}: {e:?}"
+                "structural REQ-5.3: invalid packed CTLC chunk {cid}: {e:?}"
             ));
             return (stat_ms, None, ok);
         }
@@ -242,37 +242,37 @@ fn check_stat_and_gras_zero_wav(
         .iter()
         .find(|s| s.enabled && s.is_reference_pivot)
         .map_or(0, |s| s.chunk_id);
-    let toggle_target = gras_slices
+    let toggle_target = ctlc_slices
         .iter()
         .rev()
         .find(|&&(cid, _)| cid != star_chunk_id)
         .map(|&(cid, _)| cid);
-    let gras_inputs: Vec<(&[u8], bool, f64)> = gras_slices
+    let ctlc_inputs: Vec<(&[u8], bool, f64)> = ctlc_slices
         .iter()
         .map(|&(cid, raw)| (raw, Some(cid) != toggle_target, 1.0))
         .collect();
 
     let cfg = AfarsAssemblyConfig::default();
-    let _ = resolve_proj_gras_zero_wav(&gras_inputs, dbin_bytes, &cfg);
+    let _ = resolve_proj_ctlc_zero_wav(&ctlc_inputs, dbin_bytes, &cfg);
     let t_g0 = Instant::now();
-    let gras_res = resolve_proj_gras_zero_wav(&gras_inputs, dbin_bytes, &cfg);
-    let gras_ms = t_g0.elapsed().as_secs_f64() * 1_000.0;
-    match gras_res {
-        Ok((updated_gras_dbin, resolved)) => {
-            if gras_ms >= GRAS_MAX_RESOLVE_MS {
+    let ctlc_res = resolve_proj_ctlc_zero_wav(&ctlc_inputs, dbin_bytes, &cfg);
+    let ctlc_ms = t_g0.elapsed().as_secs_f64() * 1_000.0;
+    match ctlc_res {
+        Ok((updated_ctlc_dbin, resolved)) => {
+            if ctlc_ms >= CTLC_MAX_RESOLVE_MS {
                 ok = false;
                 failures.push(format!(
-                    "structural REQ-5.3: zero-WAV GRAS stem-toggle took {gras_ms:.3} ms >= {GRAS_MAX_RESOLVE_MS:.2} ms"
+                    "structural REQ-5.3: zero-WAV CTLC stem-toggle took {ctlc_ms:.3} ms >= {CTLC_MAX_RESOLVE_MS:.2} ms"
                 ));
             }
             if !resolved.bibo_report.vm_report.is_bibo_safe {
                 ok = false;
                 failures.push(
-                    "structural REQ-5.3: zero-WAV GRAS stem-toggle produced non-BIBO ControlBus"
+                    "structural REQ-5.3: zero-WAV CTLC stem-toggle produced non-BIBO ControlBus"
                         .to_string(),
                 );
             }
-            if let Ok(upd_g_view) = DnamBinView::parse(&updated_gras_dbin) {
+            if let Ok(upd_g_view) = DnamBinView::parse(&updated_ctlc_dbin) {
                 let arenas_locked = upd_g_view.arena0.strip_0 == orig_view.arena0.strip_0
                     && upd_g_view.arena0.reflections_lite == orig_view.arena0.reflections_lite
                     && upd_g_view.arena0.transport_lite == orig_view.arena0.transport_lite
@@ -282,39 +282,39 @@ fn check_stat_and_gras_zero_wav(
                 if !arenas_locked {
                     ok = false;
                     failures.push(
-                        "structural REQ-5.3: zero-WAV GRAS stem-toggle mutated lower-tier strip/acoustic/transport arenas"
+                        "structural REQ-5.3: zero-WAV CTLC stem-toggle mutated lower-tier strip/acoustic/transport arenas"
                             .to_string(),
                     );
                 }
                 // Verify 0-ULP reversible toggle (all-enabled -> disable -> all-enabled bit-exact).
-                let all_enabled: Vec<(&[u8], bool, f64)> = gras_slices
+                let all_enabled: Vec<(&[u8], bool, f64)> = ctlc_slices
                     .iter()
                     .map(|&(_, raw)| (raw, true, 1.0))
                     .collect();
                 if let (Ok((en_a, _)), Ok((en_b, _))) = (
-                    resolve_proj_gras_zero_wav(&all_enabled, dbin_bytes, &cfg),
-                    resolve_proj_gras_zero_wav(&all_enabled, &updated_gras_dbin, &cfg),
+                    resolve_proj_ctlc_zero_wav(&all_enabled, dbin_bytes, &cfg),
+                    resolve_proj_ctlc_zero_wav(&all_enabled, &updated_ctlc_dbin, &cfg),
                 ) && en_a != en_b
                 {
                     ok = false;
                     failures.push(
-                        "structural REQ-5.3: zero-WAV GRAS disable -> re-enable was not 0-ULP reversible"
+                        "structural REQ-5.3: zero-WAV CTLC disable -> re-enable was not 0-ULP reversible"
                             .to_string(),
                     );
                 }
             } else {
                 ok = false;
-                failures.push("structural REQ-5.3: updated GRAS .dnam-bin failed parse".into());
+                failures.push("structural REQ-5.3: updated CTLC .dnam-bin failed parse".into());
             }
         }
         Err(e) => {
             ok = false;
             failures.push(format!(
-                "structural REQ-5.3: zero-WAV GRAS stem-toggle failed: {e:?}"
+                "structural REQ-5.3: zero-WAV CTLC stem-toggle failed: {e:?}"
             ));
         }
     }
-    (stat_ms, Some(gras_ms), ok)
+    (stat_ms, Some(ctlc_ms), ok)
 }
 
 fn check_pqc_auth_and_dau2(
@@ -630,7 +630,7 @@ pub(crate) fn verify_sona_v5_container_structural_invariants(
                 live_master_parity_db: [f64::INFINITY; 4],
                 req_5_5_passband_parity_ok: false,
                 stat_resolve_ms: f64::INFINITY,
-                gras_resolve_ms: None,
+                ctlc_resolve_ms: None,
                 zero_wav_vault_ok: false,
                 pqc_auth_and_dau2_ok: false,
                 gra_bibo_81_ok: false,
@@ -688,9 +688,9 @@ pub(crate) fn verify_sona_v5_container_structural_invariants(
         }
     }
 
-    // 2. REQ-5.3 < 0.2 ms STAT & (P > 0) < 10 ms GRAS zero-WAV stem-toggle re-solve.
-    let (stat_resolve_ms, gras_resolve_ms, zero_wav_vault_ok) =
-        check_stat_and_gras_zero_wav(&proj_view, &dbin_bytes, num_controls, &mut failures);
+    // 2. REQ-5.3 < 0.2 ms STAT & (P > 0) < 10 ms CTLC zero-WAV stem-toggle re-solve.
+    let (stat_resolve_ms, ctlc_resolve_ms, zero_wav_vault_ok) =
+        check_stat_and_ctlc_zero_wav(&proj_view, &dbin_bytes, num_controls, &mut failures);
 
     // 3. Suite-agile PQC DAU2 & .dnam-proj AUTH verification.
     let pqc_auth_and_dau2_ok =
@@ -729,7 +729,7 @@ pub(crate) fn verify_sona_v5_container_structural_invariants(
         live_master_parity_db,
         req_5_5_passband_parity_ok,
         stat_resolve_ms,
-        gras_resolve_ms,
+        ctlc_resolve_ms,
         zero_wav_vault_ok,
         pqc_auth_and_dau2_ok,
         gra_bibo_81_ok,

@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 //! `Oracle-02` (`P = 6` & `P = 16` unified Arena 0 `GRA(u)` + Hadamard FM) and `Oracle-03`
-//! (zero-WAV `.dnam-proj` v5.0 `"STAT"`/`"GRAS"` vault fast-paths, `SPCM` compaction, HTTP Range
+//! (zero-WAV `.dnam-proj` v5.0 `"STAT"`/`"CTLC"` vault fast-paths, `SPCM` compaction, HTTP Range
 //! streaming, and `[CLAMP-RANGE]` / `[CLAMP-SWITCH]`).
 
 use dnam_capture::CORESET_FP32_FRAMES_PER_STEM;
 use dnam_capture::proj::{
-    DnamProjManifest, DnamProjView, PROJ_FLAG_COMPACTED_CAPSULES, PROJ_FLAG_HAS_GRAS,
+    DnamProjManifest, DnamProjView, PROJ_FLAG_COMPACTED_CAPSULES, PROJ_FLAG_HAS_CTLC,
     PROJ_FLAG_HAS_RAW_STEMS, ProjChunkKind, add_capture_with_options, build_dnam_proj_container,
     build_proj_inpc_capsule, compact_to_capsules, export_runtime_dnam, parse_proj_manifest_range,
     remove_capture_with_options, replace_capture_with_options, set_capture_enabled_with_options,
@@ -108,7 +108,7 @@ fn test_oracle_03_zero_wav_dnam_proj_vault_fastpath_and_clamping() {
     );
     let proj_added = add_capture_with_options(&compacted, off_spec, None, fast_opts).unwrap();
     let added_view = DnamProjView::from_bytes(&proj_added, &crypto).unwrap();
-    assert_ne!(added_view.preamble.lifecycle_flags & PROJ_FLAG_HAS_GRAS, 0);
+    assert_ne!(added_view.preamble.lifecycle_flags & PROJ_FLAG_HAS_CTLC, 0);
     let added_schema = &added_view.manifest.base.controls_schema;
     assert_eq!(added_schema[0].safe_clamped_range, Some([5.0, 9.0]));
     assert_eq!(
@@ -124,7 +124,7 @@ fn test_oracle_03_zero_wav_dnam_proj_vault_fastpath_and_clamping() {
         "Path 1 ReferencePivot",
     );
 
-    // Zero-WAV Path-1 stem toggle uses persisted GRAS chunks without mutating ReferencePivot.
+    // Zero-WAV Path-1 stem toggle uses persisted CTLC chunks without mutating ReferencePivot.
     let proj_muted =
         set_capture_enabled_with_options(&proj_added, "off_lead_9", false, fast_opts).unwrap();
     let muted_view = DnamProjView::from_bytes(&proj_muted, &crypto).unwrap();
@@ -140,7 +140,7 @@ fn test_oracle_03_zero_wav_dnam_proj_vault_fastpath_and_clamping() {
     assert_0_ulp_stereo(
         &audio_star_orig,
         &audio_star_after_mute,
-        "Path 1 GRAS toggle ReferencePivot 0-ULP",
+        "Path 1 CTLC toggle ReferencePivot 0-ULP",
     );
     let proj_removed = remove_capture_with_options(&proj_muted, "off_lead_9", fast_opts).unwrap();
 

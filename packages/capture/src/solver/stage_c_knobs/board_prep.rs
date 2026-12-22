@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! Stage C control normalization, `MODE_A_SWEEP` window slicing, `0-ULP` `ReferencePivot`-preserving
-//! board preparation, and per-stem `7,104 B` `"GRAS"` capsule serialization
+//! board preparation, and per-stem `7,104 B` `"CTLC"` capsule serialization
 //! (`solver::stage_c_knobs::board_prep`).
 
 use std::collections::BTreeMap;
@@ -406,10 +406,10 @@ pub(super) fn prepare_board_preserving_reference_pivot(
 
 /// Merges mirror/duplicate knot observations within one `chunk_id` (such as symmetric 9-knot
 /// V-fold sweep legs) by precision-weighted averaging into `<= 5` canonical knot records so each
-/// packed `"GRAS"` chunk stays compact (`W_s x 7,104 B`, `W_s = 1` stationary, `W_s <= 5` sweep)
+/// packed `"CTLC"` chunk stays compact (`W_s x 7,104 B`, `W_s = 1` stationary, `W_s <= 5` sweep)
 /// and re-centers every record ONCE to `Theta_base` (`absorbed_deltas`, `absorbed_z_head`) for
 /// `< 2 ms` `0-ULP` reversible Path-1 Studio zero-WAV toggles (`ref[container.proj.stat-uplo-u]`).
-pub(super) fn serialize_gras_capsules_by_chunk_id(
+pub(super) fn serialize_ctlc_capsules_by_chunk_id(
     settings: &[PerSettingSolveResult],
     meta: &AfarsControlMeta,
     active_tier: Tier,
@@ -483,7 +483,7 @@ pub(super) fn serialize_gras_capsules_by_chunk_id(
                 .collect();
         }
 
-        let mut packed = Vec::with_capacity(merged_records.len() * dnam_train::GRAS_WIRE_BYTES);
+        let mut packed = Vec::with_capacity(merged_records.len() * dnam_train::CTLC_WIRE_BYTES);
         for mut shifted in merged_records {
             for (dst, &off) in shifted.theta_hat_delta.iter_mut().zip(absorbed_deltas) {
                 *dst -= off;
@@ -501,7 +501,7 @@ pub(super) fn serialize_gras_capsules_by_chunk_id(
                 shifted.theta_hat_delta.fill(0.0);
                 shifted.z_head_hat_per_strip = [[0.0; AFARS_Z_HEAD_DIM]; SONA_V5_MAX_STRIPS];
             }
-            if let Ok(wire) = shifted.to_gras_capsule(meta.num_controls, active_tier, board_digest)
+            if let Ok(wire) = shifted.to_ctlc_capsule(meta.num_controls, active_tier, board_digest)
             {
                 packed.extend_from_slice(wire.as_bytes());
             }

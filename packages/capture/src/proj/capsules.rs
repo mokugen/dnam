@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Binary Builders & Verifiers for `.dnam-proj` (`DNPJ`, `v5.0`) Payload Capsules (`proj::capsules`):
 //! `CALB` (`64 B`), `INPC` (`2.0–2.5 s` `fp32`), `STMC` (`4,800 B` header + `2.0–2.5 s` `fp32`),
-//! `STAT` (`uplo='U'` Block-Triangular `ReferencePivot` sufficient statistics), and `GRAS` (`15,808 B`
+//! `STAT` (`uplo='U'` Block-Triangular `ReferencePivot` sufficient statistics), and `CTLC` (`15,808 B`
 //! per-stem `81-D` Gauss-Newton `GRA` summaries).
 //!
 //! Canonical Reference: `docs/specs/containers/project_container_format.md`

@@ -45,8 +45,8 @@ pub enum ProjChunkKind {
     Stmc,
     /// `b"STAT"`: `ReferencePivot` `uplo='U'` `G_0` + `C_0` Block-Triangular sufficient statistics (`267,264 B` at `Ultra`).
     Stat,
-    /// `b"GRAS"`: Per-stem `64 B`-aligned `AFARS` pullback sufficiency capsule (`7,104 B`, `chunk_id == stem_index`).
-    Gras,
+    /// `b"CTLC"`: Per-stem `64 B`-aligned `AFARS` pullback sufficiency capsule (`7,104 B`, `chunk_id == stem_index`).
+    Ctlc,
     /// `b"WGHT"`: Latest solved `v5.0` (`"sona"`) runtime `.dnam` weights (`< 0.2 ms` direct export).
     Wght,
     /// `b"AUTH"`: Suite-agile PQC creator provenance & chunk-directory `sha256` attestation.
@@ -63,7 +63,7 @@ impl ProjChunkKind {
             Self::Inpc => *b"INPC",
             Self::Stmc => *b"STMC",
             Self::Stat => *b"STAT",
-            Self::Gras => *b"GRAS",
+            Self::Ctlc => *b"CTLC",
             Self::Wght => *b"WGHT",
             Self::Auth => *b"AUTH",
         }
@@ -77,7 +77,7 @@ impl ProjChunkKind {
             b"INPC" => Ok(Self::Inpc),
             b"STMC" => Ok(Self::Stmc),
             b"STAT" => Ok(Self::Stat),
-            b"GRAS" => Ok(Self::Gras),
+            b"CTLC" => Ok(Self::Ctlc),
             b"WGHT" => Ok(Self::Wght),
             b"AUTH" => Ok(Self::Auth),
             _ => Err(DnamError::SchemaValidationError(format!(
@@ -277,7 +277,7 @@ impl DnamProjPreamble {
 pub struct ProjChunkDirEntryWire {
     /// FourCC chunk tag.
     pub fourcc: [u8; 4],
-    /// Chunk ID within FourCC (`0` for singletons, `stem_index` for `SPCM`/`STMC`/`GRAS`).
+    /// Chunk ID within FourCC (`0` for singletons, `stem_index` for `SPCM`/`STMC`/`CTLC`).
     pub chunk_id: U32,
     /// Reserved chunk flags (`0`).
     pub flags: U32,
@@ -300,9 +300,9 @@ const _: () = assert!(offset_of!(ProjChunkDirEntryWire, sha256) == 32);
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProjChunkDirEntry {
-    /// FourCC chunk tag (`CALB`, `SPCM`, `INPC`, `STMC`, `STAT`, `GRAS`, `WGHT`, `AUTH`).
+    /// FourCC chunk tag (`CALB`, `SPCM`, `INPC`, `STMC`, `STAT`, `CTLC`, `WGHT`, `AUTH`).
     pub fourcc: [u8; 4],
-    /// Unique chunk identifier within `fourcc` (`0` for singletons, `stem_index` for `STMC`/`SPCM`/`GRAS`).
+    /// Unique chunk identifier within `fourcc` (`0` for singletons, `stem_index` for `STMC`/`SPCM`/`CTLC`).
     pub chunk_id: u32,
     /// Chunk-specific flags (`0` unless defined by the chunk spec).
     pub flags: u32,

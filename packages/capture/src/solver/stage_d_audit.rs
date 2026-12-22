@@ -337,7 +337,7 @@ fn calibrate_v5_lufs_trims_in_place(
     Ok(())
 }
 
-/// Input slices and options for [`finalize_stage_d_and_audit_with_gras`].
+/// Input slices and options for [`finalize_stage_d_and_audit_with_ctlc`].
 #[derive(Clone, Copy)]
 pub struct StageDFinalizeInputs<'a> {
     /// Aligned dry reference frames `[L, R]`.
@@ -350,8 +350,8 @@ pub struct StageDFinalizeInputs<'a> {
     pub prior_solve_ms: f32,
     /// Stage D audit mode (`PATH2_FULL` vs `PATH1_HEAD_ONLY`).
     pub audit_opts: StageDAuditOptions,
-    /// Live packed `7,104 B` `"GRAS"` pullback capsules across enabled stems for `< 1.5 ms` `PAFA`.
-    pub gras_capsules: &'a [&'a dnam_train::AfarsGrasCapsuleWire],
+    /// Live packed `7,104 B` `"CTLC"` pullback capsules across enabled stems for `< 1.5 ms` `PAFA`.
+    pub ctlc_capsules: &'a [&'a dnam_train::AfarsCtlcCapsuleWire],
 }
 
 impl core::fmt::Debug for StageDFinalizeInputs<'_> {
@@ -362,7 +362,7 @@ impl core::fmt::Debug for StageDFinalizeInputs<'_> {
             .field("fallback_phase_lock", &self.fallback_phase_lock)
             .field("prior_solve_ms", &self.prior_solve_ms)
             .field("audit_opts", &self.audit_opts)
-            .field("gras_capsules_len", &self.gras_capsules.len())
+            .field("ctlc_capsules_len", &self.ctlc_capsules.len())
             .finish()
     }
 }
@@ -373,7 +373,7 @@ impl core::fmt::Debug for StageDFinalizeInputs<'_> {
 /// `< 1.5 ms` `PAFA` (`uatt_jnd`) probe recommendations, transport delay history synchronization,
 /// and zero-DC verification) (`ref[train.pipeline.host-parity-and-export]`,
 /// `ref[train.audit.report.prescription]`).
-pub fn finalize_stage_d_and_audit_with_gras(
+pub fn finalize_stage_d_and_audit_with_ctlc(
     manifest: &mut DnamProjManifest,
     dnam_bin: &mut Vec<u8>,
     inputs: StageDFinalizeInputs<'_>,
@@ -383,7 +383,7 @@ pub fn finalize_stage_d_and_audit_with_gras(
     let fallback_phase_lock = inputs.fallback_phase_lock;
     let prior_solve_ms = inputs.prior_solve_ms;
     let audit_opts = inputs.audit_opts;
-    let gras_capsules = inputs.gras_capsules;
+    let ctlc_capsules = inputs.ctlc_capsules;
 
     let _view_pre = DnamBinView::parse(dnam_bin).map_err(|_| DnamError::BufferTooSmall {
         expected: 128,
@@ -463,7 +463,7 @@ pub fn finalize_stage_d_and_audit_with_gras(
         dnam_bin,
         audit_opts.full_backbone_audit,
     )?;
-    let _ = crate::audit::append_pafa_prescriptions(manifest, dnam_bin, gras_capsules)?;
+    let _ = crate::audit::append_pafa_prescriptions(manifest, dnam_bin, ctlc_capsules)?;
     sync_manifest_transport_delay_history(&mut manifest.base, dnam_bin);
     verify_dnam_bin_zero_dc(dnam_bin)?;
 
@@ -516,7 +516,7 @@ pub fn finalize_stage_d_and_audit(
     prior_solve_ms: f32,
     audit_opts: StageDAuditOptions,
 ) -> Result<StageDSolveOutput, DnamError> {
-    finalize_stage_d_and_audit_with_gras(
+    finalize_stage_d_and_audit_with_ctlc(
         manifest,
         dnam_bin,
         StageDFinalizeInputs {
@@ -525,7 +525,7 @@ pub fn finalize_stage_d_and_audit(
             fallback_phase_lock,
             prior_solve_ms,
             audit_opts,
-            gras_capsules: &[],
+            ctlc_capsules: &[],
         },
     )
 }

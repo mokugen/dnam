@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use dnam_capture::CORESET_FP32_FRAMES_PER_STEM;
 use dnam_capture::proj::{
-    DnamProjManifest, DnamProjView, PROJ_FLAG_HAS_GRAS, ProjChunkKind, StemProvenance,
+    DnamProjManifest, DnamProjView, PROJ_FLAG_HAS_CTLC, ProjChunkKind, StemProvenance,
     StmcTrajectoryWindow, VaultCaptureSpec, add_capture_with_options,
     build_dnam_proj_container_with_dnam_bin, build_proj_inpc_capsule, remove_capture_with_options,
     replace_capture_with_options, set_capture_enabled_with_options,
@@ -374,7 +374,7 @@ fn test_vault_path1_stride_autodetect_w_ctrl_preservation_and_with_options_apis(
 
     let v_p2 = DnamProjView::from_bytes(&proj_p2, &crypto).unwrap();
     let v_p1 = DnamProjView::from_bytes(&proj_p1, &crypto).unwrap();
-    assert_ne!(v_p1.preamble.lifecycle_flags & PROJ_FLAG_HAS_GRAS, 0);
+    assert_ne!(v_p1.preamble.lifecycle_flags & PROJ_FLAG_HAS_CTLC, 0);
     let dbin_p2 = extract_dnam_bin(v_p2.chunk_slice(ProjChunkKind::Wght, 0).unwrap()).unwrap();
     let dbin_p1 = extract_dnam_bin(v_p1.chunk_slice(ProjChunkKind::Wght, 0).unwrap()).unwrap();
     let vp2 = DnamBinView::parse(dbin_p2).unwrap();
