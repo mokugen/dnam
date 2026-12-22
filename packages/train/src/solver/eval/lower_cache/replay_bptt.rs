@@ -18,8 +18,8 @@ use super::super::chunked::{
 };
 use super::super::hb31::{Hb31DownStateF64, Hb31UpStateF64, Sharp3StateF64};
 use super::super::strip_bptt::{
-    StripHighwayInF64, StripStateF64, StripStepTapeF64, step_strip_forward_f64,
-    step_strip_reverse_f64,
+    StripFwdTapSink, StripHighwayInF64, StripStateF64, StripStepTapeF64,
+    step_strip_forward_prepared_f64, step_strip_reverse_prepared_with_s3_adj_f64,
 };
 use super::super::t_refl_bptt::{
     TReflChunkTapeF64, TReflReverseCarryF64, pullback_t_refl_chunk_f64, pullback_u_pdc_frame_rev,
@@ -32,7 +32,7 @@ use super::LowerTierStripCache;
 pub(crate) struct CachedFrameTape {
     tops: [Option<OpTTopRead>; 4],
     vt_t_raw_cum: [f64; 2],
-    strip_tapes: [[StripStepTapeF64; 2]; 4],
+    strip_tapes: Vec<[StripStepTapeF64; 2]>,
     y_strips: [f64; 2],
     causal_prefixes: [[f64; 2]; 3],
     u_pdc: [f64; 2],
@@ -124,7 +124,11 @@ pub(crate) fn step_cached_frame_forward(
         [[0.0; 2]; 2]
     };
 
-    let mut strip_tapes = [[StripStepTapeF64::default(); 2]; 4];
+    let mut strip_tapes = if record {
+        vec![[StripStepTapeF64::default(); 2]; rng.len()]
+    } else {
+        Vec::new()
+    };
     let mut y_subs = [[0.0_f64; 2]; 2];
     for sub in 0..plan.m_core {
         let s_core_lt = cache.s_core_lt_subs[t][sub];
@@ -136,20 +140,21 @@ pub(crate) fn step_cached_frame_forward(
         let p_car = cache.p_car_subs[t][sub];
         let mut st_outs = [[0.0_f64; 2]; 4];
         for (local_k, s) in rng.clone().enumerate() {
-            let t_opt = if record {
-                Some(&mut strip_tapes[local_k][sub])
+            let sink = if record {
+                StripFwdTapSink::FullTape(&mut strip_tapes[local_k][sub])
             } else {
-                None
+                StripFwdTapSink::None
             };
-            st_outs[local_k] = step_strip_forward_f64(
+            st_outs[local_k] = step_strip_forward_prepared_f64(
                 &model.strips[s],
+                &plan.prepared_strips[s],
                 cfg.g_strip[s],
                 hwy_in,
                 p_car,
-                plan.f_s_core,
                 plan.mono_4lane,
                 &mut ckpt_state.strips[local_k],
-                t_opt,
+                None,
+                sink,
             )
             .out_lr;
         }
@@ -664,12 +669,13 @@ pub(crate) fn step_cached_reverse_core(
         let adj_out_ti = adj_y_subs[sub];
         for (rev_offset, s) in rng.clone().rev().enumerate() {
             let local_k = rng_len - 1 - rev_offset;
-            let rev = step_strip_reverse_f64(
+            let rev = step_strip_reverse_prepared_with_s3_adj_f64(
                 &model.strips[s],
+                &plan.prepared_strips[s],
                 cfg.g_strip[s],
                 &tape.strip_tapes[local_k][sub],
                 adj_out_ti,
-                plan.f_s_core,
+                None,
                 plan.mono_4lane,
                 &mut adj_state.strips[s],
                 &mut grads.strips[s],

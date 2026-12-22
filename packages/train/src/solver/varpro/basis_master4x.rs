@@ -15,8 +15,8 @@ use crate::solver::eval::chunked::{ResolvedEvalPlan, tier_strip_range_by_idx};
 use crate::solver::eval::d0_front_bptt::{D0FrontStateF64, step_d0_front_forward_f64};
 use crate::solver::eval::pooled_p_bptt::PooledPParamsF64;
 use crate::solver::eval::strip_bptt::{
-    StripHighwayInF64, StripMasterBox2F64, StripStateF64, StripStepTapeF64,
-    step_strip_forward_with_mode_f64,
+    PreparedStripF64, StripFwdTapSink, StripHighwayInF64, StripMasterBox2F64, StripReadoutTapsF64,
+    StripStateF64, step_strip_forward_prepared_f64,
 };
 use crate::solver::eval::t_refl_bptt::U1X_RING_CAP;
 use crate::solver::model::SonaV5ModelF64;
@@ -56,6 +56,9 @@ pub fn extract_v5_basis_matrix_master4x(
     let f_s_core = sr * (m_core as f64);
     let pdc_samples = SONA_V5_MASTER_4X_PDC;
     let p_params = PooledPParamsF64::from_model(&model.pooled_p, sr, m_core);
+    let prepared_strips_4x: Vec<PreparedStripF64> = (0..active_strips)
+        .map(|s| PreparedStripF64::new(&model.strips[s], f_s_core))
+        .collect();
 
     let mut d0_front = D0FrontStateF64::default();
     let mut q_pre_held = [0.0_f64; 2];
@@ -95,7 +98,7 @@ pub fn extract_v5_basis_matrix_master4x(
     let mut u_pos = 0_usize;
     let mut cols_l = vec![0.0_f64; dim * n];
     let mut cols_r = vec![0.0_f64; dim * n];
-    let mut tape = StripStepTapeF64::default();
+    let mut taps = StripReadoutTapsF64::default();
     let mut sub_feats = vec![[[0.0_f32; 2]; 4]; n_feat_total];
 
     for t in 0..n {
@@ -180,21 +183,21 @@ pub fn extract_v5_basis_matrix_master4x(
 
                 for (local_k, s) in rng.clone().enumerate() {
                     let g_strip = cfg.g_strip[s].clamp(0.0, 4.0);
-                    st_outs[local_k] = step_strip_forward_with_mode_f64(
+                    st_outs[local_k] = step_strip_forward_prepared_f64(
                         &model.strips[s],
+                        &prepared_strips_4x[s],
                         g_strip,
                         hwy_in,
                         p_car,
-                        f_s_core,
                         plan.mono_4lane,
                         &mut strip_states[s],
                         Some(&mut strip_box2[s]),
-                        Some(&mut tape),
+                        StripFwdTapSink::ReadoutTaps(&mut taps),
                     )
                     .out_lr;
 
                     let (l2_curr, post_curr) =
-                        tape.readout_28_taps_with_modal_gauge(&model.strips[s].post_s3_b_modal);
+                        taps.readout_28_taps_with_modal_gauge(&model.strips[s].post_s3_b_modal);
                     let d0 = l2_delay[s][0];
                     let d1 = l2_delay[s][1];
                     let d2 = l2_delay[s][2];

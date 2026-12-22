@@ -4,24 +4,21 @@
 //! `ADR-0030`, `ref[arch.operators.differentiability]`).
 
 use dnam_kernels::{
-    DYN_D_SAFETY_RAIL, MAX_ALG_R, MAX_DYN_D_B_DYN, MAX_DYN_D_BETA, MAX_DYN_D_CARRIER,
-    MAX_DYN_D_W_P, MAX_LTV_OCT_WEIGHT, MAX_LTV_TPT_K_BASE, MAX_LTV_TPT_W_K, MAX_MIX_M_MS_COUPLE,
-    MAX_SHAPE_S_DRIVE, MAX_SHAPE_S_G_EVEN, MAX_SHAPE_S_HYST_ETA, MAX_SHAPE_S_HYST_RHO,
-    MIN_SHAPE_S_ACTIVE_HYST_RHO, SHAPE_S_SAFETY_RAIL, SONA_V5_CELLS_PER_STRIP,
-    SONA_V5_L4_READOUT_OFFSET, SONA_V5_L5_READOUT_OFFSET,
+    DYN_D_SAFETY_RAIL, MAX_ALG_R, MAX_DYN_D_CARRIER, MAX_MIX_M_MS_COUPLE, MAX_SHAPE_S_HYST_ETA,
+    MAX_SHAPE_S_HYST_RHO, SHAPE_S_SAFETY_RAIL, SONA_V5_CELLS_PER_STRIP, SONA_V5_L4_READOUT_OFFSET,
+    SONA_V5_L5_READOUT_OFFSET,
 };
 
 use crate::solver::model::{SonaV5StripF64, StripMStageF64};
 
 use super::cell_math::{
-    LtvCoeffsF64, eval_alg_adaa1_f64_val_and_derivs, eval_c2_wf_odd_f64_val_and_derivs,
-    eval_ltv_coeffs_f64, eval_vca_f64, soft_rect_quartic_f64,
+    LtvCoeffsF64, VcaDerivsF64, eval_alg_adaa1_f64_val_and_derivs,
+    eval_c2_wf_odd_f64_val_and_derivs, eval_c2_wf_odd_f64_val_only, eval_vca_f64,
+    soft_rect_quartic_f64,
 };
+use super::prepared::{PreparedStripF64, eval_ltv_coeffs_prepared_f64};
 use super::simd_f64x4::SimdF64x4;
-use super::{
-    SonaV5StripGradsF64, StripRevStepOutF64, StripStateF64, StripStepTapeF64, demag_alpha_f64,
-    effective_w_ro_and_scale, hydrate_d_asym_poles_and_derivs, prewarp_g_and_dlog2,
-};
+use super::{SonaV5StripGradsF64, StripRevStepOutF64, StripStateF64, StripStepTapeF64};
 
 /// Exact reverse-mode step matching [`super::step_strip_forward_f64`], propagating `adj_state`
 /// backwards across subsamples and chunk boundaries, accumulating `grads`, and returning
@@ -65,6 +62,34 @@ pub(crate) fn step_strip_reverse_with_s3_adj_f64(
     adj_state: &mut StripStateF64,
     grads: &mut SonaV5StripGradsF64,
 ) -> StripRevStepOutF64 {
+    let prep = PreparedStripF64::new(strip, f_s_core_hz);
+    step_strip_reverse_prepared_with_s3_adj_f64(
+        strip,
+        &prep,
+        g_strip,
+        tape,
+        adj_out_lr,
+        adj_s3_inject,
+        mono_4lane,
+        adj_state,
+        grads,
+    )
+}
+
+/// Hoisted exact reverse-mode strip step consuming precomputed [`PreparedStripF64`] tables
+/// (`0-ULP` bit-identical to [`step_strip_reverse_with_s3_adj_f64`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn step_strip_reverse_prepared_with_s3_adj_f64(
+    strip: &SonaV5StripF64,
+    prep: &PreparedStripF64,
+    g_strip: f64,
+    tape: &StripStepTapeF64,
+    adj_out_lr: [f64; 2],
+    adj_s3_inject: Option<[[f64; 4]; 2]>,
+    mono_4lane: bool,
+    adj_state: &mut StripStateF64,
+    grads: &mut SonaV5StripGradsF64,
+) -> StripRevStepOutF64 {
     let num_ch = if mono_4lane { 1 } else { 2 };
     let adj_out = if mono_4lane {
         [adj_out_lr[0] + adj_out_lr[1], 0.0]
@@ -103,24 +128,20 @@ pub(crate) fn step_strip_reverse_with_s3_adj_f64(
     let mut adj_p_car = [[0.0_f64; 4]; 2];
     let mut adj_u_l5 = [[0.0_f64; 4]; 2];
     let mut adj_e_prev = [[0.0_f64; 4]; 2];
-    let l5 = &strip.stages_l[5];
+    let pl5 = &prep.l[5];
     for l in 0..4 {
-        let (g_base, dg_dlog2) = prewarp_g_and_dlog2(l5.log2_fc_hz[l], f_s_core_hz);
-        let k_base = l5.k[l].clamp(0.01, f64::from(MAX_LTV_TPT_K_BASE));
-        let w_g = l5.env_w_g[l].clamp(
-            -f64::from(MAX_LTV_OCT_WEIGHT),
-            f64::from(MAX_LTV_OCT_WEIGHT),
-        );
-        let w_p = l5.p_w_g[l].clamp(
-            -f64::from(MAX_LTV_OCT_WEIGHT),
-            f64::from(MAX_LTV_OCT_WEIGHT),
-        );
-        let w_k = l5.env_w_k[l].clamp(0.0, f64::from(MAX_LTV_TPT_W_K));
+        let dg_dlog2 = pl5.dg_dlog2[l];
+        let w_g = pl5.w_g[l];
+        let w_p = pl5.w_p[l];
+        let w_k = pl5.w_k[l];
         for ch in 0..num_ch {
             let a_ro = adj_l5_ro[ch];
-            let (wl, dwl) = effective_w_ro_and_scale(strip, ch, SONA_V5_L5_READOUT_OFFSET + l);
-            let (wb, dwb) = effective_w_ro_and_scale(strip, ch, SONA_V5_L5_READOUT_OFFSET + 4 + l);
-            let (wh, dwh) = effective_w_ro_and_scale(strip, ch, SONA_V5_L5_READOUT_OFFSET + 8 + l);
+            let wl = prep.w_ro_eff[ch][SONA_V5_L5_READOUT_OFFSET + l];
+            let dwl = prep.w_ro_scale[ch][SONA_V5_L5_READOUT_OFFSET + l];
+            let wb = prep.w_ro_eff[ch][SONA_V5_L5_READOUT_OFFSET + 4 + l];
+            let dwb = prep.w_ro_scale[ch][SONA_V5_L5_READOUT_OFFSET + 4 + l];
+            let wh = prep.w_ro_eff[ch][SONA_V5_L5_READOUT_OFFSET + 8 + l];
+            let dwh = prep.w_ro_scale[ch][SONA_V5_L5_READOUT_OFFSET + 8 + l];
             grads.w_ro_lr[ch][SONA_V5_L5_READOUT_OFFSET + l] += a_ro * tape.l_lp[5][ch][l] * dwl;
             grads.w_ro_lr[ch][SONA_V5_L5_READOUT_OFFSET + 4 + l] +=
                 a_ro * tape.l_bp[5][ch][l] * dwb;
@@ -129,15 +150,8 @@ pub(crate) fn step_strip_reverse_with_s3_adj_f64(
             let abp = a_ro * wb;
             let ahp = a_ro * wh;
 
-            let cc = eval_ltv_coeffs_f64(
-                g_base,
-                k_base,
-                w_g,
-                w_p,
-                w_k,
-                tape.l_e_prev[5][ch][l],
-                tape.p_car[ch][l],
-            );
+            let cc =
+                eval_ltv_coeffs_prepared_f64(pl5, l, tape.l_e_prev[5][ch][l], tape.p_car[ch][l]);
             let (ns, au, ae, ap, agb, akb, awg, awp, awk) = backprop_ltv_lane(
                 tape.l_in[5][ch][l],
                 tape.l_s1_prev[5][ch][l],
@@ -177,18 +191,12 @@ pub(crate) fn step_strip_reverse_with_s3_adj_f64(
     // 3. Reverse L_4 (features 8..16: LP_4, BP_4 + 3-tap tone output y_l4; ALSO modulated by e_3!).
     let mut adj_x = [[0.0_f64; 4]; 2];
     let l4 = &strip.stages_l[4];
+    let pl4 = &prep.l[4];
     for l in 0..4 {
-        let (g_base, dg_dlog2) = prewarp_g_and_dlog2(l4.log2_fc_hz[l], f_s_core_hz);
-        let k_base = l4.k[l].clamp(0.01, f64::from(MAX_LTV_TPT_K_BASE));
-        let w_g = l4.env_w_g[l].clamp(
-            -f64::from(MAX_LTV_OCT_WEIGHT),
-            f64::from(MAX_LTV_OCT_WEIGHT),
-        );
-        let w_p = l4.p_w_g[l].clamp(
-            -f64::from(MAX_LTV_OCT_WEIGHT),
-            f64::from(MAX_LTV_OCT_WEIGHT),
-        );
-        let w_k = l4.env_w_k[l].clamp(0.0, f64::from(MAX_LTV_TPT_W_K));
+        let dg_dlog2 = pl4.dg_dlog2[l];
+        let w_g = pl4.w_g[l];
+        let w_p = pl4.w_p[l];
+        let w_k = pl4.w_k[l];
         for ch in 0..num_ch {
             let ay = adj_y_l4[ch][l];
             grads.stages_l[4].c_u[l] += ay * tape.l_in[4][ch][l];
@@ -196,23 +204,18 @@ pub(crate) fn step_strip_reverse_with_s3_adj_f64(
             grads.stages_l[4].c_bp[l] += ay * tape.l_bp[4][ch][l];
 
             let a_ro = adj_l4_ro[ch];
-            let (wl, dwl) = effective_w_ro_and_scale(strip, ch, SONA_V5_L4_READOUT_OFFSET + l);
-            let (wb, dwb) = effective_w_ro_and_scale(strip, ch, SONA_V5_L4_READOUT_OFFSET + 4 + l);
+            let wl = prep.w_ro_eff[ch][SONA_V5_L4_READOUT_OFFSET + l];
+            let dwl = prep.w_ro_scale[ch][SONA_V5_L4_READOUT_OFFSET + l];
+            let wb = prep.w_ro_eff[ch][SONA_V5_L4_READOUT_OFFSET + 4 + l];
+            let dwb = prep.w_ro_scale[ch][SONA_V5_L4_READOUT_OFFSET + 4 + l];
             grads.w_ro_lr[ch][SONA_V5_L4_READOUT_OFFSET + l] += a_ro * tape.l_lp[4][ch][l] * dwl;
             grads.w_ro_lr[ch][SONA_V5_L4_READOUT_OFFSET + 4 + l] +=
                 a_ro * tape.l_bp[4][ch][l] * dwb;
             let alp = ay * l4.c_lp[l] + a_ro * wl;
             let abp = ay * l4.c_bp[l] + a_ro * wb;
 
-            let cc = eval_ltv_coeffs_f64(
-                g_base,
-                k_base,
-                w_g,
-                w_p,
-                w_k,
-                tape.l_e_prev[4][ch][l],
-                tape.p_car[ch][l],
-            );
+            let cc =
+                eval_ltv_coeffs_prepared_f64(pl4, l, tape.l_e_prev[4][ch][l], tape.p_car[ch][l]);
             let (ns, au, ae, ap, agb, akb, awg, awp, awk) = backprop_ltv_lane(
                 tape.l_in[4][ch][l],
                 tape.l_s1_prev[4][ch][l],
@@ -258,15 +261,15 @@ pub(crate) fn step_strip_reverse_with_s3_adj_f64(
     let d_rail = f64::from(DYN_D_SAFETY_RAIL);
     let s_rail = f64::from(SHAPE_S_SAFETY_RAIL);
     let r_lim = f64::from(MAX_ALG_R);
-    let min_rho = f64::from(MIN_SHAPE_S_ACTIVE_HYST_RHO);
     let max_rho = f64::from(MAX_SHAPE_S_HYST_RHO);
     let max_eta = f64::from(MAX_SHAPE_S_HYST_ETA);
-    let alpha_demag = demag_alpha_f64(f_s_core_hz);
+    let alpha_demag = prep.alpha_demag;
     let d_rail_v = SimdF64x4::splat(d_rail);
 
     for c in (0..SONA_V5_CELLS_PER_STRIP).rev() {
         let ds = &strip.stages_d[c];
         let ss = &strip.stages_s[c];
+        let pds = &prep.ds[c];
         let mut adj_ym = [[0.0_f64; 4]; 2];
         let ul_v = SimdF64x4::from_array(tape.y_m[c][0]).clamp(-d_rail_v, d_rail_v);
         let ur_v = if mono_4lane {
@@ -281,8 +284,7 @@ pub(crate) fn step_strip_reverse_with_s3_adj_f64(
             ur_v.smooth_full_wave()
         };
         let r_mid_v = (rl_v + rr_v).scale(0.5);
-        let link_v =
-            SimdF64x4::from_array(ds.stereo_link).clamp(SimdF64x4::ZERO, SimdF64x4::splat(1.0));
+        let link_v = SimdF64x4::from_array(pds.link);
         let (r_link_l_v, r_link_r_v) = if mono_4lane {
             (rl_v, SimdF64x4::ZERO)
         } else {
@@ -293,31 +295,19 @@ pub(crate) fn step_strip_reverse_with_s3_adj_f64(
         };
 
         for l in 0..4 {
-            let poles = hydrate_d_asym_poles_and_derivs(
-                ds.tau_atk_inv_hz[l],
-                ds.tau_rel_inv_hz[l],
-                f_s_core_hz,
-            );
-            let beta_s =
-                ds.beta_signed[l].clamp(-f64::from(MAX_DYN_D_BETA), f64::from(MAX_DYN_D_BETA));
-            let beta_r = ds.beta_rect[l].clamp(0.0, f64::from(MAX_DYN_D_BETA));
-            let link = link_v.0[l];
-            let wp = ds.w_p[l].clamp(-f64::from(MAX_DYN_D_W_P), f64::from(MAX_DYN_D_W_P));
-            let b_dyn = ds.b_dyn[l].clamp(-f64::from(MAX_DYN_D_B_DYN), f64::from(MAX_DYN_D_B_DYN));
-            let drv = ss.drive[l].clamp(0.0, f64::from(MAX_SHAPE_S_DRIVE));
-            let g_ev = ss.g_even[l].clamp(
-                -f64::from(MAX_SHAPE_S_G_EVEN),
-                f64::from(MAX_SHAPE_S_G_EVEN),
-            );
-            let wf_m = ss.wf_mix[l].clamp(0.0, 1.0);
-            let lin_m = ss.lin_mix[l].clamp(0.0, 1.0);
-            let hyst_eta = ss.hyst_eta[l].clamp(0.0, max_eta);
-            let hyst_active = ss.hyst_rho[l] >= min_rho && hyst_eta > 0.0;
-            let hyst_rho = if hyst_active {
-                ss.hyst_rho[l].min(max_rho)
-            } else {
-                0.0
-            };
+            let poles = pds.poles[l];
+            let beta_s = pds.beta_s[l];
+            let beta_r = pds.beta_r[l];
+            let link = pds.link[l];
+            let wp = pds.wp[l];
+            let b_dyn = pds.b_dyn[l];
+            let drv = pds.drv[l];
+            let g_ev = pds.g_ev[l];
+            let wf_m = pds.wf_m[l];
+            let lin_m = pds.lin_m[l];
+            let hyst_active = pds.hyst_active[l];
+            let hyst_rho = pds.hyst_rho[l];
+            let hyst_eta = pds.hyst_eta[l];
 
             let ul_c = ul_v.0[l];
             let ur_c = ur_v.0[l];
@@ -348,15 +338,21 @@ pub(crate) fn step_strip_reverse_with_s3_adj_f64(
                 };
                 let rp = tape.s_r_prev[c][ch][l];
                 let dp = tape.s_d_prev[c][ch][l];
+                let adj_nl = adj_ys * (1.0 - lin_m);
                 let (ao, ae, dao_p, dao_n, dae_p, dae_n) =
                     eval_alg_adaa1_f64_val_and_derivs(rp, rc);
-                let (wo, dwo_p, dwo_n) = eval_c2_wf_odd_f64_val_and_derivs(rp, rc);
+                let (wo, dwo_p, dwo_n) = if wf_m > 0.0 {
+                    eval_c2_wf_odd_f64_val_and_derivs(rp, rc)
+                } else if adj_nl != 0.0 {
+                    (eval_c2_wf_odd_f64_val_only(rp, rc), 0.0, 0.0)
+                } else {
+                    (0.0, 0.0, 0.0)
+                };
                 let odd_wf = (1.0 - wf_m) * ao + wf_m * wo;
                 let nonlin = odd_wf + g_ev * ae;
                 let d_al = 0.5 * (dc + dp);
 
                 grads.stages_s[c].lin_mix[l] += adj_ys * (d_al - nonlin);
-                let adj_nl = adj_ys * (1.0 - lin_m);
                 let half_lin = 0.5 * adj_ys * lin_m;
                 grads.stages_s[c].g_even[l] += adj_nl * ae;
                 grads.stages_s[c].wf_mix[l] += adj_nl * (wo - ao);
@@ -409,18 +405,30 @@ pub(crate) fn step_strip_reverse_with_s3_adj_f64(
                 let adj_dv = if dv.abs() < s_rail { adj_dc } else { 0.0 };
 
                 let e_val = tape.d_e_cur[c][ch][l];
-                let vca = eval_vca_f64(
-                    e_val,
-                    ds.vca_theta_lin[l],
-                    ds.vca_c_knee[l],
-                    ds.vca_l_scale[l],
-                    ds.vca_slope[l],
-                    ds.vca_b_makeup[l],
-                );
                 let p_c = tape.p_car[ch][l]
                     .clamp(-f64::from(MAX_DYN_D_CARRIER), f64::from(MAX_DYN_D_CARRIER));
                 let am = 1.0 + wp * p_c;
                 let adj_g = adj_dv * am * u_ch[ch];
+                let vca = if pds.vca_is_const[l] && adj_g == 0.0 {
+                    VcaDerivsF64 {
+                        g: pds.vca_const_g[l],
+                        dg_de: 0.0,
+                        dg_dtheta: 0.0,
+                        dg_dcknee: 0.0,
+                        dg_dlscale: 0.0,
+                        dg_dslope: 0.0,
+                        dg_dbmakeup: 0.0,
+                    }
+                } else {
+                    eval_vca_f64(
+                        e_val,
+                        ds.vca_theta_lin[l],
+                        ds.vca_c_knee[l],
+                        ds.vca_l_scale[l],
+                        ds.vca_slope[l],
+                        ds.vca_b_makeup[l],
+                    )
+                };
                 adj_u_dir[ch] = adj_dv * vca.g * am;
                 if tape.p_car[ch][l].abs() < f64::from(MAX_DYN_D_CARRIER) {
                     adj_p_car[ch][l] += adj_dv * vca.g * u_ch[ch] * wp;
@@ -496,28 +504,14 @@ pub(crate) fn step_strip_reverse_with_s3_adj_f64(
 
         // Reverse Atom L_c.
         let ls = &strip.stages_l[c];
+        let plc = &prep.l[c];
         let mut next_adj_x = [[0.0_f64; 4]; 2];
         let mut next_adj_e = [[0.0_f64; 4]; 2];
         for l in 0..4 {
-            let (g_base, dg_dlog2) = prewarp_g_and_dlog2(ls.log2_fc_hz[l], f_s_core_hz);
-            let k_base = ls.k[l].clamp(0.01, f64::from(MAX_LTV_TPT_K_BASE));
-            let w_g = if c == 0 {
-                0.0
-            } else {
-                ls.env_w_g[l].clamp(
-                    -f64::from(MAX_LTV_OCT_WEIGHT),
-                    f64::from(MAX_LTV_OCT_WEIGHT),
-                )
-            };
-            let w_p = ls.p_w_g[l].clamp(
-                -f64::from(MAX_LTV_OCT_WEIGHT),
-                f64::from(MAX_LTV_OCT_WEIGHT),
-            );
-            let w_k = if c == 0 {
-                0.0
-            } else {
-                ls.env_w_k[l].clamp(0.0, f64::from(MAX_LTV_TPT_W_K))
-            };
+            let dg_dlog2 = plc.dg_dlog2[l];
+            let w_g = plc.w_g[l];
+            let w_p = plc.w_p[l];
+            let w_k = plc.w_k[l];
             for ch in 0..num_ch {
                 let ay = adj_yl[ch][l];
                 grads.stages_l[c].c_u[l] += ay * tape.l_in[c][ch][l];
@@ -527,19 +521,18 @@ pub(crate) fn step_strip_reverse_with_s3_adj_f64(
                 let mut abp = ay * ls.c_bp[l];
                 if c == 2 {
                     let ar = adj_l2_ro_curr[ch];
-                    let (wl, dwl) = effective_w_ro_and_scale(strip, ch, l);
-                    let (wb, dwb) = effective_w_ro_and_scale(strip, ch, 4 + l);
+                    let wl = prep.w_ro_eff[ch][l];
+                    let dwl = prep.w_ro_scale[ch][l];
+                    let wb = prep.w_ro_eff[ch][4 + l];
+                    let dwb = prep.w_ro_scale[ch][4 + l];
                     grads.w_ro_lr[ch][l] += ar * tape.l_lp[2][ch][l] * dwl;
                     grads.w_ro_lr[ch][4 + l] += ar * tape.l_bp[2][ch][l] * dwb;
                     alp += ar * wl;
                     abp += ar * wb;
                 }
-                let cc = eval_ltv_coeffs_f64(
-                    g_base,
-                    k_base,
-                    w_g,
-                    w_p,
-                    w_k,
+                let cc = eval_ltv_coeffs_prepared_f64(
+                    plc,
+                    l,
                     tape.l_e_prev[c][ch][l],
                     tape.p_car[ch][l],
                 );

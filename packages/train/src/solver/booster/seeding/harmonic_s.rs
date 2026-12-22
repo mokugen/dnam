@@ -17,7 +17,10 @@ use dnam_kernels::{
 };
 
 use crate::linalg::cholesky::solve_uplo_u_cholesky;
-use crate::solver::eval::strip_bptt::{StripHighwayInF64, StripStateF64, step_strip_forward_f64};
+use crate::solver::eval::strip_bptt::{
+    PreparedStripF64, StripFwdTapSink, StripHighwayInF64, StripStateF64,
+    step_strip_forward_prepared_f64,
+};
 use crate::solver::model::{SonaV5StripF64, StereoTrainingPairs};
 use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
 
@@ -580,16 +583,19 @@ pub fn seed_strip_harmonic_varpro(
     ];
     let mut tgt_mono = vec![0.0_f64; n];
 
+    let f_s_core = cfg.sample_rate_core_hz.max(8_000.0);
+    let prep = PreparedStripF64::new(strip, f_s_core);
     for t in 0..n {
-        let _ = step_strip_forward_f64(
+        let _ = step_strip_forward_prepared_f64(
             strip,
+            &prep,
             1.0,
             StripHighwayInF64::from_u_in([dry_l[t], dry_r[t]]),
             [[0.0; 4]; 2],
-            cfg.sample_rate_core_hz.max(8_000.0),
             mono_input,
             &mut state,
             None,
+            StripFwdTapSink::None,
         );
         for l in 0..4 {
             d_lanes[l][t] = if mono_input {
@@ -625,7 +631,9 @@ pub fn seed_strip_harmonic_varpro(
 mod tests {
     use core::f64::consts::TAU;
 
-    use crate::solver::eval::strip_bptt::{StripMasterBox2F64, step_strip_forward_with_mode_f64};
+    use crate::solver::eval::strip_bptt::{
+        StripMasterBox2F64, step_strip_forward_f64, step_strip_forward_with_mode_f64,
+    };
 
     use super::*;
 

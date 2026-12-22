@@ -32,6 +32,7 @@ use crate::wide_gram::Wide192Accum;
 use super::d0_front_bptt::D0FrontParamsF64;
 use super::hb31::{CORE_PDC_BYPASS_1X, CORE_PDC_LIVE_2X};
 use super::pooled_p_bptt::PooledPParamsF64;
+use super::strip_bptt::PreparedStripF64;
 use super::t_refl_bptt::{
     HydratedReflBankF64, TReflChunkTapeF64, TReflReverseCarryF64, pullback_t_refl_chunk_f64,
 };
@@ -126,6 +127,7 @@ pub(crate) struct ResolvedEvalPlan {
     pub(crate) quad_vt_causal_mask: u8,
     pub(crate) prefix_decim_mask: u8,
     pub(crate) hydrated_t_refl: HydratedReflBankF64,
+    pub(crate) prepared_strips: Vec<PreparedStripF64>,
 }
 
 impl ResolvedEvalPlan {
@@ -276,6 +278,9 @@ impl ResolvedEvalPlan {
             && !any_quad_active;
 
         let hydrated_t_refl = HydratedReflBankF64::hydrate(&model.t_reflections[..], n_refl, sr);
+        let prepared_strips: Vec<PreparedStripF64> = (0..active_strips)
+            .map(|s| PreparedStripF64::new(&model.strips[s], f_s_core))
+            .collect();
 
         let _ = Tier::Lite;
         Self {
@@ -312,6 +317,7 @@ impl ResolvedEvalPlan {
             quad_vt_causal_mask,
             prefix_decim_mask,
             hydrated_t_refl,
+            prepared_strips,
         }
     }
 

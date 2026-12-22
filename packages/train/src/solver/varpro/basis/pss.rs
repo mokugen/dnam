@@ -7,7 +7,7 @@ use crate::solver::eval::chunked::{ResolvedEvalPlan, tier_strip_range_by_idx};
 use crate::solver::eval::d0_front_bptt::step_d0_front_forward_f64;
 use crate::solver::eval::hb31::{Hb31DownStateF64, Sharp3StateF64};
 use crate::solver::eval::strip_bptt::{
-    StripHighwayInF64, StripStepTapeF64, step_strip_forward_f64,
+    StripFwdTapSink, StripHighwayInF64, StripReadoutTapsF64, step_strip_forward_prepared_f64,
 };
 use crate::solver::eval::t_refl_bptt::U1X_RING_CAP;
 use crate::solver::eval::{SonaV5EvalConfig, SonaV5EvalState};
@@ -59,7 +59,7 @@ pub(super) fn extract_v5_basis_matrix_1x_pss(
     let mp = np * plan.m_core;
     let mut raw_l2 = vec![vec![[[0.0_f64; 8]; 2]; mp]; active_strips];
     let mut raw_post = vec![vec![[[0.0_f64; 20]; 2]; mp]; active_strips];
-    let mut tape = StripStepTapeF64::default();
+    let mut taps = StripReadoutTapsF64::default();
     for t in 0..np {
         let u_in = [in_l[t], if plan.single_input { in_l[t] } else { in_r[t] }];
         let u_front = step_d0_front_forward_f64(&plan.d0_params, u_in, &mut d0_front, None);
@@ -83,19 +83,20 @@ pub(super) fn extract_v5_basis_matrix_1x_pss(
                 let mut st_outs = [[0.0_f64; 2]; 4];
                 for (local_k, s) in rng.clone().enumerate() {
                     let g_s = cfg.g_strip[s].clamp(0.0, 4.0);
-                    st_outs[local_k] = step_strip_forward_f64(
+                    st_outs[local_k] = step_strip_forward_prepared_f64(
                         &model.strips[s],
+                        &plan.prepared_strips[s],
                         g_s,
                         hwy_in,
                         p_car,
-                        plan.f_s_core,
                         plan.mono_4lane,
                         &mut strip_states[s],
-                        Some(&mut tape),
+                        None,
+                        StripFwdTapSink::ReadoutTaps(&mut taps),
                     )
                     .out_lr;
                     let (l2_c, post_c) =
-                        tape.readout_28_taps_with_modal_gauge(&model.strips[s].post_s3_b_modal);
+                        taps.readout_28_taps_with_modal_gauge(&model.strips[s].post_s3_b_modal);
                     raw_l2[s][m] = l2_c;
                     raw_post[s][m] = post_c;
                 }

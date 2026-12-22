@@ -16,7 +16,8 @@ use super::super::d0_front_bptt::{
 use super::super::hb31::{Hb31DownStateF64, Hb31UpStateF64, Sharp3StateF64};
 use super::super::pooled_p_bptt::{PooledPStateF64, PooledPSubRec};
 use super::super::strip_bptt::{
-    StripHighwayInF64, StripStepTapeF64, step_strip_forward_f64, step_strip_reverse_with_s3_adj_f64,
+    StripFwdTapSink, StripHighwayInF64, StripStepTapeF64, step_strip_forward_prepared_f64,
+    step_strip_reverse_prepared_with_s3_adj_f64,
 };
 use super::super::t_refl_bptt::{
     TReflReverseCarryF64, pullback_u_pdc_frame_rev, step_t_refl_hydrated_forward_f64,
@@ -174,20 +175,21 @@ pub(crate) fn step_host_frame_forward(
             let rng = tier_strip_range_by_idx(ti);
             let mut st_outs = [[0.0_f64; 2]; 4];
             for (local_k, s) in rng.clone().enumerate() {
-                let t_opt = if record {
-                    Some(&mut strip_tapes[s][sub])
+                let sink = if record {
+                    StripFwdTapSink::FullTape(&mut strip_tapes[s][sub])
                 } else {
-                    None
+                    StripFwdTapSink::None
                 };
-                st_outs[local_k] = step_strip_forward_f64(
+                st_outs[local_k] = step_strip_forward_prepared_f64(
                     &model.strips[s],
+                    &plan.prepared_strips[s],
                     cfg.g_strip[s],
                     hwy_in,
                     p_car,
-                    plan.f_s_core,
                     plan.mono_4lane,
                     &mut state.strips[s],
-                    t_opt,
+                    None,
+                    sink,
                 )
                 .out_lr;
             }
@@ -541,13 +543,13 @@ pub(super) fn step_host_frame_reverse_core_and_front_with_s3(
                 } else {
                     None
                 };
-                let rev = step_strip_reverse_with_s3_adj_f64(
+                let rev = step_strip_reverse_prepared_with_s3_adj_f64(
                     &model.strips[s],
+                    &plan.prepared_strips[s],
                     cfg.g_strip[s],
                     &tape.strip_tapes[s][sub],
                     adj_out_ti,
                     s3_inj,
-                    plan.f_s_core,
                     plan.mono_4lane,
                     &mut adj_state.strips[s],
                     &mut grads.strips[s],

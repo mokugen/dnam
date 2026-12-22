@@ -8,14 +8,20 @@
 mod adjoint;
 pub(in crate::solver::eval) mod cell_math;
 mod forward;
+mod prepared;
 pub mod simd_f64x4;
 
 pub use adjoint::step_strip_reverse_f64;
+pub(crate) use adjoint::step_strip_reverse_prepared_with_s3_adj_f64;
+#[cfg(test)]
 pub(crate) use adjoint::step_strip_reverse_with_s3_adj_f64;
 pub(in crate::solver::eval) use adjoint::{backprop_ltv_lane, backprop_mix_m_f64};
 pub(in crate::solver::eval) use forward::step_mix_m_f64;
 pub use forward::step_strip_forward_f64;
+pub(crate) use forward::step_strip_forward_prepared_f64;
+#[cfg(test)]
 pub(crate) use forward::step_strip_forward_with_mode_f64;
+pub(crate) use prepared::{PreparedStripF64, StripFwdTapSink, StripReadoutTapsF64};
 pub use simd_f64x4::SimdF64x4;
 
 use dnam_kernels::{
@@ -327,6 +333,7 @@ impl StripStepTapeF64 {
     /// Extracts the `8`-D `L_2 [LP, BP]`, `8`-D `L_4 [LP, BP]`, and `12`-D `L_5 [LP, BP, HP]`
     /// readout taps per stereo channel, with `post_s3_b_modal` applied to `L_4` and `L_5` taps so
     /// basis inner products match `dnam-vm` `W_ro_eff` identically.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn readout_28_taps_with_modal_gauge(
         &self,

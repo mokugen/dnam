@@ -18,7 +18,8 @@ use crate::solver::eval::chunked::{ResolvedEvalPlan, tier_strip_range_by_idx};
 use crate::solver::eval::d0_front_bptt::{D0FrontStateF64, step_d0_front_forward_f64};
 use crate::solver::eval::hb31::{Hb31DownStateF64, Hb31UpStateF64, Sharp3StateF64};
 use crate::solver::eval::strip_bptt::{
-    StripHighwayInF64, StripStateF64, StripStepTapeF64, step_strip_forward_f64,
+    StripFwdTapSink, StripHighwayInF64, StripReadoutTapsF64, StripStateF64,
+    step_strip_forward_prepared_f64,
 };
 use crate::solver::eval::t_refl_bptt::{
     ColumnReflFilterSpec, HydratedReflBankF64, U1X_RING_CAP, filter_column_by_hydrated_t_refl_f64,
@@ -284,7 +285,7 @@ pub fn extract_v5_basis_matrix_1x(
 
     let mut cols_l = vec![0.0_f64; dim * n];
     let mut cols_r = vec![0.0_f64; dim * n];
-    let mut tape = StripStepTapeF64::default();
+    let mut taps = StripReadoutTapsF64::default();
     let mut sub_feats = vec![[[[0.0_f64; 2]; SONA_V5_FEATURES_PER_STRIP]; 2]; active_strips];
 
     for t in 0..n {
@@ -369,20 +370,21 @@ pub fn extract_v5_basis_matrix_1x(
                 let mut st_outs = [[0.0_f64; 2]; 4];
                 for (local_k, s) in rng.clone().enumerate() {
                     let g_s = cfg.g_strip[s].clamp(0.0, 4.0);
-                    st_outs[local_k] = step_strip_forward_f64(
+                    st_outs[local_k] = step_strip_forward_prepared_f64(
                         &model.strips[s],
+                        &plan.prepared_strips[s],
                         g_s,
                         hwy_in,
                         p_car,
-                        plan.f_s_core,
                         plan.mono_4lane,
                         &mut strip_states[s],
-                        Some(&mut tape),
+                        None,
+                        StripFwdTapSink::ReadoutTaps(&mut taps),
                     )
                     .out_lr;
 
                     let (l2_cur, post_cur) =
-                        tape.readout_28_taps_with_modal_gauge(&model.strips[s].post_s3_b_modal);
+                        taps.readout_28_taps_with_modal_gauge(&model.strips[s].post_s3_b_modal);
                     let d0 = l2_delay[s][0];
                     let d1 = l2_delay[s][1];
                     l2_delay[s][1] = d0;

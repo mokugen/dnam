@@ -238,6 +238,32 @@ impl Dual2 {
     }
 }
 
+/// Evaluates `AlgADAA1(0.5)` `(odd, even)` values without dual-number derivative overhead
+/// (`0-ULP` bit-identical to [`eval_alg_adaa1_f64_val_and_derivs`]).
+#[inline]
+pub(in crate::solver::eval) fn eval_alg_adaa1_f64_val_only(r_prev: f64, r_curr: f64) -> (f64, f64) {
+    let lim = f64::from(MAX_ALG_R);
+    let rp_v = r_prev.clamp(-lim, lim);
+    let rn_v = r_curr.clamp(-lim, lim);
+    if rp_v.abs().max(rn_v.abs()) == 0.0 {
+        return (0.0, 0.0);
+    }
+    let sp_v = (1.0 + rp_v * rp_v).sqrt();
+    let sn_v = (1.0 + rn_v * rn_v).sqrt();
+    let inv_sp = 1.0 / sp_v;
+    let inv_sn = 1.0 / sn_v;
+    let inv_sum = 1.0 / (sn_v + sp_v);
+    let tn_v = (rn_v * rn_v) / (sn_v + 1.0);
+    let tp_v = (rp_v * rp_v) / (sp_v + 1.0);
+
+    let raw_odd = ((rn_v + rp_v) * inv_sum) * (1.0 + (inv_sn * inv_sp) * 0.5);
+    let t_sum = tn_v + tp_v;
+    let t_prod = tn_v * tp_v;
+    let even_num = ((t_sum * 2.0 + t_sum * t_sum) + t_prod * (1.0 + t_sum)) + rn_v * rp_v;
+    let raw_even = ((even_num * inv_sum) * inv_sn) * inv_sp;
+    (raw_odd.clamp(-1.0, 1.0), raw_even.clamp(0.0, 1.0))
+}
+
 /// Evaluates `AlgADAA1(0.5)` `(odd, even)` and exact analytic `f64` partial derivatives
 /// `(d_odd_drp, d_odd_drn, d_even_drp, d_even_drn)` matching `dnam_kernels::eval_alg_adaa1_f32`.
 #[inline]
@@ -311,6 +337,39 @@ pub(in crate::solver::eval) fn eval_alg_adaa1_f64_val_and_derivs(
         if even_open { raw_even.dp } else { 0.0 },
         if even_open { raw_even.dn } else { 0.0 },
     )
+}
+
+/// Evaluates odd $C^2$ wavefolder ADAA1 value without derivative overhead (`0-ULP` bit-identical
+/// to [`eval_c2_wf_odd_f64_val_and_derivs`]).
+#[inline]
+pub(in crate::solver::eval) fn eval_c2_wf_odd_f64_val_only(r_prev: f64, r_curr: f64) -> f64 {
+    let lim = f64::from(MAX_ALG_R);
+    let rp = r_prev.clamp(-lim, lim);
+    let rn = r_curr.clamp(-lim, lim);
+    let max_abs = rp.abs().max(rn.abs());
+    if max_abs == 0.0 {
+        return 0.0;
+    }
+    let lower = rp.min(rn);
+    let upper = rp.max(rn);
+    let cl_lo = lower.clamp(-1.0, 1.0);
+    let cl_hi = upper.clamp(-1.0, 1.0);
+    let inside = (cl_hi - cl_lo).max(0.0);
+    let m = 0.5 * (cl_hi + cl_lo);
+    let d = 0.5 * (cl_hi - cl_lo);
+    let m2 = m * m;
+    let d2 = d * d;
+    let om = 1.0 - (m2 + d2);
+    let q = om * om + 4.0 * m2 * d2;
+    let wf_int = m * om * q;
+    if max_abs <= 1.0 {
+        return wf_int;
+    }
+    let dist = upper - lower;
+    if inside <= 0.0 || dist <= 1.0e-12 {
+        return 0.0;
+    }
+    wf_int * (inside / dist)
 }
 
 /// Evaluates odd $C^2$ wavefolder ADAA1 and exact analytic `f64` derivatives `(val, d_rp, d_rn)`
@@ -438,5 +497,23 @@ mod tests {
         assert_eq!((drp_c, drn_c), (0.0, 0.0));
         let (_, _, dop_c, don_c, _, _) = eval_alg_adaa1_f64_val_and_derivs(-lim, lim);
         assert_eq!((dop_c, don_c), (0.0, 0.0));
+
+        // 0-ULP bit-exactness between val-only and val-and-derivs paths.
+        for &(a, b) in &[
+            (0.0, 0.0),
+            (-0.45, 1.35),
+            (0.22, -0.78),
+            (1.5, 2.5),
+            (-lim, lim),
+            (0.99, 0.99),
+        ] {
+            let (o_ref, e_ref, _, _, _, _) = eval_alg_adaa1_f64_val_and_derivs(a, b);
+            let (o_val, e_val) = eval_alg_adaa1_f64_val_only(a, b);
+            assert_eq!(o_val.to_bits(), o_ref.to_bits());
+            assert_eq!(e_val.to_bits(), e_ref.to_bits());
+            let (w_ref, _, _) = eval_c2_wf_odd_f64_val_and_derivs(a, b);
+            let w_val = eval_c2_wf_odd_f64_val_only(a, b);
+            assert_eq!(w_val.to_bits(), w_ref.to_bits());
+        }
     }
 }

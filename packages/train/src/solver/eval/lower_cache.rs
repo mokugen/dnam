@@ -26,7 +26,8 @@ use super::chunked::{ResolvedEvalPlan, tier_strip_range_by_idx};
 use super::d0_front_bptt::{D0FrontStateF64, step_d0_front_forward_f64};
 use super::hb31::{Hb31DownStateF64, Hb31UpStateF64, Sharp3StateF64};
 use super::strip_bptt::{
-    StripHighwayInF64, StripStateF64, StripStepTapeF64, step_strip_forward_f64,
+    StripFwdTapSink, StripHighwayInF64, StripReadoutTapsF64, StripStateF64,
+    step_strip_forward_prepared_f64,
 };
 use super::t_refl_bptt::U1X_RING_CAP;
 
@@ -169,7 +170,7 @@ impl LowerTierStripCache {
         let mut phi_lt_cols_l = vec![0.0_f64; lower_basis_dim * n];
         let mut phi_lt_cols_r = vec![0.0_f64; lower_basis_dim * n];
 
-        let mut tape = StripStepTapeF64::default();
+        let mut taps = StripReadoutTapsF64::default();
         let mut sub_feats = vec![[[[0.0_f64; 2]; SONA_V5_FEATURES_PER_STRIP]; 2]; lower_strips];
 
         for t in 0..n {
@@ -261,19 +262,20 @@ impl LowerTierStripCache {
                     let mut st_outs = [[0.0_f64; 2]; 4];
                     for (local_k, s) in rng.clone().enumerate() {
                         let g_s = prev_cfg.g_strip[s].clamp(0.0, 4.0);
-                        st_outs[local_k] = step_strip_forward_f64(
+                        st_outs[local_k] = step_strip_forward_prepared_f64(
                             &locked_base.strips[s],
+                            &plan.prepared_strips[s],
                             g_s,
                             hwy_in,
                             p_car,
-                            plan.f_s_core,
                             plan.mono_4lane,
                             &mut strip_states[s],
-                            Some(&mut tape),
+                            None,
+                            StripFwdTapSink::ReadoutTaps(&mut taps),
                         )
                         .out_lr;
 
-                        let (l2_cur, post_cur) = tape.readout_28_taps_with_modal_gauge(
+                        let (l2_cur, post_cur) = taps.readout_28_taps_with_modal_gauge(
                             &locked_base.strips[s].post_s3_b_modal,
                         );
                         let d0 = l2_delay[s][0];
