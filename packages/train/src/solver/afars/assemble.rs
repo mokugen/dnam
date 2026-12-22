@@ -17,6 +17,7 @@ pub mod de_boor;
 mod joint_anova;
 pub mod origin_shift;
 pub mod spline_1d;
+pub mod tier_slice;
 pub mod z_head_kronecker;
 
 use dnam_vm::Tier;
@@ -55,6 +56,8 @@ use joint_anova::{
 };
 use origin_shift::shift_board_origin_to_default_pose;
 use spline_1d::assemble_level2_1d_splines;
+use tier_slice::append_tier_slice_to_wire_preserving_prefix;
+pub use tier_slice::{AfarsTierSliceResult, assemble_afars_tier_slice_preserving_prefix};
 pub use z_head_kronecker::{
     DEFAULT_KRONECKER_PCG_SWEEPS, KRONECKER_SWEEP_BLOCK_FRAMES, KroneckerAudioBlock,
     KroneckerZHeadPolishConfig, KroneckerZHeadPolishReport, MAX_KRONECKER_BLOCK_STORAGE_BYTES,
@@ -168,9 +171,21 @@ fn assemble_from_owned_settings(
         .filter(|s| s.enabled && s.stem_weight.is_finite() && s.stem_weight > 0.0)
         .collect();
 
+    let te0 = target_ids[..n_coords]
+        .iter()
+        .take_while(|tid| tid.owner_tier() == 0)
+        .count();
+    let tier_causal_split = te0 > 0 && te0 < n_coords;
+    let init_coords = if tier_causal_split { te0 } else { n_coords };
+
     let use_star_ray_fast_path = is_complete_star_ray_design(&enabled_settings, meta);
     let joint_sol = (!use_star_ray_fast_path).then(|| {
-        solve_joint_helmert_anova(&enabled_settings, meta, n_coords, !cfg.enable_origin_shift)
+        solve_joint_helmert_anova(
+            &enabled_settings,
+            meta,
+            init_coords,
+            !cfg.enable_origin_shift,
+        )
     });
 
     // Locate anchor offset `(delta_0, z_head_0)` at declared default pose `(s_0, u_0)`.
@@ -241,10 +256,10 @@ fn assemble_from_owned_settings(
     let mut wire = Box::new(ControlBusAfarsV5Wire::active_empty());
     wire.hdr.magic = CONTROL_BUS_AFARS_MAGIC;
     wire.hdr.flags = AFARS_FLAG_ACTIVE | AFARS_FLAG_LOG_INERTIA;
-    wire.hdr.num_targets = n_coords as u8;
+    wire.hdr.num_targets = init_coords as u8;
     wire.hdr.switch_ctrl_mask = U16::new(meta.switch_ctrl_mask);
     wire.hdr.default_switch_opts = meta.default_switch_opts;
-    for (slot, &tid) in target_ids.iter().take(n_coords).enumerate() {
+    for (slot, &tid) in target_ids.iter().take(init_coords).enumerate() {
         wire.target_ids[slot] = U16::new(tid.0);
     }
     wire.recompute_tier_target_ends()
@@ -255,22 +270,27 @@ fn assemble_from_owned_settings(
 
     // Level 1 & Level 2: exact star-ray decomposition when complete star rays exist (preserving
     // 0-ULP knot interpolation & 1D separability), or Joint Helmert-ANOVA for scattered designs.
-    let (num_sw_rows, num_curves_1d) = if let Some(ref jsol) = joint_sol {
-        pack_joint_helmert_into_wire(&mut wire, jsol, &shifted_views, meta, n_coords)?
+    let (_init_sw_rows, _init_curves_1d) = if let Some(ref jsol) = joint_sol {
+        pack_joint_helmert_into_wire(&mut wire, jsol, &shifted_views, meta, init_coords)?
     } else {
-        let n_sw = assemble_level1_switch_anova(&mut wire, &shifted_views, meta, n_coords);
-        let n_c = assemble_level2_1d_splines(&mut wire, &shifted_views, meta, n_coords)?;
+        let n_sw = assemble_level1_switch_anova(&mut wire, &shifted_views, meta, init_coords);
+        let n_c = assemble_level2_1d_splines(&mut wire, &shifted_views, meta, init_coords)?;
         (n_sw, n_c)
     };
 
     // Level 3: Vanishing-boundary `2D`/`3D` coupled cliques (only when residual exceeds noise floor).
-    let num_cliques = if cfg.enable_cliques {
+    let init_tier = if tier_causal_split {
+        Tier::Lite
+    } else {
+        cfg.tier
+    };
+    let _init_cliques = if cfg.enable_cliques {
         assemble_level3_coupled_cliques(
             &mut wire,
             &shifted_views,
             meta,
-            cfg.tier.index(),
-            n_coords,
+            init_tier.index(),
+            init_coords,
         )?
     } else {
         0
@@ -326,10 +346,10 @@ fn assemble_from_owned_settings(
     } else {
         crate::control::stability::MIN_DELAY_STANDALONE_SAMP as f32
     };
-    let bibo_report = project_afars_wire_bibo_in_place(
+    let mut bibo_report = project_afars_wire_bibo_in_place(
         &mut wire,
         &meta.descriptors,
-        cfg.tier,
+        init_tier,
         min_tau,
         Some(&bases),
     )?;
@@ -339,6 +359,52 @@ fn assemble_from_owned_settings(
             detail: "cubic-Bernstein AFARS BIBO audit failed after projection",
         });
     }
+
+    // Tier-causal upper slices (`t = 1..=cfg.tier`): append exclusive tier-`t` targets onto the
+    // locked lower-tier wire so `< 2 ms` zero-WAV CTLC re-solve matches progressive Matryoshka
+    // assembly to `0-ULP` (`REQ-5.6`).
+    if tier_causal_split {
+        let mut cursor = te0;
+        for t_idx in 1..=cfg.tier.index() {
+            let tier_t = match t_idx {
+                1 => Tier::Full,
+                2 => Tier::Pro,
+                _ => Tier::Ultra,
+            };
+            let end = cursor
+                + target_ids[cursor..n_coords]
+                    .iter()
+                    .take_while(|tid| usize::from(tid.owner_tier()) == t_idx)
+                    .count();
+            if end > cursor {
+                let _ = append_tier_slice_to_wire_preserving_prefix(
+                    &mut wire,
+                    tier_t,
+                    &target_ids[cursor..end],
+                    &shifted_views,
+                    meta,
+                )?;
+                bibo_report = project_afars_wire_bibo_in_place(
+                    &mut wire,
+                    &meta.descriptors,
+                    tier_t,
+                    min_tau,
+                    Some(&bases),
+                )?;
+                if !bibo_report.vm_report.is_bibo_safe {
+                    return Err(TrainError::AuditViolation {
+                        context: "afars.assemble",
+                        detail: "cubic-Bernstein AFARS BIBO audit failed on upper tier slice",
+                    });
+                }
+                cursor = end;
+            }
+        }
+    }
+
+    let num_sw_rows = usize::from(wire.hdr.num_sw_rows);
+    let num_curves_1d = usize::from(wire.hdr.num_curves_1d);
+    let num_cliques = usize::from(wire.hdr.num_cliques);
 
     *model.control_bus = *wire;
     model.controls = meta.descriptors.clone();

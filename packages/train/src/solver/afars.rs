@@ -21,11 +21,12 @@ pub use assemble::origin_shift::{
 };
 pub use assemble::spline_1d::compute_fritsch_carlson_slopes;
 pub use assemble::{
-    AfarsAssemblyConfig, AfarsAssemblyResult, BGS_MAX_PULLBACK_RANK, BGS_SWEEP_COUNT,
-    DEFAULT_KRONECKER_PCG_SWEEPS, KRONECKER_SWEEP_BLOCK_FRAMES, KroneckerAudioBlock,
-    KroneckerZHeadPolishConfig, KroneckerZHeadPolishReport, MAX_KRONECKER_BLOCK_STORAGE_BYTES,
-    MAX_KRONECKER_BLOCKS, PADE_WARP_GRID_EXTENDED, PADE_WARP_MAX, PADE_WARP_MIN,
-    assemble_afars_from_solved_settings, enforce_warped_fritsch_carlson_slopes_f32,
+    AfarsAssemblyConfig, AfarsAssemblyResult, AfarsTierSliceResult, BGS_MAX_PULLBACK_RANK,
+    BGS_SWEEP_COUNT, DEFAULT_KRONECKER_PCG_SWEEPS, KRONECKER_SWEEP_BLOCK_FRAMES,
+    KroneckerAudioBlock, KroneckerZHeadPolishConfig, KroneckerZHeadPolishReport,
+    MAX_KRONECKER_BLOCK_STORAGE_BYTES, MAX_KRONECKER_BLOCKS, PADE_WARP_GRID_EXTENDED,
+    PADE_WARP_MAX, PADE_WARP_MIN, assemble_afars_from_solved_settings,
+    assemble_afars_tier_slice_preserving_prefix, enforce_warped_fritsch_carlson_slopes_f32,
     estimate_ray_curvature_density, eval_clamped_cubic_bspline_and_deriv,
     eval_hermite_segment_warped_f32, eval_wire_z_head_block_loss, extract_kronecker_audio_blocks,
     fit_de_boor_cubic_bspline_to_hermite, inherit_clique_axis_pade_warps,
@@ -95,8 +96,8 @@ pub use ro_head_svd::{
 pub use router::{
     AfarsRoutingPlan, ControlEffectMask, WASSERSTEIN_MIN_COHERENCE, WASSERSTEIN_MIN_SHIFT_OCT,
     WassersteinTransport1D, analyze_vfold_sweep_pole_transport, compute_wasserstein_transport_1d,
-    eval_monge_quantile_transport_1d, interpolate_wasserstein_geodesic_1d,
-    route_controls_from_audio_observables,
+    eval_monge_quantile_transport_1d, extend_routing_plan_for_tier,
+    interpolate_wasserstein_geodesic_1d, route_controls_from_audio_observables,
 };
 pub use stem::{AfarsControlMeta, AfarsControlStem, SweepWindowSlice, compute_board_digest};
 pub use sweep_decode::{

@@ -9,8 +9,10 @@
 mod invariants;
 mod multivariate;
 mod scalar_probe;
+mod tier_slice;
 mod wasserstein;
 
+pub use tier_slice::extend_routing_plan_for_tier;
 pub use wasserstein::{
     WASSERSTEIN_MIN_COHERENCE, WASSERSTEIN_MIN_SHIFT_OCT, WassersteinTransport1D,
     analyze_vfold_sweep_pole_transport, compute_wasserstein_transport_1d,
