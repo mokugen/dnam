@@ -210,7 +210,7 @@ pub(in crate::solver::booster) fn signal_rms_db_slice(
 /// Joint dual-mode (`0.30 * Live 2x + 0.70 * Master 4x`), optional parity-regularized dual-mode,
 /// and pure `Master 4x` `VarPro` readout candidates solved from a single `Live 2x` + `Master 4x`
 /// basis extraction pair (`REQ-5.5`, `REQ-5.6`).
-pub(in crate::solver::booster) struct DualModeVarProBundle {
+pub(crate) struct DualModeVarProBundle {
     pub dual_unreg: Option<SonaV5ModelF64>,
     pub dual_ss: Option<SonaV5ModelF64>,
     pub master4x: Option<SonaV5ModelF64>,
@@ -273,7 +273,7 @@ pub(in crate::solver::booster) fn solve_master4x_varpro_readout(
 /// `DualModeVarProBundle` (`dual_unreg`, optional `dual_ss`, pure `master4x` solved from the exact
 /// same `Master 4x` basis without duplicate extraction, and reusable `Live 2x` `phi_live`;
 /// `REQ-5.5`, `REQ-5.6`).
-pub(in crate::solver::booster) fn solve_dual_mode_varpro_readout_bundle(
+pub(crate) fn solve_dual_mode_varpro_readout_bundle(
     src: &SonaV5ModelF64,
     locked_base: &SonaV5ModelF64,
     audio: StereoTrainingPairs<'_>,

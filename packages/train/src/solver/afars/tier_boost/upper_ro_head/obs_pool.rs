@@ -6,10 +6,7 @@ use dnam_vm::SonaVm;
 use dnam_vm::bin::{AFARS_Z_HEAD_DIM, DnamBinView};
 use dnam_vm::math::DefaultMathBackend;
 
-use crate::linalg::cholesky::solve_uplo_u_cholesky;
 use crate::solver::eval::CORE_PDC_LIVE_2X;
-use crate::solver::varpro::SonaV5BasisMatrix;
-use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
 
 use super::super::super::attention::{
     LEVERAGE_ATTENTION_MAX_DIM, LeverageAttentionCandidate, MAX_MODULATED_OBSERVATIONS,
@@ -17,6 +14,7 @@ use super::super::super::attention::{
 };
 use super::super::super::stem::{AfarsControlMeta, AfarsControlStem};
 use super::super::{VmSettingSpec, eval_vm_at_setting};
+use super::dual_solve::{UpperStripDualBasis, solve_obs_dual_readout};
 use super::{MUTED_STEM_RMS_LIN, ModulatedUpperStripContext, eval_frozen_z_and_slot31, stem_rms};
 
 const MIN_SWEEP_WINDOW_FRAMES: usize = 1_024;
@@ -31,50 +29,6 @@ pub(super) struct ModulatedReadoutSample {
     pub(super) weight: f64,
     pub(super) w_hat_l: Vec<f64>,
     pub(super) w_hat_r: Vec<f64>,
-}
-
-/// Builds the regularized `d_new x d_new` `uplo='U'` Gram matrix on `phi` over `[seg_st..seg_end)`.
-pub(super) fn build_upper_strip_slice_gram(
-    phi: &SonaV5BasisMatrix,
-    col_indices: &[usize],
-    seg_st: usize,
-    seg_end: usize,
-    ridge_rel: f64,
-    use_r: bool,
-) -> Option<Vec<f64>> {
-    let d_new = col_indices.len();
-    if d_new == 0 || seg_end <= seg_st + 64 || seg_end > phi.num_frames {
-        return None;
-    }
-    let mut g = vec![0.0_f64; uplo_u_packed_len(d_new)];
-    for c in 0..d_new {
-        let col_c = if use_r {
-            &phi.col_r(col_indices[c])[seg_st..seg_end]
-        } else {
-            &phi.col_l(col_indices[c])[seg_st..seg_end]
-        };
-        for r in 0..=c {
-            let col_r = if use_r {
-                &phi.col_r(col_indices[r])[seg_st..seg_end]
-            } else {
-                &phi.col_l(col_indices[r])[seg_st..seg_end]
-            };
-            let dot: f64 = col_r.iter().zip(col_c).map(|(&a, &b)| a * b).sum();
-            g[uplo_u_index(r, c)] = dot;
-        }
-    }
-    let mut max_diag = 0.0_f64;
-    for j in 0..d_new {
-        max_diag = max_diag.max(g[uplo_u_index(j, j)]);
-    }
-    if max_diag <= 1.0e-12 {
-        return None;
-    }
-    let ridge_phi = (max_diag * ridge_rel.max(1.0e-5)).max(1.0e-8);
-    for j in 0..d_new {
-        g[uplo_u_index(j, j)] += ridge_phi;
-    }
-    Some(g)
 }
 
 /// Deterministically chooses the canonical dry-waveform reference stem (order-invariant across
@@ -291,27 +245,25 @@ struct RawObsCandidate<'a> {
 
 /// Collects all stationary (including shorter `n_s < t_end`) and causal-trajectory-settled V-fold
 /// sweep observations sharing `dl_ref`, selects `<= 16` observations via permutation-invariant
-/// Key-Query `z_head`-leverage × residual cross-attention, and solves their upper-strip readouts.
+/// Key-Query `z_head`-leverage × residual cross-attention, and solves their dual-mode upper-strip
+/// readouts.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn collect_and_select_modulated_readout_samples(
-    phi: &SonaV5BasisMatrix,
-    col_indices: &[usize],
+    basis: &UpperStripDualBasis<'_>,
     dl_ref: &[f64],
     dr_ref: &[f64],
     n_ref: usize,
     w: usize,
-    t_start: usize,
-    t_end: usize,
-    delta_pdc: usize,
-    master_mode: bool,
     prev_view: &DnamBinView<'_>,
     ctx: &ModulatedUpperStripContext<'_>,
-    gram_l: &[f64],
-    gram_r: Option<&[f64]>,
 ) -> Option<(Vec<ModulatedReadoutSample>, bool)> {
-    let d_new = col_indices.len();
+    let d_new = basis.col_indices.len();
+    let delta_pdc = basis.delta_pdc();
+    let phi_frames = basis.num_frames();
+    let t_start = basis.t_start;
     let mut raw_cands: Vec<RawObsCandidate<'_>> = Vec::new();
-    let mut sweep_trajs: Vec<(Vec<f64>, Vec<f64>)> = Vec::new();
+    type SweepTrajPair = ((Vec<f64>, Vec<f64>), Option<(Vec<f64>, Vec<f64>)>);
+    let mut sweep_trajs: Vec<SweepTrajPair> = Vec::new();
     let mut default_is_muted = false;
 
     let lookup_stem_salience = |stem_index: u16| -> Option<f64> {
@@ -328,7 +280,7 @@ pub(super) fn collect_and_select_modulated_readout_samples(
 
     for stem in enabled_stems {
         if !stem.is_sweep {
-            let n_s = stem.aligned_len().min(n_ref).min(phi.num_frames);
+            let n_s = stem.aligned_len().min(n_ref).min(phi_frames);
             if n_s <= w + delta_pdc + 128 {
                 continue;
             }
@@ -389,16 +341,21 @@ pub(super) fn collect_and_select_modulated_readout_samples(
             continue;
         }
 
-        // V-fold sweep stem: run `prev_view` ONCE with causal control trajectory, then slice
-        // settled windows (`en - st >= 1024`, leading `35%` skip) directly against `Phi_new`.
-        let n_sw = stem.aligned_len().min(n_ref).min(phi.num_frames);
+        // V-fold sweep stem: run `prev_view` ONCE per active mode with causal control trajectory,
+        // then slice settled windows (`en - st >= 1024`, leading `35%` skip) directly against `Phi`.
+        let n_sw = stem.aligned_len().min(n_ref).min(phi_frames);
         if n_sw < MIN_SWEEP_WINDOW_FRAMES || stem.sweep_windows.is_empty() {
             continue;
         }
         let Some((yp_l, yp_r)) =
-            eval_vm_sweep_trajectory_single_pass(prev_view, master_mode, ctx, stem, n_sw)
+            eval_vm_sweep_trajectory_single_pass(prev_view, false, ctx, stem, n_sw)
         else {
             continue;
+        };
+        let yp_m4_opt = if basis.m4.is_some() {
+            eval_vm_sweep_trajectory_single_pass(prev_view, true, ctx, stem, n_sw)
+        } else {
+            None
         };
         let traj_idx = sweep_trajs.len();
         let mut added_win = false;
@@ -413,7 +370,7 @@ pub(super) fn collect_and_select_modulated_readout_samples(
             let settle = (span * 35) / 100;
             let seg_st = (st + settle).max(delta_pdc);
             let seg_end = en;
-            if seg_end <= seg_st + 128 || seg_end > phi.num_frames {
+            if seg_end <= seg_st + 128 || seg_end > phi_frames {
                 continue;
             }
             let mid = (seg_st + seg_end) / 2;
@@ -485,7 +442,7 @@ pub(super) fn collect_and_select_modulated_readout_samples(
             added_win = true;
         }
         if added_win {
-            sweep_trajs.push((yp_l, yp_r));
+            sweep_trajs.push(((yp_l, yp_r), yp_m4_opt));
         }
     }
 
@@ -546,27 +503,57 @@ pub(super) fn collect_and_select_modulated_readout_samples(
             continue;
         }
 
-        let own_yp: Option<(Vec<f64>, Vec<f64>)>;
-        let (yp_l, yp_r): (&[f64], &[f64]) = if let Some(tidx) = c.sweep_traj_idx {
-            (&sweep_trajs[tidx].0, &sweep_trajs[tidx].1)
-        } else {
-            let spec = VmSettingSpec {
-                tier: ctx.prev_tier,
-                sample_rate_hz: ctx.cfg.sample_rate_hz,
-                master_mode,
-                meta: ctx.meta,
-                switch_opts: &c.switch_opts,
-                u_norm: &c.u_norm,
+        type StereoSlicePair<'s> = (&'s [f64], &'s [f64]);
+        let own_yp_live: Option<(Vec<f64>, Vec<f64>)>;
+        let own_yp_m4: Option<(Vec<f64>, Vec<f64>)>;
+        let (yp_live, yp_m4): (StereoSlicePair<'_>, Option<StereoSlicePair<'_>>) =
+            if let Some(tidx) = c.sweep_traj_idx {
+                let (ref live_p, ref m4_p) = sweep_trajs[tidx];
+                (
+                    (live_p.0.as_slice(), live_p.1.as_slice()),
+                    m4_p.as_ref().map(|(l, r)| (l.as_slice(), r.as_slice())),
+                )
+            } else {
+                let live_spec = VmSettingSpec {
+                    tier: ctx.prev_tier,
+                    sample_rate_hz: ctx.cfg.sample_rate_hz,
+                    master_mode: false,
+                    meta: ctx.meta,
+                    switch_opts: &c.switch_opts,
+                    u_norm: &c.u_norm,
+                };
+                let Some((yl, yr, _)) = eval_vm_at_setting(
+                    prev_view,
+                    &live_spec,
+                    &dl_ref[..c.seg_end],
+                    &dr_ref[..c.seg_end],
+                ) else {
+                    continue;
+                };
+                own_yp_live = Some((yl, yr));
+                own_yp_m4 = if basis.m4.is_some() {
+                    let m4_spec = VmSettingSpec {
+                        master_mode: true,
+                        ..live_spec
+                    };
+                    eval_vm_at_setting(
+                        prev_view,
+                        &m4_spec,
+                        &dl_ref[..c.seg_end],
+                        &dr_ref[..c.seg_end],
+                    )
+                    .map(|(l, r, _)| (l, r))
+                } else {
+                    None
+                };
+                let lp = own_yp_live.as_ref().expect("just set");
+                (
+                    (lp.0.as_slice(), lp.1.as_slice()),
+                    own_yp_m4
+                        .as_ref()
+                        .map(|(l, r)| (l.as_slice(), r.as_slice())),
+                )
             };
-            let Some((yl, yr, _)) =
-                eval_vm_at_setting(prev_view, &spec, &dl_ref[..c.seg_end], &dr_ref[..c.seg_end])
-            else {
-                continue;
-            };
-            own_yp = Some((yl, yr));
-            let pair = own_yp.as_ref().expect("just set");
-            (&pair.0, &pair.1)
-        };
 
         let tl = &c.stem.target_l[..c.seg_end];
         let tr = if ctx.cfg.is_stereo {
@@ -574,73 +561,18 @@ pub(super) fn collect_and_select_modulated_readout_samples(
         } else {
             tl
         };
-        let inv_gl = 1.0 / c.g_lr[0].max(0.0625);
-        let inv_gr = 1.0 / c.g_lr[1].max(0.0625);
-        let mut rhs_l = vec![0.0_f64; d_new];
-        let mut rhs_r = vec![0.0_f64; d_new];
-        for (j, &col_idx) in col_indices.iter().enumerate() {
-            let col_l = phi.col_l(col_idx);
-            let col_r = phi.col_r(col_idx);
-            let mut sum_l = 0.0_f64;
-            let mut sum_r = 0.0_f64;
-            for t in c.seg_st..c.seg_end {
-                let src = t - delta_pdc;
-                sum_l += col_l[t] * (tl[src] - yp_l[src]) * inv_gl;
-                if ctx.cfg.is_stereo {
-                    sum_r += col_r[t] * (tr[src] - yp_r[src]) * inv_gr;
-                }
-            }
-            rhs_l[j] = sum_l;
-            rhs_r[j] = if ctx.cfg.is_stereo { sum_r } else { sum_l };
-        }
-
-        let use_shared_gram = c.seg_st == t_start && c.seg_end == t_end;
-        let local_gl;
-        let g_l_ref: &[f64] = if use_shared_gram {
-            gram_l
-        } else {
-            let Some(g) = build_upper_strip_slice_gram(
-                phi,
-                col_indices,
-                c.seg_st,
-                c.seg_end,
-                ctx.cfg.ridge_rel,
-                false,
-            ) else {
-                continue;
-            };
-            local_gl = g;
-            &local_gl
-        };
-        let Ok(w_hat_l) = solve_uplo_u_cholesky(g_l_ref, &rhs_l, 0.0) else {
+        let Some((w_hat_l, w_hat_r)) = solve_obs_dual_readout(
+            basis,
+            c.seg_st,
+            c.seg_end,
+            tl,
+            tr,
+            yp_live,
+            yp_m4,
+            c.g_lr,
+            ctx.cfg.is_stereo,
+        ) else {
             continue;
-        };
-        let w_hat_r = if ctx.cfg.is_stereo {
-            let local_gr;
-            let g_r_ref: &[f64] = if use_shared_gram {
-                gram_r.unwrap_or(gram_l)
-            } else if !phi.mono_4lane {
-                let Some(g) = build_upper_strip_slice_gram(
-                    phi,
-                    col_indices,
-                    c.seg_st,
-                    c.seg_end,
-                    ctx.cfg.ridge_rel,
-                    true,
-                ) else {
-                    continue;
-                };
-                local_gr = g;
-                &local_gr
-            } else {
-                g_l_ref
-            };
-            match solve_uplo_u_cholesky(g_r_ref, &rhs_r, 0.0) {
-                Ok(v) => v,
-                Err(_) => continue,
-            }
-        } else {
-            w_hat_l.clone()
         };
         samples.push(ModulatedReadoutSample {
             z_head: c.z_head,

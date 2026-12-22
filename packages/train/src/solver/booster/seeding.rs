@@ -18,11 +18,10 @@ pub use dual_mode::{
 };
 pub(crate) use dual_mode::{
     build_aligned_master4x_uatt_evaluator, dual_mode_score, eval_master4x_aligned_uatt,
-    eval_master4x_aligned_uatt_and_rms,
+    eval_master4x_aligned_uatt_and_rms, solve_dual_mode_varpro_readout_bundle,
 };
 pub(super) use dual_mode::{
     dual_mode_score_with_rms_guard, eval_small_signal_live_master_parity_db, signal_rms_db_slice,
-    solve_dual_mode_varpro_readout_bundle,
 };
 pub(in crate::solver::booster) use dynamic_d::stimulus_has_dynamic_level_spread;
 pub use dynamic_d::{

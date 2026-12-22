@@ -10,6 +10,7 @@
 //! when default is observed muted) `uplo='U'` Cholesky ridge regression while leaving Arena 0 and
 //! all lower tiers `0-ULP` untouched.
 
+mod dual_solve;
 mod obs_pool;
 
 use dnam_kernels::{SONA_V5_FEATURES_PER_STRIP, SONA_V5_MASTER_4X_PDC, SONA_V5_MAX_STRIPS};
@@ -33,10 +34,8 @@ use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
 
 use super::super::stem::{AfarsControlMeta, AfarsControlStem};
 use super::AfarsTierBoostConfig;
-use obs_pool::{
-    build_upper_strip_slice_gram, collect_and_select_modulated_readout_samples,
-    select_canonical_reference_stem,
-};
+use dual_solve::{Master4xCompanion, UpperStripDualBasis, upper_tier_dual_mode_weights};
+use obs_pool::{collect_and_select_modulated_readout_samples, select_canonical_reference_stem};
 
 pub(super) const MUTED_STEM_RMS_LIN: f64 = 3.162_277_660_168_379_5e-4; // -70 dBFS
 const MAX_MODULATED_SOLVE_FRAMES: usize = 32_768;
@@ -143,10 +142,8 @@ pub(crate) fn solve_modulated_upper_strip_candidate(
         ref_stem.aligned_len().min(cap)
     };
     let w = cfg.warmup_frames.min(n_ref / 4);
-    let master_mode = matches!(tier, Tier::Pro | Tier::Ultra)
-        && use_master4x
-        && n_ref > SONA_V5_MASTER_4X_PDC + w + 256;
-    let delta_pdc = if master_mode {
+    let dual_m4_active = use_master4x && n_ref > SONA_V5_MASTER_4X_PDC + w + 256;
+    let delta_pdc = if dual_m4_active {
         SONA_V5_MASTER_4X_PDC.saturating_sub(CORE_PDC_LIVE_2X)
     } else {
         0
@@ -168,18 +165,18 @@ pub(crate) fn solve_modulated_upper_strip_candidate(
         ..SonaV5EvalConfig::default()
     };
 
-    // Extract newly unlocked strips' basis matrix ONCE in target mode (identical across stems
-    // sharing `INPC`, since Arena 0 AFARS never modifies upper strips' nonlinear filters).
-    let phi = if master_mode {
-        match extract_v5_basis_matrix_master4x(cand, dl_ref, dr_ref, &eval_cfg) {
-            Ok(m) => m,
-            Err(_) => return false,
-        }
+    // Extract newly unlocked strips' Live 2x basis (plus Master 4x companion when oversampled)
+    // ONCE (identical across stems sharing `INPC`, since Arena 0 AFARS never modifies upper
+    // strips' nonlinear filters) and stack dual-mode normal equations so Full/Pro/Ultra improve
+    // both `Live 2x` and `Master 4x` jointly (`REQ-5.5`).
+    let phi_live = match extract_v5_basis_matrix_1x(cand, dl_ref, dr_ref, &eval_cfg) {
+        Ok(raw) => filter_basis_by_t_reflections(&raw, cand, &eval_cfg),
+        Err(_) => return false,
+    };
+    let phi_m4_opt = if dual_m4_active {
+        extract_v5_basis_matrix_master4x(cand, dl_ref, dr_ref, &eval_cfg).ok()
     } else {
-        match extract_v5_basis_matrix_1x(cand, dl_ref, dr_ref, &eval_cfg) {
-            Ok(raw) => filter_basis_by_t_reflections(&raw, cand, &eval_cfg),
-            Err(_) => return false,
-        }
+        None
     };
 
     let col_indices: Vec<usize> = new_strips
@@ -189,25 +186,38 @@ pub(crate) fn solve_modulated_upper_strip_candidate(
             off..(off + SONA_V5_FEATURES_PER_STRIP)
         })
         .collect();
-    if col_indices.iter().any(|&c| c >= phi.dim) {
+    if col_indices.iter().any(|&c| c >= phi_live.dim) {
         return false;
     }
+    let (w_live, w_m4) = upper_tier_dual_mode_weights(tier);
+    let m4_comp = phi_m4_opt
+        .as_ref()
+        .filter(|m| col_indices.iter().all(|&c| c < m.dim))
+        .map(|phi_m4| Master4xCompanion {
+            phi_m4,
+            delta_pdc,
+            w_live,
+            w_m4,
+        });
 
-    let t_start = (w + delta_pdc).min(phi.num_frames);
-    let t_end = n_ref.min(phi.num_frames);
+    let t_start = (w + m4_comp.as_ref().map_or(0, |c| c.delta_pdc)).min(phi_live.num_frames);
+    let t_end = n_ref
+        .min(phi_live.num_frames)
+        .min(m4_comp.as_ref().map_or(usize::MAX, |c| c.phi_m4.num_frames));
     if t_end <= t_start + 128 {
         return false;
     }
 
-    let Some(gram_l) =
-        build_upper_strip_slice_gram(&phi, &col_indices, t_start, t_end, cfg.ridge_rel, false)
-    else {
+    let Some(dual_basis) = UpperStripDualBasis::build(
+        &phi_live,
+        m4_comp,
+        &col_indices,
+        t_start,
+        t_end,
+        cfg.ridge_rel,
+        cfg.is_stereo,
+    ) else {
         return false;
-    };
-    let gram_r = if cfg.is_stereo && !phi.mono_4lane {
-        build_upper_strip_slice_gram(&phi, &col_indices, t_start, t_end, cfg.ridge_rel, true)
-    } else {
-        None
     };
 
     let Ok(prev_bin) = encode_v5_model_to_dnam_bin(locked_snapshot, prev_tier) else {
@@ -218,20 +228,13 @@ pub(crate) fn solve_modulated_upper_strip_candidate(
     };
 
     let Some((samples, default_is_muted)) = collect_and_select_modulated_readout_samples(
-        &phi,
-        &col_indices,
+        &dual_basis,
         dl_ref,
         dr_ref,
         n_ref,
         w,
-        t_start,
-        t_end,
-        delta_pdc,
-        master_mode,
         &prev_view,
         ctx,
-        &gram_l,
-        gram_r.as_deref(),
     ) else {
         return false;
     };

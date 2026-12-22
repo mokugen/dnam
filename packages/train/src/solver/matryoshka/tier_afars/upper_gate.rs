@@ -26,14 +26,15 @@ use crate::solver::afars::tier_boost::upper_ro_head::{
 use crate::solver::afars::tier_boost::{
     AfarsTierBoostConfig, seed_upper_tier_strips_from_attended_residuals,
 };
+use crate::solver::booster::seeding::solve_dual_mode_varpro_readout_bundle;
 use crate::solver::booster::{
     enforce_lower_tier_lock, snap_tier_to_exact_wire, tier_new_strip_range, zero_init_additive_tier,
 };
-use crate::solver::eval::{CORE_PDC_LIVE_2X, SonaV5EvalConfig};
+use crate::solver::eval::SonaV5EvalConfig;
 use crate::solver::model::{SonaV5ModelF64, StereoTrainingPairs};
 use crate::solver::varpro::{
-    VarProConfig, extract_v5_basis_matrix_1x, extract_v5_basis_matrix_master4x,
-    filter_basis_by_t_reflections, solve_alternating_monic_varpro, tier_basis_dim,
+    VarProConfig, extract_v5_basis_matrix_1x, filter_basis_by_t_reflections,
+    solve_alternating_monic_varpro, tier_basis_dim,
 };
 
 use super::super::prefix_cache::MatryoshkaPrefixCache;
@@ -362,26 +363,30 @@ fn build_attended_seed_from_prefix_cache(
     )
 }
 
-/// Solves a closed-form mode-matched (`Live 2x` on `Full`, `Master 4x` with `delta_pdc` alignment
-/// on `Pro` and `Ultra`) upper-strip `VarPro` candidate on `ReferencePivot` when it sits at
-/// default control settings (`REQ-5.5`).
-fn solve_mode_matched_star_varpro_candidate(
+/// Solves closed-form dual-mode (`Live 2x + Master 4x`, plus parity-regularized and `Master 4x`
+/// bundle variants when oversampled) upper-strip `VarPro` candidates on `ReferencePivot` when it
+/// sits at default control settings so `Full`, `Pro`, and `Ultra` improve both modes jointly
+/// without regressing `ACC:51` or `ACC:71` (`REQ-5.5`).
+fn solve_dual_mode_star_varpro_candidates(
     seeded_cand: &SonaV5ModelF64,
     locked_prev_model: &SonaV5ModelF64,
     saved_cb: &ControlBusAfarsV5Wire,
     ctx: &UpperTierAfarsCtx<'_>,
     use_master4x: bool,
-) -> Option<SonaV5ModelF64> {
-    let star = ctx
+) -> Vec<SonaV5ModelF64> {
+    let Some(star) = ctx
         .stems
         .iter()
-        .find(|s| s.enabled && !s.is_sweep && s.is_reference_pivot)?;
+        .find(|s| s.enabled && !s.is_sweep && s.is_reference_pivot)
+    else {
+        return Vec::new();
+    };
     if !ctx
         .meta
         .moved_controls_from_default(&star.switch_opts, &star.u_norm)
         .is_empty()
     {
-        return None;
+        return Vec::new();
     }
     let cap = if ctx.fast_mode { 8_192 } else { 65_536 };
     let n_star = star.aligned_len().min(cap);
@@ -404,81 +409,64 @@ fn solve_mode_matched_star_varpro_candidate(
         oversample_factor: ctx.oversample_factor,
         ..SonaV5EvalConfig::default()
     };
-    let unlock_col = tier_basis_dim(ctx.prev_tier);
-    let mut cand = seeded_cand.clone();
-    let solved_ok = if matches!(ctx.tier, Tier::Pro | Tier::Ultra)
-        && use_master4x
-        && n_star > SONA_V5_MASTER_4X_PDC + w + 256
-    {
-        if let Ok(phi_m4) = extract_v5_basis_matrix_master4x(&cand, dl, dr, &eval_cfg) {
-            let delta_pdc = SONA_V5_MASTER_4X_PDC.saturating_sub(CORE_PDC_LIVE_2X);
-            let mut tl_shift = vec![0.0_f64; n_star];
-            let mut tr_shift = vec![0.0_f64; n_star];
-            tl_shift[delta_pdc..n_star].copy_from_slice(&tl[..n_star - delta_pdc]);
-            tr_shift[delta_pdc..n_star].copy_from_slice(&tr[..n_star - delta_pdc]);
-            let vp_cfg = VarProConfig {
-                warmup_frames: w + delta_pdc,
-                ridge_rel: 1.0e-5,
-                mean_gamma_phase_sq: 0.95,
-                alternating_rounds: 1,
-                gauss_seidel_polish: true,
-                unlock_from_col: unlock_col,
-                lock_g_di_zero: false,
-            };
-            solve_alternating_monic_varpro(
-                &mut cand,
-                &phi_m4,
-                StereoTrainingPairs {
-                    in_l: dl,
-                    in_r: dr,
-                    target_l: &tl_shift,
-                    target_r: &tr_shift,
-                },
-                &eval_cfg,
-                &vp_cfg,
-                false,
-            )
-            .is_ok()
-        } else {
-            false
-        }
-    } else if let Ok(phi_raw) = extract_v5_basis_matrix_1x(&cand, dl, dr, &eval_cfg) {
-        let phi = filter_basis_by_t_reflections(&phi_raw, &cand, &eval_cfg);
-        let vp_cfg = VarProConfig {
-            warmup_frames: w,
-            ridge_rel: 1.0e-5,
-            mean_gamma_phase_sq: 0.95,
-            alternating_rounds: 1,
-            gauss_seidel_polish: true,
-            unlock_from_col: unlock_col,
-            lock_g_di_zero: false,
-        };
-        solve_alternating_monic_varpro(
-            &mut cand,
-            &phi,
-            StereoTrainingPairs {
-                in_l: dl,
-                in_r: dr,
-                target_l: tl,
-                target_r: tr,
-            },
+    let vp_cfg = VarProConfig {
+        warmup_frames: w,
+        ridge_rel: 1.0e-5,
+        mean_gamma_phase_sq: 0.95,
+        alternating_rounds: 1,
+        gauss_seidel_polish: true,
+        unlock_from_col: tier_basis_dim(ctx.prev_tier),
+        lock_g_di_zero: false,
+    };
+    let pairs = StereoTrainingPairs {
+        in_l: dl,
+        in_r: dr,
+        target_l: tl,
+        target_r: tr,
+    };
+    let finalize = |mut cand: SonaV5ModelF64| -> SonaV5ModelF64 {
+        enforce_lower_tier_lock(&mut cand, locked_prev_model, ctx.tier);
+        *cand.control_bus = *saved_cb;
+        let _ = snap_tier_to_exact_wire(&mut cand, ctx.tier);
+        enforce_lower_tier_lock(&mut cand, locked_prev_model, ctx.tier);
+        *cand.control_bus = *saved_cb;
+        cand
+    };
+
+    let mut out = Vec::new();
+    if use_master4x && n_star > SONA_V5_MASTER_4X_PDC + w + 256 {
+        if let Ok(bundle) = solve_dual_mode_varpro_readout_bundle(
+            seeded_cand,
+            locked_prev_model,
+            pairs,
             &eval_cfg,
             &vp_cfg,
-            false,
-        )
-        .is_ok()
-    } else {
-        false
-    };
-    if !solved_ok {
-        return None;
+            None,
+        ) {
+            if let Some(m) = bundle.dual_unreg {
+                out.push(finalize(m));
+            }
+            if let Some(m) = bundle.dual_ss {
+                out.push(finalize(m));
+            }
+            if matches!(ctx.tier, Tier::Pro | Tier::Ultra)
+                && let Some(m) = bundle.master4x
+            {
+                out.push(finalize(m));
+            }
+        }
+        return out;
     }
-    enforce_lower_tier_lock(&mut cand, locked_prev_model, ctx.tier);
-    *cand.control_bus = *saved_cb;
-    let _ = snap_tier_to_exact_wire(&mut cand, ctx.tier);
-    enforce_lower_tier_lock(&mut cand, locked_prev_model, ctx.tier);
-    *cand.control_bus = *saved_cb;
-    Some(cand)
+
+    let mut cand = seeded_cand.clone();
+    if let Ok(phi_raw) = extract_v5_basis_matrix_1x(&cand, dl, dr, &eval_cfg) {
+        let phi = filter_basis_by_t_reflections(&phi_raw, &cand, &eval_cfg);
+        if solve_alternating_monic_varpro(&mut cand, &phi, pairs, &eval_cfg, &vp_cfg, false).is_ok()
+        {
+            out.push(finalize(cand));
+        }
+    }
+    out
 }
 
 /// Evaluates upper-strip `w_ro_head[s]` regression + mode-matched attended-residual seeding +
@@ -550,16 +538,23 @@ pub(crate) fn solve_upper_tier_afars_and_gate(
     //    paired with active non-collinear attended-residual seeds when `cand_strips_model` fell
     //    back to dead zeroed strips or when `Pro`/`Ultra` can directly resolve `Master 4x` errors.
     let mut cand_ro_head_opt: Option<SonaV5ModelF64> = None;
+    let mut star_varpro_cands: Vec<SonaV5ModelF64> = Vec::new();
     if strips_active {
         let mut m = cand_strips_model.clone();
         if run_ro_head(&mut m) {
             cand_ro_head_opt = Some(m);
         }
+        star_varpro_cands.extend(solve_dual_mode_star_varpro_candidates(
+            cand_strips_model,
+            locked_prev_model,
+            &saved_cb,
+            ctx,
+            use_master4x,
+        ));
     }
 
     let mut seeded_ro_head_opt: Option<SonaV5ModelF64> = None;
-    let mut seeded_varpro_opt: Option<SonaV5ModelF64> = None;
-    if !strips_active || matches!(tier, Tier::Pro | Tier::Ultra) {
+    if !strips_active || !fast_mode || matches!(tier, Tier::Pro | Tier::Ultra) {
         let attended_seed = build_attended_seed_from_prefix_cache(
             locked_prev_model,
             &saved_cb,
@@ -571,20 +566,20 @@ pub(crate) fn solve_upper_tier_afars_and_gate(
         if run_ro_head(&mut m_mod) {
             seeded_ro_head_opt = Some(m_mod);
         }
-        seeded_varpro_opt = solve_mode_matched_star_varpro_candidate(
+        star_varpro_cands.extend(solve_dual_mode_star_varpro_candidates(
             &attended_seed,
             locked_prev_model,
             &saved_cb,
             ctx,
             use_master4x,
-        );
+        ));
     }
 
     // 2. Exclusive tier-`t` `AFARS` target slice (`tier_target_end[t-1]..tier_target_end[t]`).
     let base_for_slice_opt: Option<&SonaV5ModelF64> = cand_ro_head_opt
         .as_ref()
         .or(seeded_ro_head_opt.as_ref())
-        .or(seeded_varpro_opt.as_ref())
+        .or(star_varpro_cands.first())
         .or_else(|| strips_active.then_some(cand_strips_model));
     let (extended_routing, slice_added_targets, cand_with_slice) =
         if let Some(base_for_slice) = base_for_slice_opt {
@@ -673,7 +668,7 @@ pub(crate) fn solve_upper_tier_afars_and_gate(
     if let Some(ref m_sro) = seeded_ro_head_opt {
         consider(m_sro, false, None);
     }
-    if let Some(ref m_svp) = seeded_varpro_opt {
+    for m_svp in &star_varpro_cands {
         consider(m_svp, false, None);
     }
     if strips_active {
