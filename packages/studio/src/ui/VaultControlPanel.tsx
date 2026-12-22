@@ -19,7 +19,7 @@ export interface VaultControlPanelProps {
 }
 
 /**
- * Interactive `.dnam-proj` v5.0 `STAT` (`< 0.2 ms`) & `GRAS` (`< 10 ms`) Capture Vault panel
+ * Interactive `.dnam-proj` v5.0 `STAT` (`< 0.2 ms`) & `CTLC` (`< 10 ms`) Capture Vault panel
  * displaying async Worker Pool diagnostics and zero-WAV stem toggles.
  */
 export function VaultControlPanel({
@@ -37,11 +37,11 @@ export function VaultControlPanel({
         <div>
           <div className="flex items-center gap-2">
             <Database className="size-4 text-emerald-400" />
-            <CardTitle>SONA v5.0 Capture Vault (STAT / GRAS Zero-WAV)</CardTitle>
+            <CardTitle>SONA v5.0 Capture Vault (STAT / CTLC Zero-WAV)</CardTitle>
           </div>
           <CardDescription>
             {lastVaultSummary ??
-              `${enabledStemCount} / ${stems.length} stems enabled · Zero-WAV STAT (< 0.2 ms) & AFARS GRAS (7,104 B, < 10 ms) instant re-solve`}
+              `${enabledStemCount} / ${stems.length} stems enabled · Zero-WAV STAT (< 0.2 ms) & AFARS CTLC (7,104 B, < 10 ms) instant re-solve`}
           </CardDescription>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -77,12 +77,12 @@ export function VaultControlPanel({
                   variant={stem.isReferencePivot ? "core1" : "core2"}
                   data-testid={`vault-stem-badge-${stem.stemId}`}
                 >
-                  {stem.isReferencePivot ? "STAT Reference Pivot" : "GRAS Stem"}
+                  {stem.isReferencePivot ? "STAT Reference Pivot" : "CTLC Stem"}
                 </Badge>
               </div>
               <div className="flex items-center gap-2">
                 <span className="text-slate-400">
-                  {stem.isReferencePivot ? "< 0.2 ms STAT" : "< 10 ms GRAS"}
+                  {stem.isReferencePivot ? "< 0.2 ms STAT" : "< 10 ms CTLC"}
                 </span>
                 <Button
                   size="sm"

@@ -28,8 +28,8 @@ function StatefulVaultHarness({
   );
 }
 
-describe("VaultControlPanel STAT/GRAS Capture Vault UI", () => {
-  it("renders Reference Pivot badge, allows toggling pivot and GRAS stems, resolves STAT, and passes axe audit", async () => {
+describe("VaultControlPanel STAT/CTLC Capture Vault UI", () => {
+  it("renders Reference Pivot badge, allows toggling pivot and CTLC stems, resolves STAT, and passes axe audit", async () => {
     const onToggle = vi.fn();
     const onResolve = vi.fn();
     const host = new TauriNativeAudioHost({
@@ -81,7 +81,7 @@ describe("VaultControlPanel STAT/GRAS Capture Vault UI", () => {
     await userEvent.click(page.getByTestId("vault-stem-toggle-stem_00_reference_pivot"));
     await expect
       .element(page.getByTestId("vault-stem-badge-stem_00_reference_pivot"))
-      .toHaveTextContent("GRAS Stem");
+      .toHaveTextContent("CTLC Stem");
     await expect
       .element(page.getByTestId("vault-stem-toggle-stem_00_reference_pivot"))
       .toHaveTextContent("Muted");

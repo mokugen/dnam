@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
-//! SONA v5.0 `Live`/`Master` PDC helper and instant `.dnam-proj` v5.0 `STAT`/`GRAS` Capture Vault
-//! IPC handlers (`< 0.2 ms` `STAT` & `< 10 ms` `GRAS` zero-WAV edits).
+//! SONA v5.0 `Live`/`Master` PDC helper and instant `.dnam-proj` v5.0 `STAT`/`CTLC` Capture Vault
+//! IPC handlers (`< 0.2 ms` `STAT` & `< 10 ms` `CTLC` zero-WAV edits).
 
 use std::fs;
 use std::path::Path;
@@ -10,7 +10,7 @@ use dnam_capture::proj::{
     DnamProjView, ProjChunkKind, export_runtime_dnam_bin, resolve_proj_stat_zero_wav,
     set_capture_enabled,
 };
-use dnam_capture::solver::AfarsGrasCapsuleWire;
+use dnam_capture::solver::AfarsCtlcCapsuleWire;
 use dnam_engine::provenance::DefaultCryptoProvider;
 use serde_json::{Value, json};
 
@@ -18,18 +18,18 @@ use crate::error::{StudioError, StudioResult};
 
 use super::{StudioIpcRequest, StudioIpcResponse};
 
-/// Exact `64 B`-aligned wire size of one `AFARS` `"GRAS"` pullback sufficiency record (`7,104 B`).
-pub const AFARS_GRAS_RECORD_BYTES: usize = core::mem::size_of::<AfarsGrasCapsuleWire>();
+/// Exact `64 B`-aligned wire size of one `AFARS` `"CTLC"` pullback sufficiency record (`7,104 B`).
+pub const AFARS_CTLC_RECORD_BYTES: usize = core::mem::size_of::<AfarsCtlcCapsuleWire>();
 
-const _: () = assert!(AFARS_GRAS_RECORD_BYTES == 7_104);
-const _: () = assert!(AFARS_GRAS_RECORD_BYTES.is_multiple_of(64));
+const _: () = assert!(AFARS_CTLC_RECORD_BYTES == 7_104);
+const _: () = assert!(AFARS_CTLC_RECORD_BYTES.is_multiple_of(64));
 
-/// Returns `true` when `byte_len` encodes `W_s >= 1` contiguous `7,104 B` `"GRAS"` records
+/// Returns `true` when `byte_len` encodes `W_s >= 1` contiguous `7,104 B` `"CTLC"` records
 /// (`W_s = 1` stationary `7,104 B`, `W_s = 5` V-fold sweep `35,520 B`;
 /// `ref[container.proj.stat-uplo-u]`).
 #[must_use]
-pub const fn is_valid_gras_chunk_len(byte_len: usize) -> bool {
-    byte_len >= AFARS_GRAS_RECORD_BYTES && byte_len.is_multiple_of(AFARS_GRAS_RECORD_BYTES)
+pub const fn is_valid_ctlc_chunk_len(byte_len: usize) -> bool {
+    byte_len >= AFARS_CTLC_RECORD_BYTES && byte_len.is_multiple_of(AFARS_CTLC_RECORD_BYTES)
 }
 
 /// Canonical SONA v5.0 host-sample `PDC` latency across `44.1..384 kHz` for `Live` (`20 / 20 / 3`)
@@ -62,7 +62,7 @@ pub fn parse_render_mode(req: &StudioIpcRequest) -> StudioResult<&'static str> {
 }
 
 /// Handles `"toggle_vault_stem"` by mutating a stem's enabled flag inside a `.dnam-proj` v5.0
-/// Capture Vault via `dnam_capture::proj::set_capture_enabled` (`< 10 ms` zero-WAV `GRAS` path).
+/// Capture Vault via `dnam_capture::proj::set_capture_enabled` (`< 10 ms` zero-WAV `CTLC` path).
 pub fn handle_toggle_vault_stem(
     req: &StudioIpcRequest,
     project_path: Option<&Path>,
@@ -99,20 +99,20 @@ pub fn handle_toggle_vault_stem(
         .iter()
         .filter(|s| s.enabled)
         .count();
-    let mut gras_total_bytes = 0_usize;
+    let mut ctlc_total_bytes = 0_usize;
     for stem in &view.manifest.stems_registry {
-        if let Some(gras_slice) = view.chunk_slice(ProjChunkKind::Gras, stem.chunk_id) {
-            if !is_valid_gras_chunk_len(gras_slice.len()) {
+        if let Some(ctlc_slice) = view.chunk_slice(ProjChunkKind::Ctlc, stem.chunk_id) {
+            if !is_valid_ctlc_chunk_len(ctlc_slice.len()) {
                 return Err(StudioError::Validation(format!(
-                    "Invalid GRAS chunk byte length {} for stem '{}' (expected non-empty multiple of {AFARS_GRAS_RECORD_BYTES} B)",
-                    gras_slice.len(),
+                    "Invalid CTLC chunk byte length {} for stem '{}' (expected non-empty multiple of {AFARS_CTLC_RECORD_BYTES} B)",
+                    ctlc_slice.len(),
                     stem.stem_id
                 )));
             }
-            gras_total_bytes += gras_slice.len();
+            ctlc_total_bytes += ctlc_slice.len();
         }
     }
-    let gras_record_count = gras_total_bytes / AFARS_GRAS_RECORD_BYTES;
+    let ctlc_record_count = ctlc_total_bytes / AFARS_CTLC_RECORD_BYTES;
 
     let active_reference_pivot_stem_id = view
         .manifest
@@ -131,8 +131,8 @@ pub fn handle_toggle_vault_stem(
             "activeStems": active_stems,
             "totalStems": view.manifest.stems_registry.len(),
             "activeReferencePivotStemId": active_reference_pivot_stem_id,
-            "grasTotalBytes": gras_total_bytes,
-            "grasRecordCount": gras_record_count,
+            "ctlcTotalBytes": ctlc_total_bytes,
+            "ctlcRecordCount": ctlc_record_count,
         }),
     })
 }
@@ -234,11 +234,11 @@ mod tests {
         assert_eq!(sona_v5_pdc_samples(352_800, true), 3);
         assert_eq!(sona_v5_pdc_samples(384_000, true), 3);
 
-        assert!(!is_valid_gras_chunk_len(0));
-        assert!(!is_valid_gras_chunk_len(64));
-        assert!(is_valid_gras_chunk_len(AFARS_GRAS_RECORD_BYTES));
-        assert!(is_valid_gras_chunk_len(AFARS_GRAS_RECORD_BYTES * 5));
-        assert!(!is_valid_gras_chunk_len(AFARS_GRAS_RECORD_BYTES + 64));
+        assert!(!is_valid_ctlc_chunk_len(0));
+        assert!(!is_valid_ctlc_chunk_len(64));
+        assert!(is_valid_ctlc_chunk_len(AFARS_CTLC_RECORD_BYTES));
+        assert!(is_valid_ctlc_chunk_len(AFARS_CTLC_RECORD_BYTES * 5));
+        assert!(!is_valid_ctlc_chunk_len(AFARS_CTLC_RECORD_BYTES + 64));
     }
 
     #[test]
@@ -326,8 +326,8 @@ mod tests {
     }
 
     #[test]
-    fn vault_ipc_resolves_stat_and_toggles_gras_stem_end_to_end() {
-        let dir = temp_dir("stat_gras_ok");
+    fn vault_ipc_resolves_stat_and_toggles_ctlc_stem_end_to_end() {
+        let dir = temp_dir("stat_ctlc_ok");
         let proj_path = dir.join("vault_v5.dnam-proj");
 
         let model = SonaV5ModelF64::new(48_000.0);
@@ -493,8 +493,8 @@ mod tests {
             toggle_resp.data["activeReferencePivotStemId"],
             json!("stem_00_reference_pivot")
         );
-        let gras_bytes = toggle_resp.data["grasTotalBytes"].as_u64().unwrap_or(0) as usize;
-        assert!(gras_bytes == 0 || is_valid_gras_chunk_len(gras_bytes));
+        let ctlc_bytes = toggle_resp.data["ctlcTotalBytes"].as_u64().unwrap_or(0) as usize;
+        assert!(ctlc_bytes == 0 || is_valid_ctlc_chunk_len(ctlc_bytes));
 
         // Re-enable stem_axis and then mute the active Reference Pivot to verify auto-promotion.
         let reenable_resp = handler

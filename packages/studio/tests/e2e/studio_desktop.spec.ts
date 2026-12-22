@@ -63,7 +63,7 @@ test.describe("DNAM Desktop Studio End-to-End (Playwright E2E)", () => {
       page.getByText(/notification: Captured and aligned stem stem_axis_drive_max/),
     ).toBeVisible();
 
-    // 4. Two-Sweep Analytical Capture Fit + Instant STAT/GRAS Vault workflow
+    // 4. Two-Sweep Analytical Capture Fit + Instant STAT/CTLC Vault workflow
     await page.getByRole("tab", { name: "Capture Fit (.dnam-proj)" }).click();
     await page.getByRole("button", { name: "Run Capture Fit" }).click();
     await expect(
@@ -72,7 +72,7 @@ test.describe("DNAM Desktop Studio End-to-End (Playwright E2E)", () => {
 
     await page.getByTestId("vault-stem-toggle-stem_axis_drive_max").click();
     await expect(
-      page.getByText(/GRAS zero-WAV re-solve \(< 10 ms\): stem_axis_drive_max muted/),
+      page.getByText(/CTLC zero-WAV re-solve \(< 10 ms\): stem_axis_drive_max muted/),
     ).toBeVisible();
     await expect(page.getByTestId("vault-stem-badge-stem_00_reference_pivot")).toHaveText(
       "STAT Reference Pivot",

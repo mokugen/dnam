@@ -55,7 +55,7 @@ describe("InteractiveStudioRoot component + IPC integration", () => {
 
     await userEvent.click(page.getByTestId("vault-stem-toggle-stem_axis_drive_max"));
     await expect
-      .element(page.getByText(/GRAS zero-WAV re-solve \(< 10 ms\): stem_axis_drive_max muted/))
+      .element(page.getByText(/CTLC zero-WAV re-solve \(< 10 ms\): stem_axis_drive_max muted/))
       .toBeVisible();
     await userEvent.click(page.getByTestId("studio-resolve-stat-btn"));
     await expect

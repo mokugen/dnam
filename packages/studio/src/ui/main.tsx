@@ -141,8 +141,8 @@ export function InteractiveStudioRoot() {
       onToggleVaultStem={(stemId, enabled) => {
         setVaultStems((prev) => toggleVaultStemWithPivotPromotion(prev, stemId, enabled));
         const label = enabled ? "enabled" : "muted";
-        setLastVaultSummary(`GRAS zero-WAV re-solve (< 10 ms): ${stemId} ${label}`);
-        setDesktopStatus(`vault: Toggled ${stemId} (${label}) via instant GRAS zero-WAV re-solve`);
+        setLastVaultSummary(`CTLC zero-WAV re-solve (< 10 ms): ${stemId} ${label}`);
+        setDesktopStatus(`vault: Toggled ${stemId} (${label}) via instant CTLC zero-WAV re-solve`);
         if (isTauri()) {
           void invoke("studio_ipc", {
             req: { command: "toggle_vault_stem", args: { stemId, enabled } },

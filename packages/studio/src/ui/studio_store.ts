@@ -165,13 +165,13 @@ export const DEFAULT_STUDIO_VIEW_MODEL: StudioWorkspaceViewModel = {
   trainingTimeline: {
     modelId: "Sona_v5_Master_MK1",
     status: "completed",
-    backendDevice: "Rust Host SIMD (f64 STAT / AFARS GRAS .dnam-proj v5.0)",
+    backendDevice: "Rust Host SIMD (f64 STAT / AFARS CTLC .dnam-proj v5.0)",
     clampedParameterCount: 2,
     history: [
       {
         epoch: 40,
         totalEpochs: 40,
-        stage: "Sweep 2: STAT / AFARS GRAS .dnam-proj v5.0 Vault & 3-Phase Audit",
+        stage: "Sweep 2: STAT / AFARS CTLC .dnam-proj v5.0 Vault & 3-Phase Audit",
         compositeLoss: 0.00294,
         dynEnvDb: 0.0142,
         maxPoleRadius: 0.9912,
