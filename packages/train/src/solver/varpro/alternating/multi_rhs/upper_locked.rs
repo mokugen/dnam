@@ -2,11 +2,19 @@
 //! [`MultiRhsVarProContext`], subtracting each auxiliary stem's own frozen wire-evaluated
 //! lower-tier trajectory `y_hat_k^{(<t)}` (`ADR-0030`, `REQ-5.6`).
 
+use crate::error::TrainError;
+use crate::solver::eval::chunked::tier_strip_range_by_idx;
+use crate::solver::eval::lower_cache::{
+    MultiRhsBpttStem, eval_v5_model_chunked_bptt_multi_rhs_cached,
+};
+use crate::solver::eval::{LowerTierStripCache, SonaV5EvalConfig, SonaV5EvalGrads};
+use crate::solver::model::SonaV5ModelF64;
 use crate::solver::varpro::basis::SonaV5BasisMatrix;
 
-use super::super::fast_proj::PreweightedVarProContext;
+use super::super::fast_proj::{PreweightedVarProContext, apply_unclamped_readout_weights};
 use super::{
     MAX_MULTI_RHS_AUX_STEMS, MULTI_RHS_AUX_TOTAL_WEIGHT, MULTI_RHS_PIVOT_WEIGHT, MultiRhsAuxStem,
+    MultiRhsProjectedEval, MultiRhsVarProContext, compute_vp_adjoints_for_target,
 };
 
 /// Pre-weighted auxiliary stem buffers returned by [`build_multi_rhs_aux_buffers`].
@@ -172,6 +180,83 @@ pub(super) fn reconstruct_locked_lower_plus_free(
         }
     }
     (ol, or)
+}
+
+/// Attempts the exact single-pass `K`-stem cached Multi-RHS BPTT path (`4x` fewer strip forward &
+/// reverse passes on `Full..Ultra`), returning `Ok(None)` when a post-tank nonlinearity or active
+/// `Op-T` quad requires the per-stem fallback loop.
+pub(super) fn try_eval_multi_rhs_bptt_single_pass(
+    ctx: &MultiRhsVarProContext,
+    base: &PreweightedVarProContext,
+    model_pivot: &SonaV5ModelF64,
+    proj: &MultiRhsProjectedEval,
+    dry_lr: (&[f64], &[f64]),
+    eval_cfg: &SonaV5EvalConfig,
+    cache: &LowerTierStripCache,
+) -> Result<Option<SonaV5EvalGrads>, TrainError> {
+    if proj.aux_w_lr.is_empty() {
+        return Ok(None);
+    }
+    let (dry_l, dry_r) = dry_lr;
+    let n = base.num_frames.min(dry_l.len()).min(dry_r.len());
+    let start_col = base.unlock_from_col;
+    let rng = tier_strip_range_by_idx(eval_cfg.tier.index());
+    let mut adj_bufs: Vec<(Vec<f64>, Vec<f64>)> = Vec::with_capacity(1 + proj.aux_w_lr.len());
+    let mut w_ro_all: Vec<Vec<[[f64; 28]; 2]>> = Vec::with_capacity(1 + proj.aux_w_lr.len());
+
+    let (mut gl0, mut gr0) = (vec![0.0_f64; n], vec![0.0_f64; n]);
+    compute_vp_adjoints_for_target(
+        base,
+        &proj.pivot.out_l,
+        &proj.pivot.out_r,
+        &base.yw_l,
+        &base.yw_r,
+        ctx.pivot_weight,
+        &mut gl0,
+        &mut gr0,
+    );
+    adj_bufs.push((gl0, gr0));
+    w_ro_all.push(rng.clone().map(|s| model_pivot.strips[s].w_ro_lr).collect());
+
+    for (k, ((wlk, wrk), (olk, ork))) in proj.aux_w_lr.iter().zip(&proj.aux_out_lr).enumerate() {
+        let wk = ctx.aux_weights[k];
+        if wk <= 0.0 {
+            continue;
+        }
+        let (mut glk, mut grk) = (vec![0.0_f64; n], vec![0.0_f64; n]);
+        compute_vp_adjoints_for_target(
+            base,
+            olk,
+            ork,
+            &ctx.aux_yw_l[k],
+            &ctx.aux_yw_r[k],
+            wk,
+            &mut glk,
+            &mut grk,
+        );
+        let mut m_k = model_pivot.clone();
+        apply_unclamped_readout_weights(&mut m_k, eval_cfg.tier, wlk, wrk, start_col);
+        adj_bufs.push((glk, grk));
+        w_ro_all.push(rng.clone().map(|s| m_k.strips[s].w_ro_lr).collect());
+    }
+
+    let stems: Vec<MultiRhsBpttStem<'_>> = adj_bufs
+        .iter()
+        .zip(w_ro_all)
+        .map(|((gl, gr), w_ro_per_strip)| MultiRhsBpttStem {
+            w_ro_per_strip,
+            adj_out_l: gl,
+            adj_out_r: gr,
+        })
+        .collect();
+    eval_v5_model_chunked_bptt_multi_rhs_cached(
+        model_pivot,
+        &dry_l[..n],
+        &dry_r[..n],
+        &stems,
+        eval_cfg,
+        cache,
+    )
 }
 
 #[cfg(test)]

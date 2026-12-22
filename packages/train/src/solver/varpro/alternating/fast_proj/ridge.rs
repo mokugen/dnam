@@ -57,20 +57,35 @@ pub(super) fn compute_equivariant_col_ridges(
 
 /// Applies cached `DryGuide` `sqrt_zone` weights and zero-phase `36`-ERB whitening to every
 /// column of `psi`, zeroing the `0..warmup` prefix.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::solver::varpro::alternating) fn weight_basis_columns(
     psi: &SonaV5BasisMatrix,
     sqrt_zone: &[f64],
     erb_filter: &Erb36WhiteningFilter,
     warmup: usize,
 ) -> SonaV5BasisMatrix {
+    weight_basis_columns_from_col(psi, 0, sqrt_zone, erb_filter, warmup)
+}
+
+/// Applies cached `DryGuide` `sqrt_zone` weights and zero-phase `36`-ERB whitening strictly to
+/// unlocked columns `start_col..psi.dim` (leaving locked columns `0..start_col` zeroed so upper
+/// tiers avoid redundant FFT whitening of frozen lower-tier basis columns).
+pub(in crate::solver::varpro::alternating) fn weight_basis_columns_from_col(
+    psi: &SonaV5BasisMatrix,
+    start_col: usize,
+    sqrt_zone: &[f64],
+    erb_filter: &Erb36WhiteningFilter,
+    warmup: usize,
+) -> SonaV5BasisMatrix {
     let n = psi.num_frames.min(sqrt_zone.len());
     let d = psi.dim;
+    let c0 = start_col.min(d);
     let w_start = warmup.min(n);
     let mut cols_l = vec![0.0_f64; d * n];
     let mut cols_r = vec![0.0_f64; d * n];
     if erb_filter.is_active {
         if psi.mono_4lane {
-            let mut c = 0_usize;
+            let mut c = c0;
             while c + 2 <= d {
                 let (left, right) = cols_l.split_at_mut((c + 1) * n);
                 erb_filter.apply_pair(
@@ -90,9 +105,9 @@ pub(in crate::solver::varpro::alternating) fn weight_basis_columns(
                     &mut scratch,
                 );
             }
-            cols_r.copy_from_slice(&cols_l);
+            cols_r[c0 * n..d * n].copy_from_slice(&cols_l[c0 * n..d * n]);
         } else {
-            for c in 0..d {
+            for c in c0..d {
                 erb_filter.apply_pair(
                     &psi.col_l(c)[..n],
                     &psi.col_r(c)[..n],
@@ -102,12 +117,12 @@ pub(in crate::solver::varpro::alternating) fn weight_basis_columns(
             }
         }
     } else {
-        for c in 0..d {
+        for c in c0..d {
             cols_l[c * n..(c + 1) * n].copy_from_slice(&psi.col_l(c)[..n]);
             cols_r[c * n..(c + 1) * n].copy_from_slice(&psi.col_r(c)[..n]);
         }
     }
-    for c in 0..d {
+    for c in c0..d {
         let cl = &mut cols_l[c * n..(c + 1) * n];
         let cr = &mut cols_r[c * n..(c + 1) * n];
         cl[..w_start].fill(0.0);

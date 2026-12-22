@@ -25,7 +25,7 @@ use super::super::weights::{DryGuideZoneWeights, Erb36WhiteningFilter};
 use ridge::compute_equivariant_col_ridges;
 pub(super) use ridge::{
     form_gram_and_rhs_1ch, solve_exact_diag_ridge_1ch, solve_exact_fixed_ridge_1ch,
-    weight_basis_columns,
+    weight_basis_columns, weight_basis_columns_from_col,
 };
 
 /// Precomputed `DryGuide` Zone-0..3 + zero-phase `36`-ERB whitening operator and target vectors
@@ -190,8 +190,13 @@ impl PreweightedVarProContext {
             extract_v5_basis_matrix_1x(model, &dry_l[..n], &dry_r[..n], eval_cfg)?
         };
         let psi = filter_basis_by_t_reflections(&phi, model, eval_cfg);
-        let psi_w =
-            weight_basis_columns(&psi, &self.sqrt_zone, &self.erb_filter, self.warmup_frames);
+        let psi_w = weight_basis_columns_from_col(
+            &psi,
+            self.unlock_from_col,
+            &self.sqrt_zone,
+            &self.erb_filter,
+            self.warmup_frames,
+        );
         self.freeze_equivariant_column_ridge(&psi_w);
         Ok(())
     }
@@ -255,10 +260,15 @@ impl PreweightedVarProContext {
             extract_v5_basis_matrix_1x(model, &dry_l[..n], &dry_r[..n], eval_cfg)?
         };
         let psi = filter_basis_by_t_reflections(&phi, model, eval_cfg);
-        let mut psi_w =
-            weight_basis_columns(&psi, &self.sqrt_zone, &self.erb_filter, self.warmup_frames);
+        let start_col = self.unlock_from_col.min(psi.dim);
+        let mut psi_w = weight_basis_columns_from_col(
+            &psi,
+            start_col,
+            &self.sqrt_zone,
+            &self.erb_filter,
+            self.warmup_frames,
+        );
         let dim = psi_w.dim;
-        let start_col = self.unlock_from_col.min(dim);
         if self.lock_g_di_zero && start_col <= SONA_V5_G_DI_COL && SONA_V5_G_DI_COL < dim {
             let g0 = SONA_V5_G_DI_COL * n;
             psi_w.cols_l[g0..g0 + n].fill(0.0);
@@ -272,7 +282,7 @@ impl PreweightedVarProContext {
             model,
             (&dry_l[..n], &dry_r[..n]),
             eval_cfg,
-            &psi_w,
+            &psi,
             (&cur_wl, &cur_wr),
             lower_cache,
         )?;
@@ -332,7 +342,7 @@ impl PreweightedVarProContext {
         model: &SonaV5ModelF64,
         dry_lr: (&[f64], &[f64]),
         eval_cfg: &SonaV5EvalConfig,
-        psi_w: &SonaV5BasisMatrix,
+        psi: &SonaV5BasisMatrix,
         cur_w_lr: (&[f64], &[f64]),
         lower_cache: Option<&LowerTierStripCache>,
     ) -> Result<(Vec<f64>, Vec<f64>), TrainError> {
@@ -341,7 +351,7 @@ impl PreweightedVarProContext {
         let nl_post = has_active_post_tank_or_q(model, eval_cfg);
         let stereo_out = (model.header_flags & DNBN_FLAG_STEREO_OUT) != 0;
         let n = dry_l.len();
-        let dim = psi_w.dim;
+        let dim = psi.dim;
         let start_col = self.unlock_from_col.min(dim);
         let mut base_yw_l = self.yw_l[..n].to_vec();
         let mut base_yw_r = self.yw_r[..n].to_vec();
@@ -365,30 +375,43 @@ impl PreweightedVarProContext {
                 base_yw_r[i] -= self.sqrt_zone[i] * bw_r[i];
             }
         } else if start_col > 0 {
-            let mut lock_l = vec![0.0_f64; n];
-            let mut lock_r = vec![0.0_f64; n];
+            // Contract locked prefix `0..start_col` once in time domain and apply a single
+            // zero-phase ERB whitening pair (algebraically identical to whitening each locked
+            // column individually, avoiding `start_col` redundant FFT pairs on `Full..Ultra`).
+            let mut lock_raw_l = vec![0.0_f64; n];
+            let mut lock_raw_r = vec![0.0_f64; n];
             for c in 0..start_col {
                 let gl = cur_wl[c];
                 let gr = cur_wr[c];
                 if gl != 0.0 {
-                    let cl = psi_w.col_l(c);
-                    for i in self.warmup_frames..n {
-                        lock_l[i] += gl * cl[i];
+                    let cl = psi.col_l(c);
+                    for i in 0..n {
+                        lock_raw_l[i] += gl * cl[i];
                     }
                 }
                 if gr != 0.0 {
-                    let cr = psi_w.col_r(c);
-                    for i in self.warmup_frames..n {
-                        lock_r[i] += gr * cr[i];
+                    let cr = psi.col_r(c);
+                    for i in 0..n {
+                        lock_raw_r[i] += gr * cr[i];
                     }
                 }
             }
+            let (lock_l, lock_r) = if self.erb_filter.is_active {
+                let mut wl = vec![0.0_f64; n];
+                let mut wr = vec![0.0_f64; n];
+                self.erb_filter
+                    .apply_pair(&lock_raw_l, &lock_raw_r, &mut wl, &mut wr);
+                (wl, wr)
+            } else {
+                (lock_raw_l, lock_raw_r)
+            };
             for i in self.warmup_frames..n {
+                let sw = self.sqrt_zone[i];
                 if stereo_out {
-                    base_yw_l[i] -= lock_l[i];
-                    base_yw_r[i] -= lock_r[i];
+                    base_yw_l[i] -= sw * lock_l[i];
+                    base_yw_r[i] -= sw * lock_r[i];
                 } else {
-                    let m = 0.5 * (lock_l[i] + lock_r[i]);
+                    let m = 0.5 * sw * (lock_l[i] + lock_r[i]);
                     base_yw_l[i] -= m;
                     base_yw_r[i] -= m;
                 }

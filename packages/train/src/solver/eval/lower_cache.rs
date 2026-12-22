@@ -7,9 +7,11 @@
 //! `ref[train.pipeline.isomorphism-parity]`, `ref[train.pipeline.nested-varpro-schur]`).
 
 mod basis_cached;
+pub(crate) mod multi_rhs_bptt;
 pub(crate) mod replay_bptt;
 
 pub use basis_cached::extract_v5_basis_matrix_1x_cached;
+pub(crate) use multi_rhs_bptt::{MultiRhsBpttStem, eval_v5_model_chunked_bptt_multi_rhs_cached};
 pub use replay_bptt::{eval_v5_model_chunked_bptt_cached, eval_v5_model_forward_cached};
 
 use dnam_kernels::SONA_V5_FEATURES_PER_STRIP;

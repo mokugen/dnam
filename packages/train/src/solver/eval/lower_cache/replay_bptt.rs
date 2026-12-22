@@ -32,7 +32,7 @@ use super::LowerTierStripCache;
 pub(crate) struct CachedFrameTape {
     tops: [Option<OpTTopRead>; 4],
     vt_t_raw_cum: [f64; 2],
-    strip_tapes: Vec<[StripStepTapeF64; 2]>,
+    pub(super) strip_tapes: Vec<[StripStepTapeF64; 2]>,
     y_strips: [f64; 2],
     causal_prefixes: [[f64; 2]; 3],
     u_pdc: [f64; 2],

@@ -5,8 +5,8 @@
 
 use dnam_kernels::{
     DYN_D_SAFETY_RAIL, MAX_ALG_R, MAX_DYN_D_CARRIER, MAX_MIX_M_MS_COUPLE, MAX_SHAPE_S_HYST_ETA,
-    MAX_SHAPE_S_HYST_RHO, SHAPE_S_SAFETY_RAIL, SONA_V5_CELLS_PER_STRIP, SONA_V5_L4_READOUT_OFFSET,
-    SONA_V5_L5_READOUT_OFFSET,
+    MAX_SHAPE_S_HYST_RHO, SHAPE_S_SAFETY_RAIL, SONA_V5_CELLS_PER_STRIP, SONA_V5_FEATURES_PER_STRIP,
+    SONA_V5_L4_READOUT_OFFSET, SONA_V5_L5_READOUT_OFFSET,
 };
 
 use crate::solver::model::{SonaV5StripF64, StripMStageF64};
@@ -124,6 +124,74 @@ pub(crate) fn step_strip_reverse_prepared_with_s3_adj_f64(
     let next_adj_d1 = [0.25 * adj_l2_delayed[0], 0.25 * adj_l2_delayed[1]];
     adj_state.l2_ro_delay = [next_adj_d0, next_adj_d1];
 
+    let mut adj_taps = [[0.0_f64; SONA_V5_FEATURES_PER_STRIP]; 2];
+    for ch in 0..num_ch {
+        let ar2 = adj_l2_ro_curr[ch];
+        let ar4 = adj_l4_ro[ch];
+        let ar5 = adj_l5_ro[ch];
+        for l in 0..4 {
+            grads.w_ro_lr[ch][l] += ar2 * tape.l_lp[2][ch][l] * prep.w_ro_scale[ch][l];
+            grads.w_ro_lr[ch][4 + l] += ar2 * tape.l_bp[2][ch][l] * prep.w_ro_scale[ch][4 + l];
+            adj_taps[ch][l] = ar2 * prep.w_ro_eff[ch][l];
+            adj_taps[ch][4 + l] = ar2 * prep.w_ro_eff[ch][4 + l];
+
+            let o4 = SONA_V5_L4_READOUT_OFFSET;
+            grads.w_ro_lr[ch][o4 + l] += ar4 * tape.l_lp[4][ch][l] * prep.w_ro_scale[ch][o4 + l];
+            grads.w_ro_lr[ch][o4 + 4 + l] +=
+                ar4 * tape.l_bp[4][ch][l] * prep.w_ro_scale[ch][o4 + 4 + l];
+            adj_taps[ch][o4 + l] = ar4 * prep.w_ro_eff[ch][o4 + l];
+            adj_taps[ch][o4 + 4 + l] = ar4 * prep.w_ro_eff[ch][o4 + 4 + l];
+
+            let o5 = SONA_V5_L5_READOUT_OFFSET;
+            grads.w_ro_lr[ch][o5 + l] += ar5 * tape.l_lp[5][ch][l] * prep.w_ro_scale[ch][o5 + l];
+            grads.w_ro_lr[ch][o5 + 4 + l] +=
+                ar5 * tape.l_bp[5][ch][l] * prep.w_ro_scale[ch][o5 + 4 + l];
+            grads.w_ro_lr[ch][o5 + 8 + l] +=
+                ar5 * tape.l5_hp[ch][l] * prep.w_ro_scale[ch][o5 + 8 + l];
+            adj_taps[ch][o5 + l] = ar5 * prep.w_ro_eff[ch][o5 + l];
+            adj_taps[ch][o5 + 4 + l] = ar5 * prep.w_ro_eff[ch][o5 + 4 + l];
+            adj_taps[ch][o5 + 8 + l] = ar5 * prep.w_ro_eff[ch][o5 + 8 + l];
+        }
+    }
+
+    step_strip_reverse_from_tap_adjs_f64(
+        &StripRevTapCtx {
+            strip,
+            prep,
+            tape,
+            mono_4lane,
+        },
+        &adj_taps,
+        adj_s3_inject,
+        adj_state,
+        grads,
+    )
+}
+
+/// Borrowed static strip and forward-tape context for [`step_strip_reverse_from_tap_adjs_f64`].
+pub(crate) struct StripRevTapCtx<'a> {
+    pub(crate) strip: &'a SonaV5StripF64,
+    pub(crate) prep: &'a PreparedStripF64,
+    pub(crate) tape: &'a StripStepTapeF64,
+    pub(crate) mono_4lane: bool,
+}
+
+/// Exact reverse-mode strip step driven directly by pre-accumulated 28-tap readout adjoints
+/// `adj_taps[ch][0..28]` (`0..8` `L_2`, `8..16` `L_4`, `16..28` `L_5`), enabling single-pass
+/// `K`-stem Multi-RHS BPTT (`4x` faster, mathematically identical to summing `K` reverse passes).
+pub(crate) fn step_strip_reverse_from_tap_adjs_f64(
+    ctx: &StripRevTapCtx<'_>,
+    adj_taps: &[[f64; SONA_V5_FEATURES_PER_STRIP]; 2],
+    adj_s3_inject: Option<[[f64; 4]; 2]>,
+    adj_state: &mut StripStateF64,
+    grads: &mut SonaV5StripGradsF64,
+) -> StripRevStepOutF64 {
+    let strip = ctx.strip;
+    let prep = ctx.prep;
+    let tape = ctx.tape;
+    let mono_4lane = ctx.mono_4lane;
+    let num_ch = if mono_4lane { 1 } else { 2 };
+
     // 1. Reverse terminal L_5 (features 16..28: LP_5, BP_5, HP_5; modulated by e_3).
     let mut adj_p_car = [[0.0_f64; 4]; 2];
     let mut adj_u_l5 = [[0.0_f64; 4]; 2];
@@ -135,20 +203,9 @@ pub(crate) fn step_strip_reverse_prepared_with_s3_adj_f64(
         let w_p = pl5.w_p[l];
         let w_k = pl5.w_k[l];
         for ch in 0..num_ch {
-            let a_ro = adj_l5_ro[ch];
-            let wl = prep.w_ro_eff[ch][SONA_V5_L5_READOUT_OFFSET + l];
-            let dwl = prep.w_ro_scale[ch][SONA_V5_L5_READOUT_OFFSET + l];
-            let wb = prep.w_ro_eff[ch][SONA_V5_L5_READOUT_OFFSET + 4 + l];
-            let dwb = prep.w_ro_scale[ch][SONA_V5_L5_READOUT_OFFSET + 4 + l];
-            let wh = prep.w_ro_eff[ch][SONA_V5_L5_READOUT_OFFSET + 8 + l];
-            let dwh = prep.w_ro_scale[ch][SONA_V5_L5_READOUT_OFFSET + 8 + l];
-            grads.w_ro_lr[ch][SONA_V5_L5_READOUT_OFFSET + l] += a_ro * tape.l_lp[5][ch][l] * dwl;
-            grads.w_ro_lr[ch][SONA_V5_L5_READOUT_OFFSET + 4 + l] +=
-                a_ro * tape.l_bp[5][ch][l] * dwb;
-            grads.w_ro_lr[ch][SONA_V5_L5_READOUT_OFFSET + 8 + l] += a_ro * tape.l5_hp[ch][l] * dwh;
-            let alp = a_ro * wl;
-            let abp = a_ro * wb;
-            let ahp = a_ro * wh;
+            let alp = adj_taps[ch][SONA_V5_L5_READOUT_OFFSET + l];
+            let abp = adj_taps[ch][SONA_V5_L5_READOUT_OFFSET + 4 + l];
+            let ahp = adj_taps[ch][SONA_V5_L5_READOUT_OFFSET + 8 + l];
 
             let cc =
                 eval_ltv_coeffs_prepared_f64(pl5, l, tape.l_e_prev[5][ch][l], tape.p_car[ch][l]);
@@ -203,16 +260,8 @@ pub(crate) fn step_strip_reverse_prepared_with_s3_adj_f64(
             grads.stages_l[4].c_lp[l] += ay * tape.l_lp[4][ch][l];
             grads.stages_l[4].c_bp[l] += ay * tape.l_bp[4][ch][l];
 
-            let a_ro = adj_l4_ro[ch];
-            let wl = prep.w_ro_eff[ch][SONA_V5_L4_READOUT_OFFSET + l];
-            let dwl = prep.w_ro_scale[ch][SONA_V5_L4_READOUT_OFFSET + l];
-            let wb = prep.w_ro_eff[ch][SONA_V5_L4_READOUT_OFFSET + 4 + l];
-            let dwb = prep.w_ro_scale[ch][SONA_V5_L4_READOUT_OFFSET + 4 + l];
-            grads.w_ro_lr[ch][SONA_V5_L4_READOUT_OFFSET + l] += a_ro * tape.l_lp[4][ch][l] * dwl;
-            grads.w_ro_lr[ch][SONA_V5_L4_READOUT_OFFSET + 4 + l] +=
-                a_ro * tape.l_bp[4][ch][l] * dwb;
-            let alp = ay * l4.c_lp[l] + a_ro * wl;
-            let abp = ay * l4.c_bp[l] + a_ro * wb;
+            let alp = ay * l4.c_lp[l] + adj_taps[ch][SONA_V5_L4_READOUT_OFFSET + l];
+            let abp = ay * l4.c_bp[l] + adj_taps[ch][SONA_V5_L4_READOUT_OFFSET + 4 + l];
 
             let cc =
                 eval_ltv_coeffs_prepared_f64(pl4, l, tape.l_e_prev[4][ch][l], tape.p_car[ch][l]);
@@ -520,15 +569,8 @@ pub(crate) fn step_strip_reverse_prepared_with_s3_adj_f64(
                 let mut alp = ay * ls.c_lp[l];
                 let mut abp = ay * ls.c_bp[l];
                 if c == 2 {
-                    let ar = adj_l2_ro_curr[ch];
-                    let wl = prep.w_ro_eff[ch][l];
-                    let dwl = prep.w_ro_scale[ch][l];
-                    let wb = prep.w_ro_eff[ch][4 + l];
-                    let dwb = prep.w_ro_scale[ch][4 + l];
-                    grads.w_ro_lr[ch][l] += ar * tape.l_lp[2][ch][l] * dwl;
-                    grads.w_ro_lr[ch][4 + l] += ar * tape.l_bp[2][ch][l] * dwb;
-                    alp += ar * wl;
-                    abp += ar * wb;
+                    alp += adj_taps[ch][l];
+                    abp += adj_taps[ch][4 + l];
                 }
                 let cc = eval_ltv_coeffs_prepared_f64(
                     plc,

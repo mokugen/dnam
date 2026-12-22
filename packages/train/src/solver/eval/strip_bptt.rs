@@ -12,9 +12,12 @@ mod prepared;
 pub mod simd_f64x4;
 
 pub use adjoint::step_strip_reverse_f64;
-pub(crate) use adjoint::step_strip_reverse_prepared_with_s3_adj_f64;
 #[cfg(test)]
 pub(crate) use adjoint::step_strip_reverse_with_s3_adj_f64;
+pub(crate) use adjoint::{
+    StripRevTapCtx, step_strip_reverse_from_tap_adjs_f64,
+    step_strip_reverse_prepared_with_s3_adj_f64,
+};
 pub(in crate::solver::eval) use adjoint::{backprop_ltv_lane, backprop_mix_m_f64};
 pub(in crate::solver::eval) use forward::step_mix_m_f64;
 pub use forward::step_strip_forward_f64;

@@ -30,7 +30,7 @@ use super::super::basis::{
 };
 use super::fast_proj::{
     PreweightedVarProContext, ProjectedVarProEval, apply_unclamped_readout_weights,
-    has_active_post_tank_or_q, slot31_non_unit, weight_basis_columns,
+    has_active_post_tank_or_q, slot31_non_unit, weight_basis_columns_from_col,
 };
 
 /// Maximum number of off-pivot auxiliary shared-`INPC` stems co-trained alongside `ReferencePivot`
@@ -183,10 +183,15 @@ impl MultiRhsVarProContext {
             extract_v5_basis_matrix_1x(model, &dry_l[..n], &dry_r[..n], eval_cfg)?
         };
         let psi = filter_basis_by_t_reflections(&phi, model, eval_cfg);
-        let mut psi_w =
-            weight_basis_columns(&psi, &base.sqrt_zone, &base.erb_filter, base.warmup_frames);
+        let start_col = base.unlock_from_col.min(psi.dim);
+        let mut psi_w = weight_basis_columns_from_col(
+            &psi,
+            start_col,
+            &base.sqrt_zone,
+            &base.erb_filter,
+            base.warmup_frames,
+        );
         let dim = psi_w.dim;
-        let start_col = base.unlock_from_col.min(dim);
         let free_dim = dim - start_col;
         if base.lock_g_di_zero && start_col <= SONA_V5_G_DI_COL && SONA_V5_G_DI_COL < dim {
             let g0 = SONA_V5_G_DI_COL * n;
@@ -203,7 +208,7 @@ impl MultiRhsVarProContext {
             model,
             (&dry_l[..n], &dry_r[..n]),
             eval_cfg,
-            &psi_w,
+            &psi,
             (&cur_wl, &cur_wr),
             lower_cache,
         )?;
@@ -356,6 +361,21 @@ impl MultiRhsVarProContext {
     ) -> Result<SonaV5EvalGrads, TrainError> {
         let (dry_l, dry_r) = dry_lr;
         let n = base.num_frames.min(dry_l.len()).min(dry_r.len());
+        let start_col = base.unlock_from_col;
+        if let Some(cache) = lower_cache
+            && let Some(fast_grads) = upper_locked::try_eval_multi_rhs_bptt_single_pass(
+                self,
+                base,
+                model_pivot,
+                proj,
+                dry_lr,
+                eval_cfg,
+                cache,
+            )?
+        {
+            return Ok(fast_grads);
+        }
+
         let mut gl = vec![0.0_f64; n];
         let mut gr = vec![0.0_f64; n];
         compute_vp_adjoints_for_target(
@@ -379,7 +399,6 @@ impl MultiRhsVarProContext {
         )?
         .grads;
 
-        let start_col = base.unlock_from_col;
         for (k, ((wlk, wrk), (olk, ork))) in proj.aux_w_lr.iter().zip(&proj.aux_out_lr).enumerate()
         {
             let wk = self.aux_weights[k];
@@ -667,7 +686,7 @@ fn eval_vp_loss_against_target(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn compute_vp_adjoints_for_target(
+pub(super) fn compute_vp_adjoints_for_target(
     base: &PreweightedVarProContext,
     out_l: &[f64],
     out_r: &[f64],
