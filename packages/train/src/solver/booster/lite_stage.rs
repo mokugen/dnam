@@ -7,16 +7,17 @@ use dnam_vm::bin::{DNBN_FLAG_SINGLE_INPUT, DNBN_FLAG_STEREO_OUT};
 
 use crate::error::TrainError;
 use crate::perceptual::loss::build_dry_guide_signal;
-use crate::perceptual::uatt::{UattEvaluator, UattTierSummary};
+use crate::perceptual::uatt::{UattEvaluator, UattTierSummary, is_uatt_pair_monotone};
 use crate::solver::eval::{SonaV5EvalConfig, eval_v5_model_forward};
 use crate::solver::model::{SonaV5ModelF64, SparseErTapF64, StereoTrainingPairs};
-use crate::solver::varpro::{SonaV5BasisMatrix, extract_v5_basis_matrix_1x};
+use crate::solver::varpro::{SonaV5BasisMatrix, VarProConfig, extract_v5_basis_matrix_1x};
 use crate::solver::vector_fit::ErbSpectrum2048;
 
 use super::ConstructiveBoosterConfig;
 use super::seeding::{
-    apply_post_modal_fit_to_model, build_aligned_master4x_uatt_evaluator,
-    find_top_erb_residual_peaks, spec_has_narrowband_resonance, stimulus_has_dynamic_level_spread,
+    apply_post_modal_fit_to_model, build_aligned_master4x_uatt_evaluator, dual_mode_score,
+    eval_master4x_aligned_uatt, find_top_erb_residual_peaks, solve_dual_mode_varpro_readout_bundle,
+    spec_has_narrowband_resonance, stimulus_has_dynamic_level_spread,
 };
 use super::tier_stage::TierCandidateCtx;
 use super::tpq_handoff::{
@@ -167,9 +168,86 @@ pub(crate) fn run_booster_lite_stage(
         }
         snap_tier_to_exact_wire(&mut ac_lite, Tier::Lite)?;
         let fwd_ac0 = eval_v5_model_forward(&ac_lite, dl, dr, &eval_lite_cfg)?;
-        let sum_ac0 = uatt_eval.evaluate(Tier::Lite, &fwd_ac0.out_l, &fwd_ac0.out_r, false)?;
+        let mut best_ac = ac_lite.clone();
+        let mut best_sum = uatt_eval.evaluate(Tier::Lite, &fwd_ac0.out_l, &fwd_ac0.out_r, false)?;
+        // Balance pure-LTI ERB-VF readouts across Live 2x and Master 4x (`REQ-5.5`) so
+        // `Master 4x` (`Pro`/`Ultra`) never trails `Live 2x` (`Lite`/`Full`) on broadband holdouts.
+        if let Some(um) = uatt_master.as_ref() {
+            let base_m4 = eval_master4x_aligned_uatt(
+                &ac_lite,
+                Tier::Lite,
+                dl,
+                dr,
+                cfg.sample_rate_hz,
+                cfg.oversample_factor,
+                Some(um),
+            );
+            let vp_cfg = VarProConfig {
+                warmup_frames: cfg.warmup_frames,
+                ridge_rel: cfg.ridge_rel.max(1.0e-7),
+                mean_gamma_phase_sq: cfg.mean_gamma_phase_sq,
+                alternating_rounds: 1,
+                gauss_seidel_polish: true,
+                unlock_from_col: 0,
+                lock_g_di_zero: cfg.lock_g_di_zero,
+            };
+            if let Ok(bundle) = solve_dual_mode_varpro_readout_bundle(
+                &ac_lite,
+                &ac_lite,
+                full_pairs,
+                &eval_lite_cfg,
+                &vp_cfg,
+                None,
+            ) {
+                let mut best_score = dual_mode_score(&best_sum, base_m4.as_ref(), cfg.is_stereo);
+                let mut best_m4_ok = base_m4.as_ref().is_none_or(|m4| {
+                    is_uatt_pair_monotone(&best_sum, m4)
+                        && m4.domains.phase_lock_db <= best_sum.domains.phase_lock_db + 0.05
+                });
+                for cand in [bundle.dual_unreg, bundle.dual_ss, bundle.master4x]
+                    .into_iter()
+                    .flatten()
+                {
+                    let Ok(fwd_c) = eval_v5_model_forward(&cand, dl, dr, &eval_lite_cfg) else {
+                        continue;
+                    };
+                    let Ok(sum_c) =
+                        uatt_eval.evaluate(Tier::Lite, &fwd_c.out_l, &fwd_c.out_r, false)
+                    else {
+                        continue;
+                    };
+                    let m4_c = eval_master4x_aligned_uatt(
+                        &cand,
+                        Tier::Lite,
+                        dl,
+                        dr,
+                        cfg.sample_rate_hz,
+                        cfg.oversample_factor,
+                        Some(um),
+                    );
+                    let m4_ok = m4_c.as_ref().is_none_or(|m4| {
+                        is_uatt_pair_monotone(&sum_c, m4)
+                            && m4.domains.phase_lock_db <= sum_c.domains.phase_lock_db + 0.05
+                    });
+                    let sc = dual_mode_score(&sum_c, m4_c.as_ref(), cfg.is_stereo);
+                    let better = if m4_ok && !best_m4_ok {
+                        sc <= best_score * 1.25
+                    } else if m4_ok == best_m4_ok {
+                        sc + 1.0e-6 < best_score
+                    } else {
+                        false
+                    };
+                    if better {
+                        best_ac = cand;
+                        best_sum = sum_c;
+                        best_score = sc;
+                        best_m4_ok = m4_ok;
+                    }
+                }
+            }
+        }
         lite_used_unity_g0 = true;
-        (ac_lite, sum_ac0)
+        (best_ac, best_sum)
     } else {
         let lite_peaks = find_top_erb_residual_peaks(tl, tr, cfg.sample_rate_hz, cfg.warmup_frames);
         let lite_min_svf_k = if !model.controls.is_empty()
