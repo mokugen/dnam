@@ -379,6 +379,7 @@ mod tests {
             uatt_master: None,
             er_pool: &[],
             multi_rhs_stems: &[],
+            multi_rhs_locked_lower: &[],
             warmup: 32,
             is_stereo: false,
             opt_acoustic: false,

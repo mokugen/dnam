@@ -41,7 +41,7 @@ use super::wire_snap::{
 
 /// Active `{T, P, Q}` handoff metadata produced by [`apply_and_refine_initial_physics_seed`].
 #[derive(Clone, Debug, Default)]
-pub(super) struct TpqHandoffState {
+pub(crate) struct TpqHandoffState {
     pub has_active_tpq: bool,
     pub suppress_unexcited_wh_split: bool,
     pub has_active_op_t: bool,

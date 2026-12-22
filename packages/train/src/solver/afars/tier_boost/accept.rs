@@ -7,11 +7,11 @@ use crate::perceptual::uatt::{UattTierSummary, is_uatt_pair_monotone};
 
 /// Per-stem `Live 2x` and optional `Master 4x` `8-Domain UATT` summaries and RMS levels.
 #[derive(Clone)]
-pub(super) struct StemModeScores {
-    pub(super) live: UattTierSummary,
-    pub(super) master: Option<UattTierSummary>,
-    pub(super) rms_db_live: f64,
-    pub(super) rms_db_master: Option<f64>,
+pub(crate) struct StemModeScores {
+    pub(crate) live: UattTierSummary,
+    pub(crate) master: Option<UattTierSummary>,
+    pub(crate) rms_db_live: f64,
+    pub(crate) rms_db_master: Option<f64>,
 }
 
 /// Maximum allowed cross-mode `phase_lock_db` lag (`Master 4x - Live 2x`) inside `tier_boost`
@@ -25,7 +25,7 @@ const MAX_TIER_RMS_STEP_DB: f64 = 0.045;
 /// Returns `true` iff `master_sum` clears cross-mode JND monotonicity against `live_sum` with
 /// positive phase-lock headroom (`<= +0.10 dB`).
 #[inline]
-pub(super) fn cross_mode_pro_margin_ok(
+pub(crate) fn cross_mode_pro_margin_ok(
     live_sum: &UattTierSummary,
     master_sum: &UattTierSummary,
 ) -> bool {
@@ -36,7 +36,7 @@ pub(super) fn cross_mode_pro_margin_ok(
 
 /// Checks strict JND non-regression (`is_uatt_pair_monotone` + non-regressing composite score +
 /// `cross_mode_full_to_pro` + `REQ-5.5` loudness parity `<= 0.045 dB`) across EVERY evaluated stem.
-pub(super) fn all_stems_monotone_and_non_regressing(
+pub(crate) fn all_stems_monotone_and_non_regressing(
     prev: &[StemModeScores],
     cand: &[StemModeScores],
     tier: Tier,
@@ -119,7 +119,7 @@ pub(super) fn all_stems_monotone_and_non_regressing(
 /// unlocks the target tier's reference profile, resolves a `Full@Live2x -> Pro@Master4x`
 /// cross-mode margin deficit, or reduces the mode-matched composite score by at least a
 /// scale-relative `5%` step (`(0.05 * p_sc).clamp(1e-4, 0.01)`).
-pub(super) fn star_tier_boost_improves(
+pub(crate) fn star_tier_boost_improves(
     prev: &StemModeScores,
     cand: &StemModeScores,
     tier: Tier,

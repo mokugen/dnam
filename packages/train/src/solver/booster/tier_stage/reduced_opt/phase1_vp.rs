@@ -190,8 +190,14 @@ pub(super) fn run_phase1_varpro_lbfgs(
         &ctx.eval_cfg,
         ctx.lower_cache,
     )?;
-    let multi_rhs = (tier == Tier::Lite && !ctx.multi_rhs_stems.is_empty())
-        .then(|| MultiRhsVarProContext::build(&vp_ctx_local, ctx.multi_rhs_stems))
+    let multi_rhs = (!ctx.multi_rhs_stems.is_empty())
+        .then(|| {
+            MultiRhsVarProContext::build_with_locked_lower(
+                &vp_ctx_local,
+                ctx.multi_rhs_stems,
+                ctx.multi_rhs_locked_lower,
+            )
+        })
         .filter(MultiRhsVarProContext::is_multi_rhs);
     let s3_ctx = if tier == Tier::Lite && switch_step >= 9 {
         S3HomotopyContext::try_build(

@@ -9,6 +9,8 @@
 //! shared `M_0..M_4` and `L/D/S` while locking `model.strips[0].w_ro_lr` strictly to stem `0`
 //! (`ReferencePivot`) for `0-ULP` pivot readout exactness.
 
+mod upper_locked;
+
 use core::f64::consts::FRAC_1_SQRT_2;
 
 use dnam_vm::bin::{DNBN_FLAG_SINGLE_INPUT, DNBN_FLAG_STEREO_OUT};
@@ -72,9 +74,13 @@ pub struct MultiRhsAuxStem {
 /// operator so one shared `uplo = 'U'` Cholesky factor solves all `K_rep <= 4` stems simultaneously.
 #[derive(Clone, Debug)]
 pub struct MultiRhsVarProContext {
-    /// Pre-weighted auxiliary stem targets `(yw_l, yw_r, weight_k)` (`len <= 3`).
+    /// Pre-weighted auxiliary stem targets `(yw_l, yw_r)` (`len <= 3`).
     aux_yw_l: Vec<Vec<f64>>,
     aux_yw_r: Vec<Vec<f64>>,
+    /// Optional per-stem frozen wire-evaluated lower-tier trajectory `(lo_l, lo_r)` for upper
+    /// tiers (`Full..Ultra`), paired with pre-weighted residual `W (y_k - lo_k)`.
+    aux_locked_out_lr: Vec<Option<(Vec<f64>, Vec<f64>)>>,
+    aux_res_yw_lr: Vec<Option<(Vec<f64>, Vec<f64>)>>,
     /// Constant `theta`-independent objective weight `omega_k = (0.45 / (K_rep - 1)) * energy_scale_k`.
     aux_weights: Vec<f64>,
     /// Pivot objective weight (`0.55` when `!aux.is_empty()`, `1.0` otherwise).
@@ -99,61 +105,26 @@ impl MultiRhsVarProContext {
     /// `erb_filter` and `sqrt_zone`, freezing constant `theta`-independent energy-balanced weights.
     #[must_use]
     pub fn build(base: &PreweightedVarProContext, aux_stems: &[MultiRhsAuxStem]) -> Self {
-        let n = base.num_frames;
-        let w_start = base.warmup_frames.min(n);
-        let pivot_e: f64 = (w_start..n)
-            .map(|i| base.yw_l[i] * base.yw_l[i] + base.yw_r[i] * base.yw_r[i])
-            .sum::<f64>()
-            .max(1.0e-12);
+        Self::build_with_locked_lower(base, aux_stems, &[])
+    }
 
-        let mut aux_yw_l = Vec::new();
-        let mut aux_yw_r = Vec::new();
-        let mut raw_scales = Vec::new();
-
-        for stem in aux_stems.iter().take(MAX_MULTI_RHS_AUX_STEMS) {
-            if stem.target_l.len() < n || stem.target_r.len() < n {
-                continue;
-            }
-            let mut ywl = vec![0.0_f64; n];
-            let mut ywr = vec![0.0_f64; n];
-            base.erb_filter.apply_pair(
-                &stem.target_l[..n],
-                &stem.target_r[..n],
-                &mut ywl,
-                &mut ywr,
-            );
-            ywl[..w_start].fill(0.0);
-            ywr[..w_start].fill(0.0);
-            let mut e_k = 0.0_f64;
-            for i in w_start..n {
-                let sw = base.sqrt_zone[i];
-                ywl[i] *= sw;
-                ywr[i] *= sw;
-                e_k += ywl[i] * ywl[i] + ywr[i] * ywr[i];
-            }
-            if !e_k.is_finite() || e_k <= 1.0e-12 * pivot_e {
-                continue;
-            }
-            let energy_scale = (pivot_e / e_k).clamp(0.1, 10.0);
-            aux_yw_l.push(ywl);
-            aux_yw_r.push(ywr);
-            raw_scales.push(energy_scale);
-        }
-
-        let k_aux = aux_yw_l.len();
-        let (pivot_weight, aux_weights) = if k_aux == 0 {
-            (1.0, Vec::new())
-        } else {
-            let share = MULTI_RHS_AUX_TOTAL_WEIGHT / (k_aux as f64);
-            let ws = raw_scales.into_iter().map(|s| share * s).collect();
-            (MULTI_RHS_PIVOT_WEIGHT, ws)
-        };
-
+    /// Variant of [`Self::build`] accepting per-auxiliary-stem frozen lower-tier trajectories
+    /// `y_hat_k^{(<t)}` so upper tiers (`Full..Ultra`) fit `Delta y_t` against each stem's own
+    /// control-modulated lower-tier residual rather than the pivot's (`ADR-0030`, `REQ-5.6`).
+    #[must_use]
+    pub fn build_with_locked_lower(
+        base: &PreweightedVarProContext,
+        aux_stems: &[MultiRhsAuxStem],
+        locked_lower_out_lr: &[Option<(Vec<f64>, Vec<f64>)>],
+    ) -> Self {
+        let built = upper_locked::build_multi_rhs_aux_buffers(base, aux_stems, locked_lower_out_lr);
         Self {
-            aux_yw_l,
-            aux_yw_r,
-            aux_weights,
-            pivot_weight,
+            aux_yw_l: built.aux_yw_l,
+            aux_yw_r: built.aux_yw_r,
+            aux_locked_out_lr: built.aux_locked_out_lr,
+            aux_res_yw_lr: built.aux_res_yw_lr,
+            aux_weights: built.aux_weights,
+            pivot_weight: built.pivot_weight,
         }
     }
 
@@ -245,14 +216,19 @@ impl MultiRhsVarProContext {
         targets_l.push(base_l0);
         targets_r.push(base_r0);
         for k in 0..self.aux_yw_l.len() {
-            let tl: Vec<f64> = (0..n)
-                .map(|i| self.aux_yw_l[k][i] - delta_base_l[i])
-                .collect();
-            let tr: Vec<f64> = (0..n)
-                .map(|i| self.aux_yw_r[k][i] - delta_base_r[i])
-                .collect();
-            targets_l.push(tl);
-            targets_r.push(tr);
+            if let Some((ref rywl, ref rywr)) = self.aux_res_yw_lr[k] {
+                targets_l.push(rywl.clone());
+                targets_r.push(rywr.clone());
+            } else {
+                let tl: Vec<f64> = (0..n)
+                    .map(|i| self.aux_yw_l[k][i] - delta_base_l[i])
+                    .collect();
+                let tr: Vec<f64> = (0..n)
+                    .map(|i| self.aux_yw_r[k][i] - delta_base_r[i])
+                    .collect();
+                targets_l.push(tl);
+                targets_r.push(tr);
+            }
         }
 
         // Factorize ONE shared Gram Cholesky per channel topology and solve all `K_rep` RHS columns!
@@ -268,7 +244,8 @@ impl MultiRhsVarProContext {
         let render_stem = |w_free_l: &[f64],
                            w_free_r: &[f64],
                            yw_l_tgt: &[f64],
-                           yw_r_tgt: &[f64]|
+                           yw_r_tgt: &[f64],
+                           locked_lo: Option<(&[f64], &[f64])>|
          -> Result<RenderedStemProj, TrainError> {
             let mut wl = cur_wl.clone();
             let mut wr = cur_wr.clone();
@@ -278,7 +255,17 @@ impl MultiRhsVarProContext {
                 wl[SONA_V5_G_DI_COL] = 0.0;
                 wr[SONA_V5_G_DI_COL] = 0.0;
             }
-            let (ol, or) = if nl_post || slot31_non_unit(eval_cfg) {
+            let (ol, or) = if let Some((lo_l, lo_r)) = locked_lo {
+                upper_locked::reconstruct_locked_lower_plus_free(
+                    &psi,
+                    start_col,
+                    &wl[start_col..dim],
+                    &wr[start_col..dim],
+                    lo_l,
+                    lo_r,
+                    stereo_out,
+                )
+            } else if nl_post || slot31_non_unit(eval_cfg) {
                 let mut m_k = model.clone();
                 apply_unclamped_readout_weights(&mut m_k, eval_cfg.tier, &wl, &wr, start_col);
                 let fwd = eval_v5_model_forward_cached(
@@ -317,17 +304,22 @@ impl MultiRhsVarProContext {
             &free_solutions[0].1,
             &base.yw_l,
             &base.yw_r,
+            None,
         )?;
 
         let mut joint_loss = self.pivot_weight * p0.loss;
         let mut aux_w_lr = Vec::with_capacity(self.aux_yw_l.len());
         let mut aux_out_lr = Vec::with_capacity(self.aux_yw_l.len());
         for k in 0..self.aux_yw_l.len() {
+            let lo_ref = self.aux_locked_out_lr[k]
+                .as_ref()
+                .map(|(l, r)| (l.as_slice(), r.as_slice()));
             let pk = render_stem(
                 &free_solutions[1 + k].0,
                 &free_solutions[1 + k].1,
                 &self.aux_yw_l[k],
                 &self.aux_yw_r[k],
+                lo_ref,
             )?;
             joint_loss += self.aux_weights[k] * pk.loss;
             aux_w_lr.push((pk.w_l, pk.w_r));

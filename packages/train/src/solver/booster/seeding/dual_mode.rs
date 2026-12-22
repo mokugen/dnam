@@ -62,7 +62,7 @@ const _: () = assert!(SMALL_SIGNAL_PROBE_LEN > SMALL_SIGNAL_PROBE_WARMUP + 256);
 /// Builds a zero-latency aligned `Master 4x` [`UattEvaluator`] on `(dry_guide[..n - pdc_live],
 /// target_l[pdc_live..n], target_r[pdc_live..n])` when `oversample_factor >= 2` and `n` exceeds
 /// `SONA_V5_MASTER_4X_PDC + 256`, matching external `Master 4x` `PDC = 38` certification windows.
-pub(in crate::solver::booster) fn build_aligned_master4x_uatt_evaluator(
+pub(crate) fn build_aligned_master4x_uatt_evaluator(
     dry_guide: &[f64],
     target_l: &[f64],
     target_r: &[f64],
@@ -94,7 +94,7 @@ pub(in crate::solver::booster) fn build_aligned_master4x_uatt_evaluator(
 /// and post-PDC RMS loudness in dB for `REQ-5.5` `< 0.06 dB` parity gating. Supports both
 /// zero-latency `(n - CORE_PDC_LIVE_2X)` evaluators (sliced at `[pdc_master..pdc_master + m]`)
 /// and full `n`-frame evaluators (sliced at `[delta_pdc..delta_pdc + n]`).
-pub(in crate::solver::booster) fn eval_master4x_aligned_uatt_and_rms(
+pub(crate) fn eval_master4x_aligned_uatt_and_rms(
     model: &SonaV5ModelF64,
     tier: Tier,
     dry_lr: (&[f64], &[f64]),
@@ -155,7 +155,7 @@ pub(in crate::solver::booster) fn eval_master4x_aligned_uatt_and_rms(
 /// Evaluates a wire-snapped `SonaV5ModelF64` at `tier` through `SonaVm` in `Master 4x`
 /// (`offline_bounce = true`, `REQ-5.5`), aligned via `delta_pdc` trailing zero-padding onto the
 /// full `n`-sample `uatt_master` window (`[delta_pdc..delta_pdc + n]`).
-pub(in crate::solver::booster) fn eval_master4x_aligned_uatt(
+pub(crate) fn eval_master4x_aligned_uatt(
     model: &SonaV5ModelF64,
     tier: Tier,
     dry_l: &[f64],

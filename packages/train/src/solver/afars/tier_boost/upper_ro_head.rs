@@ -39,7 +39,7 @@ use obs_pool::{
 };
 
 pub(super) const MUTED_STEM_RMS_LIN: f64 = 3.162_277_660_168_379_5e-4; // -70 dBFS
-const MAX_MODULATED_SOLVE_FRAMES: usize = 16_384;
+const MAX_MODULATED_SOLVE_FRAMES: usize = 32_768;
 const W_RO_CLAMP: f64 = 16.0;
 
 /// Evaluates `z_head[0..8]` and `Slot31` linear output gains `[g_l, g_r]` from frozen Arena 0
@@ -92,7 +92,7 @@ pub(super) fn stem_rms(l: &[f64], r: &[f64], is_stereo: bool) -> f64 {
 }
 
 /// Context for [`solve_modulated_upper_strip_candidate`].
-pub(super) struct ModulatedUpperStripContext<'a> {
+pub(crate) struct ModulatedUpperStripContext<'a> {
     pub locked_snapshot: &'a SonaV5ModelF64,
     pub saved_cb: &'a ControlBusAfarsV5Wire,
     pub tier: Tier,
@@ -110,7 +110,7 @@ pub(super) struct ModulatedUpperStripContext<'a> {
 /// `z_head`-leverage × residual cross-attention.
 ///
 /// Guarantees `0-ULP` preservation of `Arena 0` (`saved_cb`, `Strip 0`) and all lower tiers.
-pub(super) fn solve_modulated_upper_strip_candidate(
+pub(crate) fn solve_modulated_upper_strip_candidate(
     cand: &mut SonaV5ModelF64,
     ctx: &ModulatedUpperStripContext<'_>,
 ) -> bool {

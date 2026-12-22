@@ -6,9 +6,9 @@
 //! Falls back to exact `0-ULP` `W_ro,t = 0` pass-through (`zero_init_additive_tier`) whenever a
 //! tier is already converged or adding new strips/reflections regresses any observed stem.
 
-mod accept;
+pub(crate) mod accept;
 mod seeding;
-mod upper_ro_head;
+pub(crate) mod upper_ro_head;
 
 pub use seeding::seed_upper_tier_strips_from_attended_residuals;
 

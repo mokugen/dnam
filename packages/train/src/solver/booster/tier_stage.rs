@@ -46,7 +46,7 @@ use reduced_opt::{
 
 /// Context passed into single-candidate Empirical-Fisher `L-BFGS` + STE wire polish.
 #[derive(Clone, Copy)]
-pub(super) struct TierCandidateCtx<'a> {
+pub(crate) struct TierCandidateCtx<'a> {
     pub locked_base: &'a SonaV5ModelF64,
     pub lower_cache: Option<&'a LowerTierStripCache>,
     pub dry_guide: &'a [f64],
@@ -59,6 +59,7 @@ pub(super) struct TierCandidateCtx<'a> {
     pub uatt_master: Option<&'a UattEvaluator>,
     pub er_pool: &'a [SparseErTapF64],
     pub multi_rhs_stems: &'a [MultiRhsAuxStem],
+    pub multi_rhs_locked_lower: &'a [Option<(Vec<f64>, Vec<f64>)>],
     pub warmup: usize,
     pub is_stereo: bool,
     pub opt_acoustic: bool,
@@ -126,6 +127,7 @@ pub fn optimize_single_tier_reduced_manifold_with_stats(
         uatt_master: None,
         er_pool: &[],
         multi_rhs_stems: &[],
+        multi_rhs_locked_lower: &[],
         warmup,
         is_stereo: mask.is_stereo,
         opt_acoustic: mask.opt_acoustic,
@@ -162,7 +164,7 @@ pub(super) fn optimize_single_tier_candidate(
 
 /// Evaluates one candidate seed for `tier`, returning `(model, live_summary, dual_mode_selection_score)`
 /// so `Lite` candidate pools rank seeds consistently across `Live 2x` and `Master 4x` (`REQ-5.5`).
-pub(super) fn optimize_single_tier_candidate_scored(
+pub(crate) fn optimize_single_tier_candidate_scored(
     mut cand: SonaV5ModelF64,
     ctx: &TierCandidateCtx<'_>,
     uatt_eval: &UattEvaluator,

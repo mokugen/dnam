@@ -32,7 +32,7 @@ use super::wire_snap::{
 
 /// Optional full-coreset (`Live 2x` + `Master 4x`) UATT evaluator pair guarding incremental tier
 /// acceptance across all 5 Schoukens/musical coreset regimes.
-pub(super) struct FullCoresetCertGate {
+pub(crate) struct FullCoresetCertGate {
     dl: Vec<f64>,
     dr: Vec<f64>,
     warmup: usize,
@@ -43,7 +43,7 @@ pub(super) struct FullCoresetCertGate {
 }
 
 /// Evaluated full-coreset summaries and runtime certification score for one candidate model.
-pub(super) struct CertEvalCandidate {
+pub(crate) struct CertEvalCandidate {
     pub live: UattTierSummary,
     pub master: Option<UattTierSummary>,
     pub cert_score: f64,
@@ -52,7 +52,7 @@ pub(super) struct CertEvalCandidate {
 impl FullCoresetCertGate {
     /// Builds a [`FullCoresetCertGate`] when `cfg.cert_coreset_audio` is provided, slicing
     /// `[cfg.warmup_frames..n]` to match `certify_uatt_universal` bit-for-bit.
-    pub(super) fn from_config(
+    pub(crate) fn from_config(
         cfg: &ConstructiveBoosterConfig,
         _fit_len: usize,
     ) -> Result<Option<Self>, TrainError> {
@@ -109,7 +109,7 @@ impl FullCoresetCertGate {
     }
 
     /// Evaluates `model` at `tier` over the warmup-trimmed full coreset in `Live 2x` and `Master 4x`.
-    pub(super) fn eval_candidate(
+    pub(crate) fn eval_candidate(
         &self,
         model: &SonaV5ModelF64,
         tier: Tier,
@@ -153,7 +153,7 @@ impl FullCoresetCertGate {
     /// Returns `true` iff `cand` preserves full-coreset JND monotonicity and composite-score
     /// non-regression relative to the previously locked tier (`Live 2x` on `Full`, `Master 4x` +
     /// `Live 2x` JND on `Pro`/`Ultra`).
-    pub(super) fn is_monotone_and_non_regressing(
+    pub(crate) fn is_monotone_and_non_regressing(
         &self,
         cand: &CertEvalCandidate,
         tier: Tier,
@@ -176,7 +176,7 @@ impl FullCoresetCertGate {
     }
 
     /// Records the finalized `tier` model as the baseline for the next tier.
-    pub(super) fn record_accepted(
+    pub(crate) fn record_accepted(
         &mut self,
         model: &SonaV5ModelF64,
         tier: Tier,
@@ -191,7 +191,7 @@ impl FullCoresetCertGate {
 
 /// Context for evaluating incremental `[16, 32, 48, 64]` `1x` `T` reflection and additive
 /// linear `[L_4 -> M_4 -> L_5]` modal strip candidates at `tier` (`Full`, `Pro`, `Ultra`).
-pub(super) struct AcousticTierSelectionCtx<'a> {
+pub(crate) struct AcousticTierSelectionCtx<'a> {
     pub cur_model: &'a SonaV5ModelF64,
     pub prev_tier: Tier,
     pub prev_sum: &'a UattTierSummary,
@@ -211,7 +211,7 @@ pub(super) struct AcousticTierSelectionCtx<'a> {
 /// and an optional additive linear `[L_4 -> M_4 -> L_5]` residual modal strip (`s_first`), adopting
 /// whichever candidate strictly satisfies `Live 2x` + `Master 4x` JND monotonicity (on both the fit
 /// window and the full coreset when `cert_gate` is active).
-pub(super) fn select_monotone_acoustic_tier_candidate(
+pub(crate) fn select_monotone_acoustic_tier_candidate(
     next_model: &mut SonaV5ModelF64,
     next_sum: &mut UattTierSummary,
     ctx: &AcousticTierSelectionCtx<'_>,
