@@ -36,27 +36,27 @@ const _: () = assert!(
 );
 
 /// Audio context describing the active Stage B `ReferencePivot` fit window.
-pub(in crate::solver::stage_b_backbone) struct MultiRhsSelectionInput<'a> {
+pub(crate) struct MultiRhsSelectionInput<'a> {
     /// Dry Left channel aligned to `fit_start..fit_start + fit_samples`.
-    pub(in crate::solver::stage_b_backbone) dry_l: &'a [f64],
+    pub(crate) dry_l: &'a [f64],
     /// Dry Right channel aligned to `fit_start..fit_start + fit_samples`.
-    pub(in crate::solver::stage_b_backbone) dry_r: &'a [f64],
+    pub(crate) dry_r: &'a [f64],
     /// Unshifted (`0`-PDC) `ReferencePivot` wet Left channel of length `fit_samples`.
-    pub(in crate::solver::stage_b_backbone) pivot_l_phys: &'a [f64],
+    pub(crate) pivot_l_phys: &'a [f64],
     /// Unshifted (`0`-PDC) `ReferencePivot` wet Right channel of length `fit_samples`.
-    pub(in crate::solver::stage_b_backbone) pivot_r_phys: &'a [f64],
+    pub(crate) pivot_r_phys: &'a [f64],
     /// Host sample rate in Hz (`48_000.0` canonical).
-    pub(in crate::solver::stage_b_backbone) sample_rate_hz: f64,
+    pub(crate) sample_rate_hz: f64,
     /// `true` for mono outputs (`target_r` mirrors `target_l`).
-    pub(in crate::solver::stage_b_backbone) mono_out: bool,
+    pub(crate) mono_out: bool,
     /// Starting sample index of the Stage B fit window inside each stem's `wet_lr` coreset.
-    pub(in crate::solver::stage_b_backbone) fit_start: usize,
+    pub(crate) fit_start: usize,
     /// Number of host samples in the Stage B fit window.
-    pub(in crate::solver::stage_b_backbone) fit_samples: usize,
+    pub(crate) fit_samples: usize,
     /// Warmup host frames skipped when scoring audio observables.
-    pub(in crate::solver::stage_b_backbone) warmup: usize,
+    pub(crate) warmup: usize,
     /// Core PDC right-shift applied to `ReferencePivot` targets (`TRAIN_CORE_PDC_LIVE_2X`).
-    pub(in crate::solver::stage_b_backbone) pdc_samples: usize,
+    pub(crate) pdc_samples: usize,
 }
 
 struct ScoredCandidate<'a> {
@@ -198,7 +198,7 @@ where
 /// shared-`INPC` stems (`K_rep <= 4` including `ReferencePivot`) using purely audio observables
 /// (`0` control-name or fixture-name heuristics, permutation-invariant over `contrastive_stems`).
 #[must_use]
-pub(in crate::solver::stage_b_backbone) fn select_diverse_multi_rhs_stems(
+pub(crate) fn select_diverse_multi_rhs_stems(
     input: &MultiRhsSelectionInput<'_>,
     contrastive_stems: &[ContrastiveStemAudio],
 ) -> Vec<MultiRhsAuxStem> {

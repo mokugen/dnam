@@ -22,12 +22,12 @@ const MAX_WELCH_STEM_FRAMES: usize = 16_384;
 
 /// Full-length and fit-windowed `ReferencePivot` audio coordinates passed to
 /// [`populate_stage_b_seed_and_wh_handoff`].
-pub(super) struct StageBHandoffAudio<'a> {
-    pub(super) dry_lr: &'a [[f32; 2]],
-    pub(super) wet_lr: &'a [[f32; 2]],
-    pub(super) active_samples: usize,
-    pub(super) fit_start: usize,
-    pub(super) fit_samples: usize,
+pub(crate) struct StageBHandoffAudio<'a> {
+    pub(crate) dry_lr: &'a [[f32; 2]],
+    pub(crate) wet_lr: &'a [[f32; 2]],
+    pub(crate) active_samples: usize,
+    pub(crate) fit_start: usize,
+    pub(crate) fit_samples: usize,
 }
 
 /// Populates `booster_cfg` with:
@@ -37,7 +37,7 @@ pub(super) struct StageBHandoffAudio<'a> {
 ///    preserving `precomputed_bla_spec` and `anchor_bla_spectra` whenever `fit_samples` is
 ///    sub-windowed below `Regime 1`, so `Strip 0` post-clip `[L_4 -> M_4 -> L_5]` and pre-clip
 ///    `L_0..L_1` always factorize as a matched pair).
-pub(super) fn populate_stage_b_seed_and_wh_handoff(
+pub(crate) fn populate_stage_b_seed_and_wh_handoff(
     booster_cfg: &mut ConstructiveBoosterConfig,
     manifest: &DnamProjManifest,
     audio: &StageBHandoffAudio<'_>,

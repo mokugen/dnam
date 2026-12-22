@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! `SONA v5.0` Capture Solver Orchestration & Canonical `dnam-train` Re-exports.
 
+pub(crate) mod matryoshka_solve;
 pub mod progress;
 pub mod stage_a_probe;
 pub mod stage_b_backbone;

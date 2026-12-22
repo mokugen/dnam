@@ -129,7 +129,7 @@ pub(crate) fn parse_stem_control_values(
 /// Projects data-driven `ReferencePivot` extracted Quad-LFO rates, skews, active bitmask, and
 /// brake/inertia slew coefficients from `manifest.stems_registry` onto `ControlBusAfarsV5Wire`
 /// (`REQ-1.6`, `REQ-1.9`).
-pub(super) fn apply_extracted_lfo_physics_to_control_bus(
+pub(crate) fn apply_extracted_lfo_physics_to_control_bus(
     manifest: &DnamProjManifest,
     bus: &mut ControlBusAfarsV5Wire,
 ) -> bool {

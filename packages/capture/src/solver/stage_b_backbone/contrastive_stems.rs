@@ -10,7 +10,7 @@ use dnam_train::{
     AfarsControlMeta, AfarsControlStem, SeriesBoardConstraints, probe_series_board_constraints,
 };
 
-pub(super) use multi_rhs_select::{MultiRhsSelectionInput, select_diverse_multi_rhs_stems};
+pub(crate) use multi_rhs_select::{MultiRhsSelectionInput, select_diverse_multi_rhs_stems};
 
 use crate::proj::capsules::verify_proj_stmc_capsule;
 use crate::proj::schema::DnamProjManifest;

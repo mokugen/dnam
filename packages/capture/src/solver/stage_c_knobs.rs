@@ -10,6 +10,7 @@
 
 mod board_prep;
 mod bus_helpers;
+mod stem_decode;
 mod sweep_windows;
 
 use std::collections::BTreeMap;
@@ -17,8 +18,7 @@ use std::collections::BTreeMap;
 use dnam_engine::schema::DnamError;
 use dnam_kernels::SONA_V5_MAX_STRIPS;
 use dnam_train::{
-    AfarsAssemblyConfig, AfarsControlMeta, AfarsControlStem, AfarsHomotopyConfig,
-    AfarsTierBoostConfig, CircuitUnionBoardConfig, SweepWindowSlice,
+    AfarsAssemblyConfig, AfarsHomotopyConfig, AfarsTierBoostConfig, CircuitUnionBoardConfig,
     assemble_afars_from_solved_settings, boost_afars_upper_tiers_monotone,
     build_simo_circuit_union_board, compute_board_digest, decode_dnam_bin_to_v5_model,
     encode_v5_model_to_dnam_bin, route_controls_from_audio_observables,
@@ -27,20 +27,22 @@ use dnam_train::{
 use dnam_vm::Tier;
 use dnam_vm::bin::AFARS_Z_HEAD_DIM;
 
-use self::board_prep::{
-    build_sweep_window_slices, extract_coreset_regime_offsets, normalize_phys_controls_to_sw_and_u,
-    prepare_board_preserving_reference_pivot, serialize_ctlc_capsules_by_chunk_id,
-    stage_c_stationary_stem_cap,
+use self::board_prep::prepare_board_preserving_reference_pivot;
+pub(crate) use self::board_prep::{
+    extract_coreset_regime_offsets, serialize_ctlc_capsules_by_chunk_id,
 };
-use self::bus_helpers::apply_extracted_lfo_physics_to_control_bus;
-pub(crate) use self::bus_helpers::{clear_dnam_bin_control_bus_state, parse_stem_control_values};
+pub(crate) use self::bus_helpers::{
+    apply_extracted_lfo_physics_to_control_bus, clear_dnam_bin_control_bus_state,
+    parse_stem_control_values,
+};
 pub use self::bus_helpers::{decode_coreset_lr, default_origin_control_values};
+pub(crate) use self::stem_decode::{
+    KroneckerSpinQuantSpec, apply_kronecker_spinquant_and_writeback, decode_enabled_afars_stems,
+};
 
 use crate::metrics::TargetRepeatabilityProfile;
 use crate::proj::bundle::compile_tsyn_entries_from_schema;
-use crate::proj::capsules::verify_proj_stmc_capsule;
 use crate::proj::schema::DnamProjManifest;
-use crate::proj::{STMC_FLAG_MODE_A_SWEEP, STMC_FLAG_STEREO};
 
 /// Output from Stage C `AFARS` control-space solve (`ref[train.pipeline.control-projection-fit]`).
 #[derive(Debug, Clone)]
@@ -81,17 +83,6 @@ fn elapsed_ms_since(token: Option<std::time::Instant>) -> f32 {
 #[inline]
 fn map_stage_err(err: impl core::fmt::Display) -> DnamError {
     DnamError::SchemaValidationError(format!("{err}"))
-}
-
-struct OwnedAfarsStem {
-    chunk_id: u32,
-    is_reference_pivot: bool,
-    is_sweep: bool,
-    target_l: Vec<f64>,
-    target_r: Vec<f64>,
-    switch_opts: [u8; 16],
-    u_norm: [f32; 16],
-    sweep_windows: Vec<SweepWindowSlice>,
 }
 
 /// Runs Stage C (SIMO Circuit-Union board + 2-batch ray-homotopy solver + `< 10 ms` closed-form
@@ -151,28 +142,19 @@ pub(crate) fn solve_stage_c_knobs_with_options(
         }
     }
     let _ = apply_extracted_lfo_physics_to_control_bus(manifest, &mut model.control_bus);
-    let compiled_descs = manifest.base.compile_clamp_descriptors()?;
-    model.controls = compiled_descs.iter().map(|d| d.to_wire()).collect();
+    let decoded = decode_enabled_afars_stems(
+        manifest,
+        stmc_by_id,
+        dry_lr,
+        options.active_frames_hint,
+        options.fast_mode,
+    )?;
+    model.controls = decoded.compiled_descs.iter().map(|d| d.to_wire()).collect();
     model.tsyn = compile_tsyn_entries_from_schema(manifest);
-    let meta = AfarsControlMeta::from_descriptors(&model.controls);
 
     let mono_out = manifest.base.io_config.output_mode == "mono";
-    let dual_in = manifest.base.io_config.inputs >= 2;
     let sr_hz = f64::from(manifest.base.sample_rate_train_hz.max(8_000));
-    let avail = dry_lr.len();
-    let active_len = if options.active_frames_hint == 0 {
-        avail
-    } else {
-        options.active_frames_hint.min(avail)
-    };
-    let fast_fit_len = active_len.min(1_536);
-    let tier_boost_fit_len = active_len.min(4_096);
-    let min_fit_len = if options.fast_mode {
-        fast_fit_len
-    } else {
-        active_len
-    };
-    if min_fit_len < 128 {
+    if decoded.min_fit_len < 128 {
         *dnam_bin = encode_v5_model_to_dnam_bin(&model, Tier::Ultra).map_err(map_stage_err)?;
         return Ok(StageCKnobsOutput {
             elapsed_ms: elapsed_ms_since(timer),
@@ -180,171 +162,13 @@ pub(crate) fn solve_stage_c_knobs_with_options(
         });
     }
 
-    let keep_in_r = dual_in || !mono_out;
-    let base_ctrls = default_origin_control_values(manifest);
-    let star_input_sha = manifest
-        .stems_registry
-        .iter()
-        .find(|s| s.enabled && s.is_reference_pivot)
-        .map(|s| s.provenance.input_pcm_sha256.as_str())
-        .filter(|h| !h.is_empty());
-    let matches_inpc_dry = |stem: &crate::proj::schema::StemRegistryEntry| -> bool {
-        match star_input_sha {
-            Some(ref_sha) if !stem.provenance.input_pcm_sha256.is_empty() => {
-                stem.provenance.input_pcm_sha256 == ref_sha
-            }
-            _ => true,
-        }
-    };
-    let any_sweep_enabled = manifest.stems_registry.iter().any(|stem| {
-        stem.enabled
-            && matches_inpc_dry(stem)
-            && stmc_by_id
-                .get(&stem.chunk_id)
-                .and_then(|raw| verify_proj_stmc_capsule(raw).ok())
-                .is_some_and(|sv| (sv.flags & STMC_FLAG_MODE_A_SWEEP) != 0)
-    });
-
-    let mut owned_stems: Vec<OwnedAfarsStem> = Vec::new();
-    let mut max_stem_len = 0_usize;
-    for stem in manifest
-        .stems_registry
-        .iter()
-        .filter(|s| s.enabled && matches_inpc_dry(s))
-    {
-        let Some(stmc_raw) = stmc_by_id.get(&stem.chunk_id) else {
-            continue;
-        };
-        let Ok(sv) = verify_proj_stmc_capsule(stmc_raw) else {
-            continue;
-        };
-        let ch = if (sv.flags & STMC_FLAG_STEREO) != 0 {
-            2
-        } else {
-            1
-        };
-        let is_sweep = (sv.flags & STMC_FLAG_MODE_A_SWEEP) != 0;
-        let wet_lr = decode_coreset_lr(sv.wet_coreset_fp32, ch);
-        let full_wet_len = wet_lr.len();
-        let prov_frames = usize::try_from(stem.provenance.num_frames).unwrap_or(0);
-        let stem_active_len = if options.active_frames_hint == 0 && prov_frames >= 128 {
-            prov_frames.min(active_len)
-        } else {
-            active_len
-        };
-        let stem_cap = stage_c_stationary_stem_cap(
-            is_sweep,
-            stem.is_reference_pivot,
-            any_sweep_enabled,
-            options.fast_mode,
-            stem_active_len,
-            fast_fit_len,
-        );
-        let n_s = full_wet_len.min(stem_cap);
-        if n_s < 128 {
-            continue;
-        }
-        max_stem_len = max_stem_len.max(n_s);
-        let target_l_raw: Vec<f64> = wet_lr[..n_s].iter().map(|lr| f64::from(lr[0])).collect();
-        let target_r_raw: Vec<f64> = wet_lr[..n_s]
-            .iter()
-            .map(|lr| f64::from(if mono_out { lr[0] } else { lr[1] }))
-            .collect();
-        let target_l = crate::solver::stage_b_backbone::shift_v5_target_by_pdc(
-            &target_l_raw,
-            crate::solver::stage_b_backbone::V5_TRAIN_PDC_2X,
-        );
-        let target_r = crate::solver::stage_b_backbone::shift_v5_target_by_pdc(
-            &target_r_raw,
-            crate::solver::stage_b_backbone::V5_TRAIN_PDC_2X,
-        );
-        let phys_f32 = parse_stem_control_values(manifest, &stem.controls_meta, &base_ctrls);
-        let (switch_opts, u_norm) =
-            normalize_phys_controls_to_sw_and_u(&compiled_descs, &meta, &phys_f32);
-        let mut sweep_windows = if is_sweep {
-            build_sweep_window_slices(
-                &sv.windows,
-                &phys_f32,
-                &dry_lr[..n_s.min(avail)],
-                n_s,
-                &compiled_descs,
-                &meta,
-            )
-        } else {
-            Vec::new()
-        };
-        if options.fast_mode && sweep_windows.len() > 5 {
-            // Deduplicate symmetric V-fold return legs while preserving all 5 unique canonical
-            // knots (`[-1, -0.5, 0, +0.5, +1]`) so fast-mode routing and spline fits supervise
-            // every interior knot even when an endpoint is muted (`Master = 0%`).
-            let mut dedup: Vec<SweepWindowSlice> = Vec::with_capacity(5);
-            for w in &sweep_windows {
-                let is_dup = dedup.iter().any(|prev| {
-                    prev.switch_opts == w.switch_opts
-                        && prev
-                            .u_norm
-                            .iter()
-                            .zip(&w.u_norm)
-                            .all(|(&a, &b)| (a - b).abs() <= 1.0e-3)
-                });
-                if !is_dup {
-                    dedup.push(*w);
-                    if dedup.len() == 5 {
-                        break;
-                    }
-                }
-            }
-            if dedup.len() >= 2 {
-                sweep_windows = dedup;
-            }
-        }
-        owned_stems.push(OwnedAfarsStem {
-            chunk_id: stem.chunk_id,
-            is_reference_pivot: stem.is_reference_pivot,
-            is_sweep,
-            target_l,
-            target_r,
-            switch_opts,
-            u_norm,
-            sweep_windows,
-        });
-    }
-
-    let decode_dry_len = max_stem_len.min(avail);
-    let in_l: Vec<f64> = dry_lr[..decode_dry_len]
-        .iter()
-        .map(|lr| f64::from(lr[0]))
-        .collect();
-    let in_r: Vec<f64> = dry_lr[..decode_dry_len]
-        .iter()
-        .map(|lr| f64::from(if keep_in_r { lr[1] } else { lr[0] }))
-        .collect();
-
-    let has_non_star = owned_stems.iter().any(|s| !s.is_reference_pivot);
     let mut ctlc_chunks_by_id = BTreeMap::new();
 
-    if has_non_star {
-        let afars_stems: Vec<AfarsControlStem<'_>> = owned_stems
-            .iter()
-            .map(|s| {
-                let n = s.target_l.len().min(decode_dry_len);
-                AfarsControlStem {
-                    stem_index: s.chunk_id as u16,
-                    is_reference_pivot: s.is_reference_pivot,
-                    is_sweep: s.is_sweep,
-                    enabled: true,
-                    stem_weight: 1.0,
-                    switch_opts: s.switch_opts,
-                    u_norm: s.u_norm,
-                    dry_l: &in_l[..n],
-                    dry_r: &in_r[..n],
-                    target_l: &s.target_l[..n],
-                    target_r: &s.target_r[..n],
-                    sweep_windows: &s.sweep_windows,
-                    freeze_hold_window: None,
-                }
-            })
-            .collect();
+    if decoded.has_non_star() {
+        let afars_stems = decoded.as_control_stems();
+        let meta = &decoded.meta;
+        let fast_fit_len = decoded.fast_fit_len;
+        let min_fit_len = decoded.min_fit_len;
 
         // Solve `AFARS` on Arena 0 (`Tier::Lite`) so all four tiers (`Lite ⊂ Full ⊂ Pro ⊂ Ultra`)
         // share the exact same `0-ULP` control law (`REQ-5.5`, `REQ-5.6`).
@@ -354,7 +178,7 @@ pub(crate) fn solve_stage_c_knobs_with_options(
         let mut board_res = build_simo_circuit_union_board(
             Some(&model),
             &afars_stems,
-            &meta,
+            meta,
             CircuitUnionBoardConfig {
                 tier: solve_tier,
                 sample_rate_hz: sr_hz,
@@ -391,7 +215,7 @@ pub(crate) fn solve_stage_c_knobs_with_options(
         let routing = route_controls_from_audio_observables(
             &board_res,
             &afars_stems,
-            &meta,
+            meta,
             solve_tier,
             !mono_out,
         );
@@ -414,7 +238,7 @@ pub(crate) fn solve_stage_c_knobs_with_options(
         let mut homotopy_res = solve_stems_two_wave_homotopy(
             &board_for_homotopy,
             &afars_stems,
-            &meta,
+            meta,
             &routing,
             &homotopy_cfg,
         )
@@ -438,28 +262,40 @@ pub(crate) fn solve_stage_c_knobs_with_options(
         let mut asm = assemble_afars_from_solved_settings(
             &board_for_homotopy,
             &homotopy_res.settings,
-            &meta,
+            meta,
             &homotopy_res.sweep_summaries,
             &asm_cfg,
         )
         .map_err(map_stage_err)?;
 
+        let mut absorbed_z_head = asm.absorbed_z_head;
+        apply_kronecker_spinquant_and_writeback(
+            &mut asm.model,
+            &mut asm.wire,
+            &afars_stems,
+            meta,
+            &mut homotopy_res.settings,
+            &mut absorbed_z_head,
+            KroneckerSpinQuantSpec {
+                sr_hz,
+                warmup_fit,
+                is_stereo: !mono_out,
+            },
+        );
+
         let _ = apply_extracted_lfo_physics_to_control_bus(manifest, &mut asm.model.control_bus);
 
-        // Audit existing Stage B upper tiers and progressively boost (`Live 2x` Full / `Master 4x`
-        // Pro & Ultra) with strict cross-stem JND & LUFS non-regression, falling back to `0-ULP`
-        // `W_ro,t = 0` whenever any upper tier regresses `ReferencePivot` or an off-center stem.
         if !options.fast_mode && !options.preserve_backbone_0ulp {
             let _ = boost_afars_upper_tiers_monotone(
                 &mut asm.model,
                 &afars_stems,
-                &meta,
+                meta,
                 &AfarsTierBoostConfig {
                     sample_rate_hz: sr_hz,
                     oversample_factor: 2,
                     warmup_frames: warmup_fit,
                     is_stereo: !mono_out,
-                    max_eval_frames: tier_boost_fit_len,
+                    max_eval_frames: decoded.decode_dry_len.min(32_768),
                     star_max_eval_frames: 0,
                     ..AfarsTierBoostConfig::default()
                 },
@@ -467,7 +303,6 @@ pub(crate) fn solve_stage_c_knobs_with_options(
         }
 
         let absorbed_deltas = asm.absorbed_deltas;
-        let absorbed_z_head = asm.absorbed_z_head;
 
         model = asm.model;
         *dnam_bin = encode_v5_model_to_dnam_bin(&model, Tier::Ultra).map_err(map_stage_err)?;
@@ -475,7 +310,7 @@ pub(crate) fn solve_stage_c_knobs_with_options(
         let persisted_board_digest = compute_board_digest(&decoded_persisted, Tier::Ultra);
         ctlc_chunks_by_id = serialize_ctlc_capsules_by_chunk_id(
             &homotopy_res.settings,
-            &meta,
+            meta,
             Tier::Ultra,
             persisted_board_digest,
             &absorbed_deltas,
@@ -509,14 +344,13 @@ mod tests {
 
     use super::*;
     use crate::CORESET_FP32_MIN_FRAMES_PER_STEM;
-    use crate::proj::STMC_FLAG_ENABLED;
-    use crate::proj::STMC_FLAG_REFERENCE_PIVOT;
     use crate::proj::capsules::build_proj_stmc_capsule;
     use crate::proj::capsules::stat::{
         resolve_proj_ctlc_zero_wav, verify_proj_ctlc_chunk, verify_proj_ctlc_slice,
     };
     use crate::proj::directory::StmcTrajectoryWindow;
     use crate::proj::schema::{StemProvenance, StemRegistryEntry};
+    use crate::proj::{STMC_FLAG_ENABLED, STMC_FLAG_MODE_A_SWEEP, STMC_FLAG_REFERENCE_PIVOT};
 
     fn encode_mono_fp32_bytes(samples: &[f32]) -> Vec<u8> {
         let words: Vec<F32> = samples.iter().copied().map(F32::new).collect();

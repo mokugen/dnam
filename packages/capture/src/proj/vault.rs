@@ -349,6 +349,7 @@ pub(super) fn rebuild_vault_container_with_progress(
     }
 
     let mut stage_b_certified_pass5 = false;
+    let mut ran_unified_matryoshka = false;
     if need_path2 {
         if let Some(ref star_entry) = active_star
             && let Some(star_stmc_bytes) = state.stmc_by_id.get(&star_entry.chunk_id)
@@ -374,7 +375,7 @@ pub(super) fn rebuild_vault_container_with_progress(
                 [f32::NAN; 4],
             );
 
-            // Stage A: Physics Probe & Initial SONA Seeding (passed directly to Stage B)
+            // Stage A: Physics Probe & Initial SONA Seeding (passed directly to Path 2 solver)
             let (stage_a_rep, pass1_res) = run_stage_a_physics_probe_with_result(
                 &state.manifest,
                 &mut dnam_bin,
@@ -438,36 +439,74 @@ pub(super) fn rebuild_vault_container_with_progress(
                 )
             };
 
-            // Stage B: Constructive Strip Booster, Anchor Co-Training & Block-Triangular STAT
-            let stage_b = solve_stage_b_backbone_with_pass1(
-                &state.manifest,
-                &mut dnam_bin,
-                &dry_lr,
-                &wet_lr,
-                StageBBackboneSpec {
-                    active_frames_hint: active_frames,
-                    config: StageBSolveConfig {
-                        gram_frame_stride: options.gram_frame_stride,
-                        preserve_existing_backbone: stage_a_rep.preserved_backbone,
-                        quality_mode: options.quality_mode,
-                        backend_preference: options.backend_preference,
-                        rep_profiles: options.rep_profiles,
-                        finalize_pass5: true,
+            if stage_a_rep.preserved_backbone {
+                // White-box preservation path: preserve populated backbone & contract STAT.
+                let stage_b = solve_stage_b_backbone_with_pass1(
+                    &state.manifest,
+                    &mut dnam_bin,
+                    &dry_lr,
+                    &wet_lr,
+                    StageBBackboneSpec {
+                        active_frames_hint: active_frames,
+                        config: StageBSolveConfig {
+                            gram_frame_stride: options.gram_frame_stride,
+                            preserve_existing_backbone: true,
+                            quality_mode: options.quality_mode,
+                            backend_preference: options.backend_preference,
+                            rep_profiles: options.rep_profiles,
+                            finalize_pass5: true,
+                        },
+                        precomputed_pass1: pass1_res,
+                        contrastive_stems,
+                        star_regime_offsets,
+                        repeatability_baseline: None,
+                        bla_framing,
+                        series_constraints,
                     },
-                    precomputed_pass1: pass1_res,
-                    contrastive_stems,
-                    star_regime_offsets,
-                    repeatability_baseline: None,
-                    bla_framing,
-                    series_constraints,
-                },
-                &progress.subrange(120, 760),
-            )?;
-            stage_b_certified_pass5 = true;
-            accum_solve_ms += stage_b.elapsed_ms;
-            stat_out = Some((stage_b.stat_bytes, None));
-            fallback_phase_lock = Some(stage_b.prefix_phase_lock_db);
-            star_wet_opt = Some(wet_lr);
+                    &progress.subrange(120, 760),
+                )?;
+                stage_b_certified_pass5 = true;
+                accum_solve_ms += stage_b.elapsed_ms;
+                stat_out = Some((stage_b.stat_bytes, None));
+                fallback_phase_lock = Some(stage_b.prefix_phase_lock_db);
+                star_wet_opt = Some(wet_lr);
+            } else {
+                // Unified progressive t = 0 -> 1 -> 2 -> 3 Multi-Stem Matryoshka solver (`ADR-0030`).
+                let mat = crate::solver::matryoshka_solve::solve_vault_path2_matryoshka(
+                    &state.manifest,
+                    &mut dnam_bin,
+                    crate::solver::matryoshka_solve::Path2MatryoshkaSpec {
+                        stmc_by_id: &state.stmc_by_id,
+                        dry_lr: &dry_lr,
+                        wet_lr: &wet_lr,
+                        active_frames_hint: active_frames,
+                        config: StageBSolveConfig {
+                            gram_frame_stride: options.gram_frame_stride,
+                            preserve_existing_backbone: false,
+                            quality_mode: options.quality_mode,
+                            backend_preference: options.backend_preference,
+                            rep_profiles: options.rep_profiles,
+                            finalize_pass5: true,
+                        },
+                        precomputed_pass1: pass1_res,
+                        contrastive_stems,
+                        star_regime_offsets,
+                        bla_framing,
+                        series_constraints,
+                    },
+                    &progress.subrange(120, 760),
+                )?;
+                stage_b_certified_pass5 = true;
+                ran_unified_matryoshka = true;
+                accum_solve_ms += mat.stage_b.elapsed_ms;
+                stat_out = Some((mat.stage_b.stat_bytes, None));
+                fallback_phase_lock = Some(mat.stage_b.prefix_phase_lock_db);
+                star_wet_opt = Some(wet_lr);
+                state.ctlc_by_id.clear();
+                for (cid, raw_ctlc) in mat.ctlc_chunks_by_id {
+                    state.ctlc_by_id.insert(cid, (raw_ctlc, None));
+                }
+            }
         } else {
             stat_out = None;
             state.ctlc_by_id.clear();
@@ -477,7 +516,7 @@ pub(super) fn rebuild_vault_container_with_progress(
         }
     }
 
-    // Stage C: Unified Arena 0 GRA(u) Hypernetwork & `< 10 ms` Zero-WAV CTLC Incremental Resume
+    // Stage C: Path-1 `< 2 ms` Zero-WAV CTLC Incremental Resume or Path-1 / Preserved-Backbone Solve
     emit_vault_phase(
         progress,
         TrainingPhase::StageCKnobs,
@@ -499,7 +538,10 @@ pub(super) fn rebuild_vault_container_with_progress(
             .iter()
             .all(|cid| state.ctlc_by_id.contains_key(cid));
 
-    if can_zero_wav_ctlc_resume {
+    if ran_unified_matryoshka {
+        // Unified Path-2 Matryoshka pass already solved AFARS + Kronecker + SO(7) SpinQuant +
+        // CTLC writeback across `Lite -> Full -> Pro -> Ultra`.
+    } else if can_zero_wav_ctlc_resume {
         #[cfg(not(target_arch = "wasm32"))]
         let t_ctlc = std::time::Instant::now();
         let mut ctlc_inputs: Vec<(&[u8], bool, f64)> = Vec::new();

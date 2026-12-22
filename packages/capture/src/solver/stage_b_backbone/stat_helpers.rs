@@ -35,7 +35,7 @@ use crate::stimulus::pipeline::schoukens::{
 };
 
 #[inline]
-pub(super) fn now_ms_token() -> Option<std::time::Instant> {
+pub(crate) fn now_ms_token() -> Option<std::time::Instant> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         Some(std::time::Instant::now())
@@ -47,7 +47,7 @@ pub(super) fn now_ms_token() -> Option<std::time::Instant> {
 }
 
 #[inline]
-pub(super) fn elapsed_ms_since(token: Option<std::time::Instant>) -> f32 {
+pub(crate) fn elapsed_ms_since(token: Option<std::time::Instant>) -> f32 {
     #[cfg(not(target_arch = "wasm32"))]
     {
         token.map_or(0.0, |t| t.elapsed().as_secs_f32() * 1_000.0)
@@ -59,11 +59,11 @@ pub(super) fn elapsed_ms_since(token: Option<std::time::Instant>) -> f32 {
     }
 }
 
-pub(super) fn map_stage_err(err: impl core::fmt::Display) -> DnamError {
+pub(crate) fn map_stage_err(err: impl core::fmt::Display) -> DnamError {
     DnamError::SchemaValidationError(format!("{err}"))
 }
 
-pub(super) fn validate_ultra_dnam_bin(dnam_bin: &[u8]) -> Result<(), DnamError> {
+pub(crate) fn validate_ultra_dnam_bin(dnam_bin: &[u8]) -> Result<(), DnamError> {
     let view = DnamBinView::parse(dnam_bin).map_err(|_| DnamError::BufferTooSmall {
         expected: ARENA_TIER_BYTES[3],
         actual: dnam_bin.len(),
@@ -369,7 +369,7 @@ pub(crate) fn shift_target_right_by_pdc(target: &[f64], pdc: usize) -> Vec<f64> 
     shifted
 }
 
-pub(super) fn build_stereo_buffers(
+pub(crate) fn build_stereo_buffers(
     dry_lr: &[[f32; 2]],
     wet_lr: &[[f32; 2]],
     mono_out: bool,
@@ -414,11 +414,11 @@ pub fn serialize_v3_stat_chunk_ultra(
 }
 
 /// Packed `Ultra` `STAT` serialization triple: `(stat_bytes, packed_gram_256, cross_256)`.
-pub(super) type UltraStatTriple = (Vec<u8>, Vec<f64>, [[f64; 2]; 256]);
+pub(crate) type UltraStatTriple = (Vec<u8>, Vec<f64>, [[f64; 2]; 256]);
 
 /// Expands a [`BlockTriangularStatPayload`] (`dim <= 226`) into the `256`-column `(packed_gram_256,
 /// cross_256)` representation alongside canonical `267,264 B` `STAT` bytes.
-pub(super) fn payload_to_ultra_stat_triple(
+pub(crate) fn payload_to_ultra_stat_triple(
     payload: &BlockTriangularStatPayload,
 ) -> Result<UltraStatTriple, DnamError> {
     let stat_bytes = pack_block_triangular_stat_uplo_u(payload)?;
@@ -483,7 +483,7 @@ pub fn compute_v3_stat_chunk_bytes(
     pack_block_triangular_stat_uplo_u(&payload)
 }
 
-pub(super) fn select_booster_config(
+pub(crate) fn select_booster_config(
     quality_mode: SolverQualityMode,
     sr_hz: f64,
     warmup: usize,
@@ -534,7 +534,7 @@ pub(super) fn select_booster_config(
     cfg
 }
 
-pub(super) fn emit_stage_b_milestone(
+pub(crate) fn emit_stage_b_milestone(
     progress: &TrainerProgressHandle,
     model: &SonaV5ModelF64,
     dry_lr: &[[f32; 2]],

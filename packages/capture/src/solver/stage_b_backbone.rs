@@ -30,20 +30,18 @@ use dnam_vm::SonaVm;
 use dnam_vm::Tier;
 use dnam_vm::bin::{ControlBusAfarsV5Wire, DnamBinView, strip_dnam_bin_to_tier};
 use dnam_vm::math::DefaultMathBackend;
-use eval_cert::{
-    eval_all_four_tier_fast_cert_at_rate, eval_all_four_tier_phase_lock_db_at_rate,
-    is_master_certification_tier, resolve_mean_phase_coherence,
+use eval_cert::{eval_all_four_tier_fast_cert_at_rate, is_master_certification_tier};
+pub(crate) use eval_cert::{
+    eval_all_four_tier_phase_lock_db_at_rate, resolve_mean_phase_coherence,
 };
-use seed_handoff::{StageBHandoffAudio, populate_stage_b_seed_and_wh_handoff};
+pub(crate) use seed_handoff::{StageBHandoffAudio, populate_stage_b_seed_and_wh_handoff};
 pub(crate) use stat_helpers::{
     TRAIN_CORE_PDC_LIVE_2X as V5_TRAIN_PDC_2X, build_bla_stimulus_framing_from_manifest,
-    shift_target_right_by_pdc as shift_v5_target_by_pdc,
+    build_stereo_buffers, elapsed_ms_since, emit_stage_b_milestone, map_stage_err, now_ms_token,
+    payload_to_ultra_stat_triple, select_booster_config,
+    shift_target_right_by_pdc as shift_v5_target_by_pdc, validate_ultra_dnam_bin,
 };
-use stat_helpers::{
-    TRAIN_CORE_PDC_LIVE_2X, build_stereo_buffers, elapsed_ms_since, emit_stage_b_milestone,
-    map_stage_err, now_ms_token, payload_to_ultra_stat_triple, select_booster_config,
-    shift_target_right_by_pdc, validate_ultra_dnam_bin,
-};
+use stat_helpers::{TRAIN_CORE_PDC_LIVE_2X, shift_target_right_by_pdc};
 pub use stat_helpers::{compute_v3_stat_chunk_bytes, serialize_v3_stat_chunk_ultra};
 
 use crate::proj::PROJ_STAT_BYTES_ULTRA;
@@ -200,7 +198,7 @@ pub fn solve_stage_b_backbone_with_progress(
     )
 }
 
-fn calibrate_inter_tier_lufs_trims_mode_matched(
+pub(crate) fn calibrate_inter_tier_lufs_trims_mode_matched(
     model: &mut dnam_train::SonaV5ModelF64,
     prev_dbin: &[u8],
     mono_out: bool,
@@ -262,7 +260,7 @@ fn calibrate_inter_tier_lufs_trims_mode_matched(
 /// maximizes broadband excitation (`rms * hf_diff_energy_ratio`) so sub-windowed fast fits lift
 /// broadband segments instead of narrowband low-frequency openings, while keeping `start = 0`
 /// (exact zero-onset causal state) whenever the opening window is already broadband (`REQ-1.6`).
-fn select_broadband_fit_window_start(
+pub(crate) fn select_broadband_fit_window_start(
     dry_lr: &[[f32; 2]],
     active_samples: usize,
     fit_samples: usize,

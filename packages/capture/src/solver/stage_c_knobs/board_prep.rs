@@ -23,7 +23,7 @@ use crate::proj::schema::DnamProjManifest;
 /// from `manifest.stems_registry` (preferring the enabled `ReferencePivot`, falling back to any
 /// enabled stem with populated `extracted_physics.coreset_regime_offsets`).
 #[must_use]
-pub(super) fn extract_coreset_regime_offsets(manifest: &DnamProjManifest) -> Option<[u32; 5]> {
+pub(crate) fn extract_coreset_regime_offsets(manifest: &DnamProjManifest) -> Option<[u32; 5]> {
     let valid_offsets = |ep: &crate::proj::schema::ExtractedPhysics| -> Option<[u32; 5]> {
         let o = ep.coreset_regime_offsets;
         if o[0] == 0
@@ -409,7 +409,7 @@ pub(super) fn prepare_board_preserving_reference_pivot(
 /// packed `"CTLC"` chunk stays compact (`W_s x 7,104 B`, `W_s = 1` stationary, `W_s <= 5` sweep)
 /// and re-centers every record ONCE to `Theta_base` (`absorbed_deltas`, `absorbed_z_head`) for
 /// `< 2 ms` `0-ULP` reversible Path-1 Studio zero-WAV toggles (`ref[container.proj.stat-uplo-u]`).
-pub(super) fn serialize_ctlc_capsules_by_chunk_id(
+pub(crate) fn serialize_ctlc_capsules_by_chunk_id(
     settings: &[PerSettingSolveResult],
     meta: &AfarsControlMeta,
     active_tier: Tier,

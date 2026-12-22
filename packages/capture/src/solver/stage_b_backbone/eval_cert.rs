@@ -21,7 +21,7 @@ pub(crate) const fn is_master_certification_tier(tier: Tier) -> bool {
     matches!(tier, Tier::Pro | Tier::Ultra)
 }
 
-pub(super) fn resolve_mean_phase_coherence(
+pub(crate) fn resolve_mean_phase_coherence(
     rep_profiles: Option<[TargetRepeatabilityProfile; 2]>,
     mono_out: bool,
 ) -> f64 {
@@ -207,7 +207,7 @@ pub(super) fn eval_all_four_tier_fast_cert_at_rate(
     Ok(out)
 }
 
-pub(super) fn eval_all_four_tier_phase_lock_db_at_rate(
+pub(crate) fn eval_all_four_tier_phase_lock_db_at_rate(
     dnam_bin: &[u8],
     mono_out: bool,
     dual_in: bool,
