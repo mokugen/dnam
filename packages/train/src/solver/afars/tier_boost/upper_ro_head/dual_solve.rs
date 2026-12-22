@@ -8,12 +8,13 @@ use crate::solver::varpro::SonaV5BasisMatrix;
 use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
 
 /// Dual-mode normal-equation weights `(w_live, w_master)` for `Full` (`0.50 / 0.50`) and
-/// `Pro` / `Ultra` (`0.30 / 0.70`) so upper-strip readouts improve both `Live 2x` and `Master 4x`
-/// jointly without triggering `ACC:51` or `ACC:71` dual-mode regressions (`REQ-5.5`).
+/// `Pro` / `Ultra` (`0.15 / 0.85`, matching `Kronecker` dual-mode stacking) so upper-strip
+/// readouts improve both `Live 2x` and `Master 4x` jointly while preserving strict `Pro@Master4x`
+/// LTAS dominance (`REQ-5.5`).
 #[inline]
 pub(super) const fn upper_tier_dual_mode_weights(tier: Tier) -> (f64, f64) {
     match tier {
-        Tier::Pro | Tier::Ultra => (0.30, 0.70),
+        Tier::Pro | Tier::Ultra => (0.15, 0.85),
         Tier::Lite | Tier::Full => (0.50, 0.50),
     }
 }
