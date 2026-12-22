@@ -552,7 +552,7 @@ pub fn solve_stage_b_backbone_with_pass1(
                 &contrastive_stems,
             );
         }
-        if !zero_polish_stop && eval_len >= 512 {
+        if !fast_threshold_stop && !zero_polish_stop && eval_len >= 512 {
             let (cl, cr, ctl_phys, ctr_phys) =
                 build_stereo_buffers(dry_lr, wet_lr, mono_out, dual_in, eval_len);
             let ctl = shift_target_right_by_pdc(&ctl_phys, TRAIN_CORE_PDC_LIVE_2X);

@@ -517,9 +517,9 @@ pub(super) fn select_booster_config(
         SolverQualityMode::ThresholdStop {
             max_polish_iters, ..
         } if max_polish_iters <= 1 => {
-            cfg.lite_lbfgs_steps = 8;
-            cfg.tier_lbfgs_steps = 4;
-            cfg.ste_polish_steps = 2;
+            cfg.lite_lbfgs_steps = 4;
+            cfg.tier_lbfgs_steps = 2;
+            cfg.ste_polish_steps = 1;
             cfg.candidates_per_tier = 2;
         }
         SolverQualityMode::ThresholdStop {
@@ -641,7 +641,9 @@ mod tests {
             false,
             0.9,
         );
-        assert_eq!(c_fast.lite_lbfgs_steps, 8);
+        assert_eq!(c_fast.lite_lbfgs_steps, 4);
+        assert_eq!(c_fast.tier_lbfgs_steps, 2);
+        assert_eq!(c_fast.ste_polish_steps, 1);
         let c_mid = select_booster_config(
             SolverQualityMode::ThresholdStop {
                 target_slack_milli_db: 0,
