@@ -231,9 +231,10 @@ pub(super) fn build_sweep_window_slices(
         let min_s = chosen_starts
             .last()
             .map_or(0, |&prev| (prev + win_w / 2).min(max_s));
-        let lo = tgt.saturating_sub(search_rad).max(min_s);
-        let hi = tgt.saturating_add(search_rad).min(max_s);
+        let lo = tgt.saturating_sub(search_rad).max(min_s).min(max_s);
+        let hi = tgt.saturating_add(search_rad).min(max_s).max(lo);
         let search_range = |r_lo: usize, r_hi: usize| -> (usize, bool, usize, f64) {
+            let r_hi = r_hi.max(r_lo);
             let mut b_s = tgt.clamp(r_lo, r_hi);
             let mut b_ok = false;
             let mut b_dist = usize::MAX;
@@ -694,5 +695,18 @@ mod tests {
         }
         assert!(u_min <= -0.80, "expected negative sweep span, got {u_min}");
         assert!(u_max >= 0.70, "expected positive apex span, got {u_max}");
+
+        // Short sweep clips where `min_s > tgt + search_rad` must clamp safely without panicking.
+        let short_n = 1_536_usize;
+        let short_slices = build_sweep_window_slices(
+            &windows,
+            &[0.5],
+            &dry_lr[..short_n],
+            short_n,
+            &[desc],
+            &meta,
+        );
+        assert!(!short_slices.is_empty());
+        assert!(short_slices.iter().all(|s| s.end_frame <= short_n));
     }
 }
