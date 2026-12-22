@@ -30,9 +30,9 @@ use crate::solver::eval::SonaV5EvalConfig;
 use crate::solver::model::{SonaV5ModelF64, SonaV5StripF64, StereoTrainingPairs};
 use crate::solver::varpro::{
     DryGuideZoneWeights, Erb36WhiteningFilter, SONA_V5_AUX_COL, SONA_V5_G_DI_COL, VarProConfig,
-    apply_zone_and_erb_weighting, extract_v5_basis_matrix_1x, filter_basis_by_t_reflections,
-    pack_model_readout_weights, strip_basis_col_offset, tier_basis_dim,
-    unpack_readout_weights_into_model,
+    apply_zone_and_erb_weighting_unlocked, extract_v5_basis_matrix_1x,
+    filter_basis_by_t_reflections, pack_model_readout_weights, strip_basis_col_offset,
+    tier_basis_dim, unpack_readout_weights_into_model,
 };
 use crate::solver::vector_fit::hz_to_erb;
 use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
@@ -507,20 +507,27 @@ pub fn solve_h_diff_regularized_varpro_readout(
         vp_cfg.mean_gamma_phase_sq,
         eval_cfg.sample_rate_hz,
     )?;
-    let (psi_w, yw_l, yw_r) = apply_zone_and_erb_weighting(
+    let (cur_wl, cur_wr) = pack_model_readout_weights(&out, eval_cfg.tier);
+    let locked_prefix = (vp_cfg.unlock_from_col > 0).then_some((
+        vp_cfg.unlock_from_col,
+        cur_wl.as_slice(),
+        cur_wr.as_slice(),
+    ));
+    let weighted = apply_zone_and_erb_weighting_unlocked(
         &psi_live,
-        &audio.target_l[..n],
-        &audio.target_r[..n],
+        (&audio.target_l[..n], &audio.target_r[..n]),
         &zone_w,
         &erb_flt,
         vp_cfg.warmup_frames,
+        locked_prefix,
     );
     solve_h_diff_from_preweighted_basis(
         &out,
         locked_base,
-        &psi_w,
-        &yw_l,
-        &yw_r,
+        &weighted.psi_w,
+        &weighted.res_w_l,
+        &weighted.res_w_r,
+        Some((weighted.target_e_l, weighted.target_e_r)),
         vp_cfg.warmup_frames,
         eval_cfg,
         vp_cfg,
@@ -535,6 +542,7 @@ pub(super) fn solve_h_diff_from_preweighted_basis(
     psi_w: &crate::solver::varpro::SonaV5BasisMatrix,
     yw_l: &[f64],
     yw_r: &[f64],
+    target_e_override: Option<(f64, f64)>,
     warmup_frames: usize,
     eval_cfg: &SonaV5EvalConfig,
     vp_cfg: &VarProConfig,
@@ -564,6 +572,7 @@ pub(super) fn solve_h_diff_from_preweighted_basis(
 
     let solve_ch = |cols: &[f64],
                     yw: &[f64],
+                    target_e_ch_opt: Option<f64>,
                     locked_w: &[f64],
                     h_diff_full: &[f64]|
      -> Result<Vec<f64>, TrainError> {
@@ -580,7 +589,8 @@ pub(super) fn solve_h_diff_from_preweighted_basis(
         }
         let mut gram = vec![0.0_f64; uplo_u_packed_len(free_dim)];
         let mut rhs = vec![0.0_f64; free_dim];
-        let target_e_ch: f64 = yw[w_start..n].iter().map(|&v| v * v).sum();
+        let target_e_ch: f64 =
+            target_e_ch_opt.unwrap_or_else(|| yw[w_start..n].iter().map(|&v| v * v).sum());
         for c in 0..free_dim {
             if masked_local == Some(c) {
                 continue;
@@ -656,9 +666,21 @@ pub(super) fn solve_h_diff_from_preweighted_basis(
         Ok(w_free)
     };
 
-    let w_free_l = solve_ch(&psi_w.cols_l, yw_l, &cur_wl, &h_diff_l)?;
+    let w_free_l = solve_ch(
+        &psi_w.cols_l,
+        yw_l,
+        target_e_override.map(|(el, _)| el),
+        &cur_wl,
+        &h_diff_l,
+    )?;
     let w_free_r = if is_stereo && !psi_w.mono_4lane {
-        solve_ch(&psi_w.cols_r, yw_r, &cur_wr, &h_diff_r)?
+        solve_ch(
+            &psi_w.cols_r,
+            yw_r,
+            target_e_override.map(|(_, er)| er),
+            &cur_wr,
+            &h_diff_r,
+        )?
     } else {
         w_free_l.clone()
     };
@@ -687,6 +709,7 @@ pub(super) fn try_h_diff_fast_parity_candidate(
     psi_dual: &crate::solver::varpro::SonaV5BasisMatrix,
     yw_l: &[f64],
     yw_r: &[f64],
+    target_e_override: Option<(f64, f64)>,
     eval_cfg: &SonaV5EvalConfig,
     vp_cfg: &VarProConfig,
     is_stereo_ss: bool,
@@ -698,6 +721,7 @@ pub(super) fn try_h_diff_fast_parity_candidate(
         psi_dual,
         yw_l,
         yw_r,
+        target_e_override,
         0,
         eval_cfg,
         vp_cfg,

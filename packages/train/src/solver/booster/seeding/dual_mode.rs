@@ -35,9 +35,9 @@ use crate::solver::model::{SonaV5ModelF64, StereoTrainingPairs, encode_v5_model_
 use crate::solver::varpro::solve_alternating_monic_varpro;
 use crate::solver::varpro::{
     DryGuideZoneWeights, Erb36WhiteningFilter, SonaV5BasisMatrix, VarProConfig,
-    apply_zone_and_erb_weighting, extract_v5_basis_matrix_1x, extract_v5_basis_matrix_master4x,
-    filter_basis_by_t_reflections, pack_model_readout_weights, solve_preweighted_varpro_uplo_u,
-    unpack_readout_weights_into_model,
+    apply_zone_and_erb_weighting_unlocked, extract_v5_basis_matrix_1x,
+    extract_v5_basis_matrix_master4x, filter_basis_by_t_reflections, pack_model_readout_weights,
+    solve_preweighted_varpro_uplo_u, unpack_readout_weights_into_model,
 };
 
 use super::super::wire_snap::{enforce_lower_tier_lock, snap_tier_to_exact_wire};
@@ -319,6 +319,12 @@ pub(in crate::solver::booster) fn solve_dual_mode_varpro_readout_bundle(
     let psi_live = filter_basis_by_t_reflections(&phi_live, &out, &live_cfg);
     let psi_m4 = filter_basis_by_t_reflections(&phi_m4, &out, &live_cfg);
 
+    let (cur_wl, cur_wr) = pack_model_readout_weights(&out, eval_cfg.tier);
+    let locked_prefix = (vp_cfg.unlock_from_col > 0).then_some((
+        vp_cfg.unlock_from_col,
+        cur_wl.as_slice(),
+        cur_wr.as_slice(),
+    ));
     let zone_live = DryGuideZoneWeights::build(
         &audio.in_l[..n],
         &audio.in_r[..n],
@@ -334,13 +340,13 @@ pub(in crate::solver::booster) fn solve_dual_mode_varpro_readout_bundle(
         vp_cfg.mean_gamma_phase_sq,
         eval_cfg.sample_rate_hz,
     )?;
-    let (pw_live, ywl_live, ywr_live) = apply_zone_and_erb_weighting(
+    let w_live = apply_zone_and_erb_weighting_unlocked(
         &psi_live,
-        &audio.target_l[..n],
-        &audio.target_r[..n],
+        (&audio.target_l[..n], &audio.target_r[..n]),
         &zone_live,
         &erb_live,
         vp_cfg.warmup_frames,
+        locked_prefix,
     );
 
     let mut tl_shift = vec![0.0_f64; n];
@@ -362,8 +368,16 @@ pub(in crate::solver::booster) fn solve_dual_mode_varpro_readout_bundle(
         vp_cfg.mean_gamma_phase_sq,
         eval_cfg.sample_rate_hz,
     )?;
-    let (pw_m4, ywl_m4, ywr_m4) =
-        apply_zone_and_erb_weighting(&psi_m4, &tl_shift, &tr_shift, &zone_m4, &erb_m4, warmup_m4);
+    let w_m4 = apply_zone_and_erb_weighting_unlocked(
+        &psi_m4,
+        (&tl_shift, &tr_shift),
+        &zone_m4,
+        &erb_m4,
+        warmup_m4,
+        locked_prefix,
+    );
+    let (pw_live, ywl_live, ywr_live) = (&w_live.psi_w, &w_live.res_w_l, &w_live.res_w_r);
+    let (pw_m4, ywl_m4, ywr_m4) = (&w_m4.psi_w, &w_m4.res_w_l, &w_m4.res_w_r);
 
     // Solve unregularized `0.30 * Live 2x + 0.70 * Master 4x` VarPro first so steep-LPF cabinets
     // and already-compliant strips incur zero passband-parity bias; only append the `40 Hz..19.5 kHz`
@@ -371,9 +385,14 @@ pub(in crate::solver::booster) fn solve_dual_mode_varpro_readout_bundle(
     // (`REQ-5.5` `< 0.06 dB`).
     let is_stereo_ss = audio.in_l != audio.in_r || audio.target_l != audio.target_r;
     let dim = pw_live.dim;
+    let start_col = vp_cfg.unlock_from_col.min(dim);
     let sw_live = DUAL_MODE_LIVE_VARPRO_WEIGHT.sqrt();
     let sw_m4 = DUAL_MODE_MASTER_VARPRO_WEIGHT.sqrt();
-    let (cur_wl, cur_wr) = pack_model_readout_weights(&out, eval_cfg.tier);
+    let target_e_l_dual = DUAL_MODE_LIVE_VARPRO_WEIGHT * w_live.target_e_l
+        + DUAL_MODE_MASTER_VARPRO_WEIGHT * w_m4.target_e_l;
+    let target_e_r_dual = DUAL_MODE_LIVE_VARPRO_WEIGHT * w_live.target_e_r
+        + DUAL_MODE_MASTER_VARPRO_WEIGHT * w_m4.target_e_r;
+    let target_e_dual = target_e_l_dual + target_e_r_dual;
     let vp_dual = VarProConfig {
         warmup_frames: 0,
         ..*vp_cfg
@@ -385,17 +404,11 @@ pub(in crate::solver::booster) fn solve_dual_mode_varpro_readout_bundle(
             let n_dual = 2 * n + n_ss_act;
             let mut yw_l = vec![0.0_f64; n_dual];
             let mut yw_r = vec![0.0_f64; n_dual];
-            let mut target_e_dual = 0.0_f64;
             for i in 0..n {
-                let yl0 = sw_live * ywl_live[i];
-                let yr0 = sw_live * ywr_live[i];
-                let yl1 = sw_m4 * ywl_m4[i];
-                let yr1 = sw_m4 * ywr_m4[i];
-                yw_l[i] = yl0;
-                yw_r[i] = yr0;
-                yw_l[n + i] = yl1;
-                yw_r[n + i] = yr1;
-                target_e_dual += yl0 * yl0 + yr0 * yr0 + yl1 * yl1 + yr1 * yr1;
+                yw_l[i] = sw_live * ywl_live[i];
+                yw_r[i] = sw_live * ywr_live[i];
+                yw_l[n + i] = sw_m4 * ywl_m4[i];
+                yw_r[n + i] = sw_m4 * ywr_m4[i];
             }
             let sw_ss = ss_opt.map_or(0.0, |(_, _, ss_in_e, na)| {
                 if na > 0 && ss_in_e > 1.0e-24 && target_e_dual > 1.0e-18 {
@@ -406,7 +419,7 @@ pub(in crate::solver::booster) fn solve_dual_mode_varpro_readout_bundle(
             });
             let mut cols_l = vec![0.0_f64; dim * n_dual];
             let mut cols_r = vec![0.0_f64; dim * n_dual];
-            for c in 0..dim {
+            for c in start_col..dim {
                 let cl_live = pw_live.col_l(c);
                 let cr_live = pw_live.col_r(c);
                 let cl_m4 = pw_m4.col_l(c);
@@ -419,9 +432,13 @@ pub(in crate::solver::booster) fn solve_dual_mode_varpro_readout_bundle(
                     dst_l[n + i] = sw_m4 * cl_m4[i];
                     dst_r[n + i] = sw_m4 * cr_m4[i];
                 }
-                if let Some((sl, sm, _, na)) = ss_opt
-                    && sw_ss > 0.0
-                {
+            }
+            if let Some((sl, sm, _, na)) = ss_opt
+                && sw_ss > 0.0
+            {
+                for c in 0..dim {
+                    let dst_l = &mut cols_l[c * n_dual..(c + 1) * n_dual];
+                    let dst_r = &mut cols_r[c * n_dual..(c + 1) * n_dual];
                     let ssl_l = sl.col_l(c);
                     let ssl_r = sl.col_r(c);
                     let ssm_l = sm.col_l(c);
@@ -470,7 +487,7 @@ pub(in crate::solver::booster) fn solve_dual_mode_varpro_readout_bundle(
         Ok(cand)
     };
 
-    let master4x = Some(solve_from_dual(&pw_m4, &ywl_m4, &ywr_m4)?);
+    let master4x = Some(solve_from_dual(pw_m4, ywl_m4, ywr_m4)?);
     let (psi_dual_base, yw_l_base, yw_r_base) = build_stacked(None);
     let unreg = solve_from_dual(&psi_dual_base, &yw_l_base, &yw_r_base)?;
     let unreg_ss = eval_small_signal_live_master_parity_db(
@@ -499,6 +516,7 @@ pub(in crate::solver::booster) fn solve_dual_mode_varpro_readout_bundle(
         &psi_dual_base,
         &yw_l_base,
         &yw_r_base,
+        Some((target_e_l_dual, target_e_r_dual)),
         eval_cfg,
         vp_cfg,
         is_stereo_ss,

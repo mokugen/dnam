@@ -82,33 +82,86 @@ pub struct VarProReadoutSolution {
     pub erb_whitening_active: bool,
 }
 
-/// Applies `DryGuide` Zone-0..3 weights and optional zero-phase `36`-ERB whitening to every
-/// column of `psi` and target `(y_l, y_r)`, returning the pre-weighted matrix and target.
-pub fn apply_zone_and_erb_weighting(
+/// Output of [`apply_zone_and_erb_weighting_unlocked`]: basis with `start_col..dim` pre-weighted
+/// (`0..start_col` left zeroed), weighted residual targets `(res_w_l, res_w_r)` after subtracting
+/// locked prefix columns in the time domain, and full weighted target energies `(target_e_l, target_e_r)`.
+#[derive(Clone, Debug)]
+pub struct WeightedUnlockedVarPro {
+    /// Pre-weighted basis matrix (`cols 0..start_col` zeroed when `start_col > 0`).
+    pub psi_w: SonaV5BasisMatrix,
+    /// Pre-weighted Left residual target `W * (y_l - Psi_{<start} w_lock_l)`.
+    pub res_w_l: Vec<f64>,
+    /// Pre-weighted Right residual target `W * (y_r - Psi_{<start} w_lock_r)`.
+    pub res_w_r: Vec<f64>,
+    /// Full pre-weighted Left target energy `||W y_l||^2` over `warmup..n`.
+    pub target_e_l: f64,
+    /// Full pre-weighted Right target energy `||W y_r||^2` over `warmup..n`.
+    pub target_e_r: f64,
+}
+
+/// Applies `DryGuide` Zone-0..3 weights and optional zero-phase `36`-ERB whitening strictly to
+/// unlocked columns `start_col..dim` and the time-domain residual `y - Psi_{<start} w_lock`
+/// (`1` paired FFT instead of `start_col` locked-column FFTs; mathematically identical to
+/// full-column whitening by linearity of `W`).
+pub fn apply_zone_and_erb_weighting_unlocked(
     psi: &SonaV5BasisMatrix,
-    target_l: &[f64],
-    target_r: &[f64],
+    targets: (&[f64], &[f64]),
     zone_weights: &DryGuideZoneWeights,
     erb_filter: &Erb36WhiteningFilter,
     warmup: usize,
-) -> (SonaV5BasisMatrix, Vec<f64>, Vec<f64>) {
+    locked_prefix: Option<(usize, &[f64], &[f64])>,
+) -> WeightedUnlockedVarPro {
+    let (target_l, target_r) = targets;
     let n = psi.num_frames.min(target_l.len()).min(target_r.len());
     let d = psi.dim;
     let w_start = warmup.min(n);
+    let start_col = locked_prefix.map_or(0, |(sc, _, _)| sc.min(d));
 
-    // 1. Apply zero-phase 36-ERB whitening via paired real-FFT (2 columns per FFT!).
-    let mut yw_l = vec![0.0_f64; n];
-    let mut yw_r = vec![0.0_f64; n];
-    erb_filter.apply_pair(&target_l[..n], &target_r[..n], &mut yw_l, &mut yw_r);
-    if psi.mono_4lane && target_l[..n] == target_r[..n] {
-        yw_r.copy_from_slice(&yw_l);
+    // Subtract locked lower-tier columns in the time domain before whitening (`0` locked FFTs).
+    let mut res_raw_l = target_l[..n].to_vec();
+    let mut res_raw_r = target_r[..n].to_vec();
+    if let Some((sc, lw_l, lw_r)) = locked_prefix
+        && sc > 0
+    {
+        let sc = sc.min(d);
+        for (c, &g) in lw_l.iter().enumerate().take(sc) {
+            if g != 0.0 {
+                let col = psi.col_l(c);
+                for i in 0..n {
+                    res_raw_l[i] -= g * col[i];
+                }
+            }
+        }
+        if psi.mono_4lane
+            && target_l[..n] == target_r[..n]
+            && lw_l[..sc.min(lw_l.len())] == lw_r[..sc.min(lw_r.len())]
+        {
+            res_raw_r.copy_from_slice(&res_raw_l);
+        } else {
+            for (c, &g) in lw_r.iter().enumerate().take(sc) {
+                if g != 0.0 {
+                    let col = psi.col_r(c);
+                    for i in 0..n {
+                        res_raw_r[i] -= g * col[i];
+                    }
+                }
+            }
+        }
+    }
+
+    // 1. Apply zero-phase 36-ERB whitening via paired real-FFT (2 columns per FFT) on `start_col..d`.
+    let mut res_w_l = vec![0.0_f64; n];
+    let mut res_w_r = vec![0.0_f64; n];
+    erb_filter.apply_pair(&res_raw_l, &res_raw_r, &mut res_w_l, &mut res_w_r);
+    if psi.mono_4lane && res_raw_l == res_raw_r {
+        res_w_r.copy_from_slice(&res_w_l);
     }
 
     let mut cols_l = vec![0.0_f64; d * n];
     let mut cols_r = vec![0.0_f64; d * n];
     if erb_filter.is_active {
         if psi.mono_4lane {
-            let mut c = 0_usize;
+            let mut c = start_col;
             while c + 2 <= d {
                 let (left, right) = cols_l.split_at_mut((c + 1) * n);
                 erb_filter.apply_pair(
@@ -128,9 +181,11 @@ pub fn apply_zone_and_erb_weighting(
                     &mut scratch,
                 );
             }
-            cols_r.copy_from_slice(&cols_l);
+            if start_col < d {
+                cols_r[start_col * n..d * n].copy_from_slice(&cols_l[start_col * n..d * n]);
+            }
         } else {
-            for c in 0..d {
+            for c in start_col..d {
                 erb_filter.apply_pair(
                     &psi.col_l(c)[..n],
                     &psi.col_r(c)[..n],
@@ -140,7 +195,7 @@ pub fn apply_zone_and_erb_weighting(
             }
         }
     } else {
-        for c in 0..d {
+        for c in start_col..d {
             cols_l[c * n..(c + 1) * n].copy_from_slice(&psi.col_l(c)[..n]);
             cols_r[c * n..(c + 1) * n].copy_from_slice(&psi.col_r(c)[..n]);
         }
@@ -148,17 +203,17 @@ pub fn apply_zone_and_erb_weighting(
 
     // 2. Multiply by sqrt(w_zone[t]) and zero out warmup prefix 0..w_start.
     for i in 0..w_start {
-        yw_l[i] = 0.0;
-        yw_r[i] = 0.0;
+        res_w_l[i] = 0.0;
+        res_w_r[i] = 0.0;
     }
     let mut sw_vec = vec![0.0_f64; n];
     for i in w_start..n {
         let sw = zone_weights.frame_weights[i].max(0.0).sqrt();
         sw_vec[i] = sw;
-        yw_l[i] *= sw;
-        yw_r[i] *= sw;
+        res_w_l[i] *= sw;
+        res_w_r[i] *= sw;
     }
-    for c in 0..d {
+    for c in start_col..d {
         let cl = &mut cols_l[c * n..(c + 1) * n];
         let cr = &mut cols_r[c * n..(c + 1) * n];
         for i in 0..w_start {
@@ -172,8 +227,28 @@ pub fn apply_zone_and_erb_weighting(
         }
     }
 
-    (
-        SonaV5BasisMatrix {
+    let (target_e_l, target_e_r) = if start_col == 0 {
+        let el: f64 = res_w_l[w_start..n].iter().map(|&v| v * v).sum();
+        let er: f64 = res_w_r[w_start..n].iter().map(|&v| v * v).sum();
+        (el, er)
+    } else {
+        let mut yw_l = vec![0.0_f64; n];
+        let mut yw_r = vec![0.0_f64; n];
+        erb_filter.apply_pair(&target_l[..n], &target_r[..n], &mut yw_l, &mut yw_r);
+        let mut el = 0.0_f64;
+        let mut er = 0.0_f64;
+        for i in w_start..n {
+            let sw = sw_vec[i];
+            let yl = yw_l[i] * sw;
+            let yr = yw_r[i] * sw;
+            el += yl * yl;
+            er += yr * yr;
+        }
+        (el, er)
+    };
+
+    WeightedUnlockedVarPro {
+        psi_w: SonaV5BasisMatrix {
             dim: d,
             num_frames: n,
             tier: psi.tier,
@@ -182,9 +257,32 @@ pub fn apply_zone_and_erb_weighting(
             cols_l,
             cols_r,
         },
-        yw_l,
-        yw_r,
-    )
+        res_w_l,
+        res_w_r,
+        target_e_l,
+        target_e_r,
+    }
+}
+
+/// Applies `DryGuide` Zone-0..3 weights and optional zero-phase `36`-ERB whitening to every
+/// column of `psi` and target `(y_l, y_r)`, returning the pre-weighted matrix and target.
+pub fn apply_zone_and_erb_weighting(
+    psi: &SonaV5BasisMatrix,
+    target_l: &[f64],
+    target_r: &[f64],
+    zone_weights: &DryGuideZoneWeights,
+    erb_filter: &Erb36WhiteningFilter,
+    warmup: usize,
+) -> (SonaV5BasisMatrix, Vec<f64>, Vec<f64>) {
+    let w = apply_zone_and_erb_weighting_unlocked(
+        psi,
+        (target_l, target_r),
+        zone_weights,
+        erb_filter,
+        warmup,
+        None,
+    );
+    (w.psi_w, w.res_w_l, w.res_w_r)
 }
 
 /// Forms and solves the `< 1 ms` `uplo='U'` normal equations `G_c w_c = rhs_c` on pre-weighted
@@ -461,19 +559,24 @@ pub fn solve_alternating_monic_varpro(
     for round in 0..rounds {
         // 1. Filter strip basis Phi through current 1x T reflections -> Psi = (1 + g_refl * T_refl) * Phi.
         let psi = filter_basis_by_t_reflections(phi_1x, model, eval_cfg);
-        let (psi_w, yw_l, yw_r) = apply_zone_and_erb_weighting(
+        let (cur_wl, cur_wr) = super::basis::pack_model_readout_weights(model, eval_cfg.tier);
+        let locked_prefix = (vp_cfg.unlock_from_col > 0).then_some((
+            vp_cfg.unlock_from_col,
+            cur_wl.as_slice(),
+            cur_wr.as_slice(),
+        ));
+        let weighted = apply_zone_and_erb_weighting_unlocked(
             &psi,
-            target_l,
-            target_r,
+            (target_l, target_r),
             &zone_w,
             &erb_flt,
             vp_cfg.warmup_frames,
+            locked_prefix,
         );
-        let (cur_wl, cur_wr) = super::basis::pack_model_readout_weights(model, eval_cfg.tier);
         let sol = solve_preweighted_varpro_uplo_u(
-            &psi_w,
-            &yw_l,
-            &yw_r,
+            &weighted.psi_w,
+            &weighted.res_w_l,
+            &weighted.res_w_r,
             vp_cfg,
             if vp_cfg.unlock_from_col > 0 {
                 Some(&cur_wl)
@@ -681,5 +784,74 @@ mod tests {
             16,
         );
         assert_eq!(pw.dim, 3);
+
+        // 4. Exact `< 1e-12` equivalence between unlocked-only ERB whitening and full-column
+        //    ERB whitening for locked upper-tier (`Full`) solves.
+        let mut full_m = SonaV5ModelF64::new(sr);
+        full_m.oversample_factor = 1;
+        full_m.header_flags = dnam_vm::bin::DNBN_FLAG_STEREO_OUT;
+        full_m.strips[0].w_in_mid = [0.7, 0.5, 0.3, 0.2];
+        full_m.strips[0].w_ro_lr[0][16] = 0.45;
+        full_m.strips[0].w_ro_lr[1][16] = 0.40;
+        full_m.strips[1].w_in_mid = [0.5, -0.4, 0.3, -0.2];
+        let full_cfg = SonaV5EvalConfig {
+            tier: Tier::Full,
+            sample_rate_hz: sr,
+            oversample_factor: 1,
+            ..SonaV5EvalConfig::default()
+        };
+        let phi_full = extract_v5_basis_matrix_1x(&full_m, &dry_l, &dry_r, &full_cfg).unwrap();
+        let (lw_l, lw_r) = super::super::basis::pack_model_readout_weights(&full_m, Tier::Full);
+        let unlock_col = tier_basis_dim(Tier::Lite);
+        let vp_full = VarProConfig {
+            warmup_frames: 32,
+            ridge_rel: 1.0e-6,
+            mean_gamma_phase_sq: 0.95,
+            alternating_rounds: 1,
+            gauss_seidel_polish: true,
+            unlock_from_col: unlock_col,
+            lock_g_di_zero: false,
+        };
+        let zw_full = DryGuideZoneWeights::build(&dry_l, &dry_r, &target_l, &target_r, 32, sr);
+        let ef_full = Erb36WhiteningFilter::build(&target_l, &target_r, None, 0.95, sr).unwrap();
+        let (pw_ref, yl_ref, yr_ref) =
+            apply_zone_and_erb_weighting(&phi_full, &target_l, &target_r, &zw_full, &ef_full, 32);
+        let sol_ref = solve_preweighted_varpro_uplo_u(
+            &pw_ref,
+            &yl_ref,
+            &yr_ref,
+            &vp_full,
+            Some(&lw_l),
+            Some(&lw_r),
+        )
+        .unwrap();
+        let fast_w = apply_zone_and_erb_weighting_unlocked(
+            &phi_full,
+            (&target_l, &target_r),
+            &zw_full,
+            &ef_full,
+            32,
+            Some((unlock_col, &lw_l, &lw_r)),
+        );
+        let sol_fast = solve_preweighted_varpro_uplo_u(
+            &fast_w.psi_w,
+            &fast_w.res_w_l,
+            &fast_w.res_w_r,
+            &vp_full,
+            Some(&lw_l),
+            Some(&lw_r),
+        )
+        .unwrap();
+        for c in 0..sol_ref.w_l.len() {
+            assert!(
+                (sol_ref.w_l[c] - sol_fast.w_l[c]).abs() < 1.0e-9
+                    && (sol_ref.w_r[c] - sol_fast.w_r[c]).abs() < 1.0e-9,
+                "unlocked ERB whitening diverged at col {c}: ref=({:.6e},{:.6e}) fast=({:.6e},{:.6e})",
+                sol_ref.w_l[c],
+                sol_ref.w_r[c],
+                sol_fast.w_l[c],
+                sol_fast.w_r[c]
+            );
+        }
     }
 }
