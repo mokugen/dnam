@@ -578,7 +578,7 @@ pub(in crate::solver::booster) fn solve_dual_mode_varpro_readout(
 /// Combined dual-mode (`Live 2x` + `Master 4x`, `REQ-5.5`) UATT composite score preventing
 /// upper tiers from overfitting `Live 2x` half-band/ADAA1 droop at the expense of `Master 4x`.
 #[inline]
-pub(in crate::solver::booster) fn dual_mode_score(
+pub(crate) fn dual_mode_score(
     live: &UattTierSummary,
     master: Option<&UattTierSummary>,
     is_stereo: bool,

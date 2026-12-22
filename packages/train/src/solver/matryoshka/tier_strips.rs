@@ -15,13 +15,13 @@ use dnam_vm::Tier;
 
 use crate::control::stability::MIN_DELAY_CROSSBAR_SAMP;
 use crate::error::TrainError;
-use crate::perceptual::uatt::{UattEvaluator, UattTierSummary};
+use crate::perceptual::uatt::{UattEvaluator, UattTierSummary, is_uatt_pair_monotone};
 use crate::runner::parallel::deterministic_map_ordered;
 use crate::solver::afars::attention::upper_strip_stagger_params;
 use crate::solver::booster::cert_gate::{
     AcousticTierSelectionCtx, FullCoresetCertGate, select_monotone_acoustic_tier_candidate,
 };
-use crate::solver::booster::seeding::eval_master4x_aligned_uatt;
+use crate::solver::booster::seeding::{dual_mode_score, eval_master4x_aligned_uatt};
 use crate::solver::booster::tier_stage::{TierCandidateCtx, optimize_single_tier_candidate_scored};
 use crate::solver::booster::{
     ConstructiveBoosterConfig, enforce_lower_tier_lock, prepare_unfrozen_additive_t_reflections,
@@ -138,10 +138,16 @@ fn seed_strip_with_peak_and_stagger(
     strip.w_ro_lr = [[0.0; 28]; 2];
 }
 
-fn seed_topological_candidate(inp: &TierStripsInput<'_>, topo_idx: usize) -> SonaV5ModelF64 {
+fn seed_topological_candidate(
+    inp: &TierStripsInput<'_>,
+    topo_idx: usize,
+    opt_acoustic: bool,
+) -> SonaV5ModelF64 {
     let mut cand = inp.cur_model.clone();
     zero_init_additive_tier(&mut cand, inp.tier);
-    prepare_unfrozen_additive_t_reflections(&mut cand, inp.tier, inp.er_pool);
+    if opt_acoustic {
+        prepare_unfrozen_additive_t_reflections(&mut cand, inp.tier, inp.er_pool);
+    }
 
     let new_strips: Vec<usize> = tier_new_strip_range(inp.tier)
         .filter(|&s| s < SONA_V5_MAX_STRIPS)
@@ -250,6 +256,33 @@ pub(crate) fn optimize_matryoshka_tier_strips(
             .evaluate(inp.tier, &fwd_z.out_l, &fwd_z.out_r, false)?;
         (z, sum_z)
     } else {
+        let opt_acoustic = inp.cfg.run_erb_vector_fit
+            && inp.pass1_modal_valid
+            && !inp.has_active_op_t
+            && !inp.er_pool.is_empty();
+        let mut zero_fallback = inp.cur_model.clone();
+        zero_init_additive_tier(&mut zero_fallback, inp.tier);
+        snap_tier_to_exact_wire(&mut zero_fallback, inp.tier)?;
+        let fwd_zero = eval_v5_model_forward_cached(
+            &zero_fallback,
+            inp.dl,
+            inp.dr,
+            &eval_tier_cfg,
+            lower_cache.as_ref(),
+        )?;
+        let sum_zero = inp
+            .uatt_eval
+            .evaluate(inp.tier, &fwd_zero.out_l, &fwd_zero.out_r, false)?;
+        let m4_zero = eval_master4x_aligned_uatt(
+            &zero_fallback,
+            inp.tier,
+            inp.dl,
+            inp.dr,
+            inp.cfg.sample_rate_hz,
+            inp.cfg.oversample_factor,
+            inp.uatt_master,
+        );
+
         let tier_ctx = TierCandidateCtx {
             locked_base: inp.cur_model,
             lower_cache: lower_cache.as_ref(),
@@ -266,10 +299,7 @@ pub(crate) fn optimize_matryoshka_tier_strips(
             multi_rhs_locked_lower: inp.multi_rhs_locked_lower,
             warmup: inp.cfg.warmup_frames,
             is_stereo: inp.cfg.is_stereo,
-            opt_acoustic: inp.cfg.run_erb_vector_fit
-                && inp.pass1_modal_valid
-                && !inp.has_active_op_t
-                && !inp.er_pool.is_empty(),
+            opt_acoustic,
             lock_g_di_zero: inp.cfg.lock_g_di_zero,
             lock_dynamics_dormant: inp.eff_lock_dynamics,
             lock_post_clip_tail: false,
@@ -281,7 +311,7 @@ pub(crate) fn optimize_matryoshka_tier_strips(
         };
         let k_cands = inp.cfg.candidates_per_tier.clamp(1, 4);
         let evaluated = deterministic_map_ordered(k_cands, inp.cfg.parallel, |topo_idx| {
-            let cand = seed_topological_candidate(inp, topo_idx);
+            let cand = seed_topological_candidate(inp, topo_idx, opt_acoustic);
             optimize_single_tier_candidate_scored(
                 cand,
                 &tier_ctx,
@@ -290,31 +320,45 @@ pub(crate) fn optimize_matryoshka_tier_strips(
                 prev_master_sum.as_ref(),
             )
         })?;
-        let mut best_opt: Option<(SonaV5ModelF64, UattTierSummary, f64)> = None;
-        for (m, s, sc) in evaluated {
-            if best_opt.as_ref().is_none_or(|(_, _, bs)| sc < *bs) {
-                best_opt = Some((m, s, sc));
+        let mut best_model = zero_fallback;
+        let mut best_sum = sum_zero;
+        let mut best_score = dual_mode_score(&best_sum, m4_zero.as_ref(), inp.cfg.is_stereo);
+        let zero_live_score = best_sum.composite_score(inp.cfg.is_stereo, false);
+        let single_stem = inp.multi_rhs_stems.is_empty();
+        for (m, s, _) in evaluated {
+            if !is_uatt_pair_monotone(inp.prev_sum, &s) {
+                continue;
+            }
+            if single_stem && s.composite_score(inp.cfg.is_stereo, false) + 5.0e-4 > zero_live_score
+            {
+                continue;
+            }
+            let m4 = eval_master4x_aligned_uatt(
+                &m,
+                inp.tier,
+                inp.dl,
+                inp.dr,
+                inp.cfg.sample_rate_hz,
+                inp.cfg.oversample_factor,
+                inp.uatt_master,
+            );
+            let m4_ok = match (prev_master_sum.as_ref(), m4.as_ref()) {
+                (Some(pm), Some(cm)) => {
+                    is_uatt_pair_monotone(pm, cm)
+                        && (!single_stem
+                            || cm.composite_score(inp.cfg.is_stereo, false)
+                                <= pm.composite_score(inp.cfg.is_stereo, false) * 0.995)
+                }
+                _ => true,
+            };
+            let sc = dual_mode_score(&s, m4.as_ref(), inp.cfg.is_stereo);
+            if m4_ok && sc + 1.0e-6 < best_score {
+                best_model = m;
+                best_sum = s;
+                best_score = sc;
             }
         }
-        match best_opt {
-            Some((m, s, _)) => (m, s),
-            None => {
-                let mut z = inp.cur_model.clone();
-                zero_init_additive_tier(&mut z, inp.tier);
-                snap_tier_to_exact_wire(&mut z, inp.tier)?;
-                let fwd_z = eval_v5_model_forward_cached(
-                    &z,
-                    inp.dl,
-                    inp.dr,
-                    &eval_tier_cfg,
-                    lower_cache.as_ref(),
-                )?;
-                let sum_z = inp
-                    .uatt_eval
-                    .evaluate(inp.tier, &fwd_z.out_l, &fwd_z.out_r, false)?;
-                (z, sum_z)
-            }
-        }
+        (best_model, best_sum)
     };
 
     if inp.pass1_modal_valid
