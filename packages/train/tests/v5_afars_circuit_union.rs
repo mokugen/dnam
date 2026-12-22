@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Fast (`< 30 s`) direct-submodule integration oracles for the SIMO Multi-Port Circuit-Union
 //! board (`Theta_board`), harmonic-scaling router, star-ray parallel homotopy per-setting solver,
-//! `< 10 ms` closed-form pullback-metric `AFARS` assembly, `< 2 ms` zero-WAV `7,104 B` `"GRAS"`
+//! `< 10 ms` closed-form pullback-metric `AFARS` assembly, `< 2 ms` zero-WAV `7,104 B` `"CTLC"`
 //! vault re-solve, and `< 1.5 µs` cubic-Bernstein BIBO certification (`ADR-0030`, `REQ-1.6`,
 //! `REQ-4.3`, `REQ-5.6`).
 
@@ -12,15 +12,15 @@ use core::f64::consts::TAU;
 use std::time::Instant;
 
 use dnam_train::{
-    AfarsAssemblyConfig, AfarsControlMeta, AfarsControlStem, AfarsGrasCapsuleWire,
-    AfarsHomotopyConfig, AfarsTierBoostConfig, CORE_PDC_LIVE_2X, CircuitUnionBoardConfig,
-    ConstructiveBoosterConfig, GRAS_WIRE_BYTES, MIN_LANE_CUTOFF_GAP_OCT, MultiRhsAuxStem,
+    AfarsAssemblyConfig, AfarsControlMeta, AfarsControlStem, AfarsCtlcCapsuleWire,
+    AfarsHomotopyConfig, AfarsTierBoostConfig, CORE_PDC_LIVE_2X, CTLC_WIRE_BYTES,
+    CircuitUnionBoardConfig, ConstructiveBoosterConfig, MIN_LANE_CUTOFF_GAP_OCT, MultiRhsAuxStem,
     ORIGIN_SHIFT_MIN_POSITIVE_DRIVE, ParallelRunnerConfig, SonaV5EvalConfig, SonaV5ModelF64,
     StripDStageF64, UattEvaluator, assemble_afars_from_solved_settings,
     boost_afars_upper_tiers_monotone, build_afars_physical_bases_from_model,
     build_dry_guide_signal, build_simo_circuit_union_board, compute_board_digest,
     encode_v5_model_to_dnam_bin, eval_v5_model_forward, is_uatt_pair_monotone,
-    probe_series_board_constraints, resolve_afars_from_vault_gras_zero_wav,
+    probe_series_board_constraints, resolve_afars_from_vault_ctlc_zero_wav,
     route_controls_from_audio_observables, run_constructive_strip_booster,
     solve_stems_two_wave_homotopy,
 };
@@ -174,10 +174,10 @@ fn test_circuit_union_wakes_off_center_drive_and_dry_blend_from_clean_reference_
 /// Criteria (b) + (c): End-to-end 2-knob + 1-switch pipeline verifying exact 1D separability,
 /// 0-ULP 1D knot interpolation, 0-ULP clique transparency on L1 and 1-knob rays, 0-ULP
 /// `AFARS(s_0, u_0) === 0` origin invariance, 0-ULP 1w vs 4w determinism, `< 10 ms` AFARS
-/// assembly, `< 2 ms` zero-WAV `7,104 B` `"GRAS"` re-solve + digest validation, and `< 1.5 µs`
+/// assembly, `< 2 ms` zero-WAV `7,104 B` `"CTLC"` re-solve + digest validation, and `< 1.5 µs`
 /// cubic-Bernstein BIBO certification.
 #[test]
-fn test_afars_separability_0ulp_interpolation_zero_wav_gras_and_determinism() {
+fn test_afars_separability_0ulp_interpolation_zero_wav_ctlc_and_determinism() {
     let sr = 48_000.0;
     let n = 4_096;
     let dry = synth_multitone(n, sr);
@@ -406,24 +406,24 @@ fn test_afars_separability_0ulp_interpolation_zero_wav_gras_and_determinism() {
         "Level 3 clique z_head must be 0-ULP transparent on 1D rays"
     );
 
-    // 7,104 B GRAS capsule persistence, digest mismatch rejection, and zero-WAV bit-exact re-solve.
+    // 7,104 B CTLC capsule persistence, digest mismatch rejection, and zero-WAV bit-exact re-solve.
     let digest = compute_board_digest(&board.board_model, Tier::Lite);
-    let caps: Vec<Box<AfarsGrasCapsuleWire>> = sol_1w
+    let caps: Vec<Box<AfarsCtlcCapsuleWire>> = sol_1w
         .settings
         .iter()
         .map(|s| {
-            s.to_gras_capsule(2, Tier::Lite, digest)
-                .expect("GRAS build")
+            s.to_ctlc_capsule(2, Tier::Lite, digest)
+                .expect("CTLC build")
         })
         .collect();
     for cap in &caps {
-        assert_eq!(cap.as_bytes().len(), GRAS_WIRE_BYTES);
-        assert_eq!(GRAS_WIRE_BYTES, 7_104);
+        assert_eq!(cap.as_bytes().len(), CTLC_WIRE_BYTES);
+        assert_eq!(CTLC_WIRE_BYTES, 7_104);
     }
-    let cap_refs: Vec<&AfarsGrasCapsuleWire> = caps.iter().map(Box::as_ref).collect();
+    let cap_refs: Vec<&AfarsCtlcCapsuleWire> = caps.iter().map(Box::as_ref).collect();
 
     let t_z = Instant::now();
-    let res_z = resolve_afars_from_vault_gras_zero_wav(
+    let res_z = resolve_afars_from_vault_ctlc_zero_wav(
         &board.board_model,
         &cap_refs,
         None,
@@ -431,22 +431,22 @@ fn test_afars_separability_0ulp_interpolation_zero_wav_gras_and_determinism() {
         &[],
         &asm_cfg,
     )
-    .expect("zero-WAV GRAS re-solve");
+    .expect("zero-WAV CTLC re-solve");
     let z_ms = t_z.elapsed().as_secs_f64() * 1_000.0;
     assert!(
         z_ms < 25.0,
-        "zero-WAV GRAS re-solve must stay fast (got {z_ms:.3} ms)"
+        "zero-WAV CTLC re-solve must stay fast (got {z_ms:.3} ms)"
     );
     assert_eq!(
         asm.wire, res_z.wire,
-        "zero-WAV GRAS re-solve must match bit-for-bit"
+        "zero-WAV CTLC re-solve must match bit-for-bit"
     );
 
     // Verify SHA-256 board digest mismatch is strictly rejected.
     let mut tampered = board.board_model.clone();
     tampered.strips[0].w_in_mid[0] += 0.25;
     assert!(
-        resolve_afars_from_vault_gras_zero_wav(&tampered, &cap_refs, None, &meta, &[], &asm_cfg)
+        resolve_afars_from_vault_ctlc_zero_wav(&tampered, &cap_refs, None, &meta, &[], &asm_cfg)
             .is_err(),
         "mismatched board_digest must be rejected"
     );

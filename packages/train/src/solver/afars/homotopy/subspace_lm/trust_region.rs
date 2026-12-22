@@ -1,5 +1,5 @@
 //! Marquardt-damped Gauss-Newton / Powell-damped BFGS trust-region solver state
-//! (`SubspaceLmState`), safeguarded Broyden rank-1 + secant curvature updates, `"GRAS"` pullback
+//! (`SubspaceLmState`), safeguarded Broyden rank-1 + secant curvature updates, `"CTLC"` pullback
 //! export, and Wave-1 curve tangent extraction (`ADR-0030`,
 //! `ref[train.pipeline.control-projection-fit]`).
 
@@ -8,7 +8,7 @@ use dnam_vm::bin::AFARS_Z_HEAD_DIM;
 use crate::linalg::cholesky::solve_uplo_u_cholesky;
 use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
 
-use super::super::super::gras_capsule::GRAS_MAX_RANK;
+use super::super::super::ctlc_capsule::CTLC_MAX_RANK;
 use super::{ObservableSubspaceBasis, SUBSPACE_LM_GROUP_COUNT, dot_f64};
 
 const SUBSPACE_LM_INIT_LAMBDA: f64 = 0.15;
@@ -24,7 +24,7 @@ const SUBSPACE_LM_REJECT_SHRINK_MUL: f64 = 3.5;
 const SUBSPACE_LM_MAX_STEP_NORM: f64 = 1.5;
 const POWELL_BFGS_MIN_CURV_RATIO: f64 = 0.20;
 const BROYDEN_NO_FOLD_FRAC: f64 = 0.25;
-const MAX_SECANT_ROWS: usize = GRAS_MAX_RANK - SUBSPACE_LM_GROUP_COUNT;
+const MAX_SECANT_ROWS: usize = CTLC_MAX_RANK - SUBSPACE_LM_GROUP_COUNT;
 
 const _: () = assert!(MAX_SECANT_ROWS == 4);
 const _: () =
@@ -178,7 +178,7 @@ impl SubspaceLmState {
 
     /// Applies safeguarded Broyden rank-1 updates to `J_r`, performs an exact full-rank
     /// Powell-damped BFGS SPD update on `h_uplo`, and records positive-curvature secant rows for
-    /// `"GRAS"` pullback export.
+    /// `"CTLC"` pullback export.
     pub(in super::super) fn update_broyden_and_secant(
         &mut self,
         step: &[f64],
@@ -245,7 +245,7 @@ impl SubspaceLmState {
             }
         }
 
-        // Record orthogonal positive-curvature secant row for `"GRAS"` pullback export.
+        // Record orthogonal positive-curvature secant row for `"CTLC"` pullback export.
         if sy.is_finite() && sy > 1.0e-12 {
             let mut gn_s = vec![0.0_f64; d];
             for row in &self.j_groups {
@@ -370,21 +370,21 @@ impl SubspaceLmState {
         }
     }
 
-    /// Exports converged `"GRAS"` pullback factors `(hess_diag, pullback_b_rows)` (`<= 8` rows),
+    /// Exports converged `"CTLC"` pullback factors `(hess_diag, pullback_b_rows)` (`<= 8` rows),
     /// combining exact `4`-group ambient rows (when available) with `U_r`-lifted converged secant
     /// curvature rows.
     #[must_use]
-    pub(in super::super) fn export_gras_pullback(
+    pub(in super::super) fn export_ctlc_pullback(
         &self,
         basis: &ObservableSubspaceBasis,
         exact_b_theta: Option<&[Vec<f64>; SUBSPACE_LM_GROUP_COUNT]>,
     ) -> (Vec<f64>, Vec<Vec<f32>>) {
         let n_coords = basis.dim();
         let mut hess_diag = vec![1.0e-4_f64; n_coords];
-        let mut b_rows: Vec<Vec<f32>> = Vec::with_capacity(GRAS_MAX_RANK);
+        let mut b_rows: Vec<Vec<f32>> = Vec::with_capacity(CTLC_MAX_RANK);
 
         let mut push_ambient = |vec: &[f64]| {
-            if b_rows.len() >= GRAS_MAX_RANK || vec.len() != n_coords {
+            if b_rows.len() >= CTLC_MAX_RANK || vec.len() != n_coords {
                 return;
             }
             let mut row = vec![0.0_f32; n_coords];
@@ -561,9 +561,9 @@ mod tests {
                 "0-ULP zero drift on nullspace coord {k}"
             );
         }
-        let (h_diag, b_rows) = lm.export_gras_pullback(&basis, None);
+        let (h_diag, b_rows) = lm.export_ctlc_pullback(&basis, None);
         assert_eq!(h_diag.len(), d);
-        assert!(!b_rows.is_empty() && b_rows.len() <= GRAS_MAX_RANK);
+        assert!(!b_rows.is_empty() && b_rows.len() <= CTLC_MAX_RANK);
         for k in 4..d {
             assert!((h_diag[k] - 1.0e-4).abs() < 1.0e-12);
         }
@@ -617,7 +617,7 @@ mod tests {
         lm.h_uplo.fill(f64::NAN);
         assert!(lm.solve_trust_step(&[0.5]).is_some());
         let (hd, br) =
-            lm.export_gras_pullback(&basis, Some(&core::array::from_fn(|_| vec![f64::NAN, 0.0])));
+            lm.export_ctlc_pullback(&basis, Some(&core::array::from_fn(|_| vec![f64::NAN, 0.0])));
         assert_eq!(hd.len(), 2);
         assert!(br.is_empty());
     }

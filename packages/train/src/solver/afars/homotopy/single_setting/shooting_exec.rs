@@ -139,7 +139,7 @@ pub(super) fn solve_single_setting_multiple_shooting(
     )?;
 
     // Calibrate `AdaptiveDualWeights::new(Tier::Ultra, active_mask)` once at `iter = 0` on
-    // the warm-carried 4-regime composite residual, then hold fixed across convergence & GRAS.
+    // the warm-carried 4-regime composite residual, then hold fixed across convergence & CTLC.
     let init_mask = intersect_active_dual_mask(ms.union_mask, &cfg_weights);
     let init_dual_w = AdaptiveDualWeights::new(Tier::Ultra, init_mask).to_uatt_weights();
     let fwd_init = ms.eval_forward(&app_init, dry_l, dry_r, &carries, &init_dual_w)?;
@@ -448,7 +448,7 @@ pub(super) fn solve_single_setting_multiple_shooting(
         }
     }
 
-    let mut macro_gras: Option<(Vec<f64>, Vec<Vec<f32>>)> = None;
+    let mut macro_ctlc: Option<(Vec<f64>, Vec<Vec<f32>>)> = None;
     let do_macro = opts.force_macro_polish.unwrap_or_else(|| {
         cfg.enable_macro_polish && requires_macro_horizon_polish(&target_kinds[..n_coords])
     });
@@ -494,7 +494,7 @@ pub(super) fn solve_single_setting_multiple_shooting(
         comp = ms.eval_forward(&applied, dry_l, dry_r, &carries, &uatt_weights)?;
         best_uatt = comp.total;
         final_carry = macro_out.final_carry;
-        macro_gras = Some((macro_out.hess_diag, macro_out.pullback_b_rows));
+        macro_ctlc = Some((macro_out.hess_diag, macro_out.pullback_b_rows));
         exact_b_is_fresh = true;
     }
 
@@ -523,7 +523,7 @@ pub(super) fn solve_single_setting_multiple_shooting(
         best_uatt = comp.total;
         final_carry = core::mem::take(&mut comp.last_carry);
         exact_b_is_fresh = false;
-        macro_gras = None;
+        macro_ctlc = None;
     }
 
     let res = finalize_multiple_shooting_result(
@@ -545,7 +545,7 @@ pub(super) fn solve_single_setting_multiple_shooting(
         theta,
         z_head,
         z_head_prec,
-        macro_gras,
+        macro_ctlc,
         exact_b_is_fresh,
         last_exact_b_theta,
     );

@@ -6,8 +6,8 @@ use std::hint::black_box;
 
 use dnam_kernels::f32_to_fp16;
 use dnam_train::{
-    AfarsGrasBuildInput, AfarsGrasCapsuleWire, CoupledModalBiquadF64, ErbSpectrum2048,
-    ErbVectorFitConfig, GRAS_FLAG_ENABLED, GRAS_MAX_CONTROLS, NUM_ERB_VF_BINS,
+    AfarsCtlcBuildInput, AfarsCtlcCapsuleWire, CTLC_FLAG_ENABLED, CTLC_MAX_CONTROLS,
+    CoupledModalBiquadF64, ErbSpectrum2048, ErbVectorFitConfig, NUM_ERB_VF_BINS,
     STAT_SONA_V5_BLOCK_DIMS, SonaV5BasisMatrix, SonaV5EvalConfig, SonaV5ModelF64, SparseErTapF64,
     VarProConfig, build_afars_physical_bases_from_model, build_erb_frequency_grid,
     contract_256d_gram_tiled_wide192, eval_post_modal_and_refl_at_bins, eval_v5_model_chunked_bptt,
@@ -229,7 +229,7 @@ fn bench_stat_block_triangular_226d(c: &mut Criterion) {
     });
 }
 
-fn bench_afars_bibo_and_gras_capsule(c: &mut Criterion) {
+fn bench_afars_bibo_and_ctlc_capsule(c: &mut Criterion) {
     let model = SonaV5ModelF64::new(48_000.0);
     let bases = build_afars_physical_bases_from_model(&model);
     let mut wire = ControlBusAfarsV5Wire::active_empty();
@@ -298,13 +298,13 @@ fn bench_afars_bibo_and_gras_capsule(c: &mut Criterion) {
     });
 
     let b_row = [0.5_f32, -0.25_f32];
-    let rec = AfarsGrasCapsuleWire::from_components(&AfarsGrasBuildInput {
+    let rec = AfarsCtlcCapsuleWire::from_components(&AfarsCtlcBuildInput {
         stem_index: 0,
-        flags: GRAS_FLAG_ENABLED,
+        flags: CTLC_FLAG_ENABLED,
         num_controls: 1,
         active_tier: 3,
-        switch_opts: [0; GRAS_MAX_CONTROLS],
-        u_norm: [0.0; GRAS_MAX_CONTROLS],
+        switch_opts: [0; CTLC_MAX_CONTROLS],
+        u_norm: [0.0; CTLC_MAX_CONTROLS],
         stem_weight: 1.0,
         uatt_loss: 0.01,
         board_digest: [0x5A; 32],
@@ -315,12 +315,12 @@ fn bench_afars_bibo_and_gras_capsule(c: &mut Criterion) {
         hess_diag: &[2.0, 3.0],
         pullback_b_rows: &[&b_row],
     })
-    .expect("AFARS GRAS capsule");
+    .expect("AFARS CTLC capsule");
     let raw = rec.to_bytes();
-    c.bench_function("afars_gras_7104b_parse_and_validate", |b| {
+    c.bench_function("afars_ctlc_7104b_parse_and_validate", |b| {
         b.iter(|| {
-            let parsed = AfarsGrasCapsuleWire::parse_and_validate(black_box(&raw))
-                .expect("GRAS parse must succeed");
+            let parsed = AfarsCtlcCapsuleWire::parse_and_validate(black_box(&raw))
+                .expect("CTLC parse must succeed");
             black_box(parsed.pullback_quadratic_energy(black_box(&[0.1, -0.2])))
         });
     });
@@ -333,6 +333,6 @@ criterion_group!(
     bench_erb_vector_fit_2048,
     bench_varpro_uplo_u_lite,
     bench_stat_block_triangular_226d,
-    bench_afars_bibo_and_gras_capsule
+    bench_afars_bibo_and_ctlc_capsule
 );
 criterion_main!(benches);

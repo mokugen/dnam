@@ -4,7 +4,7 @@
 //! Solves each observed control setting independently on the frozen SIMO Circuit-Union board
 //! `Theta_board` directly against `8-Domain UATT` (`w_mse == 0.0`) with closed-form `VarPro`
 //! `z_head[0..8]` readout projection and nullspace-projected proximal gauge anchoring, exporting
-//! `(\hat{\theta}^{(s)}, \hat{z}_{head}^{(s)}, d_s, B_s)` and `7,104 B` `"GRAS"` capsules with
+//! `(\hat{\theta}^{(s)}, \hat{z}_{head}^{(s)}, d_s, B_s)` and `7,104 B` `"CTLC"` capsules with
 //! `0-ULP` `1`-worker == `N`-worker determinism.
 
 mod anova_consensus;
@@ -56,9 +56,9 @@ use crate::perceptual::loss::UattLossWeights;
 use crate::runner::parallel::ParallelRunnerConfig;
 use crate::solver::model::SonaV5ModelF64;
 
-use super::gras_capsule::{
-    AfarsGrasBuildInput, AfarsGrasCapsuleWire, GRAS_FLAG_ENABLED, GRAS_FLAG_MODE_A_SWEEP,
-    GRAS_FLAG_REFERENCE_PIVOT, GRAS_FLAG_SWITCH_FLIP, GRAS_MAX_RANK,
+use super::ctlc_capsule::{
+    AfarsCtlcBuildInput, AfarsCtlcCapsuleWire, CTLC_FLAG_ENABLED, CTLC_FLAG_MODE_A_SWEEP,
+    CTLC_FLAG_REFERENCE_PIVOT, CTLC_FLAG_SWITCH_FLIP, CTLC_MAX_RANK,
 };
 use super::router::AfarsRoutingPlan;
 use super::stem::{AfarsControlMeta, AfarsControlStem};
@@ -145,7 +145,7 @@ pub struct PerSettingSolveResult {
     pub is_sweep: bool,
     /// `true` if discrete switch options differ from declared defaults.
     pub is_switch_flip: bool,
-    /// Studio enable flag carried into `"GRAS"`.
+    /// Studio enable flag carried into `"CTLC"`.
     pub enabled: bool,
     /// Studio stem weighting scalar (`>= 0.0`).
     pub stem_weight: f64,
@@ -171,33 +171,33 @@ pub struct PerSettingSolveResult {
 
 impl PerSettingSolveResult {
     /// Serializes this setting's solved optimum and pullback metric into a validated `7,104 B`
-    /// [`AfarsGrasCapsuleWire`].
-    pub fn to_gras_capsule(
+    /// [`AfarsCtlcCapsuleWire`].
+    pub fn to_ctlc_capsule(
         &self,
         num_controls: usize,
         active_tier: Tier,
         board_digest: [u8; 32],
-    ) -> Result<Box<AfarsGrasCapsuleWire>, TrainError> {
+    ) -> Result<Box<AfarsCtlcCapsuleWire>, TrainError> {
         let mut flags = 0_u32;
         if self.enabled {
-            flags |= GRAS_FLAG_ENABLED;
+            flags |= CTLC_FLAG_ENABLED;
         }
         if self.is_reference_pivot {
-            flags |= GRAS_FLAG_REFERENCE_PIVOT;
+            flags |= CTLC_FLAG_REFERENCE_PIVOT;
         }
         if self.is_sweep {
-            flags |= GRAS_FLAG_MODE_A_SWEEP;
+            flags |= CTLC_FLAG_MODE_A_SWEEP;
         }
         if self.is_switch_flip {
-            flags |= GRAS_FLAG_SWITCH_FLIP;
+            flags |= CTLC_FLAG_SWITCH_FLIP;
         }
         let row_slices: Vec<&[f32]> = self
             .pullback_b_rows
             .iter()
-            .take(GRAS_MAX_RANK)
+            .take(CTLC_MAX_RANK)
             .map(Vec::as_slice)
             .collect();
-        AfarsGrasCapsuleWire::from_components(&AfarsGrasBuildInput {
+        AfarsCtlcCapsuleWire::from_components(&AfarsCtlcBuildInput {
             stem_index: self.stem_index,
             flags,
             num_controls: num_controls.min(16) as u8,
@@ -504,7 +504,7 @@ mod tests {
     use crate::solver::eval::{SonaV5EvalConfig, eval_v5_model_forward};
 
     #[test]
-    fn test_two_wave_homotopy_1w_vs_4w_0ulp_determinism_and_gras_roundtrip() {
+    fn test_two_wave_homotopy_1w_vs_4w_0ulp_determinism_and_ctlc_roundtrip() {
         let sr = 48_000.0;
         let n = 4_096;
         let dry: Vec<f64> = (0..n)
@@ -640,7 +640,7 @@ mod tests {
                 "0-ULP z_head"
             );
             let cap = a
-                .to_gras_capsule(1, Tier::Lite, board.board_digest)
+                .to_ctlc_capsule(1, Tier::Lite, board.board_digest)
                 .unwrap();
             cap.validate().unwrap();
             assert_eq!(zerocopy::IntoBytes::as_bytes(cap.as_ref()).len(), 7_104);

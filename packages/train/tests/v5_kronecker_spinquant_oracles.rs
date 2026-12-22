@@ -6,7 +6,7 @@
 //! 2. De Boor free-knot `Möbius-Padé` splines (`[0.125, 8.0]`), hardware-warped `2D`/`3D` cliques
 //!    with negative half-axis reciprocal reversal, and 2-sweep coupled rank-4 `B_w` BGS polish.
 //! 3. `< 1 ms` Factored Block-Kronecker `z_head` Functional-`VarPro` polish (`< 180 KiB` storage,
-//!    `curve_idx < 16` mask, `0-ULP` anchor pin, `-12 dB` Head-`0` radial gate, `"GRAS"` writeback).
+//!    `curve_idx < 16` mask, `0-ULP` anchor pin, `-12 dB` Head-`0` radial gate, `"CTLC"` writeback).
 //! 4. `SO(7)` SpinQuant Cayley-Hadamard incoherence gauge rotation + dual-`fp16` Babai (`>= +2.5 dB`
 //!    readout product SNR gain, `0-ULP` `Head 0` radial-mute invariance, `SO(8)` composability).
 
@@ -35,7 +35,7 @@ use dnam_train::solver::afars::{
     assemble_afars_from_solved_settings, assemble_provisional_wave1_anova, build_so7_hadamard_init,
     collect_canonical_wave1_records, compute_board_digest, eval_hermite_segment_warped_f32,
     inherit_clique_axis_pade_warps, polish_afars_z_head_kronecker_from_blocks,
-    resolve_afars_from_vault_gras_zero_wav, seed_strip_w_ro_head_orthogonal_fallback,
+    resolve_afars_from_vault_ctlc_zero_wav, seed_strip_w_ro_head_orthogonal_fallback,
     so7_determinant, so7_orthogonality_error, solve_single_setting_with_options,
     solve_stems_two_wave_homotopy, writeback_afars_z_head_to_settings,
 };
@@ -410,7 +410,7 @@ fn test_wave1_to_wave23_nullspace_anova_zero_interaction_suppression_and_0ulp_de
 }
 
 #[test]
-fn test_de_boor_free_knots_warped_cliques_and_coupled_rank4_bgs_gras_parity() {
+fn test_de_boor_free_knots_warped_cliques_and_coupled_rank4_bgs_ctlc_parity() {
     let mut board = SonaV5ModelF64::new(48_000.0);
     board.strips[0].stages_s[0].drive = [1.0; 4];
     board.strips[0].stages_l[4].log2_fc_hz = [
@@ -561,20 +561,20 @@ fn test_de_boor_free_knots_warped_cliques_and_coupled_rank4_bgs_gras_parity() {
     let (wn, wp) = inherit_clique_axis_pade_warps(&rev_wire, &[0], &[0.0]);
     assert!((wn[0] - 0.25).abs() < 1.0e-3 && (wp[0] - 0.25).abs() < 1.0e-3);
 
-    // 0-ULP direct vs zero-WAV GRAS parity on scattered hub-free coupled rank-4 BGS design.
+    // 0-ULP direct vs zero-WAV CTLC parity on scattered hub-free coupled rank-4 BGS design.
     let digest = compute_board_digest(&board, Tier::Lite);
     let caps: Vec<_> = settings
         .iter()
-        .map(|s| s.to_gras_capsule(2, Tier::Lite, digest).unwrap())
+        .map(|s| s.to_ctlc_capsule(2, Tier::Lite, digest).unwrap())
         .collect();
     let cap_refs: Vec<_> = caps.iter().map(Box::as_ref).collect();
     let res_z =
-        resolve_afars_from_vault_gras_zero_wav(&board, &cap_refs, None, &meta, &[], &cfg).unwrap();
+        resolve_afars_from_vault_ctlc_zero_wav(&board, &cap_refs, None, &meta, &[], &cfg).unwrap();
     assert_eq!(res.wire, res_z.wire);
 }
 
 #[test]
-fn test_kronecker_z_head_varpro_under_1ms_mask16_radial_gate_and_gras_writeback() {
+fn test_kronecker_z_head_varpro_under_1ms_mask16_radial_gate_and_ctlc_writeback() {
     let mut model = SonaV5ModelF64::new(48_000.0);
     model.strips[0].w_ro_lr[0][16] = 1.0;
     model.strips[0].w_ro_head[0][0][16] = 1.0;
@@ -671,7 +671,7 @@ fn test_kronecker_z_head_varpro_under_1ms_mask16_radial_gate_and_gras_writeback(
         eval_afars_wire_point_f32(&wire, 0, &sw1, &[0.0; 16], &[0.0; 8], &[0.0; 4]);
     assert!((z_mute_out[0] - (-1.0)).abs() < 0.03);
 
-    // Settings writeback -> GRAS capsule -> zero-WAV roundtrip parity.
+    // Settings writeback -> CTLC capsule -> zero-WAV roundtrip parity.
     let tid = AfarsTargetId(wire.target_ids[0].get());
     let mut solved = vec![
         mk_rec(0, true, false, [0; 16], [0.0; 16], &[tid], vec![0.0]),
@@ -693,7 +693,7 @@ fn test_kronecker_z_head_varpro_under_1ms_mask16_radial_gate_and_gras_writeback(
     let digest = compute_board_digest(&model, Tier::Lite);
     let caps: Vec<_> = solved
         .iter()
-        .map(|s| s.to_gras_capsule(3, Tier::Lite, digest).unwrap())
+        .map(|s| s.to_ctlc_capsule(3, Tier::Lite, digest).unwrap())
         .collect();
     let cap_refs: Vec<_> = caps.iter().map(Box::as_ref).collect();
     let acfg = AfarsAssemblyConfig {
@@ -702,7 +702,7 @@ fn test_kronecker_z_head_varpro_under_1ms_mask16_radial_gate_and_gras_writeback(
         ..AfarsAssemblyConfig::default()
     };
     let re =
-        resolve_afars_from_vault_gras_zero_wav(&model, &cap_refs, None, &meta, &[], &acfg).unwrap();
+        resolve_afars_from_vault_ctlc_zero_wav(&model, &cap_refs, None, &meta, &[], &acfg).unwrap();
     let (_, z_re_hi) =
         eval_afars_wire_point_f32(&re.wire, 0, &[0; 16], &u_xy(1.0, 0.0), &[0.0; 8], &[0.0; 4]);
     let (_, z_re_mute) =

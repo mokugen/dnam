@@ -138,7 +138,7 @@ impl AfarsControlMeta {
     }
 }
 
-/// Computes the canonical 32-byte SHA-256 board dependency digest binding `"GRAS"` pullback
+/// Computes the canonical 32-byte SHA-256 board dependency digest binding `"CTLC"` pullback
 /// sufficiency capsules to the frozen SIMO Circuit-Union board (`Theta_board`) across `Arena 0..=tier`,
 /// masking out `Arena 0`'s `control_bus` bytes so re-assembling `AFARS` preserves digest identity
 /// (`ref[train.resume.dependency-digests]`).

@@ -8,7 +8,7 @@ use super::super::design::{AxisKind, VaryingAxis, decode_switch_opt, phys_to_u_n
 use super::super::{
     PAFA_KERNEL_GAMMA_S, PAFA_KERNEL_LU, PAFA_RAIL_MATCH_DIST, PAFA_RAIL_MUTE_RATIO,
 };
-use super::GrasMetricsBundle;
+use super::CtlcMetricsBundle;
 
 #[inline]
 pub(super) fn kernel_inv_var() -> f64 {
@@ -87,7 +87,7 @@ fn compute_axis_rail_gate(
     phys_val: f64,
     switch_wire_indices: &[usize],
     cand_sw: &[u8; 16],
-    bundle: &GrasMetricsBundle,
+    bundle: &CtlcMetricsBundle,
 ) -> (f64, f64) {
     let AxisKind::Range {
         safe_min, safe_max, ..
@@ -138,7 +138,7 @@ impl FastAudibilityTables {
     pub(in super::super) fn build(
         axes: &[VaryingAxis],
         grid_levels_by_axis: &[Vec<f64>],
-        bundle: &GrasMetricsBundle,
+        bundle: &CtlcMetricsBundle,
     ) -> Self {
         if bundle.records.is_empty() {
             return Self {
@@ -363,7 +363,7 @@ impl FastAudibilityTables {
     pub(in super::super) fn eval_candidate_static(
         &self,
         axes: &[VaryingAxis],
-        bundle: &GrasMetricsBundle,
+        bundle: &CtlcMetricsBundle,
         moved_phys: &[(usize, f64)],
         cand_sw: &[u8; 16],
     ) -> (f64, f64, f64) {
@@ -552,10 +552,10 @@ impl FastAudibilityTables {
 mod tests {
     use super::super::super::design::{PrimaryDesign, build_varying_axes};
     use super::super::super::{PafaControlDesc, PafaControlKind};
-    use super::super::build_gras_metrics_bundle;
+    use super::super::build_ctlc_metrics_bundle;
     use super::*;
-    use crate::solver::afars::gras_capsule::{
-        AfarsGrasBuildInput, AfarsGrasCapsuleWire, GRAS_FLAG_ENABLED,
+    use crate::solver::afars::ctlc_capsule::{
+        AfarsCtlcBuildInput, AfarsCtlcCapsuleWire, CTLC_FLAG_ENABLED,
     };
     use dnam_kernels::SONA_V5_MAX_STRIPS;
     use dnam_vm::bin::{AFARS_Z_HEAD_DIM, AfarsTargetId, AfarsTargetKind, StripSParam};
@@ -600,9 +600,9 @@ mod tests {
             let mut u = [0.0_f32; 16];
             u[0] = u0;
             caps.push(
-                AfarsGrasCapsuleWire::from_components(&AfarsGrasBuildInput {
+                AfarsCtlcCapsuleWire::from_components(&AfarsCtlcBuildInput {
                     stem_index: idx,
-                    flags: GRAS_FLAG_ENABLED,
+                    flags: CTLC_FLAG_ENABLED,
                     num_controls: 6,
                     active_tier: 0,
                     switch_opts: sw,
@@ -620,7 +620,7 @@ mod tests {
                 .unwrap(),
             );
         }
-        let refs: Vec<&AfarsGrasCapsuleWire> = caps.iter().map(Box::as_ref).collect();
+        let refs: Vec<&AfarsCtlcCapsuleWire> = caps.iter().map(Box::as_ref).collect();
         let obs_poses: Vec<([u8; 16], [f64; 16], f64)> = refs
             .iter()
             .map(|c| {
@@ -632,7 +632,7 @@ mod tests {
             })
             .collect();
         let prim = PrimaryDesign::build(&axes, &obs_poses).unwrap();
-        let bundle = build_gras_metrics_bundle(&axes, None, &refs, &prim);
+        let bundle = build_ctlc_metrics_bundle(&axes, None, &refs, &prim);
         let grids = vec![vec![0.0, 0.5, 1.0]; 5]
             .into_iter()
             .chain(core::iter::once(vec![0.0, 1.0]))

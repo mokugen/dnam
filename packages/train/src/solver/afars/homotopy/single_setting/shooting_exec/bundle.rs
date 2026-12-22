@@ -503,7 +503,7 @@ pub(super) fn relatch_and_refresh_shooting_state(
     Ok((carries, comp, pb))
 }
 
-/// Finalizes `"GRAS"` pullback factors (refreshing exact 4-group rows when stale) and packs a
+/// Finalizes `"CTLC"` pullback factors (refreshing exact 4-group rows when stale) and packs a
 /// [`PerSettingSolveResult`] for a multiple-shooting solve.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn finalize_multiple_shooting_result(
@@ -525,13 +525,13 @@ pub(super) fn finalize_multiple_shooting_result(
     theta: Vec<f64>,
     z_head: [f64; AFARS_Z_HEAD_DIM],
     z_head_prec: [f32; AFARS_Z_HEAD_DIM],
-    macro_gras: Option<(Vec<f64>, Vec<Vec<f32>>)>,
+    macro_ctlc: Option<(Vec<f64>, Vec<Vec<f32>>)>,
     exact_b_is_fresh: bool,
     mut last_exact_b_theta: [Vec<f64>; SUBSPACE_LM_GROUP_COUNT],
 ) -> PerSettingSolveResult {
     let n_coords = target_ids.len().min(target_kinds.len());
-    let (hess_diag, pullback_b_rows) = if let Some(gras) = macro_gras {
-        gras
+    let (hess_diag, pullback_b_rows) = if let Some(ctlc) = macro_ctlc {
+        ctlc
     } else {
         if !exact_b_is_fresh && n_coords > 0 {
             let pb_end = ms.eval_four_group_pullback(
@@ -549,7 +549,7 @@ pub(super) fn finalize_multiple_shooting_result(
             lm.refresh_group_rows(basis, &pb_end.b_theta, &pb_end.b_z);
             last_exact_b_theta = pb_end.b_theta;
         }
-        lm.export_gras_pullback(basis, Some(&last_exact_b_theta))
+        lm.export_ctlc_pullback(basis, Some(&last_exact_b_theta))
     };
     let mut z_head_hat_per_strip = [[0.0_f32; AFARS_Z_HEAD_DIM]; SONA_V5_MAX_STRIPS];
     let mut z_head_prec_all = [[0.0_f32; AFARS_Z_HEAD_DIM]; SONA_V5_MAX_STRIPS];

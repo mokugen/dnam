@@ -1,13 +1,13 @@
 //! `AFARS` (Additive Factored Adaptive Rational Splines) solver, SIMO Circuit-Union board
 //! estimation, per-setting ray-homotopy natural-coordinate solver, closed-form pullback-metric
-//! assembly, and `7,104 B` `"GRAS"` pullback sufficiency capsule (`ADR-0030`,
+//! assembly, and `7,104 B` `"CTLC"` pullback sufficiency capsule (`ADR-0030`,
 //! `docs/specs/training/webgpu_and_varpro_solver.md`).
 
 pub mod assemble;
 pub mod attention;
 pub mod board;
+pub mod ctlc_capsule;
 pub mod ctrl_latch;
-pub mod gras_capsule;
 pub mod homotopy;
 pub mod ro_head_svd;
 pub mod router;
@@ -30,7 +30,7 @@ pub use assemble::{
     eval_hermite_segment_warped_f32, eval_wire_z_head_block_loss, extract_kronecker_audio_blocks,
     fit_de_boor_cubic_bspline_to_hermite, inherit_clique_axis_pade_warps,
     polish_afars_z_head_kronecker_from_blocks, polish_afars_z_head_kronecker_from_stems,
-    resolve_afars_from_vault_gras_zero_wav, select_de_boor_free_knots,
+    resolve_afars_from_vault_ctlc_zero_wav, select_de_boor_free_knots,
     writeback_afars_z_head_to_settings,
 };
 pub use attention::{
@@ -49,16 +49,16 @@ pub use board::{
     build_simo_circuit_union_board, enforce_strict_lane_cutoff_ordering,
     probe_series_board_constraints,
 };
+pub use ctlc_capsule::{
+    AfarsCtlcBuildInput, AfarsCtlcCapsuleWire, CTLC_CHUNK_MAGIC, CTLC_FLAG_ENABLED,
+    CTLC_FLAG_MODE_A_SWEEP, CTLC_FLAG_REFERENCE_PIVOT, CTLC_FLAG_SWITCH_FLIP, CTLC_HEADER_BYTES,
+    CTLC_HESS_DIAG_BYTES, CTLC_KNOWN_FLAGS_MASK, CTLC_MAX_CONTROLS, CTLC_MAX_COORDS, CTLC_MAX_RANK,
+    CTLC_PULLBACK_B_BYTES, CTLC_SCHEMA_KIND_AFARS, CTLC_TARGET_IDS_BYTES, CTLC_THETA_BYTES,
+    CTLC_WIRE_BYTES, CTLC_WIRE_VERSION, CTLC_Z_HEAD_BYTES,
+};
 pub use ctrl_latch::{
     AppliedAfarsModelF64, apply_afars_targets_to_model_f64, eval_v5_afars_3khz_trajectory_forward,
     eval_v5_afars_stationary_forward, pullback_afars_targets_f64,
-};
-pub use gras_capsule::{
-    AfarsGrasBuildInput, AfarsGrasCapsuleWire, GRAS_CHUNK_MAGIC, GRAS_FLAG_ENABLED,
-    GRAS_FLAG_MODE_A_SWEEP, GRAS_FLAG_REFERENCE_PIVOT, GRAS_FLAG_SWITCH_FLIP, GRAS_HEADER_BYTES,
-    GRAS_HESS_DIAG_BYTES, GRAS_KNOWN_FLAGS_MASK, GRAS_MAX_CONTROLS, GRAS_MAX_COORDS, GRAS_MAX_RANK,
-    GRAS_PULLBACK_B_BYTES, GRAS_SCHEMA_KIND_AFARS, GRAS_TARGET_IDS_BYTES, GRAS_THETA_BYTES,
-    GRAS_WIRE_BYTES, GRAS_WIRE_VERSION, GRAS_Z_HEAD_BYTES,
 };
 pub use homotopy::sweep_rollout::{
     MODE_A_SWEEP_SETTLED_TAIL_FRAC, SweepDynamicSummary, SweepRolloutOutput,

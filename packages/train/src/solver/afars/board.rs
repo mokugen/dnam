@@ -125,7 +125,7 @@ impl Default for CircuitUnionBoardConfig {
 pub struct CircuitUnionBoardResult {
     /// Frozen circuit-union base board model `Theta_board` (lane-ordered, woken, wire-valid).
     pub board_model: SonaV5ModelF64,
-    /// Canonical `32 B` SHA-256 board digest binding `"GRAS"` capsules to `Theta_board`.
+    /// Canonical `32 B` SHA-256 board digest binding `"CTLC"` capsules to `Theta_board`.
     pub board_digest: [u8; 32],
     /// Per-stem measured audio physics profiles (1-to-1 with input `stems`).
     pub stem_profiles: Vec<StemPhysicsProfile>,

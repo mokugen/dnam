@@ -2,13 +2,13 @@
 //! `< 1.5 ms` at `P = 16`, 100% PRNG-free deterministic IEEE-754 `binary64`)
 //! (`docs/specs/training/control_space_audit.md` §2 `ref[train.audit.report.prescription]`).
 //!
-//! Operates directly over packed `7,104 B` `"GRAS"` pullback capsules across all active unaliased
+//! Operates directly over packed `7,104 B` `"CTLC"` pullback capsules across all active unaliased
 //! targets (`D <= 128`) plus dense `z_head[0..8]` (or under an open-loop isotropic prior fallback
-//! when `gras_capsules` is empty inside `hub_free_plan`), combining:
+//! when `ctlc_capsules` is empty inside `hub_free_plan`), combining:
 //! - Position-dependent Gaussian-Hamming Riemannian audibility suppressing muted/dry-bypassed rails,
 //! - Zero-name-heuristic operator non-commutativity heredity priors (`tau_pq^2`, `tau_pqr^2`),
 //! - DuMouchel–Jones alias-orthogonalized potential-interaction uncertainty accelerated via `Q_alias`,
-//! - Empirical `"GRAS"` underfit cusp residual energy (`eps_cusp^2`), and
+//! - Empirical `"CTLC"` underfit cusp residual energy (`eps_cusp^2`), and
 //! - Sequential rank-1 Schur/Woodbury batch conditioning with `0.15 uatt_jnd` JND stop gate.
 
 mod candidates;
@@ -21,7 +21,7 @@ use dnam_vm::bin::{AFARS_MAX_TARGETS, DnamBinView};
 use crate::control::afars_bibo::build_afars_physical_bases_from_view;
 use crate::control::clamp::dynamic::compute_dynamic_excursion_bounds_afars;
 use crate::error::TrainError;
-use crate::solver::afars::gras_capsule::AfarsGrasCapsuleWire;
+use crate::solver::afars::ctlc_capsule::AfarsCtlcCapsuleWire;
 
 use candidates::{
     build_axis_grids_and_midpoints, candidate_passes_exclusion_c, compare_score_and_tuple,
@@ -29,8 +29,8 @@ use candidates::{
 };
 use design::{PotentialBasisSet, PrimaryDesign, build_varying_axes, round_half_away_i64};
 use metrics::{
-    FastAudibilityTables, MaskDInfCache, SparseDInfIndex, build_gras_metrics_bundle,
-    obs_poses_to_var_phys, sort_enabled_gras,
+    FastAudibilityTables, MaskDInfCache, SparseDInfIndex, build_ctlc_metrics_bundle,
+    obs_poses_to_var_phys, sort_enabled_ctlc,
 };
 use schur::SchurAcquisitionState;
 
@@ -130,7 +130,7 @@ pub struct PafaControlDesc {
     pub kind: PafaControlKind,
 }
 
-/// Observation pose `(switch_opts, u_norm, weight)` for open-loop planner mode (`W_gras == 0`).
+/// Observation pose `(switch_opts, u_norm, weight)` for open-loop planner mode (`W_ctlc == 0`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PafaObservationPose {
     /// Active switch option index per wire control slot (`0..16`).
@@ -191,9 +191,9 @@ pub struct PafaInput<'a> {
     pub view: Option<&'a DnamBinView<'a>>,
     /// Control descriptors with `DefaultOrigin` and `ReferencePivot` anchors.
     pub controls: &'a [PafaControlDesc],
-    /// Packed `7,104 B` `"GRAS"` capsules (empty triggers open-loop isotropic prior mode).
-    pub gras_capsules: &'a [&'a AfarsGrasCapsuleWire],
-    /// Planned/observed poses used when `gras_capsules` has zero enabled entries.
+    /// Packed `7,104 B` `"CTLC"` capsules (empty triggers open-loop isotropic prior mode).
+    pub ctlc_capsules: &'a [&'a AfarsCtlcCapsuleWire],
+    /// Planned/observed poses used when `ctlc_capsules` has zero enabled entries.
     pub open_loop_poses: &'a [PafaObservationPose],
     /// Acquisition mode configuration.
     pub config: PafaConfig,
@@ -204,7 +204,7 @@ impl core::fmt::Debug for PafaInput<'_> {
         f.debug_struct("PafaInput")
             .field("has_view", &self.view.is_some())
             .field("controls_len", &self.controls.len())
-            .field("gras_capsules_len", &self.gras_capsules.len())
+            .field("ctlc_capsules_len", &self.ctlc_capsules.len())
             .field("open_loop_poses_len", &self.open_loop_poses.len())
             .field("config", &self.config)
             .finish()
@@ -222,7 +222,7 @@ pub struct PafaProbeScore {
     pub eps_prim_jnd: f64,
     /// DuMouchel–Jones potential-interaction term `sqrt(eps_pot^2(x))` in `uatt_jnd`.
     pub eps_pot_jnd: f64,
-    /// Empirical local `"GRAS"` underfit cusp term `sqrt(eps_cusp^2(x))` in `uatt_jnd`.
+    /// Empirical local `"CTLC"` underfit cusp term `sqrt(eps_cusp^2(x))` in `uatt_jnd`.
     pub eps_cusp_jnd: f64,
     /// Canonical `"[AFARS-PROBE] Probe (<id>=<val>, ...) (uatt_jnd=<x.xxxx>)"` string.
     pub prescription: String,
@@ -233,8 +233,8 @@ pub struct PafaProbeScore {
 pub struct PafaOutput {
     /// Count of varying controls (`P_var`).
     pub varying_controls: usize,
-    /// Count of enabled `"GRAS"` capsules consumed (`0` in open-loop mode).
-    pub gras_records_used: usize,
+    /// Count of enabled `"CTLC"` capsules consumed (`0` in open-loop mode).
+    pub ctlc_records_used: usize,
     /// Total deduplicated candidates evaluated after Exclusions `(a)` and `(b)`.
     pub candidates_evaluated: usize,
     /// Selected mutually orthogonal probe recommendations (`<= config.max_recommendations`).
@@ -267,14 +267,14 @@ pub fn recommend_pafa_probes(input: &PafaInput<'_>) -> Result<PafaOutput, TrainE
     if p_var == 0 || input.config.max_recommendations == 0 {
         return Ok(PafaOutput {
             varying_controls: p_var,
-            gras_records_used: 0,
+            ctlc_records_used: 0,
             candidates_evaluated: 0,
             recommendations: Vec::new(),
         });
     }
 
-    let enabled_caps = sort_enabled_gras(input.gras_capsules);
-    let gras_records_used = enabled_caps.len();
+    let enabled_caps = sort_enabled_ctlc(input.ctlc_capsules);
+    let ctlc_records_used = enabled_caps.len();
 
     let obs_poses: Vec<([u8; 16], [f64; 16], f64)> = if !enabled_caps.is_empty() {
         enabled_caps
@@ -309,7 +309,7 @@ pub fn recommend_pafa_probes(input: &PafaInput<'_>) -> Result<PafaOutput, TrainE
     };
 
     let primary = PrimaryDesign::build(&axes, &obs_poses)?;
-    let bundle = build_gras_metrics_bundle(&axes, input.view, &enabled_caps, &primary);
+    let bundle = build_ctlc_metrics_bundle(&axes, input.view, &enabled_caps, &primary);
     let pot = PotentialBasisSet::build(
         &axes,
         &primary,
@@ -543,7 +543,7 @@ pub fn recommend_pafa_probes(input: &PafaInput<'_>) -> Result<PafaOutput, TrainE
 
     Ok(PafaOutput {
         varying_controls: p_var,
-        gras_records_used,
+        ctlc_records_used,
         candidates_evaluated,
         recommendations,
     })
@@ -563,7 +563,7 @@ mod tests {
 
     use crate::control::clamp::audit_phase1_controls;
     use crate::control::{ControlKindSpec, ControlSpec, StageStabilityConstraint};
-    use crate::solver::afars::gras_capsule::{AfarsGrasBuildInput, GRAS_FLAG_ENABLED};
+    use crate::solver::afars::ctlc_capsule::{AfarsCtlcBuildInput, CTLC_FLAG_ENABLED};
 
     use super::*;
 
@@ -595,7 +595,7 @@ mod tests {
         let empty_out = recommend_pafa_probes(&PafaInput {
             view: None,
             controls: &fixed,
-            gras_capsules: &[],
+            ctlc_capsules: &[],
             open_loop_poses: &[],
             config: PafaConfig::vault_prescriptions(),
         })
@@ -686,9 +686,9 @@ mod tests {
             let mut u = [0.0_f32; 16];
             u[0] = u0;
             caps1.push(
-                AfarsGrasCapsuleWire::from_components(&AfarsGrasBuildInput {
+                AfarsCtlcCapsuleWire::from_components(&AfarsCtlcBuildInput {
                     stem_index: i as u16,
-                    flags: GRAS_FLAG_ENABLED,
+                    flags: CTLC_FLAG_ENABLED,
                     num_controls: 1,
                     active_tier: 0,
                     switch_opts: [0; 16],
@@ -706,11 +706,11 @@ mod tests {
                 .unwrap(),
             );
         }
-        let refs1: Vec<&AfarsGrasCapsuleWire> = caps1.iter().map(Box::as_ref).collect();
+        let refs1: Vec<&AfarsCtlcCapsuleWire> = caps1.iter().map(Box::as_ref).collect();
         let out_cusp = recommend_pafa_probes(&PafaInput {
             view: Some(&view),
             controls: &c1,
-            gras_capsules: &refs1,
+            ctlc_capsules: &refs1,
             open_loop_poses: &[],
             config: PafaConfig::vault_prescriptions(),
         })

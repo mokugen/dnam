@@ -8,7 +8,7 @@ use dnam_kernels::SONA_V5_MAX_STRIPS;
 use dnam_vm::bin::{AFARS_Z_HEAD_DIM, AfarsTargetId, AfarsTargetKind, StripLParam, StripSParam};
 
 use dnam_train::{
-    AfarsGrasBuildInput, AfarsGrasCapsuleWire, GRAS_FLAG_ENABLED, PafaConfig, PafaControlDesc,
+    AfarsCtlcBuildInput, AfarsCtlcCapsuleWire, CTLC_FLAG_ENABLED, PafaConfig, PafaControlDesc,
     PafaControlKind, PafaInput, PafaObservationPose, recommend_pafa_probes,
 };
 
@@ -27,7 +27,7 @@ fn mk_range_ctrl(id: &str, idx: usize, def: f64, piv: f64) -> PafaControlDesc {
     }
 }
 
-fn mk_gras_cap(
+fn mk_ctlc_cap(
     stem_index: u16,
     num_controls: u8,
     u: [f32; 16],
@@ -35,10 +35,10 @@ fn mk_gras_cap(
     theta: &[f64],
     hess_diag: &[f64],
     pullback_rows: &[&[f32]],
-) -> Box<AfarsGrasCapsuleWire> {
-    AfarsGrasCapsuleWire::from_components(&AfarsGrasBuildInput {
+) -> Box<AfarsCtlcCapsuleWire> {
+    AfarsCtlcCapsuleWire::from_components(&AfarsCtlcBuildInput {
         stem_index,
-        flags: GRAS_FLAG_ENABLED,
+        flags: CTLC_FLAG_ENABLED,
         num_controls,
         active_tier: 0,
         switch_opts: [0; 16],
@@ -88,7 +88,7 @@ fn test_pafa_oracle1_alias_aware_unobserved_confounded_and_stop_gate() {
             let mut u = [0.0_f32; 16];
             u[axis] = k as f32;
             let th = [f64::from(u[0] + u[2]), f64::from(u[1] + u[2])];
-            caps.push(mk_gras_cap(idx, 3, u, &tids, &th, &[16.0, 16.0], &[&b_row]));
+            caps.push(mk_ctlc_cap(idx, 3, u, &tids, &th, &[16.0, 16.0], &[&b_row]));
             idx += 1;
         }
     }
@@ -97,7 +97,7 @@ fn test_pafa_oracle1_alias_aware_unobserved_confounded_and_stop_gate() {
             let mut u = [0.0_f32; 16];
             u[0] = s0;
             u[1] = s1;
-            caps.push(mk_gras_cap(
+            caps.push(mk_ctlc_cap(
                 idx,
                 3,
                 u,
@@ -109,11 +109,11 @@ fn test_pafa_oracle1_alias_aware_unobserved_confounded_and_stop_gate() {
             idx += 1;
         }
     }
-    let refs: Vec<&AfarsGrasCapsuleWire> = caps.iter().map(Box::as_ref).collect();
+    let refs: Vec<&AfarsCtlcCapsuleWire> = caps.iter().map(Box::as_ref).collect();
     let out = recommend_pafa_probes(&PafaInput {
         view: None,
         controls: &ctrls,
-        gras_capsules: &refs,
+        ctlc_capsules: &refs,
         open_loop_poses: &[],
         config: PafaConfig::vault_prescriptions(),
     })
@@ -136,7 +136,7 @@ fn test_pafa_oracle1_alias_aware_unobserved_confounded_and_stop_gate() {
         let mut u = [0.0_f32; 16];
         u[0] = k as f32;
         u[1] = k as f32;
-        diag_caps.push(mk_gras_cap(
+        diag_caps.push(mk_ctlc_cap(
             i as u16,
             2,
             u,
@@ -146,11 +146,11 @@ fn test_pafa_oracle1_alias_aware_unobserved_confounded_and_stop_gate() {
             &[&b_row],
         ));
     }
-    let drefs: Vec<&AfarsGrasCapsuleWire> = diag_caps.iter().map(Box::as_ref).collect();
+    let drefs: Vec<&AfarsCtlcCapsuleWire> = diag_caps.iter().map(Box::as_ref).collect();
     let out_diag = recommend_pafa_probes(&PafaInput {
         view: None,
         controls: &ctrls2,
-        gras_capsules: &drefs,
+        ctlc_capsules: &drefs,
         open_loop_poses: &[],
         config: PafaConfig::vault_prescriptions(),
     })
@@ -171,7 +171,7 @@ fn test_pafa_oracle1_alias_aware_unobserved_confounded_and_stop_gate() {
                 let mut u = [0.0_f32; 16];
                 u[0] = u0;
                 u[1] = u1;
-                full_caps.push(mk_gras_cap(
+                full_caps.push(mk_ctlc_cap(
                     fi,
                     2,
                     u,
@@ -184,11 +184,11 @@ fn test_pafa_oracle1_alias_aware_unobserved_confounded_and_stop_gate() {
             }
         }
     }
-    let frefs: Vec<&AfarsGrasCapsuleWire> = full_caps.iter().map(Box::as_ref).collect();
+    let frefs: Vec<&AfarsCtlcCapsuleWire> = full_caps.iter().map(Box::as_ref).collect();
     let out_full = recommend_pafa_probes(&PafaInput {
         view: None,
         controls: &ctrls2,
-        gras_capsules: &frefs,
+        ctlc_capsules: &frefs,
         open_loop_poses: &[],
         config: PafaConfig::vault_prescriptions(),
     })
@@ -227,7 +227,7 @@ fn test_pafa_oracle2_zero_name_heuristic_heredity_prior() {
             let mut u = [0.0_f32; 16];
             u[axis] = k as f32;
             let th = [f64::from(u[0]), f64::from(u[1]), f64::from(u[2])];
-            caps.push(mk_gras_cap(
+            caps.push(mk_ctlc_cap(
                 idx,
                 3,
                 u,
@@ -239,7 +239,7 @@ fn test_pafa_oracle2_zero_name_heuristic_heredity_prior() {
             idx += 1;
         }
     }
-    let refs: Vec<&AfarsGrasCapsuleWire> = caps.iter().map(Box::as_ref).collect();
+    let refs: Vec<&AfarsCtlcCapsuleWire> = caps.iter().map(Box::as_ref).collect();
     let ctrls = vec![
         mk_range_ctrl("x0", 0, 0.5, 0.5),
         mk_range_ctrl("x1", 1, 0.5, 0.5),
@@ -248,7 +248,7 @@ fn test_pafa_oracle2_zero_name_heuristic_heredity_prior() {
     let out = recommend_pafa_probes(&PafaInput {
         view: None,
         controls: &ctrls,
-        gras_capsules: &refs,
+        ctlc_capsules: &refs,
         open_loop_poses: &[],
         config: PafaConfig::vault_prescriptions(),
     })
@@ -306,7 +306,7 @@ fn test_pafa_oracle3_muted_dry_rail_immunity_and_pivot_companion_anchoring() {
             };
             let b_row = [b_nl, b_nl, if is_muted_master { 0.0 } else { 0.5 }];
             let th = [f64::from(u[0]), f64::from(u[3]), f64::from(u[2])];
-            caps.push(mk_gras_cap(
+            caps.push(mk_ctlc_cap(
                 idx,
                 4,
                 u,
@@ -318,11 +318,11 @@ fn test_pafa_oracle3_muted_dry_rail_immunity_and_pivot_companion_anchoring() {
             idx += 1;
         }
     }
-    let refs: Vec<&AfarsGrasCapsuleWire> = caps.iter().map(Box::as_ref).collect();
+    let refs: Vec<&AfarsCtlcCapsuleWire> = caps.iter().map(Box::as_ref).collect();
     let out = recommend_pafa_probes(&PafaInput {
         view: None,
         controls: &ctrls,
-        gras_capsules: &refs,
+        ctlc_capsules: &refs,
         open_loop_poses: &[],
         config: PafaConfig::vault_prescriptions(),
     })
@@ -363,7 +363,7 @@ fn test_pafa_oracle4_batch_orthogonality_open_loop_and_p16_sub_1_5ms_budget() {
     let h16 = [12.0_f64; 16];
     let mut caps16 = Vec::new();
     let mut idx16 = 0_u16;
-    caps16.push(mk_gras_cap(
+    caps16.push(mk_ctlc_cap(
         idx16,
         16,
         [0.0; 16],
@@ -379,12 +379,12 @@ fn test_pafa_oracle4_batch_orthogonality_open_loop_and_p16_sub_1_5ms_budget() {
             u[axis] = k;
             let mut th = [0.0_f64; 16];
             th[axis] = f64::from(k);
-            caps16.push(mk_gras_cap(idx16, 16, u, &tids16, &th, &h16, &[&b16_row]));
+            caps16.push(mk_ctlc_cap(idx16, 16, u, &tids16, &th, &h16, &[&b16_row]));
             idx16 += 1;
         }
     }
     assert_eq!(caps16.len(), 65);
-    let refs16: Vec<&AfarsGrasCapsuleWire> = caps16.iter().map(Box::as_ref).collect();
+    let refs16: Vec<&AfarsCtlcCapsuleWire> = caps16.iter().map(Box::as_ref).collect();
     let mut rev_refs16 = refs16.clone();
     rev_refs16.reverse();
 
@@ -392,7 +392,7 @@ fn test_pafa_oracle4_batch_orthogonality_open_loop_and_p16_sub_1_5ms_budget() {
     let inp = PafaInput {
         view: None,
         controls: &ctrls16,
-        gras_capsules: &refs16,
+        ctlc_capsules: &refs16,
         open_loop_poses: &[],
         config: PafaConfig::vault_prescriptions(),
     };
@@ -409,7 +409,7 @@ fn test_pafa_oracle4_batch_orthogonality_open_loop_and_p16_sub_1_5ms_budget() {
     let out16_rev = recommend_pafa_probes(&PafaInput {
         view: None,
         controls: &ctrls16,
-        gras_capsules: &rev_refs16,
+        ctlc_capsules: &rev_refs16,
         open_loop_poses: &[],
         config: PafaConfig::vault_prescriptions(),
     })
@@ -438,7 +438,7 @@ fn test_pafa_oracle4_batch_orthogonality_open_loop_and_p16_sub_1_5ms_budget() {
         "P=16 PAFA debug runtime unexpectedly slow: median={median_ms:.3} ms"
     );
 
-    // Open-loop isotropic planner mode (`W_gras == 0`, `interior_only = true`).
+    // Open-loop isotropic planner mode (`W_ctlc == 0`, `interior_only = true`).
     let mut ol_poses = vec![PafaObservationPose {
         switch_opts: [0; 16],
         u_norm: [0.0; 16],
@@ -458,12 +458,12 @@ fn test_pafa_oracle4_batch_orthogonality_open_loop_and_p16_sub_1_5ms_budget() {
     let out_ol = recommend_pafa_probes(&PafaInput {
         view: None,
         controls: &ctrls16[..4],
-        gras_capsules: &[],
+        ctlc_capsules: &[],
         open_loop_poses: &ol_poses,
         config: PafaConfig::open_loop_planner(2),
     })
     .unwrap();
-    assert_eq!(out_ol.gras_records_used, 0);
+    assert_eq!(out_ol.ctlc_records_used, 0);
     assert_eq!(out_ol.recommendations.len(), 2);
     for rec in &out_ol.recommendations {
         for &v in &rec.control_values {
@@ -671,9 +671,9 @@ fn test_pafa_oracle5_switches_conditional_bounds_wire_excursions_and_static_safe
         let mut sw = [0_u8; 16];
         sw[3] = sw3;
         sw[4] = sw4;
-        AfarsGrasCapsuleWire::from_components(&AfarsGrasBuildInput {
+        AfarsCtlcCapsuleWire::from_components(&AfarsCtlcBuildInput {
             stem_index,
-            flags: GRAS_FLAG_ENABLED,
+            flags: CTLC_FLAG_ENABLED,
             num_controls: 5,
             active_tier: 0,
             switch_opts: sw,
@@ -699,12 +699,12 @@ fn test_pafa_oracle5_switches_conditional_bounds_wire_excursions_and_static_safe
     caps.push(mk_sw_cap(3, [0.0, 0.0, -1.0], 0, 0));
     caps.push(mk_sw_cap(4, [0.0, 0.0, 1.0], 0, 0));
     caps.push(mk_sw_cap(5, [0.0, 0.0, 0.0], 2, 1));
-    let refs: Vec<&AfarsGrasCapsuleWire> = caps.iter().map(Box::as_ref).collect();
+    let refs: Vec<&AfarsCtlcCapsuleWire> = caps.iter().map(Box::as_ref).collect();
 
     let inp = PafaInput {
         view: Some(&view),
         controls: &ctrls,
-        gras_capsules: &refs,
+        ctlc_capsules: &refs,
         open_loop_poses: &[],
         config: PafaConfig::default(),
     };

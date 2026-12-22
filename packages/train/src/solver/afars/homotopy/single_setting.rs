@@ -2,7 +2,7 @@
 //! (`8-Domain UATT`, `w_mse == 0.0`), `iter = 0` `Ultra`-tier `AdaptiveDualWeights` calibration,
 //! closed-form directional `z_head[1..8]` `VarPro` readout projection (preserving `-12 dB`
 //! `PiSSA-DoRA` Head `0` absorption), `(I - U_r U_r^T)` nullspace prior projection, and direct
-//! rank-`<= 8` `"GRAS"` pullback factor export (`ADR-0030`,
+//! rank-`<= 8` `"CTLC"` pullback factor export (`ADR-0030`,
 //! `ref[train.pipeline.control-projection-fit]`).
 
 mod bounds;
@@ -220,7 +220,7 @@ pub fn solve_single_setting_with_options(
     };
 
     // Iter-0 `AdaptiveDualWeights::new(Tier::Ultra, active_mask)` stepped once on warm-start
-    // residual `bd_0`, then held strictly fixed across convergence and `"GRAS"` export.
+    // residual `bd_0`, then held strictly fixed across convergence and `"CTLC"` export.
     let app_init = apply_afars_targets_to_model_f64(
         board_model,
         &base_eval_cfg,
@@ -711,7 +711,7 @@ pub fn solve_single_setting_with_options(
         lm.refresh_group_rows(&basis, &pb_end.b_theta, &pb_end.b_z);
         last_exact_b_theta = pb_end.b_theta;
     }
-    let (hess_diag, pullback_b_rows) = lm.export_gras_pullback(&basis, Some(&last_exact_b_theta));
+    let (hess_diag, pullback_b_rows) = lm.export_ctlc_pullback(&basis, Some(&last_exact_b_theta));
 
     let mut z_head_hat_per_strip = [[0.0_f32; AFARS_Z_HEAD_DIM]; SONA_V5_MAX_STRIPS];
     let mut z_head_prec_all = [[0.0_f32; AFARS_Z_HEAD_DIM]; SONA_V5_MAX_STRIPS];

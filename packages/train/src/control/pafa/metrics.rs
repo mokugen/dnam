@@ -1,6 +1,6 @@
-//! `PAFA` nonlinear SONA subunit partitioning (`AfarsTargetKind`), `"GRAS"` capsule sensitivity
+//! `PAFA` nonlinear SONA subunit partitioning (`AfarsTargetKind`), `"CTLC"` capsule sensitivity
 //! extraction, operator non-commutativity heredity prior (`tau_pq^2`, `tau_pqr^2`, zero
-//! control-name heuristics `REQ-1.6`), and empirical `"GRAS"` underfit cusp energy
+//! control-name heuristics `REQ-1.6`), and empirical `"CTLC"` underfit cusp energy
 //! (`ref[train.audit.report.prescription]`).
 
 pub(super) mod audibility;
@@ -15,7 +15,7 @@ use dnam_vm::bin::{
 };
 use dnam_vm::control::afars::eval_afars_wire_point_f32;
 
-use crate::solver::afars::gras_capsule::{AfarsGrasCapsuleWire, GRAS_MAX_RANK};
+use crate::solver::afars::ctlc_capsule::{AfarsCtlcCapsuleWire, CTLC_MAX_RANK};
 
 use super::design::{AxisKind, PrimaryDesign, VaryingAxis};
 use super::{
@@ -89,9 +89,9 @@ const fn strips_for_tier(active_tier: u8) -> usize {
     }
 }
 
-/// Extracted per-record unaliased sensitivity & fit-error metrics from one `"GRAS"` capsule.
+/// Extracted per-record unaliased sensitivity & fit-error metrics from one `"CTLC"` capsule.
 #[derive(Clone, Debug)]
-pub(super) struct GrasRecordSummary {
+pub(super) struct CtlcRecordSummary {
     pub switch_opts: [u8; 16],
     pub u_norm: [f64; 16],
     pub stem_weight: f64,
@@ -101,10 +101,10 @@ pub(super) struct GrasRecordSummary {
     pub e_fit_sq: f64,
 }
 
-/// Complete extracted `"GRAS"` dataset metrics and operator non-commutativity heredity priors.
+/// Complete extracted `"CTLC"` dataset metrics and operator non-commutativity heredity priors.
 #[derive(Clone, Debug)]
-pub(super) struct GrasMetricsBundle {
-    pub records: Vec<GrasRecordSummary>,
+pub(super) struct CtlcMetricsBundle {
+    pub records: Vec<CtlcRecordSummary>,
     pub mean_m_tot: f64,
     pub mean_m_nl: f64,
     pub sigma_obs_sq: f64,
@@ -114,12 +114,12 @@ pub(super) struct GrasMetricsBundle {
     pub top_triples_with_tau: Vec<(usize, usize, usize, f64)>,
 }
 
-/// Sorts enabled `"GRAS"` capsules into canonical deterministic order so summation order never
+/// Sorts enabled `"CTLC"` capsules into canonical deterministic order so summation order never
 /// depends on input slice ordering.
-pub(super) fn sort_enabled_gras<'a>(
-    capsules: &[&'a AfarsGrasCapsuleWire],
-) -> Vec<&'a AfarsGrasCapsuleWire> {
-    let mut enabled: Vec<&'a AfarsGrasCapsuleWire> = capsules
+pub(super) fn sort_enabled_ctlc<'a>(
+    capsules: &[&'a AfarsCtlcCapsuleWire],
+) -> Vec<&'a AfarsCtlcCapsuleWire> {
+    let mut enabled: Vec<&'a AfarsCtlcCapsuleWire> = capsules
         .iter()
         .copied()
         .filter(|c| {
@@ -176,7 +176,7 @@ fn extract_control_1d_excursions(
     view: Option<&DnamBinView<'_>>,
     cap_tids: &[u16],
     wire_slot_by_tid: &BTreeMap<u16, usize>,
-    enabled_caps: &[&AfarsGrasCapsuleWire],
+    enabled_caps: &[&AfarsCtlcCapsuleWire],
     primary: &PrimaryDesign,
 ) -> Vec<Vec<f64>> {
     let p_var = axes.len();
@@ -274,7 +274,7 @@ fn extract_control_1d_excursions(
         return delta_by_axis;
     }
 
-    // Fallback: Helmert main-effect regression directly on `"GRAS"` `theta_hat_delta` + `z_head`.
+    // Fallback: Helmert main-effect regression directly on `"CTLC"` `theta_hat_delta` + `z_head`.
     let m = primary.total_cols;
     for j in 0..total_dim {
         let mut rhs = vec![0.0_f64; m];
@@ -336,14 +336,14 @@ fn extract_control_1d_excursions(
     delta_by_axis
 }
 
-/// Builds the complete `GrasMetricsBundle` from enabled `"GRAS"` capsules (or open-loop isotropic
+/// Builds the complete `CtlcMetricsBundle` from enabled `"CTLC"` capsules (or open-loop isotropic
 /// priors when `enabled_caps.is_empty()`).
-pub(super) fn build_gras_metrics_bundle(
+pub(super) fn build_ctlc_metrics_bundle(
     axes: &[VaryingAxis],
     view: Option<&DnamBinView<'_>>,
-    enabled_caps: &[&AfarsGrasCapsuleWire],
+    enabled_caps: &[&AfarsCtlcCapsuleWire],
     primary: &PrimaryDesign,
-) -> GrasMetricsBundle {
+) -> CtlcMetricsBundle {
     let p_var = axes.len();
     if enabled_caps.is_empty() {
         let mut pair_tau_sq = vec![vec![1.0_f64; p_var]; p_var];
@@ -366,7 +366,7 @@ pub(super) fn build_gras_metrics_bundle(
                 }
             }
         }
-        return GrasMetricsBundle {
+        return CtlcMetricsBundle {
             records: Vec::new(),
             mean_m_tot: 1.0,
             mean_m_nl: 1.0,
@@ -410,7 +410,7 @@ pub(super) fn build_gras_metrics_bundle(
 
     for &cap in enabled_caps {
         let nc = usize::from(cap.num_coords).min(n_coords);
-        let rank_r = usize::from(cap.rank_r).min(GRAS_MAX_RANK);
+        let rank_r = usize::from(cap.rank_r).min(CTLC_MAX_RANK);
         let s_tier = strips_for_tier(cap.active_tier);
         let mut u_norm = [0.0_f64; 16];
         for c in 0..16 {
@@ -477,7 +477,7 @@ pub(super) fn build_gras_metrics_bundle(
         sum_m_tot += m_tot;
         sum_m_nl += m_nl;
         sum_e_fit_sq += e_fit_sq;
-        records.push(GrasRecordSummary {
+        records.push(CtlcRecordSummary {
             switch_opts: cap.switch_opts,
             u_norm,
             stem_weight: cap.stem_weight.get(),
@@ -537,12 +537,12 @@ pub(super) fn build_gras_metrics_bundle(
         }
     }
 
-    let mut g_pw: Vec<Vec<[f64; GRAS_MAX_RANK]>> =
-        vec![vec![[0.0_f64; GRAS_MAX_RANK]; records.len()]; p_var];
+    let mut g_pw: Vec<Vec<[f64; CTLC_MAX_RANK]>> =
+        vec![vec![[0.0_f64; CTLC_MAX_RANK]; records.len()]; p_var];
     let mut cap_ranks = Vec::with_capacity(enabled_caps.len());
     for (w, &cap) in enabled_caps.iter().enumerate() {
         let nc = usize::from(cap.num_coords).min(n_coords);
-        let rank_r = usize::from(cap.rank_r).min(GRAS_MAX_RANK);
+        let rank_r = usize::from(cap.rank_r).min(CTLC_MAX_RANK);
         cap_ranks.push(rank_r);
         for r in 0..rank_r {
             let b_row = &cap.pullback_b_factors[r];
@@ -608,7 +608,7 @@ pub(super) fn build_gras_metrics_bundle(
     });
     scored_triples.truncate(PAFA_TOP_TRIPLES_COUNT);
 
-    GrasMetricsBundle {
+    CtlcMetricsBundle {
         records,
         mean_m_tot,
         mean_m_nl,
@@ -626,7 +626,7 @@ mod tests {
         OpTQuadParam, PooledQParam, ReflTapParam, StripDParam, StripLParam, StripSParam,
     };
 
-    use crate::solver::afars::gras_capsule::{AfarsGrasBuildInput, GRAS_FLAG_ENABLED};
+    use crate::solver::afars::ctlc_capsule::{AfarsCtlcBuildInput, CTLC_FLAG_ENABLED};
 
     use super::super::design::build_varying_axes;
     use super::super::{PafaControlDesc, PafaControlKind};
@@ -723,9 +723,9 @@ mod tests {
             u[2] = u2;
             let th = [f64::from(u1), f64::from(u0), f64::from(u2)];
             let b0 = [2.0_f32, 2.0, 0.2];
-            AfarsGrasCapsuleWire::from_components(&AfarsGrasBuildInput {
+            AfarsCtlcCapsuleWire::from_components(&AfarsCtlcBuildInput {
                 stem_index: idx,
-                flags: GRAS_FLAG_ENABLED,
+                flags: CTLC_FLAG_ENABLED,
                 num_controls: 3,
                 active_tier: 0,
                 switch_opts: [0; 16],
@@ -752,7 +752,7 @@ mod tests {
             mk_cap(5, 0.0, 0.0, -1.0),
             mk_cap(6, 0.0, 0.0, 1.0),
         ];
-        let cap_refs: Vec<&AfarsGrasCapsuleWire> = caps.iter().map(Box::as_ref).collect();
+        let cap_refs: Vec<&AfarsCtlcCapsuleWire> = caps.iter().map(Box::as_ref).collect();
         let ctrls: Vec<PafaControlDesc> = (0..3)
             .map(|i| PafaControlDesc {
                 control_id: format!("k{i}"),
@@ -777,7 +777,7 @@ mod tests {
             })
             .collect();
         let prim = PrimaryDesign::build(&axes, &obs_poses).unwrap();
-        let bundle = build_gras_metrics_bundle(&axes, None, &cap_refs, &prim);
+        let bundle = build_ctlc_metrics_bundle(&axes, None, &cap_refs, &prim);
         assert!(bundle.pair_tau_sq[0][1] > 4.0 * bundle.pair_tau_sq[0][2]);
     }
 

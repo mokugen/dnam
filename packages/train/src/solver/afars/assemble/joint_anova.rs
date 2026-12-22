@@ -125,7 +125,7 @@ fn solve_helmert_scalar_channel(
     }
     gram[uplo_u_index(0, 0)] += 1.0e-12;
 
-    // When `anchor_default_zero == true` (default-centered solve or Path-1 zero-WAV GRAS re-solve
+    // When `anchor_default_zero == true` (default-centered solve or Path-1 zero-WAV CTLC re-solve
     // on pre-shifted records), enforce `f(s_0, u_0) == 0` via rank-1 penalty AFTER computing
     // data-only `max_diag` and `ridge` so Arena 0..3 stay 0-ULP invariant without knot shrinkage.
     if anchor_default_zero {
@@ -236,7 +236,7 @@ fn level2_additive_setting_scale(
 }
 
 /// Groups 1D axis observation indices per control `c in 0..P` purely from `settings` (`0-ULP`
-/// identical across Path-2 direct assembly and Path-1 zero-WAV `"GRAS"` re-solve):
+/// identical across Path-2 direct assembly and Path-1 zero-WAV `"CTLC"` re-solve):
 /// - For continuous controls: every sweep group sharing constant companion controls & switches
 ///   while varying strictly along `c` (including nonzero Halton companions) plus 1-knob stops.
 /// - For switch controls: 1-switch stationary anchors where only `c` departs from pivot/default.

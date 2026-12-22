@@ -1,7 +1,7 @@
 //! Direct-submodule integration oracle suite verifying Observable Rank-$r$ `PiSSA` `Subspace-LM`,
 //! `(I - U_r U_r^T)` nullspace consensus priors, stratified 4-regime warm-carry multiple-shooting
 //! across `> 85 ms` (`350 ms` echo, `250 ms` optical release, and `R2` hot `-12 -> -1.5 dBFS`
-//! steps), and `1`-vs-`4` worker `0-ULP` SHA-256 `"GRAS"` determinism (`ADR-0030`, `REQ-4.3`,
+//! steps), and `1`-vs-`4` worker `0-ULP` SHA-256 `"CTLC"` determinism (`ADR-0030`, `REQ-4.3`,
 //! `ref[train.pipeline.control-projection-fit]`).
 
 #![forbid(unsafe_code)]
@@ -845,11 +845,11 @@ fn test_1w_vs_4w_subspace_lm_and_multiple_shooting_0ulp_sha256_parity() {
     let r4 = solve_stems_two_wave_homotopy(&board.board_model, &stems, &meta, &routing, &cfg_4w)
         .unwrap();
 
-    let hash_gras = |res: &dnam_train::solver::afars::TwoWaveHomotopyResult| -> [u8; 32] {
+    let hash_ctlc = |res: &dnam_train::solver::afars::TwoWaveHomotopyResult| -> [u8; 32] {
         let mut hasher = Sha256::new();
         for s in &res.settings {
             let cap = s
-                .to_gras_capsule(meta.num_controls, Tier::Lite, board.board_digest)
+                .to_ctlc_capsule(meta.num_controls, Tier::Lite, board.board_digest)
                 .unwrap();
             cap.validate().unwrap();
             hasher.update(cap.as_ref().as_bytes());
@@ -859,9 +859,9 @@ fn test_1w_vs_4w_subspace_lm_and_multiple_shooting_0ulp_sha256_parity() {
     assert_eq!(r1.settings.len(), 4);
     assert_eq!(r4.settings.len(), 4);
     assert_eq!(
-        hash_gras(&r1),
-        hash_gras(&r4),
-        "1-worker vs 4-worker Subspace-LM + multiple-shooting GRAS SHA-256 must match 0-ULP"
+        hash_ctlc(&r1),
+        hash_ctlc(&r4),
+        "1-worker vs 4-worker Subspace-LM + multiple-shooting CTLC SHA-256 must match 0-ULP"
     );
 
     // Confirm observable basis orthonormality helper stays re-exported cleanly.

@@ -410,7 +410,7 @@ pub(super) fn run_macro_horizon_polish(
         );
         lm.refresh_group_rows(&macro_basis, &pb_end.b_theta, &pb_end.b_z);
         let (hess_diag, pullback_b_rows) =
-            lm.export_gras_pullback(&macro_basis, Some(&pb_end.b_theta));
+            lm.export_ctlc_pullback(&macro_basis, Some(&pb_end.b_theta));
         Ok(Some(MacroPolishOutput {
             hess_diag,
             pullback_b_rows,

@@ -1,5 +1,5 @@
 //! Stage 3 `< 10 ms` closed-form pullback-metric `AFARS` assembly and `< 2 ms` zero-WAV Studio
-//! `"GRAS"` capsule re-solve (`ADR-0030`, `REQ-5.6`, `ref[train.pipeline.control-projection-fit]`,
+//! `"CTLC"` capsule re-solve (`ADR-0030`, `REQ-5.6`, `ref[train.pipeline.control-projection-fit]`,
 //! `ref[container.proj.stat-uplo-u]`).
 //!
 //! Assembles `ControlBusAfarsV5Wire` (`11,968 B`) strictly in closed form:
@@ -35,8 +35,8 @@ use crate::error::TrainError;
 use crate::solver::model::SonaV5ModelF64;
 
 use super::attention::{LfoWakeObservation, pool_lfo_wake_attention};
-use super::gras_capsule::{
-    AfarsGrasCapsuleWire, GRAS_FLAG_ENABLED, GRAS_FLAG_MODE_A_SWEEP, GRAS_FLAG_REFERENCE_PIVOT,
+use super::ctlc_capsule::{
+    AfarsCtlcCapsuleWire, CTLC_FLAG_ENABLED, CTLC_FLAG_MODE_A_SWEEP, CTLC_FLAG_REFERENCE_PIVOT,
 };
 use super::homotopy::PerSettingSolveResult;
 use super::homotopy::sweep_rollout::SweepDynamicSummary;
@@ -68,7 +68,7 @@ pub use z_head_kronecker::{
 pub struct AfarsAssemblyConfig {
     /// Active tier for target prefix ends and Bernstein BIBO certification (`Lite..Ultra`).
     pub tier: Tier,
-    /// Require strict SHA-256 `board_digest` validation on `"GRAS"` zero-WAV re-solve (`true`).
+    /// Require strict SHA-256 `board_digest` validation on `"CTLC"` zero-WAV re-solve (`true`).
     pub verify_board_digest: bool,
     /// Enable Level 3 vanishing-boundary `2D`/`3D` coupled cliques when residuals exceed noise floor.
     pub enable_cliques: bool,
@@ -87,7 +87,7 @@ impl Default for AfarsAssemblyConfig {
     }
 }
 
-/// Complete output of Stage 3 closed-form `AFARS` assembly or `< 2 ms` zero-WAV `"GRAS"` re-solve.
+/// Complete output of Stage 3 closed-form `AFARS` assembly or `< 2 ms` zero-WAV `"CTLC"` re-solve.
 #[derive(Clone, Debug)]
 pub struct AfarsAssemblyResult {
     /// Origin-shifted `SONA v5.0` model with `wire` installed into `control_bus` (`AFARS(s_0, u_0) === 0`).
@@ -105,13 +105,13 @@ pub struct AfarsAssemblyResult {
     /// Number of emitted Level 3 vanishing-boundary cliques (`0..=4`).
     pub num_cliques: usize,
     /// Exact absorbed Level 0 origin-shift natural-coordinate deltas (`len == num_targets`) for
-    /// single-pass `"GRAS"` re-centering (`Theta_board -> Theta_base`, `0` double-shift drift).
+    /// single-pass `"CTLC"` re-centering (`Theta_board -> Theta_base`, `0` double-shift drift).
     pub absorbed_deltas: Vec<f64>,
-    /// Exact absorbed Level 0 `Strip 0` `z_head[0..8]` origin-shift offsets for `"GRAS"` re-centering.
+    /// Exact absorbed Level 0 `Strip 0` `z_head[0..8]` origin-shift offsets for `"CTLC"` re-centering.
     pub absorbed_z_head: [f64; AFARS_Z_HEAD_DIM],
 }
 
-/// Internal origin-shifted per-setting view shared between direct and `"GRAS"` zero-WAV assembly.
+/// Internal origin-shifted per-setting view shared between direct and `"CTLC"` zero-WAV assembly.
 pub(crate) struct ShiftedSettingView<'a> {
     pub(crate) is_sweep: bool,
     pub(crate) switch_opts: [u8; 16],
@@ -418,12 +418,12 @@ pub fn assemble_afars_from_solved_settings(
     assemble_from_owned_settings(board_model, &target_ids, &owned, meta, sweep_summaries, cfg)
 }
 
-/// `< 2 ms` zero-WAV Studio vault re-solve consuming validated `7,104 B` [`AfarsGrasCapsuleWire`]
+/// `< 2 ms` zero-WAV Studio vault re-solve consuming validated `7,104 B` [`AfarsCtlcCapsuleWire`]
 /// records with optional per-stem `(stem_index, enabled, weight)` overrides (`ADR-0030`,
 /// `ref[container.proj.stat-uplo-u]`).
-pub fn resolve_afars_from_vault_gras_zero_wav(
+pub fn resolve_afars_from_vault_ctlc_zero_wav(
     board_model: &SonaV5ModelF64,
-    capsules: &[&AfarsGrasCapsuleWire],
+    capsules: &[&AfarsCtlcCapsuleWire],
     overrides: Option<&[(u16, bool, f64)]>,
     meta: &AfarsControlMeta,
     sweep_summaries: &[SweepDynamicSummary],
@@ -441,8 +441,8 @@ pub fn resolve_afars_from_vault_gras_zero_wav(
         cap.validate()?;
         if cfg.verify_board_digest && cap.board_digest != expected_digest {
             return Err(TrainError::InvalidControlSpec {
-                context: "afars.gras",
-                detail: "GRAS capsule board_digest mismatch against frozen Theta_board",
+                context: "afars.ctlc",
+                detail: "CTLC capsule board_digest mismatch against frozen Theta_board",
             });
         }
         let n_coords = usize::from(cap.num_coords).min(AFARS_MAX_TARGETS);
@@ -454,13 +454,13 @@ pub fn resolve_afars_from_vault_gras_zero_wav(
             || (0..n_coords).any(|i| cap.target_ids[i].get() != target_ids[i].0)
         {
             return Err(TrainError::InvalidControlSpec {
-                context: "afars.gras",
-                detail: "GRAS capsule target_ids mismatch across settings",
+                context: "afars.ctlc",
+                detail: "CTLC capsule target_ids mismatch across settings",
             });
         }
 
         let sidx = cap.stem_index.get();
-        let mut enabled = (cap.flags.get() & GRAS_FLAG_ENABLED) != 0;
+        let mut enabled = (cap.flags.get() & CTLC_FLAG_ENABLED) != 0;
         let mut stem_weight = cap.stem_weight.get();
         if let Some(ov_list) = overrides
             && let Some(&(_, ov_en, ov_w)) = ov_list.iter().find(|&&(id, _, _)| id == sidx)
@@ -468,8 +468,8 @@ pub fn resolve_afars_from_vault_gras_zero_wav(
             enabled = ov_en;
             stem_weight = ov_w;
         }
-        let is_reference_pivot = (cap.flags.get() & GRAS_FLAG_REFERENCE_PIVOT) != 0;
-        let is_sweep = (cap.flags.get() & GRAS_FLAG_MODE_A_SWEEP) != 0;
+        let is_reference_pivot = (cap.flags.get() & CTLC_FLAG_REFERENCE_PIVOT) != 0;
+        let is_sweep = (cap.flags.get() & CTLC_FLAG_MODE_A_SWEEP) != 0;
         let mut u_norm = [0.0_f32; 16];
         for c in 0..16 {
             u_norm[c] = cap.u_norm[c].get();
@@ -732,19 +732,19 @@ mod tests {
             "knob 0 z_head 0-ULP invariant"
         );
 
-        // 4) Zero-WAV GRAS capsule re-solve parity & stem toggle speed (< 2 ms).
+        // 4) Zero-WAV CTLC capsule re-solve parity & stem toggle speed (< 2 ms).
         let digest = compute_board_digest(&board, Tier::Lite);
-        let caps: Vec<Box<AfarsGrasCapsuleWire>> = base_settings
+        let caps: Vec<Box<AfarsCtlcCapsuleWire>> = base_settings
             .iter()
-            .map(|s| s.to_gras_capsule(3, Tier::Lite, digest).unwrap())
+            .map(|s| s.to_ctlc_capsule(3, Tier::Lite, digest).unwrap())
             .collect();
-        let cap_refs: Vec<&AfarsGrasCapsuleWire> = caps.iter().map(Box::as_ref).collect();
+        let cap_refs: Vec<&AfarsCtlcCapsuleWire> = caps.iter().map(Box::as_ref).collect();
         let res_z =
-            resolve_afars_from_vault_gras_zero_wav(&board, &cap_refs, None, &meta, &[], &cfg)
+            resolve_afars_from_vault_ctlc_zero_wav(&board, &cap_refs, None, &meta, &[], &cfg)
                 .unwrap();
         assert_eq!(
             res.wire, res_z.wire,
-            "zero-WAV GRAS re-solve must match direct assembly bit-for-bit"
+            "zero-WAV CTLC re-solve must match direct assembly bit-for-bit"
         );
     }
 }

@@ -11,7 +11,7 @@
 //!   warped Fritsch–Carlson `s_knots`, certifies via `< 1.5 us` Bernstein BIBO, and gates strictly
 //!   on non-regressive audio/UATT loss.
 //! - Writes evaluated wire `z_head` + normalized `diag(A_w)` back into solved setting records so
-//!   downstream `"GRAS"` capsules remain bit-consistent at `+0 B` wire format delta.
+//!   downstream `"CTLC"` capsules remain bit-consistent at `+0 B` wire format delta.
 
 mod basis;
 mod extract;
@@ -157,7 +157,7 @@ pub struct KroneckerZHeadPolishReport {
 }
 
 /// Aggregates deterministic per-stem normalized `diag(A_w)` (`[f32; 8]`) from `blocks` for
-/// downstream `"GRAS"` capsule writeback (`+0 B` wire delta).
+/// downstream `"CTLC"` capsule writeback (`+0 B` wire delta).
 fn aggregate_per_setting_diag_a(blocks: &[KroneckerAudioBlock]) -> Vec<(u16, [f32; 8])> {
     let mut acc: BTreeMap<u16, ([f64; AFARS_Z_HEAD_DIM], f64)> = BTreeMap::new();
     for blk in blocks {
@@ -608,7 +608,7 @@ pub fn polish_afars_z_head_kronecker_from_stems(
     polish_afars_z_head_kronecker_from_blocks(board_model, wire, meta, &blocks, cfg)
 }
 
-/// Deterministic settings-writeback helper for downstream `"GRAS"` persistence (`+0 B` wire delta):
+/// Deterministic settings-writeback helper for downstream `"CTLC"` persistence (`+0 B` wire delta):
 /// evaluates `eval_afars_wire_point_f32` at every setting's `(switch_opts, u_norm)`, shifts back
 /// into the `Theta_board` frame by adding `absorbed_z_head`, writes `z_head_hat_per_strip[0]`,
 /// and refreshes `z_head_prec[0]` from normalized per-stem `diag(A_w)` when available.

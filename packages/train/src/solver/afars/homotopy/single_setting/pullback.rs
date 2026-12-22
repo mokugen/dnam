@@ -1,5 +1,5 @@
 //! `iter = 0` `Ultra`-tier `AdaptiveDualWeights` calibration and `4`-group `8-Domain UATT`
-//! root-loss Jacobian pullback helpers for `Subspace-LM` and `"GRAS"` capsule emission
+//! root-loss Jacobian pullback helpers for `Subspace-LM` and `"CTLC"` capsule emission
 //! (`ADR-0030`, `ref[train.pipeline.control-projection-fit]`).
 
 use dnam_vm::Tier;
@@ -11,8 +11,8 @@ use crate::perceptual::loss::{
 use crate::solver::eval::{SonaV5CarryState, eval_v5_model_chunked_bptt_carrying_state};
 use crate::solver::model::SonaV5ModelF64;
 
+use super::super::super::ctlc_capsule::CTLC_MAX_RANK;
 use super::super::super::ctrl_latch::{AppliedAfarsModelF64, pullback_afars_targets_f64};
-use super::super::super::gras_capsule::GRAS_MAX_RANK;
 use super::super::subspace_lm::{
     SUBSPACE_LM_GROUP_COUNT, group_weights_active, split_uatt_four_domain_groups,
 };
@@ -50,7 +50,7 @@ pub(super) fn intersect_active_dual_mask(
 
 /// Steps `AdaptiveDualWeights::new(Tier::Ultra, active_mask)` once on the initial warm-start
 /// residual `init_raw`, returning fixed `Ultra`-JND-calibrated weights (`w_mse == 0.0`) held
-/// constant through `Subspace-LM` convergence and `"GRAS"` pullback export.
+/// constant through `Subspace-LM` convergence and `"CTLC"` pullback export.
 #[must_use]
 pub(super) fn calibrate_iter0_ultra_dual_weights(
     active_eval_mask: [bool; N_DUAL_DOMAINS],
@@ -168,7 +168,7 @@ pub(super) fn eval_four_group_uatt_pullback(
     }
 }
 
-/// Builds rank-`<= 8` `8-Domain UATT` Gauss-Newton `"GRAS"` pullback factors `(hess_diag, b_rows)`
+/// Builds rank-`<= 8` `8-Domain UATT` Gauss-Newton `"CTLC"` pullback factors `(hess_diag, b_rows)`
 /// across the `4` disjoint physical domain groups plus optional secant curvature rows.
 #[allow(clippy::too_many_arguments)]
 pub(in super::super) fn build_uatt_pullback_factors(
@@ -187,7 +187,7 @@ pub(in super::super) fn build_uatt_pullback_factors(
 ) -> (Vec<f64>, Vec<Vec<f32>>) {
     let n_coords = target_kinds.len();
     let mut hess_diag = vec![1.0e-4_f64; n_coords];
-    let mut b_rows: Vec<Vec<f32>> = Vec::with_capacity(GRAS_MAX_RANK);
+    let mut b_rows: Vec<Vec<f32>> = Vec::with_capacity(CTLC_MAX_RANK);
 
     let pb = eval_four_group_uatt_pullback(
         board_model,
@@ -203,7 +203,7 @@ pub(in super::super) fn build_uatt_pullback_factors(
         carry_in,
     );
     for b_g in &pb.b_theta {
-        if b_rows.len() >= GRAS_MAX_RANK {
+        if b_rows.len() >= CTLC_MAX_RANK {
             break;
         }
         let mut row = vec![0.0_f32; n_coords];
@@ -220,7 +220,7 @@ pub(in super::super) fn build_uatt_pullback_factors(
     }
 
     for srow in secant_rows {
-        if b_rows.len() >= GRAS_MAX_RANK {
+        if b_rows.len() >= CTLC_MAX_RANK {
             break;
         }
         if srow.len() == n_coords {
@@ -327,7 +327,7 @@ mod tests {
             },
         )
         .unwrap();
-        let secants = vec![vec![0.5_f32]; GRAS_MAX_RANK + 2];
+        let secants = vec![vec![0.5_f32]; CTLC_MAX_RANK + 2];
         let (h_diag, b_rows) = build_uatt_pullback_factors(
             &board,
             &app0,
@@ -344,6 +344,6 @@ mod tests {
         );
         assert_eq!(h_diag.len(), 1);
         assert!(h_diag[0] > 0.25);
-        assert_eq!(b_rows.len(), GRAS_MAX_RANK);
+        assert_eq!(b_rows.len(), CTLC_MAX_RANK);
     }
 }
