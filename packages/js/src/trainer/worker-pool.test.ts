@@ -23,6 +23,7 @@ import { instantiateWorkerTrainerWasm } from "./cpu-fallback.js";
 import { createTrainerSession, describeTrainerBackend } from "./session.js";
 import {
   createSharedArenaViews,
+  POOL_CMD_IDLE,
   POOL_CMD_RUN_EVAL_TASKS,
   POOL_CMD_SHUTDOWN,
   POOL_CTRL_ABORT_FLAG,
@@ -328,14 +329,18 @@ describe("trainer/worker-pool & session orchestration", () => {
     runComputeWorkerAtomicsLoop(wasm, sabViews);
     expect(Atomics.load(sabViews.ctrl, POOL_CTRL_WORKERS_READY)).toBe(1);
 
+    Atomics.store(sabViews.ctrl, POOL_CTRL_COMMAND, POOL_CMD_IDLE);
     const notifierWorker = new NodeWorker(
       `const { workerData } = require("node:worker_threads");
        const ctrl = new Int32Array(workerData);
-       setTimeout(() => {
-         Atomics.store(ctrl, ${POOL_CTRL_COMPLETED_TASKS}, 1);
-         Atomics.add(ctrl, ${POOL_CTRL_DONE_NOTIFY}, 1);
-         Atomics.notify(ctrl, ${POOL_CTRL_DONE_NOTIFY});
-       }, 10);`,
+       const poll = setInterval(() => {
+         if (Atomics.load(ctrl, ${POOL_CTRL_COMMAND}) === ${POOL_CMD_RUN_EVAL_TASKS}) {
+           clearInterval(poll);
+           Atomics.store(ctrl, ${POOL_CTRL_COMPLETED_TASKS}, 1);
+           Atomics.add(ctrl, ${POOL_CTRL_DONE_NOTIFY}, 1);
+           Atomics.notify(ctrl, ${POOL_CTRL_DONE_NOTIFY});
+         }
+       }, 2);`,
       { eval: true, workerData: sabViews.buffer },
     );
     const sabRes = executeEvalTasksInCoordinator(
@@ -355,14 +360,18 @@ describe("trainer/worker-pool & session orchestration", () => {
     expect(sabRes.length).toBe(1);
 
     // Abort-flag exit path in shared coordinator eval
+    Atomics.store(sabViews.ctrl, POOL_CTRL_COMMAND, POOL_CMD_IDLE);
     const abortWorker = new NodeWorker(
       `const { workerData } = require("node:worker_threads");
        const ctrl = new Int32Array(workerData);
-       setTimeout(() => {
-         Atomics.store(ctrl, ${POOL_CTRL_ABORT_FLAG}, 1);
-         Atomics.add(ctrl, ${POOL_CTRL_DONE_NOTIFY}, 1);
-         Atomics.notify(ctrl, ${POOL_CTRL_DONE_NOTIFY});
-       }, 10);`,
+       const poll = setInterval(() => {
+         if (Atomics.load(ctrl, ${POOL_CTRL_COMMAND}) === ${POOL_CMD_RUN_EVAL_TASKS}) {
+           clearInterval(poll);
+           Atomics.store(ctrl, ${POOL_CTRL_ABORT_FLAG}, 1);
+           Atomics.add(ctrl, ${POOL_CTRL_DONE_NOTIFY}, 1);
+           Atomics.notify(ctrl, ${POOL_CTRL_DONE_NOTIFY});
+         }
+       }, 2);`,
       { eval: true, workerData: sabViews.buffer },
     );
     const abortedSabRes = executeEvalTasksInCoordinator(
