@@ -2,10 +2,10 @@
 //! 1. Anchor stem & `K <= 4` micro-candidate / `16,384`-frame Constructive Strip Booster chunk
 //!    forward + adjoint evaluation (`dnam_wasm_trainer_eval_booster_shard`).
 //! 2. Independent per-setting `P = 0` `AFARS` homotopy shard evaluation returning validated
-//!    `7,104 B` (`111 x 64 B`) `AfarsGrasCapsuleWire` pullback sufficiency capsules
+//!    `7,104 B` (`111 x 64 B`) `AfarsCtlcCapsuleWire` pullback sufficiency capsules
 //!    (`dnam_wasm_trainer_eval_afars_setting_shard`).
 //! 3. Closed-form `< 2 ms` pullback-metric `AFARS` assembly from canonically ordered packed
-//!    `W_s x 7,104 B` `"GRAS"` capsules (`dnam_wasm_trainer_assemble_afars_from_gras`) and
+//!    `W_s x 7,104 B` `"CTLC"` capsules (`dnam_wasm_trainer_assemble_afars_from_ctlc`) and
 //!    canonical Booster step (`dnam_wasm_trainer_apply_canonical_step`), guaranteeing `0-ULP`
 //!    `1`-worker vs. `N`-worker identical weights and `.dnam-bin` SHA-256 hashes.
 
@@ -13,7 +13,7 @@ mod afars;
 
 pub use afars::{
     AFARS_SHARD_FLAG_REFERENCE_PIVOT, AFARS_SHARD_FLAG_SWEEP, AFARS_SHARD_FLAG_SWITCH_FLIP,
-    AfarsSettingShardInput, assemble_afars_from_gras_core, eval_afars_setting_shard_core,
+    AfarsSettingShardInput, assemble_afars_from_ctlc_core, eval_afars_setting_shard_core,
 };
 
 use dnam_capture::solver::{
@@ -390,24 +390,24 @@ pub extern "C" fn dnam_wasm_trainer_eval_afars_setting_shard(
         wet_r: &wet_r,
     };
     match eval_afars_setting_shard_core(&inp) {
-        Ok(gras_bytes) => set_result(gras_bytes),
+        Ok(ctlc_bytes) => set_result(ctlc_bytes),
         Err(msg) => set_error(msg),
     }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn dnam_wasm_trainer_assemble_afars_from_gras(
+pub extern "C" fn dnam_wasm_trainer_assemble_afars_from_ctlc(
     dbin_ptr: usize,
     dbin_len: usize,
     tier: u8,
     num_controls: u8,
     switch_ctrl_mask: u16,
-    gras_ptr: usize,
-    gras_len: usize,
+    ctlc_ptr: usize,
+    ctlc_len: usize,
 ) -> i32 {
     let dbin = read_bytes(dbin_ptr, dbin_len);
-    let gras = read_bytes(gras_ptr, gras_len);
-    match assemble_afars_from_gras_core(&dbin, tier, num_controls, switch_ctrl_mask, &gras) {
+    let ctlc = read_bytes(ctlc_ptr, ctlc_len);
+    match assemble_afars_from_ctlc_core(&dbin, tier, num_controls, switch_ctrl_mask, &ctlc) {
         Ok(updated_dbin) => set_result(updated_dbin),
         Err(msg) => set_error(msg),
     }

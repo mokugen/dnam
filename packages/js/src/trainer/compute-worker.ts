@@ -12,7 +12,7 @@
 
 import { instantiateWorkerTrainerWasm, type WorkerTrainerWasm } from "./cpu-fallback.js";
 import {
-  AFARS_GRAS_WIRE_BYTES,
+  AFARS_CTLC_WIRE_BYTES,
   AFARS_MAX_CONTROLS,
   AFARS_MAX_TARGETS,
   encodeAfarsShardFlags,
@@ -235,7 +235,7 @@ export function drainSharedBoosterShards(wasm: WorkerTrainerWasm, views: SharedA
 /**
  * Executes all currently queued `POOL_CMD_RUN_AFARS_SHARDS` per-setting `P = 0` homotopy items
  * from `views` inside `wasm`'s isolated `WebAssembly.Memory`, writing each validated `7,104 B`
- * `AfarsGrasCapsuleWire` into its canonical slot `views.shardGrasOut[taskIdx * 7104 ..]`.
+ * `AfarsCtlcCapsuleWire` into its canonical slot `views.shardCtlcOut[taskIdx * 7104 ..]`.
  */
 export function drainSharedAfarsShards(wasm: WorkerTrainerWasm, views: SharedArenaViews): number {
   const numTasks = Atomics.load(views.ctrl, POOL_CTRL_NUM_TASKS);
@@ -268,7 +268,7 @@ export function drainSharedAfarsShards(wasm: WorkerTrainerWasm, views: SharedAre
     if (taskIdx >= numTasks) {
       break;
     }
-    const grasBase = taskIdx * AFARS_GRAS_WIRE_BYTES;
+    const ctlcBase = taskIdx * AFARS_CTLC_WIRE_BYTES;
     try {
       const audioOff = views.shardAudioOffsets[taskIdx] ?? 0;
       const audioLen = views.shardAudioLengths[taskIdx] ?? 0;
@@ -300,11 +300,11 @@ export function drainSharedAfarsShards(wasm: WorkerTrainerWasm, views: SharedAre
         wetR,
       });
       views.results[taskIdx] = res.loss;
-      views.shardGrasOut.set(res.grasBytes.subarray(0, AFARS_GRAS_WIRE_BYTES), grasBase);
+      views.shardCtlcOut.set(res.ctlcBytes.subarray(0, AFARS_CTLC_WIRE_BYTES), ctlcBase);
       executed += 1;
     } catch {
       views.results[taskIdx] = Number.NaN;
-      views.shardGrasOut.fill(0, grasBase, grasBase + AFARS_GRAS_WIRE_BYTES);
+      views.shardCtlcOut.fill(0, ctlcBase, ctlcBase + AFARS_CTLC_WIRE_BYTES);
       Atomics.add(views.ctrl, POOL_CTRL_FAILED_TASKS, 1);
     } finally {
       const doneCount = Atomics.add(views.ctrl, POOL_CTRL_COMPLETED_TASKS, 1) + 1;
@@ -427,7 +427,7 @@ function handleComputeEvalAfarsShards(
   scope: WorkerPortLike,
 ): void {
   const targetIds = msg.targetIds ?? new Uint16Array(0);
-  const results: { readonly loss: number; readonly grasBytes: Uint8Array }[] = [];
+  const results: { readonly loss: number; readonly ctlcBytes: Uint8Array }[] = [];
   for (let i = 0; i < msg.items.length; i += 1) {
     const item = msg.items[i];
     if (!item) {

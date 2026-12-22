@@ -1,16 +1,16 @@
 //! Independent per-setting `P = 0` `AFARS` homotopy shard solver and `< 2 ms` closed-form
-//! pullback-metric `"GRAS"` capsule assembly for the WebAssembly Worker Pool (`ADR-0030`,
+//! pullback-metric `"CTLC"` capsule assembly for the WebAssembly Worker Pool (`ADR-0030`,
 //! `REQ-4.3`, `ref[container.proj.stat-uplo-u]`).
 
 #![forbid(unsafe_code)]
 
 use dnam_capture::solver::{
-    AfarsAssemblyConfig, AfarsControlMeta, AfarsControlStem, AfarsGrasCapsuleWire,
+    AfarsAssemblyConfig, AfarsControlMeta, AfarsControlStem, AfarsCtlcCapsuleWire,
     AfarsHomotopyConfig, decode_dnam_bin_to_v5_model, encode_v5_model_to_dnam_bin,
-    resolve_afars_from_vault_gras_zero_wav,
+    resolve_afars_from_vault_ctlc_zero_wav,
 };
 use dnam_train::{
-    GRAS_MAX_CONTROLS, GRAS_WIRE_BYTES, compute_board_digest, solve_single_setting_with_carry,
+    CTLC_MAX_CONTROLS, CTLC_WIRE_BYTES, compute_board_digest, solve_single_setting_with_carry,
 };
 use dnam_vm::Tier;
 use dnam_vm::bin::{
@@ -132,7 +132,7 @@ fn resolve_afars_target_registry(
 
 /// Solves one independent per-setting `P = 0` `AFARS` homotopy shard on the frozen SIMO
 /// Circuit-Union board `Theta_board` (`dbin_bytes`) and returns a validated `7,104 B`
-/// (`111 x 64 B`) [`AfarsGrasCapsuleWire`] byte vector (`0-ULP` deterministic).
+/// (`111 x 64 B`) [`AfarsCtlcCapsuleWire`] byte vector (`0-ULP` deterministic).
 pub fn eval_afars_setting_shard_core(inp: &AfarsSettingShardInput<'_>) -> Result<Vec<u8>, String> {
     let tier_enum = tier_from_u8_checked(inp.tier)?;
     let n = inp
@@ -167,16 +167,16 @@ pub fn eval_afars_setting_shard_core(inp: &AfarsSettingShardInput<'_>) -> Result
         wet_l_f64.clone()
     };
 
-    let mut u_norm = [0.0_f32; GRAS_MAX_CONTROLS];
-    for (i, &val) in inp.u_norm.iter().take(GRAS_MAX_CONTROLS).enumerate() {
+    let mut u_norm = [0.0_f32; CTLC_MAX_CONTROLS];
+    for (i, &val) in inp.u_norm.iter().take(CTLC_MAX_CONTROLS).enumerate() {
         u_norm[i] = if val.is_finite() {
             val.clamp(-1.0, 1.0)
         } else {
             0.0
         };
     }
-    let mut switch_opts = [0_u8; GRAS_MAX_CONTROLS];
-    for (i, &opt) in inp.switch_opts.iter().take(GRAS_MAX_CONTROLS).enumerate() {
+    let mut switch_opts = [0_u8; CTLC_MAX_CONTROLS];
+    for (i, &opt) in inp.switch_opts.iter().take(CTLC_MAX_CONTROLS).enumerate() {
         switch_opts[i] = opt.min(15);
     }
 
@@ -228,36 +228,36 @@ pub fn eval_afars_setting_shard_core(inp: &AfarsSettingShardInput<'_>) -> Result
     .map_err(|e| validation_err(format!("AFARS per-setting homotopy failed: {e}")))?;
 
     let eff_controls = if inp.num_controls > 0 {
-        usize::from(inp.num_controls.min(GRAS_MAX_CONTROLS as u8))
+        usize::from(inp.num_controls.min(CTLC_MAX_CONTROLS as u8))
     } else {
         inp.u_norm
             .len()
             .max(inp.switch_opts.len())
-            .min(GRAS_MAX_CONTROLS)
+            .min(CTLC_MAX_CONTROLS)
     };
     let capsule = solved
-        .to_gras_capsule(eff_controls, tier_enum, board_digest)
-        .map_err(|e| validation_err(format!("GRAS capsule encode failed: {e}")))?;
+        .to_ctlc_capsule(eff_controls, tier_enum, board_digest)
+        .map_err(|e| validation_err(format!("CTLC capsule encode failed: {e}")))?;
     Ok(capsule.as_bytes().to_vec())
 }
 
 /// Assembles a validated, `< 1.5 µs` Bernstein-BIBO-certified `ControlBusAfarsV5Wire` directly
-/// from canonically ordered packed `W_s x 7,104 B` `"GRAS"` pullback sufficiency capsules
+/// from canonically ordered packed `W_s x 7,104 B` `"CTLC"` pullback sufficiency capsules
 /// (`byte_len >= 7,104 && byte_len % 7,104 == 0`), returning deterministic `.dnam-bin` bytes.
-pub fn assemble_afars_from_gras_core(
+pub fn assemble_afars_from_ctlc_core(
     dbin_bytes: &[u8],
     tier: u8,
     num_controls: u8,
     switch_ctrl_mask: u16,
-    gras_concat_bytes: &[u8],
+    ctlc_concat_bytes: &[u8],
 ) -> Result<Vec<u8>, String> {
     let tier_enum = tier_from_u8_checked(tier)?;
-    if gras_concat_bytes.len() < GRAS_WIRE_BYTES
-        || !gras_concat_bytes.len().is_multiple_of(GRAS_WIRE_BYTES)
+    if ctlc_concat_bytes.len() < CTLC_WIRE_BYTES
+        || !ctlc_concat_bytes.len().is_multiple_of(CTLC_WIRE_BYTES)
     {
         return Err(validation_err(format!(
-            "packed GRAS bytes must be a non-empty multiple of {GRAS_WIRE_BYTES} B, got {} B",
-            gras_concat_bytes.len()
+            "packed CTLC bytes must be a non-empty multiple of {CTLC_WIRE_BYTES} B, got {} B",
+            ctlc_concat_bytes.len()
         )));
     }
     let view = DnamBinView::parse(dbin_bytes)
@@ -266,11 +266,11 @@ pub fn assemble_afars_from_gras_core(
     let board_model = decode_dnam_bin_to_v5_model(dbin_bytes)
         .map_err(|e| validation_err(format!("failed to decode v5 .dnam-bin: {e}")))?;
 
-    let mut capsules: Vec<&AfarsGrasCapsuleWire> =
-        Vec::with_capacity(gras_concat_bytes.len() / GRAS_WIRE_BYTES);
-    for chunk in gras_concat_bytes.chunks_exact(GRAS_WIRE_BYTES) {
-        let cap = AfarsGrasCapsuleWire::parse_and_validate(chunk)
-            .map_err(|e| validation_err(format!("invalid GRAS capsule: {e}")))?;
+    let mut capsules: Vec<&AfarsCtlcCapsuleWire> =
+        Vec::with_capacity(ctlc_concat_bytes.len() / CTLC_WIRE_BYTES);
+    for chunk in ctlc_concat_bytes.chunks_exact(CTLC_WIRE_BYTES) {
+        let cap = AfarsCtlcCapsuleWire::parse_and_validate(chunk)
+            .map_err(|e| validation_err(format!("invalid CTLC capsule: {e}")))?;
         capsules.push(cap);
     }
 
@@ -281,7 +281,7 @@ pub fn assemble_afars_from_gras_core(
             .first()
             .map_or(0, |c| usize::from(c.num_controls))
             .max(usize::from(num_controls))
-            .min(GRAS_MAX_CONTROLS);
+            .min(CTLC_MAX_CONTROLS);
         AfarsControlMeta {
             num_controls: inferred_p,
             switch_ctrl_mask,
@@ -289,7 +289,7 @@ pub fn assemble_afars_from_gras_core(
         }
     };
 
-    let assembly = resolve_afars_from_vault_gras_zero_wav(
+    let assembly = resolve_afars_from_vault_ctlc_zero_wav(
         &board_model,
         &capsules,
         None,
@@ -302,7 +302,7 @@ pub fn assemble_afars_from_gras_core(
             enable_origin_shift: true,
         },
     )
-    .map_err(|e| validation_err(format!("AFARS GRAS assembly failed: {e}")))?;
+    .map_err(|e| validation_err(format!("AFARS CTLC assembly failed: {e}")))?;
 
     encode_v5_model_to_dnam_bin(&assembly.model, max_tier)
         .map_err(|e| validation_err(format!("failed to encode AFARS v5 .dnam-bin: {e}")))
@@ -357,7 +357,7 @@ mod tests {
             .collect();
 
         let u_vals = [0.0_f32, -1.0, 0.5, 1.0];
-        let mut seq_gras = Vec::with_capacity(stems.len() * GRAS_WIRE_BYTES);
+        let mut seq_ctlc = Vec::with_capacity(stems.len() * CTLC_WIRE_BYTES);
         for (idx, (dry, wet)) in stems.iter().enumerate() {
             let flags = if idx == 0 {
                 AFARS_SHARD_FLAG_REFERENCE_PIVOT
@@ -382,13 +382,13 @@ mod tests {
                 wet_r: wet,
             })
             .expect("afars shard");
-            assert_eq!(cap.len(), GRAS_WIRE_BYTES);
-            let parsed = AfarsGrasCapsuleWire::parse_and_validate(&cap).expect("valid GRAS");
+            assert_eq!(cap.len(), CTLC_WIRE_BYTES);
+            let parsed = AfarsCtlcCapsuleWire::parse_and_validate(&cap).expect("valid CTLC");
             assert!(parsed.uatt_loss.get().is_finite());
-            seq_gras.extend_from_slice(&cap);
+            seq_ctlc.extend_from_slice(&cap);
         }
         assert!(
-            seq_gras.len() >= GRAS_WIRE_BYTES && seq_gras.len().is_multiple_of(GRAS_WIRE_BYTES)
+            seq_ctlc.len() >= CTLC_WIRE_BYTES && seq_ctlc.len().is_multiple_of(CTLC_WIRE_BYTES)
         );
 
         let rev_order = [3_usize, 1, 2, 0];
@@ -421,21 +421,21 @@ mod tests {
                 .expect("rev afars shard"),
             );
         }
-        let mut sharded_gras = Vec::with_capacity(stems.len() * GRAS_WIRE_BYTES);
+        let mut sharded_ctlc = Vec::with_capacity(stems.len() * CTLC_WIRE_BYTES);
         for slot in rev_slots {
-            sharded_gras.extend_from_slice(&slot.unwrap());
+            sharded_ctlc.extend_from_slice(&slot.unwrap());
         }
-        assert_eq!(seq_gras, sharded_gras);
+        assert_eq!(seq_ctlc, sharded_ctlc);
 
         let afars_seq =
-            assemble_afars_from_gras_core(&dbin, 0, 1, 0, &seq_gras).expect("assemble AFARS seq");
-        let afars_sharded = assemble_afars_from_gras_core(&dbin, 0, 1, 0, &sharded_gras)
+            assemble_afars_from_ctlc_core(&dbin, 0, 1, 0, &seq_ctlc).expect("assemble AFARS seq");
+        let afars_sharded = assemble_afars_from_ctlc_core(&dbin, 0, 1, 0, &sharded_ctlc)
             .expect("assemble AFARS sharded");
         assert_eq!(sha256_digest(&afars_seq), sha256_digest(&afars_sharded));
         assert_eq!(afars_seq, afars_sharded);
 
-        // Reject invalid GRAS byte lengths (0 or non-multiple of 7,104 B)
-        assert!(assemble_afars_from_gras_core(&dbin, 0, 1, 0, &[]).is_err());
-        assert!(assemble_afars_from_gras_core(&dbin, 0, 1, 0, &[0_u8; 64]).is_err());
+        // Reject invalid CTLC byte lengths (0 or non-multiple of 7,104 B)
+        assert!(assemble_afars_from_ctlc_core(&dbin, 0, 1, 0, &[]).is_err());
+        assert!(assemble_afars_from_ctlc_core(&dbin, 0, 1, 0, &[0_u8; 64]).is_err());
     }
 }

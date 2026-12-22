@@ -23,7 +23,7 @@ import {
 import { instantiateWorkerTrainerWasm } from "./cpu-fallback.js";
 import { createTrainerSession } from "./session.js";
 import {
-  AFARS_GRAS_WIRE_BYTES,
+  AFARS_CTLC_WIRE_BYTES,
   AFARS_MAX_CONTROLS,
   AFARS_SHARD_FLAG_REFERENCE_PIVOT,
   type AfarsSettingShardItem,
@@ -32,9 +32,9 @@ import {
   boosterGradLengthForTier,
   chunkStereoAudioForBooster,
   encodeAfarsShardFlags,
-  isValidPackedGrasBytes,
-  packGrasCapsulesCanonical,
-  readGrasCapsuleUattLoss,
+  isValidPackedCtlcBytes,
+  packCtlcCapsulesCanonical,
+  readCtlcCapsuleUattLoss,
   reduceMeanLossCanonical,
   reduceShardVectorsCanonical,
   sha256HexAsync,
@@ -112,7 +112,7 @@ function createMockWorker(attachFn: (scope: WorkerPortLike) => void): WorkerLike
 }
 
 describe("trainer/sharded-solver deterministic 0-ULP parity", () => {
-  it("computes exact tier gradient lengths, 16,384-frame chunking, GRAS helpers, and SHA-256", async () => {
+  it("computes exact tier gradient lengths, 16,384-frame chunking, CTLC helpers, and SHA-256", async () => {
     expect(boosterGradLengthForTier(0)).toBe(6);
     expect(boosterGradLengthForTier(1)).toBe(10);
     expect(boosterGradLengthForTier(2)).toBe(18);
@@ -134,13 +134,13 @@ describe("trainer/sharded-solver deterministic 0-ULP parity", () => {
     expect(reduceShardVectorsCanonical([], 6)).toEqual(new Float64Array(6));
     expect(reduceShardVectorsCanonical([new Float64Array([1, 2])], 0).length).toBe(0);
 
-    // Multi-record W_s >= 1 GRAS validation (`byteLength >= 7104 && byteLength % 7104 === 0`)
-    expect(isValidPackedGrasBytes(new Uint8Array(0))).toBe(false);
-    expect(isValidPackedGrasBytes(new Uint8Array(64))).toBe(false);
-    expect(isValidPackedGrasBytes(new Uint8Array(AFARS_GRAS_WIRE_BYTES))).toBe(true);
-    expect(isValidPackedGrasBytes(new Uint8Array(AFARS_GRAS_WIRE_BYTES * 5))).toBe(true);
-    expect(isValidPackedGrasBytes(new Uint8Array(AFARS_GRAS_WIRE_BYTES + 64))).toBe(false);
-    expect(Number.isNaN(readGrasCapsuleUattLoss(new Uint8Array(64)))).toBe(true);
+    // Multi-record W_s >= 1 CTLC validation (`byteLength >= 7104 && byteLength % 7104 === 0`)
+    expect(isValidPackedCtlcBytes(new Uint8Array(0))).toBe(false);
+    expect(isValidPackedCtlcBytes(new Uint8Array(64))).toBe(false);
+    expect(isValidPackedCtlcBytes(new Uint8Array(AFARS_CTLC_WIRE_BYTES))).toBe(true);
+    expect(isValidPackedCtlcBytes(new Uint8Array(AFARS_CTLC_WIRE_BYTES * 5))).toBe(true);
+    expect(isValidPackedCtlcBytes(new Uint8Array(AFARS_CTLC_WIRE_BYTES + 64))).toBe(false);
+    expect(Number.isNaN(readCtlcCapsuleUattLoss(new Uint8Array(64)))).toBe(true);
     expect(AFARS_SHARD_FLAG_REFERENCE_PIVOT).toBe(1);
     expect(
       encodeAfarsShardFlags({ isReferencePivot: true, isSweep: true, isSwitchFlip: true }),
@@ -292,10 +292,10 @@ describe("trainer/sharded-solver deterministic 0-ULP parity", () => {
       };
       const fbAfars = await fbSession.runAfarsSettingShards(afarsSpec);
       const swAfars = await singleWorkerSession.runAfarsSettingShards(afarsSpec);
-      expect(isValidPackedGrasBytes(fbAfars.packedGrasBytes)).toBe(true);
-      expect(fbAfars.packedGrasBytes.byteLength).toBe(afarsItems.length * AFARS_GRAS_WIRE_BYTES);
+      expect(isValidPackedCtlcBytes(fbAfars.packedCtlcBytes)).toBe(true);
+      expect(fbAfars.packedCtlcBytes.byteLength).toBe(afarsItems.length * AFARS_CTLC_WIRE_BYTES);
       expect(swAfars.dbinSha256Hex).toBe(fbAfars.dbinSha256Hex);
-      expect(swAfars.packedGrasBytes).toEqual(fbAfars.packedGrasBytes);
+      expect(swAfars.packedCtlcBytes).toEqual(fbAfars.packedCtlcBytes);
       expect(swAfars.updatedDbinBytes).toEqual(fbAfars.updatedDbinBytes);
 
       // Drain per-setting AFARS homotopy shards through SAB views
@@ -338,17 +338,17 @@ describe("trainer/sharded-solver deterministic 0-ULP parity", () => {
       expect(drainSharedAfarsShards(wasmB, afarsViews)).toBe(afarsItems.length);
       const sabCapsules: Uint8Array[] = [];
       for (let t = 0; t < afarsItems.length; t += 1) {
-        const base = t * AFARS_GRAS_WIRE_BYTES;
-        sabCapsules.push(afarsViews.shardGrasOut.slice(base, base + AFARS_GRAS_WIRE_BYTES));
+        const base = t * AFARS_CTLC_WIRE_BYTES;
+        sabCapsules.push(afarsViews.shardCtlcOut.slice(base, base + AFARS_CTLC_WIRE_BYTES));
       }
-      const sabPackedGras = packGrasCapsulesCanonical(sabCapsules);
-      expect(sabPackedGras).toEqual(fbAfars.packedGrasBytes);
-      const sabAssembledDbin = wasmB.assembleAfarsFromGras({
+      const sabPackedCtlc = packCtlcCapsulesCanonical(sabCapsules);
+      expect(sabPackedCtlc).toEqual(fbAfars.packedCtlcBytes);
+      const sabAssembledDbin = wasmB.assembleAfarsFromCtlc({
         dbinBytes: baseDbin,
         tier: 0,
         numControls: 1,
         switchCtrlMask: 0,
-        packedGrasBytes: sabPackedGras,
+        packedCtlcBytes: sabPackedCtlc,
       });
       expect(await sha256HexAsync(sabAssembledDbin)).toBe(fbAfars.dbinSha256Hex);
     } finally {
@@ -395,13 +395,13 @@ describe("trainer/sharded-solver deterministic 0-ULP parity", () => {
 
     const afarsResp = await new Promise<{
       type: string;
-      results?: readonly { loss: number; grasBytes: Uint8Array }[];
+      results?: readonly { loss: number; ctlcBytes: Uint8Array }[];
     }>((resolveDone) => {
       compute.onmessage = (ev) =>
         resolveDone(
           ev.data as {
             type: string;
-            results?: readonly { loss: number; grasBytes: Uint8Array }[];
+            results?: readonly { loss: number; ctlcBytes: Uint8Array }[];
           },
         );
       compute.postMessage({
@@ -418,7 +418,7 @@ describe("trainer/sharded-solver deterministic 0-ULP parity", () => {
     });
     expect(afarsResp.type).toBe("eval-afars-shards-done");
     expect(afarsResp.results?.length).toBe(1);
-    expect(afarsResp.results?.[0]?.grasBytes.byteLength).toBe(AFARS_GRAS_WIRE_BYTES);
+    expect(afarsResp.results?.[0]?.ctlcBytes.byteLength).toBe(AFARS_CTLC_WIRE_BYTES);
 
     // 2. Uninitialized compute worker shard error paths
     const uninit = createMockWorker(attachComputeWorkerHost);
@@ -547,7 +547,7 @@ describe("trainer/sharded-solver deterministic 0-ULP parity", () => {
       expect(sabBooster.perItemLosses.length).toBe(2);
       expect(sabBooster.dbinSha256Hex.length).toBe(64);
 
-      // 2. Coordinator SAB AFARS dispatch with real pre-populated GRAS capsules via NodeWorker
+      // 2. Coordinator SAB AFARS dispatch with real pre-populated CTLC capsules via NodeWorker
       const cap0 = wasm.evalAfarsSettingShard({
         dbinBytes: baseDbin,
         tier: 0,
@@ -576,8 +576,8 @@ describe("trainer/sharded-solver deterministic 0-ULP parity", () => {
         targetIds: new Uint16Array(0),
         ...stem1,
       });
-      sabViews.shardGrasOut.set(cap0.grasBytes, 0);
-      sabViews.shardGrasOut.set(cap1.grasBytes, AFARS_GRAS_WIRE_BYTES);
+      sabViews.shardCtlcOut.set(cap0.ctlcBytes, 0);
+      sabViews.shardCtlcOut.set(cap1.ctlcBytes, AFARS_CTLC_WIRE_BYTES);
       sabViews.results[0] = cap0.loss;
       sabViews.results[1] = cap1.loss;
 
@@ -621,8 +621,8 @@ describe("trainer/sharded-solver deterministic 0-ULP parity", () => {
         },
       );
       await afarsNotifier.terminate();
-      expect(isValidPackedGrasBytes(sabAfars.packedGrasBytes)).toBe(true);
-      expect(sabAfars.packedGrasBytes.byteLength).toBe(2 * AFARS_GRAS_WIRE_BYTES);
+      expect(isValidPackedCtlcBytes(sabAfars.packedCtlcBytes)).toBe(true);
+      expect(sabAfars.packedCtlcBytes.byteLength).toBe(2 * AFARS_CTLC_WIRE_BYTES);
       expect(sabAfars.dbinSha256Hex.length).toBe(64);
 
       // 3. Coordinator SAB abort-flag break + failed-task throw

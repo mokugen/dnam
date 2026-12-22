@@ -16,7 +16,7 @@ import {
   type WorkerTrainerWasm,
 } from "./cpu-fallback.js";
 import {
-  AFARS_GRAS_WIRE_BYTES,
+  AFARS_CTLC_WIRE_BYTES,
   AFARS_MAX_CONTROLS,
   AFARS_MAX_TARGETS,
   type AfarsSettingShardResult,
@@ -27,7 +27,7 @@ import {
   boosterGradLengthForTier,
   encodeAfarsShardFlags,
   MAX_SHARD_OUT_F64,
-  packGrasCapsulesCanonical,
+  packCtlcCapsulesCanonical,
   reduceMeanLossCanonical,
   reduceShardVectorsCanonical,
   sha256HexAsync,
@@ -458,7 +458,7 @@ function packAfarsSettingsIntoSharedArena(
 
 /**
  * Evaluates independent per-setting `P = 0` `AFARS` homotopy shards across the SAB worker pool
- * (or single-worker loop), packs the resulting `7,104 B` `"GRAS"` pullback capsules strictly in
+ * (or single-worker loop), packs the resulting `7,104 B` `"CTLC"` pullback capsules strictly in
  * canonical index order `0..M-1`, runs closed-form `< 2 ms` `AFARS` assembly, and hashes the
  * updated `.dnam-bin` via SHA-256 (`0-ULP` `1`-worker vs `N`-worker parity).
  */
@@ -479,7 +479,7 @@ export async function executeAfarsSettingShardsInCoordinator(
   const switchCtrlMask = (spec.switchCtrlMask ?? 0) & 0xffff;
   const targetIds = spec.targetIds ?? new Uint16Array(0);
   const perItemLosses = new Float64Array(numTasks);
-  const grasCapsules: Uint8Array[] = new Array<Uint8Array>(numTasks);
+  const ctlcCapsules: Uint8Array[] = new Array<Uint8Array>(numTasks);
 
   let totalFrames = 0;
   for (const it of spec.items) {
@@ -515,9 +515,9 @@ export async function executeAfarsSettingShardsInCoordinator(
       1,
     );
     for (let t = 0; t < numTasks; t += 1) {
-      const grasBase = t * AFARS_GRAS_WIRE_BYTES;
+      const ctlcBase = t * AFARS_CTLC_WIRE_BYTES;
       perItemLosses[t] = views.results[t] ?? Number.NaN;
-      grasCapsules[t] = views.shardGrasOut.slice(grasBase, grasBase + AFARS_GRAS_WIRE_BYTES);
+      ctlcCapsules[t] = views.shardCtlcOut.slice(ctlcBase, ctlcBase + AFARS_CTLC_WIRE_BYTES);
     }
   } else {
     for (let t = 0; t < numTasks; t += 1) {
@@ -543,27 +543,27 @@ export async function executeAfarsSettingShardsInCoordinator(
         wetR: it.wetR,
       });
       perItemLosses[t] = res.loss;
-      grasCapsules[t] = res.grasBytes;
+      ctlcCapsules[t] = res.ctlcBytes;
     }
   }
 
-  const packedGrasBytes = packGrasCapsulesCanonical(grasCapsules);
+  const packedCtlcBytes = packCtlcCapsulesCanonical(ctlcCapsules);
   const updatedDbinBytes =
     numTasks > 0
-      ? wasm.assembleAfarsFromGras({
+      ? wasm.assembleAfarsFromCtlc({
           dbinBytes: spec.dbinBytes,
           tier: spec.tier,
           numControls,
           switchCtrlMask,
-          packedGrasBytes,
+          packedCtlcBytes,
         })
       : spec.dbinBytes.slice();
   const dbinSha256Hex = await sha256HexAsync(updatedDbinBytes);
   return {
     meanLoss: reduceMeanLossCanonical(perItemLosses),
     perItemLosses,
-    grasCapsules,
-    packedGrasBytes,
+    ctlcCapsules,
+    packedCtlcBytes,
     updatedDbinBytes,
     dbinSha256Hex,
   };

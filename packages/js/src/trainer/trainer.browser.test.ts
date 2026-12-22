@@ -11,12 +11,12 @@ import { initWasm } from "../internal/native/load.js";
 import { Model } from "../model/model.js";
 import { createTrainerSession } from "./session.js";
 import {
-  AFARS_GRAS_WIRE_BYTES,
+  AFARS_CTLC_WIRE_BYTES,
   type AfarsSettingShardItem,
   BOOSTER_SHARD_CHUNK_FRAMES,
   type BoosterShardItem,
   chunkStereoAudioForBooster,
-  isValidPackedGrasBytes,
+  isValidPackedCtlcBytes,
 } from "./sharded-solver.js";
 import { decodeSimpleProgress256b, readTrainerProgressSeqlock } from "./shared-progress.js";
 
@@ -217,10 +217,10 @@ describe("Chromium Browser WASM Worker Trainer Pool (Atomics.wait + Fallback)", 
       oneWorker.runAfarsSettingShards(afarsSpec),
       fourWorkers.runAfarsSettingShards(afarsSpec),
     ]);
-    expect(isValidPackedGrasBytes(a1.packedGrasBytes)).toBe(true);
-    expect(a1.packedGrasBytes.byteLength).toBe(afarsItems.length * AFARS_GRAS_WIRE_BYTES);
+    expect(isValidPackedCtlcBytes(a1.packedCtlcBytes)).toBe(true);
+    expect(a1.packedCtlcBytes.byteLength).toBe(afarsItems.length * AFARS_CTLC_WIRE_BYTES);
     expect(a1.dbinSha256Hex).toBe(a4.dbinSha256Hex);
-    expect(a1.packedGrasBytes).toEqual(a4.packedGrasBytes);
+    expect(a1.packedCtlcBytes).toEqual(a4.packedCtlcBytes);
     expect(a1.updatedDbinBytes).toEqual(a4.updatedDbinBytes);
   }, 60_000);
 

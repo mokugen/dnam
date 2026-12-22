@@ -120,14 +120,14 @@ export interface RawWorkerTrainerExports extends WebAssembly.Exports {
     wetRPtr: number,
     numFrames: number,
   ): number;
-  dnam_wasm_trainer_assemble_afars_from_gras(
+  dnam_wasm_trainer_assemble_afars_from_ctlc(
     dbinPtr: number,
     dbinLen: number,
     tier: number,
     numControls: number,
     switchCtrlMask: number,
-    grasPtr: number,
-    grasLen: number,
+    ctlcPtr: number,
+    ctlcLen: number,
   ): number;
   dnam_wasm_trainer_apply_canonical_step(
     dbinPtr: number,

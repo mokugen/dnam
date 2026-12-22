@@ -1,6 +1,6 @@
 /**
  * Deterministic `0-ULP` sharded solver types, canonical index-order `f64` gradient reducers,
- * packed `7,104 B` `"GRAS"` capsule helpers, and Web Crypto SHA-256 hashing shared across
+ * packed `7,104 B` `"CTLC"` capsule helpers, and Web Crypto SHA-256 hashing shared across
  * `WorkerTrainerWasm`, `CoordinatorWorker`, `ComputeWorker`, `TrainerWorkerPool`, and
  * `TrainerSession` (`REQ-4.3`, `ref[sdk.ts.web-audio.realtime-bridge]`). Zero `node:*` imports.
  *
@@ -10,11 +10,11 @@
 /** Canonical Constructive Strip Booster chunk length (`16,384` host frames). */
 export const BOOSTER_SHARD_CHUNK_FRAMES = 16_384;
 
-/** Exact `64 B`-aligned byte length of one `AfarsGrasCapsuleWire` record (`111 x 64 B`). */
-export const AFARS_GRAS_WIRE_BYTES = 7_104;
+/** Exact `64 B`-aligned byte length of one `AfarsCtlcCapsuleWire` record (`111 x 64 B`). */
+export const AFARS_CTLC_WIRE_BYTES = 7_104;
 
-/** Byte offset of `uatt_loss: f64le` inside `AfarsGrasCapsuleWire` (`106..114`). */
-export const AFARS_GRAS_UATT_LOSS_OFFSET = 106;
+/** Byte offset of `uatt_loss: f64le` inside `AfarsCtlcCapsuleWire` (`106..114`). */
+export const AFARS_CTLC_UATT_LOSS_OFFSET = 106;
 
 /** Maximum controls encoded per `AFARS` setting shard (`16`). */
 export const AFARS_MAX_CONTROLS = 16;
@@ -89,23 +89,23 @@ export interface AfarsSettingShardSpec {
   readonly items: readonly AfarsSettingShardItem[];
 }
 
-/** Output of sharded per-setting `P = 0` `AFARS` homotopy + deterministic `"GRAS"` assembly (`0-ULP`). */
+/** Output of sharded per-setting `P = 0` `AFARS` homotopy + deterministic `"CTLC"` assembly (`0-ULP`). */
 export interface AfarsSettingShardResult {
   readonly meanLoss: number;
   readonly perItemLosses: Float64Array;
-  readonly grasCapsules: readonly Uint8Array[];
-  readonly packedGrasBytes: Uint8Array;
+  readonly ctlcCapsules: readonly Uint8Array[];
+  readonly packedCtlcBytes: Uint8Array;
   readonly updatedDbinBytes: Uint8Array;
   readonly dbinSha256Hex: string;
 }
 
 /**
- * Validates that a `"GRAS"` byte buffer holds `W_s >= 1` contiguous `7,104 B`
- * `AfarsGrasCapsuleWire` records (`W_s = 1` stationary, `W_s = 5` sweep knots).
+ * Validates that a `"CTLC"` byte buffer holds `W_s >= 1` contiguous `7,104 B`
+ * `AfarsCtlcCapsuleWire` records (`W_s = 1` stationary, `W_s = 5` sweep knots).
  */
-export function isValidPackedGrasBytes(bytes: Uint8Array): boolean {
+export function isValidPackedCtlcBytes(bytes: Uint8Array): boolean {
   return (
-    bytes.byteLength >= AFARS_GRAS_WIRE_BYTES && bytes.byteLength % AFARS_GRAS_WIRE_BYTES === 0
+    bytes.byteLength >= AFARS_CTLC_WIRE_BYTES && bytes.byteLength % AFARS_CTLC_WIRE_BYTES === 0
   );
 }
 
@@ -131,29 +131,29 @@ export function encodeAfarsShardFlags(item: {
 }
 
 /**
- * Reads `uatt_loss` (`f64le`) from record `recordIndex` inside a packed `W_s x 7,104 B` `"GRAS"`
+ * Reads `uatt_loss` (`f64le`) from record `recordIndex` inside a packed `W_s x 7,104 B` `"CTLC"`
  * buffer (`ref[container.proj.stat-uplo-u]`).
  */
-export function readGrasCapsuleUattLoss(grasBytes: Uint8Array, recordIndex = 0): number {
-  const base = recordIndex * AFARS_GRAS_WIRE_BYTES;
-  if (base < 0 || base + AFARS_GRAS_WIRE_BYTES > grasBytes.byteLength) {
+export function readCtlcCapsuleUattLoss(ctlcBytes: Uint8Array, recordIndex = 0): number {
+  const base = recordIndex * AFARS_CTLC_WIRE_BYTES;
+  if (base < 0 || base + AFARS_CTLC_WIRE_BYTES > ctlcBytes.byteLength) {
     return Number.NaN;
   }
-  const view = new DataView(grasBytes.buffer, grasBytes.byteOffset + base, AFARS_GRAS_WIRE_BYTES);
-  return view.getFloat64(AFARS_GRAS_UATT_LOSS_OFFSET, true);
+  const view = new DataView(ctlcBytes.buffer, ctlcBytes.byteOffset + base, AFARS_CTLC_WIRE_BYTES);
+  return view.getFloat64(AFARS_CTLC_UATT_LOSS_OFFSET, true);
 }
 
 /**
- * Concatenates per-setting `7,104 B` `"GRAS"` capsules strictly in canonical index order
+ * Concatenates per-setting `7,104 B` `"CTLC"` capsules strictly in canonical index order
  * `0..capsules.length - 1`, preserving `0-ULP` worker-count invariance.
  */
-export function packGrasCapsulesCanonical(capsules: readonly Uint8Array[]): Uint8Array {
-  const totalBytes = capsules.length * AFARS_GRAS_WIRE_BYTES;
+export function packCtlcCapsulesCanonical(capsules: readonly Uint8Array[]): Uint8Array {
+  const totalBytes = capsules.length * AFARS_CTLC_WIRE_BYTES;
   const out = new Uint8Array(totalBytes);
   for (let i = 0; i < capsules.length; i += 1) {
     const cap = capsules[i];
-    if (cap && cap.byteLength === AFARS_GRAS_WIRE_BYTES) {
-      out.set(cap, i * AFARS_GRAS_WIRE_BYTES);
+    if (cap && cap.byteLength === AFARS_CTLC_WIRE_BYTES) {
+      out.set(cap, i * AFARS_CTLC_WIRE_BYTES);
     }
   }
   return out;

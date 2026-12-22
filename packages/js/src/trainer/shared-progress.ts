@@ -7,7 +7,7 @@
  */
 
 import {
-  AFARS_GRAS_WIRE_BYTES,
+  AFARS_CTLC_WIRE_BYTES,
   AFARS_MAX_CONTROLS,
   AFARS_MAX_TARGETS,
   MAX_SHARD_OUT_F64,
@@ -259,7 +259,7 @@ export interface SharedArenaLayout {
   readonly shardUNormOffset: number;
   readonly shardSwitchOptsOffset: number;
   readonly shardOutOffset: number;
-  readonly shardGrasOutOffset: number;
+  readonly shardCtlcOutOffset: number;
 }
 
 export interface SharedArenaViews {
@@ -281,7 +281,7 @@ export interface SharedArenaViews {
   readonly shardUNorm: Float32Array;
   readonly shardSwitchOpts: Uint8Array;
   readonly shardOut: Float64Array;
-  readonly shardGrasOut: Uint8Array;
+  readonly shardCtlcOut: Uint8Array;
 }
 
 function align64(n: number): number {
@@ -317,8 +317,8 @@ export function computeSharedArenaLayout(
   const shardUNormOffset = align64(shardStemMetaOffset + safeTasks * 4);
   const shardSwitchOptsOffset = align64(shardUNormOffset + safeTasks * AFARS_MAX_CONTROLS * 4);
   const shardOutOffset = align64(shardSwitchOptsOffset + safeTasks * AFARS_MAX_CONTROLS);
-  const shardGrasOutOffset = align64(shardOutOffset + safeTasks * MAX_SHARD_OUT_F64 * 8);
-  const totalBytes = align64(shardGrasOutOffset + safeTasks * AFARS_GRAS_WIRE_BYTES);
+  const shardCtlcOutOffset = align64(shardOutOffset + safeTasks * MAX_SHARD_OUT_F64 * 8);
+  const totalBytes = align64(shardCtlcOutOffset + safeTasks * AFARS_CTLC_WIRE_BYTES);
 
   return {
     totalBytes,
@@ -338,7 +338,7 @@ export function computeSharedArenaLayout(
     shardUNormOffset,
     shardSwitchOptsOffset,
     shardOutOffset,
-    shardGrasOutOffset,
+    shardCtlcOutOffset,
   };
 }
 
@@ -384,10 +384,10 @@ export function createSharedArenaViews(
       safeTasks * AFARS_MAX_CONTROLS,
     ),
     shardOut: new Float64Array(buffer, layout.shardOutOffset, safeTasks * MAX_SHARD_OUT_F64),
-    shardGrasOut: new Uint8Array(
+    shardCtlcOut: new Uint8Array(
       buffer,
-      layout.shardGrasOutOffset,
-      safeTasks * AFARS_GRAS_WIRE_BYTES,
+      layout.shardCtlcOutOffset,
+      safeTasks * AFARS_CTLC_WIRE_BYTES,
     ),
   };
 }

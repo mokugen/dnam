@@ -9,7 +9,7 @@
 import { DnamError, fromNativeError } from "../errors.js";
 import { patchWasmMemoryImport } from "../internal/native/wasm/memory.js";
 import { decodeUtf8, encodeUtf8, type RawWorkerTrainerExports } from "./cpu-fallback/abi.js";
-import { readGrasCapsuleUattLoss } from "./sharded-solver.js";
+import { readCtlcCapsuleUattLoss } from "./sharded-solver.js";
 import {
   DNPR_WIRE_BYTES,
   TRAINER_WASM_INITIAL_PAGES,
@@ -618,7 +618,7 @@ export class WorkerTrainerWasm {
 
   /**
    * Solves one independent per-setting `P = 0` `AFARS` homotopy shard on the frozen SIMO
-   * Circuit-Union board (`dbinBytes`), returning `{ loss, grasBytes }` (`7,104 B` capsule).
+   * Circuit-Union board (`dbinBytes`), returning `{ loss, ctlcBytes }` (`7,104 B` capsule).
    */
   evalAfarsSettingShard(options: {
     readonly dbinBytes: Uint8Array;
@@ -636,7 +636,7 @@ export class WorkerTrainerWasm {
     readonly dryR: Float32Array;
     readonly wetL: Float32Array;
     readonly wetR: Float32Array;
-  }): { readonly loss: number; readonly grasBytes: Uint8Array } {
+  }): { readonly loss: number; readonly ctlcBytes: Uint8Array } {
     const n = Math.min(
       options.dryL.length,
       options.dryR.length,
@@ -648,7 +648,7 @@ export class WorkerTrainerWasm {
       options.targetIds.byteOffset,
       options.targetIds.byteLength,
     );
-    const grasBytes = this.withBytes(options.dbinBytes, (dPtr, dLen) =>
+    const ctlcBytes = this.withBytes(options.dbinBytes, (dPtr, dLen) =>
       this.withF32(options.uNorm, (uPtr, uLen) =>
         this.withBytes(options.switchOpts, (swPtr, swLen) =>
           this.withBytes(tidBytes, (tPtr) =>
@@ -691,24 +691,24 @@ export class WorkerTrainerWasm {
         ),
       ),
     );
-    return { loss: readGrasCapsuleUattLoss(grasBytes, 0), grasBytes };
+    return { loss: readCtlcCapsuleUattLoss(ctlcBytes, 0), ctlcBytes };
   }
 
   /**
    * Assembles `ControlBusAfarsV5Wire` in closed form (`< 2 ms`) from canonically ordered packed
-   * `W_s x 7,104 B` `"GRAS"` pullback capsules, returning updated `.dnam-bin` bytes (`0-ULP`).
+   * `W_s x 7,104 B` `"CTLC"` pullback capsules, returning updated `.dnam-bin` bytes (`0-ULP`).
    */
-  assembleAfarsFromGras(options: {
+  assembleAfarsFromCtlc(options: {
     readonly dbinBytes: Uint8Array;
     readonly tier: 0 | 1 | 2 | 3;
     readonly numControls: number;
     readonly switchCtrlMask: number;
-    readonly packedGrasBytes: Uint8Array;
+    readonly packedCtlcBytes: Uint8Array;
   }): Uint8Array {
     return this.withBytes(options.dbinBytes, (dPtr, dLen) =>
-      this.withBytes(options.packedGrasBytes, (gPtr, gLen) => {
+      this.withBytes(options.packedCtlcBytes, (gPtr, gLen) => {
         this.checkRc(
-          this.exports.dnam_wasm_trainer_assemble_afars_from_gras(
+          this.exports.dnam_wasm_trainer_assemble_afars_from_ctlc(
             dPtr,
             dLen,
             options.tier,
