@@ -237,10 +237,17 @@ pub(super) fn optimize_single_tier_candidate_scored(
         lock_g_di_zero: ctx.lock_g_di_zero,
     };
     refresh_closed_form_readouts(&mut cand, ctx, &vp_ctx, &vp_cfg)?;
+    let fast_compact = ctx.lbfgs_steps <= 4 && ctx.ste_polish_steps <= 1;
+    let cand_init_vp = if fast_compact {
+        let mut init_s = cand.clone();
+        snap_tier_to_exact_wire(&mut init_s, tier)?;
+        Some(init_s)
+    } else {
+        None
+    };
     // When Multi-RHS shared-backbone co-training is active on `Lite`, or in compact fast-stop
     // runs (`lbfgs_steps <= 4 && ste_polish_steps <= 1`), skip pre-optimization single-stem
     // `cand_init_*` snapshots so ranking uses the post-optimization candidates directly.
-    let fast_compact = ctx.lbfgs_steps <= 4 && ctx.ste_polish_steps <= 1;
     let retain_pre_opt_snapshots =
         !fast_compact && !(tier == Tier::Lite && !ctx.multi_rhs_stems.is_empty());
     let (cand_init_dual, cand_init_dual_ss, cand_init_m4) = if retain_pre_opt_snapshots {
@@ -315,6 +322,9 @@ pub(super) fn optimize_single_tier_candidate_scored(
     snap_tier_to_exact_wire_babai(&mut cand_vp, tier, &phi_babai, &vp_ctx, &ctx.eval_cfg)?;
 
     let mut raw_models = vec![cand.clone(), cand_vp];
+    if let Some(m) = cand_init_vp {
+        raw_models.push(m);
+    }
     if let Some(m) = cand_fin_dual {
         raw_models.push(m);
     }
