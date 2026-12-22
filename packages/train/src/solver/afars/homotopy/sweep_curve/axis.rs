@@ -19,6 +19,7 @@ use super::super::AfarsHomotopyConfig;
 
 const WINDOW_CAUSAL_LEAD_FRAMES: usize = 256;
 const MUTED_WINDOW_RMS_THRESHOLD: f64 = 1.0e-4;
+const SILENT_DRY_WINDOW_RMS_THRESHOLD: f64 = 5.0e-4;
 
 /// Detected single continuous axis swept across `MODE_A_SWEEP` windows.
 pub(in super::super) struct SweepAxis1D {
@@ -319,6 +320,22 @@ pub(super) fn prepare_sweep_windows<'a>(
         let dry_r = &stem.dry_r[opt_start..end];
         let tgt_l = &stem.target_l[opt_start..end];
         let tgt_r = &stem.target_r[opt_start..end];
+        let act_n = tgt_l.len().saturating_sub(warmup).max(1) as f64;
+        let dry_sq: f64 = dry_l[warmup..]
+            .iter()
+            .zip(&dry_r[warmup..])
+            .map(|(&l, &r)| {
+                if cfg.is_stereo {
+                    0.5 * (l * l + r * r)
+                } else {
+                    l * l
+                }
+            })
+            .sum::<f64>()
+            / act_n;
+        if dry_sq.sqrt() < SILENT_DRY_WINDOW_RMS_THRESHOLD {
+            continue;
+        }
         let dry_guide = build_dry_guide_signal(dry_l, dry_r, !cfg.is_stereo);
         let uatt_eval = UattLossEvaluator::new(
             &dry_guide,
@@ -337,22 +354,9 @@ pub(super) fn prepare_sweep_windows<'a>(
         let (seg_lo, seg_hi, seg_alpha) = locate_knot_segment(knots, u_val);
         let w_raw = win.weight.max(1.0e-3);
         let bw_score = compute_dry_window_bandwidth_score(dry_l, dry_r, warmup, cfg.sample_rate_hz);
-        let act_n = tgt_l.len().saturating_sub(warmup).max(1) as f64;
         let tgt_sq: f64 = tgt_l[warmup..]
             .iter()
             .zip(&tgt_r[warmup..])
-            .map(|(&l, &r)| {
-                if cfg.is_stereo {
-                    0.5 * (l * l + r * r)
-                } else {
-                    l * l
-                }
-            })
-            .sum::<f64>()
-            / act_n;
-        let dry_sq: f64 = dry_l[warmup..]
-            .iter()
-            .zip(&dry_r[warmup..])
             .map(|(&l, &r)| {
                 if cfg.is_stereo {
                     0.5 * (l * l + r * r)

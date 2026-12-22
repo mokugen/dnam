@@ -20,6 +20,7 @@ use super::super::{VmSettingSpec, eval_vm_at_setting};
 use super::{MUTED_STEM_RMS_LIN, ModulatedUpperStripContext, eval_frozen_z_and_slot31, stem_rms};
 
 const MIN_SWEEP_WINDOW_FRAMES: usize = 1_024;
+const SILENT_DRY_SWEEP_RMS_THRESHOLD: f64 = 5.0e-4;
 const LEVERAGE_LAMBDA_0: f64 = 1.0e-3;
 const LEVERAGE_EPS_R: f64 = 1.0e-2;
 const LEVERAGE_TAU_WEIGHT: f64 = 0.50;
@@ -420,6 +421,15 @@ pub(super) fn collect_and_select_modulated_readout_samples(
                 && stem.dry_l[mid] == dl_ref[mid]
                 && stem.dry_l[seg_end - 1] == dl_ref[seg_end - 1];
             if !same_dry {
+                continue;
+            }
+            let dl_seg = &stem.dry_l[seg_st..seg_end];
+            let dr_seg = if ctx.cfg.is_stereo {
+                &stem.dry_r[seg_st..seg_end]
+            } else {
+                dl_seg
+            };
+            if stem_rms(dl_seg, dr_seg, ctx.cfg.is_stereo) < SILENT_DRY_SWEEP_RMS_THRESHOLD {
                 continue;
             }
             let tl_seg = &stem.target_l[seg_st..seg_end];

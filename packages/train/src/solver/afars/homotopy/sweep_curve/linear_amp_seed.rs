@@ -203,7 +203,6 @@ pub(super) fn seed_linear_amplitude_pass_a(
             }
         }
         if den <= 1.0e-12 {
-            all_windows_dora_safe = false;
             continue;
         }
         if all_windows_dora_safe {
@@ -574,6 +573,51 @@ mod tests {
             "expected StripLog2Gain slope, got {}",
             c1_dora[0]
         );
+
+        // Silent dry-gap sweep windows (e.g., R2 decay pauses) are excluded by `prepare_sweep_windows`
+        // so they never trigger false `is_muted` flags or unlock DoRA Head 0.
+        let mut dry_gap = dry.clone();
+        let mut tgt_gap = tgt_unmuted.clone();
+        for i in 2_048..3_072 {
+            dry_gap[i] = 0.0;
+            tgt_gap[i] = 0.0;
+        }
+        let stem_gap = AfarsControlStem {
+            dry_l: &dry_gap,
+            dry_r: &dry_gap,
+            target_l: &tgt_gap,
+            target_r: &tgt_gap,
+            ..stem_unmuted
+        };
+        let pws_gap = prepare_sweep_windows(
+            &board,
+            &stem_gap,
+            &wins,
+            &axis,
+            &knots,
+            &eval_cfg,
+            &UattLossWeights::default(),
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(pws_gap.len(), 3);
+        assert!(pws_gap.iter().all(|pw| !pw.is_muted));
+        let mut c0_gap = vec![0.0; 2 + AFARS_Z_HEAD_DIM];
+        let mut c1_gap = vec![0.0; 2 + AFARS_Z_HEAD_DIM];
+        let out_gap = seed_linear_amplitude_pass_a(
+            &board,
+            &pws_gap,
+            &eval_cfg,
+            &kinds_dora,
+            &bounds_dora,
+            true,
+            false,
+            &mut c0_gap,
+            &mut c1_gap,
+        );
+        assert!(out_gap.seeded && out_gap.lock_dora_head0);
+        assert_eq!(c0_gap[2], 0.0);
+        assert_eq!(c1_gap[2], 0.0);
 
         // Unspanned board (`w_ro_head = 0`) cleanly declines seeding.
         let mut zero_head = board;

@@ -27,6 +27,7 @@ use super::{
 
 const DUAL_LIVE_WEIGHT: f64 = 0.15;
 const DUAL_MASTER_WEIGHT: f64 = 0.85;
+const SILENT_DRY_POSE_RMS_THRESHOLD: f64 = 5.0e-4;
 const _: () = assert!((DUAL_LIVE_WEIGHT + DUAL_MASTER_WEIGHT) == 1.0);
 
 #[inline]
@@ -368,6 +369,11 @@ pub fn extract_kronecker_audio_blocks(
         &pivot_stem.target_r[piv_w..piv_n],
         cfg.is_stereo,
     );
+    let pivot_dry_rms = stereo_rms(
+        &pivot_stem.dry_l[piv_w..piv_n],
+        &pivot_stem.dry_r[piv_w..piv_n],
+        cfg.is_stereo,
+    );
 
     let zero_lfo = [0.0_f32; 8];
     let zero_env = [0.0_f32; 4];
@@ -427,6 +433,14 @@ pub fn extract_kronecker_audio_blocks(
         };
 
         for (p_start, p_end, sw_opts, u_norm, p_weight) in poses {
+            let pose_dry_rms = stereo_rms(
+                &stem.dry_l[p_start..p_end],
+                &stem.dry_r[p_start..p_end],
+                cfg.is_stereo,
+            );
+            if !stem.sweep_windows.is_empty() && pose_dry_rms < SILENT_DRY_POSE_RMS_THRESHOLD {
+                continue;
+            }
             let (theta_f32, _) = eval_afars_wire_point_f32(
                 wire,
                 cfg.tier.index(),
@@ -542,7 +556,12 @@ pub fn extract_kronecker_audio_blocks(
                 &stem.target_r[p_start..p_end],
                 cfg.is_stereo,
             );
-            let rdb = rel_db(pose_rms, pivot_rms);
+            let ref_rms = if !stem.sweep_windows.is_empty() && pivot_dry_rms > 1.0e-12 {
+                pivot_rms * (pose_dry_rms / pivot_dry_rms)
+            } else {
+                pivot_rms
+            };
+            let rdb = rel_db(pose_rms, ref_rms);
 
             let pose_meta = BlockPoseMeta {
                 stem_index: stem.stem_index,
@@ -782,5 +801,52 @@ mod tests {
         assert!(rep.uatt_after < 0.05 * rep.uatt_before);
         let (_, z_hi) = eval_afars_wire_point_f32(&wire, 0, &[0; 16], &u_hi, &[0.0; 8], &[0.0; 4]);
         assert!((z_hi[1] - 0.85).abs() < 0.08, "z_hi[1]={}", z_hi[1]);
+
+        // Silent dry-gap sweep windows must be skipped and low-level active sweep bursts (`-30 dBFS`)
+        // at unity device gain must keep `rel_rms_db` near `0 dB` so Head 0 remains locked.
+        let mut dry_quiet = dry.clone();
+        for x in &mut dry_quiet[128..320] {
+            *x = 0.0;
+        }
+        for x in &mut dry_quiet[320..512] {
+            *x *= 0.03;
+        }
+        let y_quiet = eval_v5_model_forward(&model, &dry_quiet, &dry_quiet, &eval_cfg).unwrap();
+        let q_wins = [
+            SweepWindowSlice {
+                start_frame: 128,
+                end_frame: 320,
+                switch_opts: [0; 16],
+                u_norm: u_hi,
+                weight: 1.0,
+            },
+            SweepWindowSlice {
+                start_frame: 320,
+                end_frame: 512,
+                switch_opts: [0; 16],
+                u_norm: u_hi,
+                weight: 1.0,
+            },
+        ];
+        let stems_q = [
+            stems[0],
+            AfarsControlStem {
+                dry_l: &dry_quiet,
+                dry_r: &dry_quiet,
+                target_l: &y_quiet.out_l,
+                target_r: &y_quiet.out_r,
+                sweep_windows: &q_wins,
+                ..stems[1]
+            },
+        ];
+        let q_blks = extract_kronecker_audio_blocks(&model, &wire, &stems_q, &meta, &cfg).unwrap();
+        assert_eq!(q_blks.len(), 4, "1 stationary + 3x64 active quiet blocks");
+        for blk in &q_blks[1..] {
+            assert!(
+                blk.rel_rms_db.is_some_and(|db| db > -2.0),
+                "quiet unity burst must stay near 0 dB rel_rms_db, got {:?}",
+                blk.rel_rms_db
+            );
+        }
     }
 }
