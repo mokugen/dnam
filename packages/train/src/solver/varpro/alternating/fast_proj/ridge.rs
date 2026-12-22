@@ -123,6 +123,7 @@ pub(in crate::solver::varpro::alternating) fn weight_basis_columns(
         num_frames: n,
         tier: psi.tier,
         mono_4lane: psi.mono_4lane,
+        pss_period_frames: None,
         cols_l,
         cols_r,
     }
@@ -253,6 +254,7 @@ mod tests {
             num_frames: n,
             tier: Tier::Lite,
             mono_4lane: true,
+            pss_period_frames: None,
             cols_l: cols_a.clone(),
             cols_r: cols_a,
         };
@@ -261,6 +263,7 @@ mod tests {
             num_frames: n,
             tier: Tier::Lite,
             mono_4lane: true,
+            pss_period_frames: None,
             cols_l: cols_b.clone(),
             cols_r: cols_b,
         };

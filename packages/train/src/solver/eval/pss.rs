@@ -4,8 +4,8 @@
 //!
 //! - **Periodicity Guard:** Activates strictly when `N = k * N_p` (`N_p >= 64`), the input
 //!   waveform is `N_p`-periodic across periods, no incommensurate free-running `PooledBusP`
-//!   phasor (`phasor_freq_hz`) or sub-octave tracker breaks `N_p`-periodicity, and no clocked
-//!   `Pooled Q` ZOH or `TransportQuad` is active; otherwise falls back cleanly to warm-carry /
+//!   phasor (`phasor_freq_hz`) or sub-octave tracker breaks `N_p`-periodicity, and no `Pooled Q`
+//!   quantizer/ZOH or `TransportQuad` is active; otherwise falls back cleanly to warm-carry /
 //!   standard evaluation.
 //! - **Linear States (`TPT-SVF`, `H1` Hilbert allpass, 1-pole `D_0` / `T_refl` / `T1`):**
 //!   Exact closed-form jump $\mathbf{x}_{\mathrm{PSS}}[0] = (\mathbf{I} - \mathbf{M})^{-1}\mathbf{x}_0[N_p]$
@@ -64,7 +64,7 @@ pub enum PssFallbackReason {
     IncommensuratePooledPPhasor,
     /// Active `T1+` sub-octave tracker (`op_p_alpha_oct` / `op_p_beta_oc2`) breaks `N_p`-periodicity.
     ActiveSubOctaveTracker,
-    /// Active clocked `Pooled Q` ZOH stage breaks `N_p`-periodicity.
+    /// Active `Pooled Q` (clocked ZOH or staircase bitcrusher) requires standard evaluation.
     ActiveClockedPooledQ,
     /// Active `Op-T` `TransportQuad` requires warm-carry / standard stateful rollout.
     ActiveTransportQuad,
@@ -149,8 +149,7 @@ pub fn check_pss_periodicity_guard(
             return PssEligibility::Ineligible(PssFallbackReason::ActiveTransportQuad);
         }
     }
-    if (plan.q_pre_mix > 0.0 || plan.q_post_mix > 0.0) && model.pooled_q.zoh_hold_depth_48k() > 0.0
-    {
+    if plan.q_pre_mix > 0.0 || plan.q_post_mix > 0.0 {
         return PssEligibility::Ineligible(PssFallbackReason::ActiveClockedPooledQ);
     }
     if plan.p_params.active {
@@ -675,14 +674,60 @@ mod tests {
         model.pooled_p.crossbar_op_gains[0] = 0.0;
         model.pooled_p.phasor_freq_hz = [0.0; 4];
 
-        // Active clocked Pooled Q rejects PSS.
+        // Active clocked or pure-staircase Pooled Q rejects PSS unconditionally.
         model.pooled_q.pre_mix = 0.5;
         model.pooled_q.zoh_rate_hz = 12_000.0;
         assert_eq!(
             check_pss_periodicity_guard(&model, &sig, &sig, &cfg, np),
             PssEligibility::Ineligible(PssFallbackReason::ActiveClockedPooledQ)
         );
+        // Pure staircase bitcrusher (`zoh_rate_hz == 0.0` => `zoh_hold_depth_48k() == 0.0`)
+        // must also reject PSS and match standard `eval_v5_model_forward` bit-for-bit.
+        model.pooled_q.zoh_rate_hz = 0.0;
+        model.pooled_q.gamma_bc = 0.75;
+        model.pooled_q.beta_q = 4.0;
+        model.strips[0].w_in_mid[0] = 1.0;
+        model.strips[0].w_ro_lr[0][16] = 1.0;
+        assert_eq!(model.pooled_q.zoh_hold_depth_48k(), 0.0);
+        assert_eq!(
+            check_pss_periodicity_guard(&model, &sig, &sig, &cfg, np),
+            PssEligibility::Ineligible(PssFallbackReason::ActiveClockedPooledQ)
+        );
+        let pss_q_pre = eval_v5_model_pss_forward(&model, &sig, &sig, &cfg, np).unwrap();
+        let std_q_pre =
+            crate::solver::eval::eval_v5_model_forward(&model, &sig, &sig, &cfg).unwrap();
+        assert_eq!(pss_q_pre.out_l, std_q_pre.out_l);
+        assert_eq!(pss_q_pre.out_r, std_q_pre.out_r);
+
+        let mut model_no_q = model.clone();
+        model_no_q.pooled_q.pre_mix = 0.0;
+        let std_no_q =
+            crate::solver::eval::eval_v5_model_forward(&model_no_q, &sig, &sig, &cfg).unwrap();
+        let q_pre_diff: f64 = pss_q_pre
+            .out_l
+            .iter()
+            .zip(&std_no_q.out_l)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            q_pre_diff > 1.0e-3,
+            "pure staircase pre_mix PooledBusQ must remain active, diff={q_pre_diff:.3e}"
+        );
+
         model.pooled_q.pre_mix = 0.0;
+        model.pooled_q.post_mix = 0.5;
+        assert_eq!(
+            check_pss_periodicity_guard(&model, &sig, &sig, &cfg, np),
+            PssEligibility::Ineligible(PssFallbackReason::ActiveClockedPooledQ)
+        );
+        let pss_q_post = eval_v5_model_pss_forward(&model, &sig, &sig, &cfg, np).unwrap();
+        let std_q_post =
+            crate::solver::eval::eval_v5_model_forward(&model, &sig, &sig, &cfg).unwrap();
+        assert_eq!(pss_q_post.out_l, std_q_post.out_l);
+        assert_eq!(pss_q_post.out_r, std_q_post.out_r);
+        model.pooled_q.post_mix = 0.0;
+        model.pooled_q.gamma_bc = 0.0;
+        model.pooled_q.beta_q = 0.0;
 
         // Active TransportQuad rejects PSS.
         model.transport_quads[0].input_gains = [0.5, 0.0, 0.0, 0.0];

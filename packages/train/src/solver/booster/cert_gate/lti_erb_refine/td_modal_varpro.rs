@@ -139,6 +139,7 @@ fn extract_reduced_modal_basis(
         num_frames: n,
         tier,
         mono_4lane: phi.mono_4lane,
+        pss_period_frames: None,
         cols_l,
         cols_r,
     }

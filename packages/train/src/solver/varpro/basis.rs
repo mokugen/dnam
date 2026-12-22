@@ -6,6 +6,8 @@
 //! Block-Triangular `STAT`, and Constructive Strip Boosting (`ADR-0030`,
 //! `ref[train.pipeline.nested-varpro-schur]`, `ref[train.pipeline.isomorphism-parity]`).
 
+mod pss;
+
 use dnam_kernels::SONA_V5_FEATURES_PER_STRIP;
 use dnam_vm::Tier;
 use dnam_vm::bin::DNBN_FLAG_WET_POLARITY_INV;
@@ -25,6 +27,8 @@ use crate::solver::eval::t_refl_bptt::{
 use crate::solver::model::SonaV5ModelF64;
 use crate::solver::pooled::op_t_quad::bank::step_op_t_bank_highway_frame_fwd;
 use crate::solver::pooled::op_t_quad::forward::{OpTQuadStepState, OpTTopRead};
+
+use self::pss::extract_v5_basis_matrix_1x_pss;
 
 /// Canonical nested `STAT` / `VarPro` block widths `[Lite, Full, Pro, Ultra]` (`sum = 226 <= 256`).
 ///
@@ -97,6 +101,9 @@ pub struct SonaV5BasisMatrix {
     pub tier: Tier,
     /// `true` when extracted via the `1 -> 1` 4-lane mono path (`cols_r == cols_l`).
     pub mono_4lane: bool,
+    /// Exact periodic steady-state period `N_p` when extracted in analytical `PSS` mode, or `None`
+    /// when extracted via standard non-periodic zero-state / warm-carry rollout.
+    pub pss_period_frames: Option<usize>,
     /// Left channel columns `[col * num_frames + n]`.
     pub cols_l: Vec<f64>,
     /// Right channel columns `[col * num_frames + n]`.
@@ -470,6 +477,7 @@ pub fn extract_v5_basis_matrix_1x(
         num_frames: n,
         tier: cfg.tier,
         mono_4lane: plan.mono_4lane,
+        pss_period_frames: None,
         cols_l,
         cols_r,
     })
@@ -532,7 +540,7 @@ pub fn filter_basis_by_t_reflections(
             scale,
             g_refl,
         };
-        if let Some(np) = cfg.pss_period_frames
+        if let Some(np) = phi.pss_period_frames
             && np >= crate::solver::eval::PSS_MIN_PERIOD_FRAMES
             && n >= np
             && n.is_multiple_of(np)
@@ -550,181 +558,9 @@ pub fn filter_basis_by_t_reflections(
         num_frames: n,
         tier: phi.tier,
         mono_4lane: phi.mono_4lane,
+        pss_period_frames: phi.pss_period_frames,
         cols_l: psi_l,
         cols_r: psi_r,
-    }
-}
-
-fn extract_v5_basis_matrix_1x_pss(
-    model: &SonaV5ModelF64,
-    in_l: &[f64],
-    in_r: &[f64],
-    cfg: &SonaV5EvalConfig,
-    np: usize,
-    pss_st: &crate::solver::eval::SonaV5EvalState,
-) -> SonaV5BasisMatrix {
-    let n = in_l.len();
-    let num_periods = n / np;
-    let plan = ResolvedEvalPlan::build(model, cfg, &in_l[..np], &in_r[..np]);
-    let active_strips = plan.active_strips;
-    let dim = tier_basis_dim(cfg.tier);
-
-    let mut d0_front = pss_st.d0_front;
-    let mut hb31_up = pss_st.hb31_up;
-    let mut pooled_p = pss_st.pooled_p;
-    let mut strip_states = pss_st.strips[..active_strips].to_vec();
-
-    let mut cols_l = vec![0.0_f64; dim * n];
-    let mut cols_r = vec![0.0_f64; dim * n];
-    let pdc_c = plan.pdc_samples.min(U1X_RING_CAP - 1);
-    for t in 0..np {
-        let src_t = (t + np - (pdc_c % np)) % np;
-        let ul = in_l[src_t];
-        let ur = if plan.single_input || plan.mono_4lane {
-            ul
-        } else {
-            in_r[src_t]
-        };
-        for r in 0..num_periods {
-            cols_l[SONA_V5_G_DI_COL * n + r * np + t] = ul;
-            cols_r[SONA_V5_G_DI_COL * n + r * np + t] = ur;
-        }
-    }
-
-    // Record raw 1-period core-rate L_2 and post-S_3 taps so binomial L_2 alignment and DECIM47/SHARP3
-    // wrap circularly modulo `np` at exact PSS (`0-ULP` parity with `eval_v5_model_pss_forward`).
-    let mp = np * plan.m_core;
-    let mut raw_l2 = vec![vec![[[0.0_f64; 8]; 2]; mp]; active_strips];
-    let mut raw_post = vec![vec![[[0.0_f64; 20]; 2]; mp]; active_strips];
-    let mut tape = StripStepTapeF64::default();
-    for t in 0..np {
-        let u_in = [in_l[t], if plan.single_input { in_l[t] } else { in_r[t] }];
-        let u_front = step_d0_front_forward_f64(&plan.d0_params, u_in, &mut d0_front, None);
-        let u_subs = if plan.m_core == 2 {
-            hb31_up.step_stereo(u_front)
-        } else {
-            [u_front, [0.0; 2]]
-        };
-        for sub in 0..plan.m_core {
-            let m = t * plan.m_core + sub;
-            let (p_car, sub_inj, _) = pooled_p.step_forward_sub(&plan.p_params, u_subs[sub]);
-            let u_strip = [u_subs[sub][0] + sub_inj[0], u_subs[sub][1] + sub_inj[1]];
-            let mut cum = [0.0_f64; 2];
-            for ti in 0..=plan.max_tier_idx {
-                let hwy_in = StripHighwayInF64 {
-                    u_in: u_strip,
-                    s_core_lt: if ti == 0 { [0.0; 2] } else { cum },
-                    v_t: [0.0; 2],
-                };
-                let rng = tier_strip_range_by_idx(ti);
-                let mut st_outs = [[0.0_f64; 2]; 4];
-                for (local_k, s) in rng.clone().enumerate() {
-                    let g_s = cfg.g_strip[s].clamp(0.0, 4.0);
-                    st_outs[local_k] = step_strip_forward_f64(
-                        &model.strips[s],
-                        g_s,
-                        hwy_in,
-                        p_car,
-                        plan.f_s_core,
-                        plan.mono_4lane,
-                        &mut strip_states[s],
-                        Some(&mut tape),
-                    )
-                    .out_lr;
-                    let (l2_c, post_c) =
-                        tape.readout_28_taps_with_modal_gauge(&model.strips[s].post_s3_b_modal);
-                    raw_l2[s][m] = l2_c;
-                    raw_post[s][m] = post_c;
-                }
-                let delta = match rng.len() {
-                    1 => st_outs[0],
-                    2 => [st_outs[0][0] + st_outs[1][0], st_outs[0][1] + st_outs[1][1]],
-                    _ => [
-                        (st_outs[0][0] + st_outs[1][0]) + (st_outs[2][0] + st_outs[3][0]),
-                        (st_outs[0][1] + st_outs[1][1]) + (st_outs[2][1] + st_outs[3][1]),
-                    ],
-                };
-                cum = if ti == 0 {
-                    delta
-                } else {
-                    [cum[0] + delta[0], cum[1] + delta[1]]
-                };
-            }
-        }
-    }
-
-    for s in 0..active_strips {
-        let g_s = cfg.g_strip[s].clamp(0.0, 4.0);
-        let col_base = strip_basis_col_offset(s);
-        for f in 0..SONA_V5_FEATURES_PER_STRIP {
-            let mut feat_subs = vec![[0.0_f64; 2]; mp];
-            if f < 8 {
-                for m in 0..mp {
-                    let m1 = (m + mp - 1) % mp;
-                    let m2 = (m + mp - 2) % mp;
-                    let l2_l = 0.25
-                        * ((raw_l2[s][m][0][f] + raw_l2[s][m2][0][f]) + 2.0 * raw_l2[s][m1][0][f]);
-                    let l2_r = if plan.mono_4lane {
-                        l2_l
-                    } else {
-                        0.25 * ((raw_l2[s][m][1][f] + raw_l2[s][m2][1][f])
-                            + 2.0 * raw_l2[s][m1][1][f])
-                    };
-                    feat_subs[m] = [g_s * l2_l, g_s * l2_r];
-                }
-            } else {
-                let pf = f - 8;
-                for m in 0..mp {
-                    let pl = raw_post[s][m][0][pf];
-                    let pr = if plan.mono_4lane {
-                        pl
-                    } else {
-                        raw_post[s][m][1][pf]
-                    };
-                    feat_subs[m] = [g_s * pl, g_s * pr];
-                }
-            }
-            let col = col_base + f;
-            if plan.m_core == 2 {
-                let mut dn = Hb31DownStateF64::default();
-                for k in 0..dnam_kernels::DECIM47_HIST_LEN {
-                    let src_t = (np - 1 - (k % np)) % np;
-                    dn.even_hist[k] = feat_subs[2 * src_t];
-                    dn.odd_delay[k] = feat_subs[2 * src_t + 1];
-                }
-                for t in 0..np {
-                    let val = dn.step_stereo_with_table(
-                        feat_subs[2 * t],
-                        feat_subs[2 * t + 1],
-                        plan.decim47_table,
-                    );
-                    for r in 0..num_periods {
-                        cols_l[col * n + r * np + t] = val[0];
-                        cols_r[col * n + r * np + t] = val[1];
-                    }
-                }
-            } else {
-                let mut sh = Sharp3StateF64::default();
-                sh.hist[0] = feat_subs[np - 1];
-                sh.hist[1] = feat_subs[(np + np - 2) % np];
-                for t in 0..np {
-                    let val = sh.step_stereo(feat_subs[t], plan.sharp3_table);
-                    for r in 0..num_periods {
-                        cols_l[col * n + r * np + t] = val[0];
-                        cols_r[col * n + r * np + t] = val[1];
-                    }
-                }
-            }
-        }
-    }
-
-    SonaV5BasisMatrix {
-        dim,
-        num_frames: n,
-        tier: cfg.tier,
-        mono_4lane: plan.mono_4lane,
-        cols_l,
-        cols_r,
     }
 }
 
@@ -829,7 +665,9 @@ mod tests {
                 };
                 let fwd = eval_v5_model_forward(&model, &sig_l, &sig_r, &cfg).unwrap();
                 let phi = extract_v5_basis_matrix_1x(&model, &sig_l, &sig_r, &cfg).unwrap();
+                assert_eq!(phi.pss_period_frames, pss_opt);
                 let psi = filter_basis_by_t_reflections(&phi, &model, &cfg);
+                assert_eq!(psi.pss_period_frames, pss_opt);
                 let (out_l, out_r) = psi.contract_model_readout(&model);
                 let mut max_err = 0.0_f64;
                 for i in 0..n {
@@ -842,6 +680,98 @@ mod tests {
                     "os={os}x pss={pss_opt:?} Strip-Highway basis+T_refl linearity mismatch: max_err={max_err:.3e}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_varpro_basis_t_refl_respects_pss_guard_rejection_to_1e12() {
+        let sr = 48_000.0;
+        let np = 256_usize;
+        let n = 2 * np;
+        let mut model = SonaV5ModelF64::new(sr);
+        model.g_di_lr = [0.15, -0.12];
+        model.strips[0].w_in_mid = [0.55, 0.35, 0.25, 0.15];
+        model.strips[0].w_in_side = [0.18, -0.12, 0.08, 0.05];
+        model.strips[0].stages_l[0].log2_fc_hz = [
+            420.0_f64.log2(),
+            1_100.0_f64.log2(),
+            2_400.0_f64.log2(),
+            4_800.0_f64.log2(),
+        ];
+        model.strips[0].stages_l[0].k = [0.45, 0.45, 0.45, 0.45];
+        model.strips[0].stages_l[0].c_bp = [1.0; 4];
+        model.strips[0].stages_l[0].p_w_g = [0.55, -0.4, 0.35, -0.25];
+        model.strips[0].w_ro_lr[0][16] = 0.65;
+        model.strips[0].w_ro_lr[1][16] = 0.55;
+        model.strips[0].w_ro_lr[0][20] = -0.22;
+        model.strips[0].w_ro_lr[1][21] = 0.19;
+
+        // Active incommensurate PooledBusP LFO forces periodicity guard rejection of PSS.
+        model.pooled_p.crossbar_op_gains[0] = 0.75;
+        model.pooled_p.phasor_freq_hz[0] = 3.7;
+        model.t_reflections[0] = SparseErTapF64 {
+            delay_samples_48k: 64.375,
+            gain_l: 0.28,
+            gain_r: -0.21,
+            damp_log2_fc_hz: 3_600.0_f64.log2(),
+        };
+        model.t_reflections[1] = SparseErTapF64 {
+            delay_samples_48k: 19.25,
+            gain_l: -0.14,
+            gain_r: 0.17,
+            damp_log2_fc_hz: 0.0,
+        };
+
+        let per_l: Vec<f64> = (0..np)
+            .map(|i| {
+                let ph = TAU * (i as f64) / (np as f64);
+                0.45 * (3.0 * ph).sin() + 0.18 * (7.0 * ph).cos()
+            })
+            .collect();
+        let per_r: Vec<f64> = (0..np)
+            .map(|i| {
+                let ph = TAU * (i as f64) / (np as f64);
+                0.38 * (5.0 * ph).cos() - 0.16 * (9.0 * ph).sin()
+            })
+            .collect();
+        let sig_l = [per_l.as_slice(), per_l.as_slice()].concat();
+        let sig_r = [per_r.as_slice(), per_r.as_slice()].concat();
+
+        for os in [1_u16, 2_u16] {
+            let cfg = SonaV5EvalConfig {
+                tier: Tier::Lite,
+                sample_rate_hz: sr,
+                oversample_factor: os,
+                pss_period_frames: Some(np),
+                ..SonaV5EvalConfig::default()
+            };
+            let fwd = eval_v5_model_forward(&model, &sig_l, &sig_r, &cfg).unwrap();
+            let phi = extract_v5_basis_matrix_1x(&model, &sig_l, &sig_r, &cfg).unwrap();
+            assert_eq!(phi.pss_period_frames, None);
+            let psi = filter_basis_by_t_reflections(&phi, &model, &cfg);
+            assert_eq!(psi.pss_period_frames, None);
+            let (out_l, out_r) = psi.contract_model_readout(&model);
+
+            let mut max_err = 0.0_f64;
+            for i in 0..n {
+                max_err = max_err
+                    .max((out_l[i] - fwd.out_l[i]).abs())
+                    .max((out_r[i] - fwd.out_r[i]).abs());
+            }
+            assert!(
+                max_err < 1.0e-12,
+                "os={os}x guard-rejected PSS basis+T_refl must match forward: max_err={max_err:.3e}"
+            );
+
+            // Confirm period 1 differs from period 0 (non-periodic LFO + causal T_refl).
+            let mut per_diff = 0.0_f64;
+            for i in 0..np {
+                per_diff = per_diff.max((fwd.out_l[i + np] - fwd.out_l[i]).abs());
+            }
+            assert!(
+                per_diff > 1.0e-3,
+                "os={os}x incommensurate LFO + T_refl must produce distinct period 1: diff={per_diff:.3e}"
+            );
         }
     }
 }

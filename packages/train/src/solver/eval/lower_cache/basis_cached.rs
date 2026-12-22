@@ -222,6 +222,7 @@ pub fn extract_v5_basis_matrix_1x_cached(
         num_frames: n,
         tier: cfg.tier,
         mono_4lane: plan.mono_4lane,
+        pss_period_frames: None,
         cols_l,
         cols_r,
     })

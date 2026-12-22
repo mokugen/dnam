@@ -407,6 +407,7 @@ pub(in crate::solver::booster) fn solve_dual_mode_varpro_readout_pair(
                 num_frames: n_dual,
                 tier: eval_cfg.tier,
                 mono_4lane: pw_live.mono_4lane && pw_m4.mono_4lane,
+                pss_period_frames: None,
                 cols_l,
                 cols_r,
             };

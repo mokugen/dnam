@@ -277,6 +277,7 @@ fn slice_strip0_basis(psi: &SonaV5BasisMatrix, st: usize, en: usize) -> SonaV5Ba
         dim,
         num_frames: seg_len,
         mono_4lane: psi.mono_4lane,
+        pss_period_frames: None,
         cols_l,
         cols_r,
     }

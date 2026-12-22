@@ -289,6 +289,7 @@ fn extract_t_refl_tap_basis(
             num_frames: n,
             tier: eval_cfg.tier,
             mono_4lane: false,
+            pss_period_frames: None,
             cols_l,
             cols_r,
         },

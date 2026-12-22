@@ -181,6 +181,7 @@ fn bench_varpro_uplo_u_lite(c: &mut Criterion) {
         num_frames: n,
         tier: dnam_vm::Tier::Lite,
         mono_4lane: false,
+        pss_period_frames: None,
         cols_r: cols_l.clone(),
         cols_l,
     };

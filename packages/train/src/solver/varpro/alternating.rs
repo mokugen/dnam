@@ -178,6 +178,7 @@ pub fn apply_zone_and_erb_weighting(
             num_frames: n,
             tier: psi.tier,
             mono_4lane: psi.mono_4lane,
+            pss_period_frames: None,
             cols_l,
             cols_r,
         },
@@ -633,6 +634,7 @@ mod tests {
             num_frames: 128,
             tier: Tier::Full,
             mono_4lane: true,
+            pss_period_frames: None,
             cols_l: vec![0.1; full_dim * 128],
             cols_r: vec![0.1; full_dim * 128],
         };
@@ -656,6 +658,7 @@ mod tests {
             num_frames: 128,
             tier: Tier::Lite,
             mono_4lane: true,
+            pss_period_frames: None,
             cols_l: vec![0.1; 3 * 128],
             cols_r: vec![0.1; 3 * 128],
         };
