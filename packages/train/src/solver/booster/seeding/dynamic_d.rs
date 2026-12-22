@@ -13,6 +13,7 @@ use dnam_vm::Tier;
 use crate::error::TrainError;
 use crate::perceptual::loss::build_dry_guide_signal;
 use crate::perceptual::uatt::UattEvaluator;
+use crate::solver::eval::hb31::CORE_PDC_LIVE_2X;
 use crate::solver::eval::{SonaV5EvalConfig, eval_v5_model_forward};
 use crate::solver::model::{SonaV5ModelF64, SonaV5StripF64, StereoTrainingPairs};
 
@@ -288,14 +289,19 @@ pub fn seed_model_harmonic_then_dynamic_varpro(
         master_4x_box2: os >= 4,
         ridge_rel: 1.0e-8,
     };
+    let pdc_harm = if os >= 2 && n > CORE_PDC_LIVE_2X + dyn_cfg.warmup_frames + 32 {
+        CORE_PDC_LIVE_2X
+    } else {
+        0
+    };
     let harmonic_s0 = seed_strip_harmonic_varpro(
         &mut model.strips[0],
         0,
         StereoTrainingPairs {
-            in_l: &dry_l[..n],
-            in_r: &dry_r[..n],
-            target_l: &target_l[..n],
-            target_r: &target_r[..n],
+            in_l: &dry_l[..n - pdc_harm],
+            in_r: &dry_r[..n - pdc_harm],
+            target_l: &target_l[pdc_harm..n],
+            target_r: &target_r[pdc_harm..n],
         },
         &harm_cfg,
     );

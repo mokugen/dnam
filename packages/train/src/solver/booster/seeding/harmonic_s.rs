@@ -9,17 +9,20 @@
 //! Always executed **before** `Dynamic-VarPro` (`Atom D`) so static and hysteretic waveshaping
 //! harmonics are separated prior to dynamic envelope-gain identification.
 
-use core::f64::consts::PI;
+mod basis;
 
 use dnam_kernels::{
     MAX_ALG_R, MAX_SHAPE_S_DRIVE, MAX_SHAPE_S_G_EVEN, MAX_SHAPE_S_HYST_ETA, MAX_SHAPE_S_HYST_RHO,
-    MIN_SHAPE_S_ACTIVE_HYST_RHO, SHAPE_S_DEMAG_TAU_SEC, SHAPE_S_SAFETY_RAIL,
+    MIN_SHAPE_S_ACTIVE_HYST_RHO, SHAPE_S_SAFETY_RAIL,
 };
 
 use crate::linalg::cholesky::solve_uplo_u_cholesky;
 use crate::solver::eval::strip_bptt::{StripHighwayInF64, StripStateF64, step_strip_forward_f64};
 use crate::solver::model::{SonaV5StripF64, StereoTrainingPairs};
 use crate::wide_gram::{uplo_u_index, uplo_u_packed_len};
+
+use basis::{build_play_quadrature_column, hilbert_quadrature_centered, hpf_and_center_in_place};
+pub use basis::{build_shape_s_basis_columns, build_shape_s_hysteretic_basis_columns};
 
 /// AC-coupling 1-pole TPT high-pass corner (`20 Hz`) applied to all `ShapeS` basis columns and
 /// target residuals so unipolar `a_even >= 0` DC offset never fights AC-coupled targets.
@@ -40,6 +43,22 @@ pub const HARMONIC_VARPRO_HYST_MAX_SSE_RATIO: f64 = 0.95;
 /// Minimum solved `hyst_eta` required to arm `Play-ADAA1` magnetic hysteresis.
 pub const HARMONIC_VARPRO_HYST_MIN_ETA: f64 = 0.02;
 
+/// Maximum memoryless residual fraction (`sse_memless / y_sq <= 0.85`) required before probing
+/// `Play-ADAA1` hysteresis, rejecting misaligned noise floors.
+const HARMONIC_VARPRO_HYST_MAX_MEMLESS_NORM_SSE: f64 = 0.85;
+
+/// Maximum memoryless-over-linear SSE ratio (`sse_memless <= 0.90 * sse_lin_base`) required so
+/// pure-LTI linear phase shifts/delays never trigger nonlinear magnetic hysteresis.
+const HARMONIC_VARPRO_HYST_MAX_NL_OVER_LIN_RATIO: f64 = 0.90;
+
+/// Maximum 5-column residual fraction (`sse5 / y_sq <= 0.50`, i.e. `R^2 >= 0.50`) required to arm
+/// `Play-ADAA1` hysteresis over memoryless and Hilbert linear-phase baselines.
+const HARMONIC_VARPRO_HYST_MAX_TOTAL_NORM_SSE: f64 = 0.50;
+
+/// Maximum unconstrained quadrature-to-odd ratio `c_4 / c_1` permitted for physical `Play-ADAA1`
+/// hysteresis (rejecting near-zero `c_1` singularities that slam `hyst_eta` against its ceiling).
+const HARMONIC_VARPRO_HYST_MAX_RAW_ETA: f64 = 1.25;
+
 /// Normalized `r_peak` fractions probed for `Play-ADAA1` backlash radius `hyst_rho`.
 const HYST_RHO_PEAK_FRACS: [f64; 3] = [0.18, 0.40, 0.68];
 
@@ -49,6 +68,12 @@ const _: () = {
     assert!(HARMONIC_VARPRO_NL_ACTIVE_FLOOR > 0.0 && HARMONIC_VARPRO_NL_ACTIVE_FLOOR <= 1.0e-2);
     assert!(HARMONIC_VARPRO_HYST_MAX_SSE_RATIO > 0.5 && HARMONIC_VARPRO_HYST_MAX_SSE_RATIO < 1.0);
     assert!(HARMONIC_VARPRO_HYST_MIN_ETA > 0.0 && HARMONIC_VARPRO_HYST_MIN_ETA <= 0.2);
+    assert!(HARMONIC_VARPRO_HYST_MAX_TOTAL_NORM_SSE < HARMONIC_VARPRO_HYST_MAX_MEMLESS_NORM_SSE);
+    assert!(
+        HARMONIC_VARPRO_HYST_MAX_NL_OVER_LIN_RATIO > 0.5
+            && HARMONIC_VARPRO_HYST_MAX_NL_OVER_LIN_RATIO < 1.0
+    );
+    assert!(HARMONIC_VARPRO_HYST_MAX_RAW_ETA > MAX_SHAPE_S_HYST_ETA as f64);
 };
 
 /// Configuration for exact `4x4` `Harmonic-VarPro` `ShapeS` seeding.
@@ -115,202 +140,69 @@ impl Default for HarmonicVarProLaneSeed {
     }
 }
 
-/// Evaluates `AlgADAA1(0.5)` `(a_odd, a_even)` in `f64` matching `strip_bptt::cell_math` bit-for-bit.
-#[inline]
-fn eval_alg_adaa1_val_f64(r_prev: f64, r_curr: f64) -> (f64, f64) {
-    let lim = f64::from(MAX_ALG_R);
-    let rp = r_prev.clamp(-lim, lim);
-    let rn = r_curr.clamp(-lim, lim);
-    if rp.abs().max(rn.abs()) == 0.0 {
-        return (0.0, 0.0);
-    }
-    let sp = (1.0 + rp * rp).sqrt();
-    let sn = (1.0 + rn * rn).sqrt();
-    let inv_sp = 1.0 / sp;
-    let inv_sn = 1.0 / sn;
-    let inv_sum = 1.0 / (sn + sp);
-    let tn = (rn * rn) / (sn + 1.0);
-    let tp = (rp * rp) / (sp + 1.0);
-
-    let raw_odd = (rn + rp) * inv_sum * (1.0 + 0.5 * inv_sn * inv_sp);
-    let t_sum = tn + tp;
-    let t_prod = tn * tp;
-    let even_num = 2.0 * t_sum + t_sum * t_sum + t_prod * (1.0 + t_sum) + rn * rp;
-    let raw_even = even_num * inv_sum * inv_sn * inv_sp;
-    (raw_odd.clamp(-1.0, 1.0), raw_even.clamp(0.0, 1.0))
-}
-
-/// Evaluates odd $C^2$ wavefolder ADAA1 `w_odd` in `f64` matching `strip_bptt::cell_math` bit-for-bit.
-#[inline]
-fn eval_c2_wf_odd_val_f64(r_prev: f64, r_curr: f64) -> f64 {
-    let lim = f64::from(MAX_ALG_R);
-    let rp = r_prev.clamp(-lim, lim);
-    let rn = r_curr.clamp(-lim, lim);
-    let max_abs = rp.abs().max(rn.abs());
-    if max_abs == 0.0 {
-        return 0.0;
-    }
-    let lower = rp.min(rn);
-    let upper = rp.max(rn);
-    let cl_lo = lower.clamp(-1.0, 1.0);
-    let cl_hi = upper.clamp(-1.0, 1.0);
-    let inside = (cl_hi - cl_lo).max(0.0);
-    let m = 0.5 * (cl_hi + cl_lo);
-    let d = 0.5 * (cl_hi - cl_lo);
-    let m2 = m * m;
-    let d2 = d * d;
-    let om = 1.0 - (m2 + d2);
-    let q = om * om + 4.0 * m2 * d2;
-    let wf_int = m * om * q;
-    if max_abs <= 1.0 {
-        return wf_int;
-    }
-    let dist = upper - lower;
-    if inside <= 0.0 || dist <= 1.0e-12 {
-        return 0.0;
-    }
-    wf_int * (inside / dist)
-}
-
-/// Applies a zero-step-transient causal 1-pole `20 Hz` TPT high-pass filter (pre-seeded at the
-/// signal mean so constant DC offsets produce zero startup decay) and post-warmup mean removal.
-fn hpf_and_center_in_place(buf: &mut [f64], sr_core: f64, warmup: usize) {
-    let n = buf.len();
-    if n == 0 {
-        return;
-    }
-    let init_mean = buf.iter().sum::<f64>() / (n as f64);
-    let g = (PI * HARMONIC_VARPRO_HPF_HZ / sr_core.max(8_000.0)).tan();
-    let inv_1pg = 1.0 / (1.0 + g);
-    let mut s = init_mean;
-    for x in buf.iter_mut() {
-        let hp = (*x - s) * inv_1pg;
-        s += 2.0 * g * hp;
-        *x = hp;
-    }
-    let w0 = warmup.min(n);
-    let active = n - w0;
-    if active > 0 {
-        let mean = buf[w0..].iter().sum::<f64>() / (active as f64);
-        for x in &mut buf[w0..] {
-            *x -= mean;
+/// Evaluates unconstrained least-squares SSE of `[cols[0..4], quad_col]` (`quad_col` being the
+/// broadband `90°` Hilbert transform of `d_al` or `a_odd`) to distinguish true rate-independent
+/// `Play-ADAA1` magnetic hysteresis from linear phase shifts, PDC offsets, or post-clip LPF lag.
+#[allow(clippy::too_many_arguments)]
+fn eval_quadrature_null_sse(
+    cols: &[Vec<f64>; 4],
+    quad_col: &[f64],
+    tgt: &[f64],
+    w0: usize,
+    n: usize,
+    g_full: &[[f64; 5]; 5],
+    b_pos: &[f64; 5],
+    y_sq: f64,
+    dmax4: f64,
+    ridge_rel: f64,
+    dropped_wf_col: bool,
+) -> f64 {
+    let mut g_q = *g_full;
+    let mut b_q = *b_pos;
+    let mut g44 = 0.0_f64;
+    let mut b4 = 0.0_f64;
+    let mut g04 = [0.0_f64; 4];
+    for i in w0..n {
+        let v = quad_col[i];
+        g44 += v * v;
+        b4 += v * tgt[i];
+        for r in 0..4 {
+            g04[r] += cols[r][i] * v;
         }
     }
-}
-
-/// Builds the exact 4 `ShapeS` basis columns `[d_al, a_odd, w_odd, a_even]` from `d_in` at `drive`,
-/// matching `eval::strip_bptt::forward` (`1x/2x` and `Master 4x Box2`) bit-for-bit.
-pub fn build_shape_s_basis_columns(
-    d_in: &[f64],
-    drive: f64,
-    master_4x_box2: bool,
-) -> [Vec<f64>; 4] {
-    let n = d_in.len();
-    let mut c0 = vec![0.0_f64; n];
-    let mut c1 = vec![0.0_f64; n];
-    let mut c2 = vec![0.0_f64; n];
-    let mut c3 = vec![0.0_f64; n];
-    let drv = drive.clamp(0.0, f64::from(MAX_SHAPE_S_DRIVE));
-    let s_rail = f64::from(SHAPE_S_SAFETY_RAIL);
-    let r_lim = f64::from(MAX_ALG_R);
-
-    let (mut rp, mut dp, mut dp2) = (0.0_f64, 0.0_f64, 0.0_f64);
-    let (mut ao_prev, mut wo_prev, mut ae_prev) = (0.0_f64, 0.0_f64, 0.0_f64);
-
-    for i in 0..n {
-        let dc = d_in[i].clamp(-s_rail, s_rail);
-        let rc = (dc * drv).clamp(-r_lim, r_lim);
-        let (ao, ae) = eval_alg_adaa1_val_f64(rp, rc);
-        let wo = eval_c2_wf_odd_val_f64(rp, rc);
-        if master_4x_box2 {
-            c0[i] = 0.25 * ((dc + dp2) + 2.0 * dp);
-            c1[i] = 0.5 * (ao + ao_prev);
-            c2[i] = 0.5 * (wo + wo_prev);
-            c3[i] = 0.5 * (ae + ae_prev);
-            ao_prev = ao;
-            wo_prev = wo;
-            ae_prev = ae;
-            dp2 = dp;
-        } else {
-            c0[i] = 0.5 * (dc + dp);
-            c1[i] = ao;
-            c2[i] = wo;
-            c3[i] = ae;
-        }
-        rp = rc;
-        dp = dc;
+    if g44 <= 1.0e-18 {
+        return y_sq;
     }
-    [c0, c1, c2, c3]
-}
-
-/// Evaluates only the odd branch of `AlgADAA1(0.5)` for fast `Play-ADAA1` quadrature tracing.
-#[inline]
-fn eval_alg_adaa1_odd_val_f64(r_prev: f64, r_curr: f64) -> f64 {
-    let lim = f64::from(MAX_ALG_R);
-    let rp = r_prev.clamp(-lim, lim);
-    let rn = r_curr.clamp(-lim, lim);
-    if rp.abs().max(rn.abs()) == 0.0 {
-        return 0.0;
+    for r in 0..4 {
+        g_q[r][4] = g04[r];
+        g_q[4][r] = g04[r];
     }
-    let sp = (1.0 + rp * rp).sqrt();
-    let sn = (1.0 + rn * rn).sqrt();
-    let raw_odd = (rn + rp) / (sn + sp) * (1.0 + 0.5 / (sn * sp));
-    raw_odd.clamp(-1.0, 1.0)
-}
-
-/// Evaluates `Play-ADAA1` quadrature loop difference column `h_quad = a_odd(play) - a_odd(r_raw)`
-/// matching `strip_bptt::forward` (`alpha_demag = exp(-1 / (sr_core * SHAPE_S_DEMAG_TAU_SEC))`).
-fn build_play_quadrature_column(
-    d_in: &[f64],
-    drive: f64,
-    hyst_rho: f64,
-    sr_core_hz: f64,
-    master_4x_box2: bool,
-    a_odd_raw: &[f64],
-) -> Vec<f64> {
-    let n = d_in.len().min(a_odd_raw.len());
-    let mut h_quad = vec![0.0_f64; n];
-    let min_rho = f64::from(MIN_SHAPE_S_ACTIVE_HYST_RHO);
-    if hyst_rho < min_rho || n == 0 {
-        return h_quad;
-    }
-    let rho = hyst_rho.min(f64::from(MAX_SHAPE_S_HYST_RHO));
-    let drv = drive.clamp(0.0, f64::from(MAX_SHAPE_S_DRIVE));
-    let s_rail = f64::from(SHAPE_S_SAFETY_RAIL);
-    let r_lim = f64::from(MAX_ALG_R);
-    let alpha_demag = (-1.0 / (sr_core_hz.max(8_000.0) * f64::from(SHAPE_S_DEMAG_TAU_SEC))).exp();
-
-    let mut p_prev = 0.0_f64;
-    let mut ap_prev = 0.0_f64;
-    for i in 0..n {
-        let dc = d_in[i].clamp(-s_rail, s_rail);
-        let r_raw = (dc * drv).clamp(-r_lim, r_lim);
-        let diff = r_raw - alpha_demag * p_prev;
-        let p_new = (r_raw - diff.clamp(-rho, rho)).clamp(-r_lim, r_lim);
-        let ap = eval_alg_adaa1_odd_val_f64(p_prev, p_new);
-        p_prev = p_new;
-        if master_4x_box2 {
-            h_quad[i] = 0.5 * (ap + ap_prev) - a_odd_raw[i];
-            ap_prev = ap;
-        } else {
-            h_quad[i] = ap - a_odd_raw[i];
+    g_q[4][4] = g44;
+    b_q[4] = b4;
+    let active: &[usize] = if dropped_wf_col {
+        &[0, 1, 3, 4]
+    } else {
+        &[0, 1, 2, 3, 4]
+    };
+    let dim = active.len();
+    let mut g_sub = vec![0.0_f64; uplo_u_packed_len(dim)];
+    let mut b_sub = vec![0.0_f64; dim];
+    for (ci, &col_i) in active.iter().enumerate() {
+        b_sub[ci] = b_q[col_i];
+        let off = uplo_u_index(0, ci);
+        for (ri, &row_i) in active.iter().enumerate().take(ci + 1) {
+            g_sub[off + ri] = g_q[row_i][col_i];
         }
     }
-    h_quad
-}
-
-/// Builds all 5 `ShapeS` `Hysteretic-VarPro` basis columns `[d_al, a_odd, w_odd, a_even, h_quad]`
-/// matching `eval::strip_bptt::forward` (`1x/2x` and `Master 4x Box2`).
-pub fn build_shape_s_hysteretic_basis_columns(
-    d_in: &[f64],
-    drive: f64,
-    hyst_rho: f64,
-    sr_core_hz: f64,
-    master_4x_box2: bool,
-) -> [Vec<f64>; 5] {
-    let [c0, c1, c2, c3] = build_shape_s_basis_columns(d_in, drive, master_4x_box2);
-    let c4 = build_play_quadrature_column(d_in, drive, hyst_rho, sr_core_hz, master_4x_box2, &c1);
-    [c0, c1, c2, c3, c4]
+    let ridge = (dmax4.max(g44) * ridge_rel.clamp(1.0e-12, 1.0e-2)).max(1.0e-14);
+    let Ok(sol) = solve_uplo_u_cholesky(&g_sub, &b_sub, ridge) else {
+        return y_sq;
+    };
+    let mut c = [0.0_f64; 5];
+    for (&col_i, &val) in active.iter().zip(&sol) {
+        c[col_i] = val;
+    }
+    eval_quad_sse5(y_sq, &g_q, &b_q, &c)
 }
 
 /// Evaluates `||B c - y||^2` directly from precomputed `5x5` Gram `g` and `rhs` `b`.
@@ -424,8 +316,11 @@ fn solve_active_set_5x5(
                     let wm = (c[2] / nl_sum).clamp(0.0, 1.0);
                     let ge = (c[3] / nl_sum).clamp(-max_g_even, max_g_even);
                     let (hr, he, c4_cl) = if require_hyst && c[1] > 1.0e-12 && c[4] > 0.0 {
-                        let eta = (c[4] / c[1]).clamp(0.0, max_eta);
-                        if eta >= HARMONIC_VARPRO_HYST_MIN_ETA {
+                        let raw_eta = c[4] / c[1];
+                        let eta = raw_eta.clamp(0.0, max_eta);
+                        if eta >= HARMONIC_VARPRO_HYST_MIN_ETA
+                            && raw_eta <= HARMONIC_VARPRO_HYST_MAX_RAW_ETA
+                        {
                             (hyst_rho_cand, eta, eta * c[1])
                         } else {
                             (0.0, 0.0, 0.0)
@@ -549,8 +444,45 @@ pub fn solve_shape_s_harmonic_varpro_lane(
     }
     let min_rho = f64::from(MIN_SHAPE_S_ACTIVE_HYST_RHO);
     let max_rho = (0.85 * r_peak).min(f64::from(MAX_SHAPE_S_HYST_RHO));
-    if max_rho >= min_rho && g_full[1][1] > 1.0e-18 {
-        let mut best_hyst_sse = sse_memless * HARMONIC_VARPRO_HYST_MAX_SSE_RATIO;
+    if max_rho >= min_rho
+        && g_full[1][1] > 1.0e-18
+        && sse_memless <= HARMONIC_VARPRO_HYST_MAX_MEMLESS_NORM_SSE * y_sq
+        && sse_memless <= HARMONIC_VARPRO_HYST_MAX_NL_OVER_LIN_RATIO * sse_lin_base
+    {
+        // Broadband `90°` Hilbert quadrature null-hypothesis baseline (`H[d_al]`, `H[a_odd]`):
+        // true rate-independent `Play-ADAA1` magnetic hysteresis must beat linear phase shifts
+        // and post-clip LPF lag by >= 5% (`HARMONIC_VARPRO_HYST_MAX_SSE_RATIO`).
+        let x_hilb = hilbert_quadrature_centered(&cols[0], w0);
+        let a_hilb = hilbert_quadrature_centered(&cols[1], w0);
+        let sse_x_hilb = eval_quadrature_null_sse(
+            &cols,
+            &x_hilb,
+            &tgt,
+            w0,
+            n,
+            &g_full,
+            &b_pos,
+            y_sq,
+            dmax4,
+            cfg.ridge_rel,
+            dropped_wf_col,
+        );
+        let sse_a_hilb = eval_quadrature_null_sse(
+            &cols,
+            &a_hilb,
+            &tgt,
+            w0,
+            n,
+            &g_full,
+            &b_pos,
+            y_sq,
+            dmax4,
+            cfg.ridge_rel,
+            dropped_wf_col,
+        );
+        let sse_null = sse_memless.min(sse_x_hilb).min(sse_a_hilb);
+        let mut best_hyst_sse = (sse_null * HARMONIC_VARPRO_HYST_MAX_SSE_RATIO)
+            .min(HARMONIC_VARPRO_HYST_MAX_TOTAL_NORM_SSE * y_sq);
         let mut any_valid_hyst_col = false;
         for &frac in &HYST_RHO_PEAK_FRACS {
             let rho = (frac * r_peak).clamp(min_rho, max_rho);
@@ -865,5 +797,27 @@ mod tests {
         let tiny_x: Vec<f64> = x.iter().map(|&v| v * 1.0e-3).collect();
         let tiny_seed = solve_shape_s_harmonic_varpro_lane(&tiny_x, &tiny_x, 1.0, &cfg);
         assert!(tiny_seed.dropped_hyst_col && tiny_seed.hyst_eta == 0.0);
+
+        // Unaligned 20-sample PDC-delayed pure LTI echo must never false-trigger hysteresis.
+        let mut delayed_lti = vec![0.0_f64; n];
+        for i in 20..n {
+            delayed_lti[i] = 0.55 * x[i - 20] + if i >= 60 { 0.10 * x[i - 60] } else { 0.0 };
+        }
+        let lti_seed = solve_shape_s_harmonic_varpro_lane(&x, &delayed_lti, 2.2, &cfg);
+        assert_eq!(lti_seed.hyst_eta, 0.0);
+        assert_eq!(lti_seed.hyst_rho, 0.0);
+
+        // Memoryless overdrive followed by 1-pole 2.4 kHz post-LPF must never false-trigger hysteresis.
+        let a_lp = (-TAU * 2_400.0 / sr).exp();
+        let mut lp_y = 0.0_f64;
+        let mut od_lpf = vec![0.0_f64; n];
+        for i in 0..n {
+            let nl = (2.2 * x[i]).tanh() * 0.65;
+            lp_y = (1.0 - a_lp) * nl + a_lp * lp_y;
+            od_lpf[i] = lp_y;
+        }
+        let od_seed = solve_shape_s_harmonic_varpro_lane(&x, &od_lpf, 2.2, &cfg);
+        assert_eq!(od_seed.hyst_eta, 0.0);
+        assert_eq!(od_seed.hyst_rho, 0.0);
     }
 }

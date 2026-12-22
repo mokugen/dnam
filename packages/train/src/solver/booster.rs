@@ -79,7 +79,8 @@ pub use wire_snap::{
 };
 
 use seeding::{
-    apply_post_modal_fit_to_model, eval_master4x_aligned_uatt, spec_has_narrowband_resonance,
+    apply_post_modal_fit_to_model, build_aligned_master4x_uatt_evaluator,
+    eval_master4x_aligned_uatt, spec_has_narrowband_resonance,
 };
 use tier_stage::{TierCandidateCtx, run_incremental_tier_stage};
 use tpq_handoff::{
@@ -235,13 +236,15 @@ pub fn run_constructive_strip_booster(
     let single_input = dl == dr;
     let dry_guide = build_dry_guide_signal(dl, dr, single_input);
     let uatt_eval = UattEvaluator::new(&dry_guide, tl, tr, cfg.sample_rate_hz, 0.0, cfg.is_stereo)?;
-    let pdc_master = dnam_kernels::SONA_V5_MASTER_4X_PDC;
-    let uatt_master =
-        if cfg.oversample_factor >= 2 && cfg.sample_rate_hz <= 100_000.0 && n > pdc_master + 256 {
-            Some(&uatt_eval)
-        } else {
-            None
-        };
+    let uatt_master_owned = build_aligned_master4x_uatt_evaluator(
+        &dry_guide,
+        tl,
+        tr,
+        cfg.sample_rate_hz,
+        cfg.oversample_factor,
+        cfg.is_stereo,
+    )?;
+    let uatt_master = uatt_master_owned.as_ref();
 
     let mut model = SonaV5ModelF64::new(cfg.sample_rate_hz);
     model.oversample_factor = cfg.oversample_factor;

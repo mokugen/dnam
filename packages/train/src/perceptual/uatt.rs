@@ -99,6 +99,13 @@ impl UattEvaluator {
         })
     }
 
+    /// Returns the number of aligned host audio frames bound to this evaluator.
+    #[inline]
+    #[must_use]
+    pub fn num_frames(&self) -> usize {
+        self.target_l.len()
+    }
+
     /// Builds a [`UattEvaluator`] from `(dry_guide, target_l, target_r)` and an existing empirical
     /// `R = 3` [`RepeatabilityBaseline`].
     pub fn with_baseline(

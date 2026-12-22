@@ -55,9 +55,41 @@ const _: () = assert!((DUAL_MODE_LIVE_VARPRO_WEIGHT + DUAL_MODE_MASTER_VARPRO_WE
 const _: () = assert!(DUAL_MODE_SMALL_SIGNAL_PARITY_WEIGHT > 0.0);
 const _: () = assert!(SMALL_SIGNAL_PROBE_LEN > SMALL_SIGNAL_PROBE_WARMUP + 256);
 
+/// Builds a zero-latency aligned `Master 4x` [`UattEvaluator`] on `(dry_guide[..n - pdc_live],
+/// target_l[pdc_live..n], target_r[pdc_live..n])` when `oversample_factor >= 2` and `n` exceeds
+/// `SONA_V5_MASTER_4X_PDC + 256`, matching external `Master 4x` `PDC = 38` certification windows.
+pub(in crate::solver::booster) fn build_aligned_master4x_uatt_evaluator(
+    dry_guide: &[f64],
+    target_l: &[f64],
+    target_r: &[f64],
+    sample_rate_hz: f64,
+    oversample_factor: u16,
+    is_stereo: bool,
+) -> Result<Option<UattEvaluator>, TrainError> {
+    let n = dry_guide.len().min(target_l.len()).min(target_r.len());
+    let pdc_live = CORE_PDC_LIVE_2X;
+    if oversample_factor < 2
+        || sample_rate_hz > 100_000.0
+        || n <= SONA_V5_MASTER_4X_PDC + 256
+        || n <= pdc_live + 64
+    {
+        return Ok(None);
+    }
+    Ok(Some(UattEvaluator::new(
+        &dry_guide[..n - pdc_live],
+        &target_l[pdc_live..n],
+        &target_r[pdc_live..n],
+        sample_rate_hz,
+        0.0,
+        is_stereo,
+    )?))
+}
+
 /// Evaluates a wire-snapped `SonaV5ModelF64` at `tier` through `SonaVm` in `Master 4x`
-/// (`offline_bounce = true`, `REQ-5.5`), returning both its `delta_pdc`-aligned `UattTierSummary`
-/// and post-PDC RMS loudness in dB for `REQ-5.5` `< 0.06 dB` parity gating.
+/// (`offline_bounce = true`, `REQ-5.5`), returning both its `Master 4x` aligned `UattTierSummary`
+/// and post-PDC RMS loudness in dB for `REQ-5.5` `< 0.06 dB` parity gating. Supports both
+/// zero-latency `(n - CORE_PDC_LIVE_2X)` evaluators (sliced at `[pdc_master..pdc_master + m]`)
+/// and full `n`-frame evaluators (sliced at `[delta_pdc..delta_pdc + n]`).
 pub(in crate::solver::booster) fn eval_master4x_aligned_uatt_and_rms(
     model: &SonaV5ModelF64,
     tier: Tier,
@@ -79,11 +111,20 @@ pub(in crate::solver::booster) fn eval_master4x_aligned_uatt_and_rms(
             .ok()?;
     let pdc_master = vm.get_latency_samples();
     let n = dry_l.len().min(dry_r.len());
-    if pdc_master < CORE_PDC_LIVE_2X || n <= pdc_master {
+    let pdc_live = CORE_PDC_LIVE_2X;
+    if pdc_master < pdc_live || n <= pdc_master {
         return None;
     }
-    let delta_pdc = pdc_master - CORE_PDC_LIVE_2X;
-    let n_pad = n + delta_pdc;
+    let delta_pdc = pdc_master - pdc_live;
+    let uatt_len = uatt.num_frames();
+    let (start_off, rms_skip) = if uatt_len == n - pdc_live {
+        (pdc_master, 0_usize)
+    } else if uatt_len == n {
+        (delta_pdc, pdc_live)
+    } else {
+        return None;
+    };
+    let n_pad = start_off + uatt_len;
     let mut in_l = Vec::with_capacity(n_pad);
     let mut in_r = Vec::with_capacity(n_pad);
     in_l.extend(dry_l[..n].iter().map(|&v| v as f32));
@@ -94,16 +135,16 @@ pub(in crate::solver::booster) fn eval_master4x_aligned_uatt_and_rms(
     let mut out_r = vec![0.0_f32; n_pad];
     vm.process_block(&in_l, &in_r, &mut out_l, &mut out_r)
         .ok()?;
-    let yl: Vec<f64> = out_l[delta_pdc..delta_pdc + n]
+    let yl: Vec<f64> = out_l[start_off..start_off + uatt_len]
         .iter()
         .map(|&v| f64::from(v))
         .collect();
-    let yr: Vec<f64> = out_r[delta_pdc..delta_pdc + n]
+    let yr: Vec<f64> = out_r[start_off..start_off + uatt_len]
         .iter()
         .map(|&v| f64::from(v))
         .collect();
     let sum = uatt.evaluate(tier, &yl, &yr, false).ok()?;
-    let rms_db = signal_rms_db_slice(&yl[CORE_PDC_LIVE_2X..], &yr[CORE_PDC_LIVE_2X..], is_stereo);
+    let rms_db = signal_rms_db_slice(&yl[rms_skip..], &yr[rms_skip..], is_stereo);
     Some((sum, rms_db))
 }
 
@@ -622,7 +663,32 @@ mod tests {
             .unwrap();
         let sum_m4 =
             eval_master4x_aligned_uatt(&dual, Tier::Lite, &dry, &dry, sr, 2, Some(&uatt_live))
-                .expect("master4x summary");
+                .expect("master4x summary (n-frame)");
+        let uatt_m4_zero = build_aligned_master4x_uatt_evaluator(
+            &dry_guide,
+            &y_truth.out_l,
+            &y_truth.out_r,
+            sr,
+            2,
+            false,
+        )
+        .unwrap()
+        .expect("zero-latency master4x evaluator");
+        let (sum_m4_zero, rms_m4_zero) = eval_master4x_aligned_uatt_and_rms(
+            &dual,
+            Tier::Lite,
+            (&dry, &dry),
+            sr,
+            2,
+            Some(&uatt_m4_zero),
+            false,
+        )
+        .expect("master4x summary (zero-latency n-20)");
+        assert!(
+            rms_m4_zero.is_finite() && sum_m4_zero.domains.phase_lock_db < -24.0,
+            "zero-latency aligned master4x summary must be valid and phase-locked: {:.2} dB",
+            sum_m4_zero.domains.phase_lock_db
+        );
         assert!(
             sum_live.domains.phase_lock_db < -24.0 && sum_m4.domains.phase_lock_db < -24.0,
             "dual-mode VarPro must keep both Live 2x ({:.2} dB) and Master 4x ({:.2} dB) phase-locked",
