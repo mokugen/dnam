@@ -396,3 +396,108 @@ pub(crate) fn optimize_matryoshka_tier_strips(
     snap_tier_to_exact_wire(&mut best_model, inp.tier)?;
     Ok((best_model, best_sum))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::perceptual::build_dry_guide_signal;
+
+    #[test]
+    fn test_topological_strip_seeding_and_optimize_tier_strips_pure_lti_and_nonlinear() {
+        let sr = 48_000.0;
+        let n = 512;
+        let dl: Vec<f64> = (0..n)
+            .map(|i| 0.35 * (0.07 * i as f64).sin() + 0.20 * (0.19 * i as f64).cos())
+            .collect();
+        let dr: Vec<f64> = (0..n)
+            .map(|i| 0.30 * (0.09 * i as f64).sin() - 0.15 * (0.17 * i as f64).cos())
+            .collect();
+        let tl: Vec<f64> = dl.iter().map(|&x| (1.6 * x).tanh() * 0.7).collect();
+        let tr: Vec<f64> = dr.iter().map(|&x| (1.4 * x).tanh() * 0.7).collect();
+        let guide = build_dry_guide_signal(&dl, &dr, true);
+        let uatt = UattEvaluator::new(&guide, &tl, &tr, sr, 0.5, true).unwrap();
+
+        let mut base = SonaV5ModelF64::new(sr);
+        snap_tier_to_exact_wire(&mut base, Tier::Lite).unwrap();
+        let fwd0 = crate::solver::eval::eval_v5_model_forward(
+            &base,
+            &dl,
+            &dr,
+            &SonaV5EvalConfig {
+                tier: Tier::Lite,
+                sample_rate_hz: sr,
+                oversample_factor: 2,
+                ..SonaV5EvalConfig::default()
+            },
+        )
+        .unwrap();
+        let prev_sum = uatt
+            .evaluate(Tier::Lite, &fwd0.out_l, &fwd0.out_r, false)
+            .unwrap();
+
+        assert!(!has_crossbar_safe_locked_op_t(&base, Tier::Lite));
+        base.transport_quads[0].g_loop = 0.25;
+        base.transport_quads[0].input_gains = [0.3; 4];
+        base.transport_quads[0].delay_samples = [64.0; 4];
+        assert!(has_crossbar_safe_locked_op_t(&base, Tier::Lite));
+
+        let cfg = ConstructiveBoosterConfig {
+            sample_rate_hz: sr,
+            oversample_factor: 2,
+            warmup_frames: 32,
+            is_stereo: true,
+            tier_lbfgs_steps: 1,
+            ste_polish_steps: 0,
+            candidates_per_tier: 4,
+            ..ConstructiveBoosterConfig::default()
+        };
+        let peaks = [220.0, 680.0, 1_900.0, 5_200.0];
+        let er_pool = [SparseErTapF64 {
+            delay_samples_48k: 24.0,
+            gain_l: 0.08,
+            gain_r: -0.06,
+            damp_log2_fc_hz: 11.5,
+        }];
+
+        let inp_lti = TierStripsInput {
+            cur_model: &base,
+            prev_tier: Tier::Lite,
+            tier: Tier::Full,
+            prev_sum: &prev_sum,
+            dry_guide: &guide,
+            dl: &dl,
+            dr: &dr,
+            tl: &tl,
+            tr: &tr,
+            attended_peaks: &peaks,
+            multi_rhs_stems: &[],
+            multi_rhs_locked_lower: &[],
+            er_pool: &er_pool,
+            acoustic_spec: None,
+            pass1_modal_valid: true,
+            pass1_is_pure_lti: true,
+            lite_used_unity_g0: false,
+            has_active_op_t: false,
+            eff_lock_dynamics: false,
+            pss_period_frames: None,
+            uatt_eval: &uatt,
+            uatt_master: None,
+            cert_gate: None,
+            cfg: &cfg,
+        };
+        for topo in 0..4 {
+            let c = seed_topological_candidate(&inp_lti, topo, true);
+            assert!(c.strips[1].w_in_mid.iter().any(|&w| w != 0.0));
+        }
+        let (lti_m, _) = optimize_matryoshka_tier_strips(&inp_lti).unwrap();
+        assert_eq!(lti_m.strips[1].w_ro_lr, [[0.0; 28]; 2]);
+
+        let inp_nl = TierStripsInput {
+            pass1_is_pure_lti: false,
+            ..inp_lti
+        };
+        let (nl_m, nl_sum) = optimize_matryoshka_tier_strips(&inp_nl).unwrap();
+        assert!(nl_sum.domains.phase_lock_db.is_finite());
+        assert_eq!(nl_m.strips[0].w_ro_lr, base.strips[0].w_ro_lr);
+    }
+}

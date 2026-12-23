@@ -662,3 +662,142 @@ pub(super) fn fill_tier_slice_cliques(
     wire.hdr.num_clique_terms = cursor as u8;
     added
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::marker::PhantomData;
+    use dnam_vm::bin::AFARS_Z_HEAD_DIM;
+    use dnam_vm::control::ControlClampDescriptor;
+
+    fn make_view(
+        sw: [u8; 16],
+        u: [f32; 16],
+        theta: Vec<f64>,
+        weight: f64,
+    ) -> ShiftedSettingView<'static> {
+        let diag_prec = vec![2.0; theta.len()];
+        ShiftedSettingView {
+            is_sweep: false,
+            switch_opts: sw,
+            u_norm: u,
+            effective_weight: weight,
+            theta,
+            z_head: [0.0; AFARS_Z_HEAD_DIM],
+            z_prec: [1.0; AFARS_Z_HEAD_DIM],
+            diag_prec,
+            _marker: PhantomData,
+        }
+    }
+
+    #[test]
+    fn test_fill_tier_slice_switch_curves_and_cliques_preserve_prefix() {
+        let descs = [
+            ControlClampDescriptor::range(-1.0, 1.0, 0.0, 3, [-1.0, 0.0, 1.0]).to_wire(),
+            ControlClampDescriptor::range(-1.0, 1.0, 0.0, 3, [-1.0, 0.0, 1.0]).to_wire(),
+            ControlClampDescriptor::switch(3, 0b111, 0).to_wire(),
+        ];
+        let meta = AfarsControlMeta::from_descriptors(&descs);
+
+        let mut wire = ControlBusAfarsV5Wire::new_zeroed();
+        wire.hdr.num_targets = 4;
+        let tids = [
+            AfarsTargetId::encode(AfarsTargetKind::StripLog2Gain { strip: 0 }).unwrap(),
+            AfarsTargetId::encode(AfarsTargetKind::Slot31 { ch: 0 }).unwrap(),
+            AfarsTargetId::encode(AfarsTargetKind::StripLog2Gain { strip: 1 }).unwrap(),
+            AfarsTargetId::encode(AfarsTargetKind::ReflBankGain { bank: 1 }).unwrap(),
+        ];
+        for (i, t) in tids.iter().enumerate() {
+            wire.target_ids[i] = U16::new(t.0);
+        }
+
+        // Pre-populate one locked switch row, one locked 1D curve + switch-conditioned curve, and one locked clique.
+        wire.hdr.num_sw_rows = 1;
+        wire.sw_rows[0].match_mask = U16::new(1 << 2);
+        wire.sw_rows[0].match_opts[2] = 1;
+        wire.sw_rows[0].deltas_fp16[0] = U16::new(f32_to_fp16(0.25));
+
+        wire.curves_1d[0] = ControlBusAfarsV5Wire::build_curve_1d_header(
+            0,
+            &[-1.0, 0.0, 1.0],
+            1,
+            &[1.0, 1.5],
+            None,
+            0,
+            1,
+        )
+        .unwrap();
+        wire.curves_1d[1] = ControlBusAfarsV5Wire::build_curve_1d_header(
+            0,
+            &[-1.0, 0.0, 1.0],
+            1,
+            &[1.0, 1.0],
+            Some((2, 1 << 1)),
+            1,
+            0,
+        )
+        .unwrap();
+        wire.hdr.num_curves_1d = 2;
+        wire.hdr.num_terms_1d = 1;
+        wire.terms_1d[0].target_slot = 0;
+        wire.terms_1d[0].curve_idx = 0;
+        wire.terms_1d[0].y_knots_fp16[2] = U16::new(f32_to_fp16(0.5));
+        let locked_term0 = wire.terms_1d[0];
+
+        wire.cliques[0] = ControlBusAfarsV5Wire::build_clique_header(
+            &[0, 1],
+            &[0.0, 0.0],
+            &[1.0, 1.0],
+            &[1.0, 1.0],
+            None,
+            0,
+            1,
+        )
+        .unwrap();
+        wire.hdr.num_cliques = 1;
+        wire.hdr.num_clique_terms = 1;
+        wire.clique_terms[0].target_slot = 1;
+        wire.clique_terms[0].clique_idx = 0;
+        wire.clique_terms[0].coeffs_fp16[3] = U16::new(f32_to_fp16(0.2));
+        let locked_ct0 = wire.clique_terms[0];
+
+        let mut sw1 = [0_u8; 16];
+        sw1[2] = 1;
+        let mut sw2 = [0_u8; 16];
+        sw2[2] = 2;
+        let mut u_c0_hi = [0.0_f32; 16];
+        u_c0_hi[0] = 0.8;
+        let mut u_c0_lo = [0.0_f32; 16];
+        u_c0_lo[0] = -0.8;
+        let mut u_c1_hi = [0.0_f32; 16];
+        u_c1_hi[1] = 0.9;
+        let mut u_both = [0.0_f32; 16];
+        u_both[0] = 0.85;
+        u_both[1] = 0.85;
+
+        let views = vec![
+            make_view(sw1, [0.0; 16], vec![0.25, 0.0, 0.40, -0.30], 1.0),
+            make_view(sw2, [0.0; 16], vec![0.0, 0.0, -0.50, 0.35], 1.0),
+            make_view([0; 16], u_c0_hi, vec![0.4, 0.0, 0.60, 0.25], 1.0),
+            make_view([0; 16], u_c0_lo, vec![-0.4, 0.0, -0.55, -0.20], 1.0),
+            make_view(sw1, u_c0_hi, vec![0.65, 0.0, 0.95, -0.10], 1.0),
+            make_view([0; 16], u_c1_hi, vec![0.0, 0.1, 0.30, 0.45], 1.0),
+            make_view([0; 16], u_both, vec![0.4, 0.3, 1.45, 1.20], 1.0),
+        ];
+
+        fill_tier_slice_switch_rows(&mut wire, &views, &meta, 2, 4);
+        assert_eq!(wire.hdr.num_sw_rows, 2);
+        assert_eq!(wire.sw_rows[0].deltas_fp16[0].get(), f32_to_fp16(0.25));
+        assert_ne!(wire.sw_rows[0].deltas_fp16[2].get(), 0);
+        assert_ne!(wire.sw_rows[1].deltas_fp16[2].get(), 0);
+
+        let added_1d = fill_tier_slice_curves_1d(&mut wire, &views, &meta, 2, 4).unwrap();
+        assert!(added_1d >= 3);
+        assert_eq!(wire.hdr.num_curves_1d, 3); // Added missing unconditional curve for ctrl 1
+        assert_eq!(wire.terms_1d[0], locked_term0);
+
+        let added_cl = fill_tier_slice_cliques(&mut wire, 1, &views, &meta, 2, 4);
+        assert!(added_cl >= 1);
+        assert_eq!(wire.clique_terms[0], locked_ct0);
+    }
+}

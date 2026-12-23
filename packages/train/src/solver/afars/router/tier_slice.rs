@@ -333,4 +333,67 @@ mod tests {
             assert_ne!(w[0], w[1]);
         }
     }
+
+    #[test]
+    fn test_extend_routing_plan_lite_noop_dynamic_freeze_and_intermediate_cap() {
+        let mut model = SonaV5ModelF64::new(48_000.0);
+        model.transport_quads[1].g_loop = 0.3;
+        model.transport_quads[1].input_gains = [0.25; 4];
+        model.transport_quads[1].delay_samples = [48.0; 4];
+
+        let base_id = AfarsTargetId::encode(AfarsTargetKind::StripLog2Gain { strip: 0 }).unwrap();
+        let lite_plan = AfarsRoutingPlan {
+            target_ids: vec![base_id],
+            target_kinds: vec![AfarsTargetKind::StripLog2Gain { strip: 0 }],
+            per_ctrl_slots: vec![vec![0]],
+            per_ctrl_effects: vec![ControlEffectMask {
+                pre_nonlinear: true,
+                pole_translation: true,
+                post_nonlinear: true,
+                dynamic: true,
+                temporal: true,
+                ..ControlEffectMask::default()
+            }],
+            enable_gdi: false,
+            enable_lfo_dyn: true,
+            enable_freeze_mix: true,
+        };
+
+        let same_lite = extend_routing_plan_for_tier(&lite_plan, &model, Tier::Lite);
+        assert_eq!(same_lite.target_ids, lite_plan.target_ids);
+
+        let full_plan = extend_routing_plan_for_tier(&lite_plan, &model, Tier::Full);
+        assert_eq!(
+            full_plan.target_ids.len(),
+            1 + MAX_NEW_TARGETS_INTERMEDIATE_TIER
+        );
+        assert!(full_plan.per_ctrl_slots[0].len() > 1);
+
+        // Verify dynamic + freeze_mix collection directly when uncapped at Ultra.
+        model.transport_quads[3].g_loop = 0.3;
+        model.transport_quads[3].input_gains = [0.25; 4];
+        model.transport_quads[3].delay_samples = [48.0; 4];
+        let dyn_only = AfarsRoutingPlan {
+            per_ctrl_effects: vec![ControlEffectMask {
+                dynamic: true,
+                temporal: true,
+                ..ControlEffectMask::default()
+            }],
+            ..lite_plan
+        };
+        let ultra_dyn = extend_routing_plan_for_tier(&dyn_only, &model, Tier::Ultra);
+        assert!(
+            ultra_dyn
+                .target_kinds
+                .iter()
+                .any(|k| matches!(k, AfarsTargetKind::StripD { .. }))
+        );
+        assert!(ultra_dyn.target_kinds.iter().any(|k| matches!(
+            k,
+            AfarsTargetKind::OpTQuad {
+                quad: 3,
+                param: OpTQuadParam::FreezeMix
+            }
+        )));
+    }
 }
